@@ -515,13 +515,30 @@ impl PersistenceManager {
         store: &GraphStore,
         mutations: &[crate::graph::event::Mutation],
     ) -> Result<usize, PersistenceError> {
+        self.apply_mutations_keyed(tenant, store, mutations, &Default::default())
+    }
+
+    /// [`Self::apply_mutations`], plus idempotency records written in the same
+    /// RocksDB commit as the statement's last rows (#2176).
+    ///
+    /// A record is staged only if every row was: a key on disk means its write
+    /// is on disk. A statement large enough to span several commits has its
+    /// earlier rows on disk before the key, which is the order a crash must
+    /// see -- a key without its write would turn a retry into a lost write.
+    pub fn apply_mutations_keyed(
+        &self,
+        tenant: &str,
+        store: &GraphStore,
+        mutations: &[crate::graph::event::Mutation],
+        keys: &crate::idempotency::PendingWrites,
+    ) -> Result<usize, PersistenceError> {
         // The one path auto-commit statements and transaction commits both
         // take to disk, so its USDT probes see every persist (#2219), and
         // `/metrics` counts it here so it cannot miss one (#2080). An empty
         // log is a read or a no-op write, not a persist.
         crate::usdt::persist_start(mutations.len());
         let started = std::time::Instant::now();
-        let outcome = self.apply_mutations_uncounted(tenant, store, mutations);
+        let outcome = self.apply_mutations_uncounted(tenant, store, mutations, keys);
         crate::usdt::persist_done(mutations.len(), started.elapsed(), outcome.is_err());
         if !mutations.is_empty() {
             health::record_persist(mutations.len(), outcome.is_ok());
@@ -534,6 +551,7 @@ impl PersistenceManager {
         tenant: &str,
         store: &GraphStore,
         mutations: &[crate::graph::event::Mutation],
+        keys: &crate::idempotency::PendingWrites,
     ) -> Result<usize, PersistenceError> {
         use crate::graph::event::Mutation;
         use std::collections::HashMap;
@@ -644,8 +662,9 @@ impl PersistenceManager {
 
         let mut usage = UsageDelta::default();
         let before = feed_on.then_some(&before);
-        let result =
-            self.write_batch(tenant, store, &order, &last, &exists, before, per_row, &mut usage);
+        let result = self.write_batch(
+            tenant, store, &order, &last, &exists, before, per_row, &mut usage, keys,
+        );
         // Counted even when a row failed: every row before it is on disk.
         let flushed = usage.flush(&self.tenants, tenant);
         let written = result?;
@@ -691,6 +710,7 @@ impl PersistenceManager {
         before: Option<&Before>,
         per_row: bool,
         usage: &mut UsageDelta,
+        keys: &crate::idempotency::PendingWrites,
     ) -> Result<usize, PersistenceError> {
         let mut wal = wal::lock(&self.wal);
         // The feed's position is read under the WAL lock, which every persist
@@ -704,9 +724,15 @@ impl PersistenceManager {
             None => None,
         };
         let mut rows = storage::RowBatch::default();
-        let result = self.stage_rows(
-            tenant, store, order, last, exists, before, per_row, usage, &mut wal, &mut rows, &mut feed,
-        );
+        let result = self
+            .stage_rows(
+                tenant, store, order, last, exists, before, per_row, usage, &mut wal, &mut rows,
+                &mut feed,
+            )
+            .and_then(|written| {
+                self.stage_idempotency(keys, &mut rows)?;
+                Ok(written)
+            });
         // The persist is complete: its last event says so. Not on a failure,
         // whose events stop where its rows do.
         if result.is_ok() {
@@ -725,6 +751,22 @@ impl PersistenceManager {
         let written = result?;
         committed?;
         Ok(written)
+    }
+
+    /// Stage idempotency records and the deletion of expired ones (#2176).
+    fn stage_idempotency(
+        &self,
+        keys: &crate::idempotency::PendingWrites,
+        rows: &mut storage::RowBatch,
+    ) -> Result<(), PersistenceError> {
+        for (tenant, key, record) in &keys.puts {
+            self.storage
+                .stage_put_idempotency(rows, tenant, key, record)?;
+        }
+        for (tenant, key) in &keys.deletes {
+            self.storage.stage_delete_idempotency(rows, tenant, key)?;
+        }
+        Ok(())
     }
 
     /// Sync the WAL, then commit the staged rows: the order a crash must see.
@@ -1080,7 +1122,30 @@ impl PersistenceManager {
             }
         }
         let indexes = self.restore_index_catalog(tenant, store)?;
+        self.restore_idempotency(tenant, store)?;
         Ok((node_count, edge_count, indexes))
+    }
+
+    /// Reload a tenant's idempotency records, so a retry that arrives after a
+    /// restart is still answered rather than run again (#2176). Records that
+    /// expired while the server was down are deleted, not loaded.
+    pub fn restore_idempotency(
+        &self,
+        tenant: &str,
+        store: &mut GraphStore,
+    ) -> Result<usize, PersistenceError> {
+        let (now, ttl) = (crate::idempotency::now_ms(), crate::idempotency::ttl());
+        let mut loaded = 0;
+        for (key, record) in self.storage.scan_idempotency(tenant)? {
+            if now.saturating_sub(record.created_ms) >= ttl.as_millis() as u64 {
+                self.storage.delete_idempotency(tenant, &key)?;
+            } else {
+                store.idempotency_mut().restore(tenant, &key, record);
+                loaded += 1;
+            }
+        }
+        store.idempotency_mut().finish_restore();
+        Ok(loaded)
     }
 
     /// Create a checkpoint
