@@ -179,6 +179,10 @@ fn required_role_is_admin_for_management_and_write_for_imports() {
         Role::Read
     );
     assert_eq!(required_role(&Method::POST, "/api/query"), Role::Read);
+    // The graph's style (#2029): anyone who reads the graph may see it; changing
+    // it is a write.
+    assert_eq!(required_role(&Method::GET, "/api/icons"), Role::Read);
+    assert_eq!(required_role(&Method::PUT, "/api/icons"), Role::Write);
     assert_eq!(required_role(&Method::GET, "/api/status"), Role::Read);
     // A catalog is loaded by a writer and listed, read and run by a reader
     // (#2026); its entries cannot write, which is checked at import.

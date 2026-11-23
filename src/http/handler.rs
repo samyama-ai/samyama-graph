@@ -4048,6 +4048,9 @@ pub async fn restore_snapshot_handler(
                     "conflicts": stats.index_conflicts,
                 })),
                 "queries": queries,
+                // The header's style, now the graph's (#2029): what it covers
+                // and what was skipped. `source: "none"` when it had none.
+                "icons": stats.icons,
             }))
             .into_response()
         }
