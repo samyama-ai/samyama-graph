@@ -311,3 +311,45 @@ jobs:
       - name: Dry run summary
         if: env.DRY_RUN == 'true'
         run: echo "DRY_RUN set — every crate tested, packaged and verified; nothing uploaded"
+
+  notify-clients:
+    name: Prepare the matching clients release
+    needs: publish
+    # The tag-release workflow dispatches this publisher explicitly because
+    # releases created with GITHUB_TOKEN do not start other workflows. Notify
+    # clients only after a real engine publish succeeded.
+    if: >-
+      needs.publish.result == 'success'
+      && vars.CLIENTS_RELEASE_ENABLED == 'true'
+      && ((github.event_name == 'release'
+           && startsWith(github.event.release.tag_name, 'v'))
+          || (github.event_name == 'workflow_dispatch'
+              && inputs.dry_run == false
+              && startsWith(inputs.ref, 'v')))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Dispatch the engine release to samyama-clients
+        env:
+          GH_TOKEN: ${{ secrets.CLIENTS_RELEASE_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::CLIENTS_RELEASE_TOKEN is required when CLIENTS_RELEASE_ENABLED is true"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="$INPUT_REF"
+          fi
+          VERSION=${TAG#v}
+          gh api repos/samyama-ai/samyama-clients/dispatches \
+            --method POST \
+            -f event_type=engine-released \
+            -f "client_payload[version]=$VERSION" \
+            -f 'client_payload[repository]=Samyama.ai/samyama-graph'
