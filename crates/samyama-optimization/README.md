@@ -24,6 +24,13 @@ regenerate. Each element's stream is instead derived from `(seed, iteration, ind
 answer does not depend on how work is scheduled. `tests/test_reproducibility.rs` asserts this
 directly: the same seed under a 1-thread pool and an 8-thread pool must give bit-identical results.
 
+## Against reference implementations
+
+[REFERENCE-PARITY.md](./REFERENCE-PARITY.md) compares the seven solvers that SciPy, pymoo, DEAP
+or pycma also implement (OPT-04). DE, GA, PSO and CMA-ES are statistically indistinguishable
+from their references (PSO once one boundary rule is aligned). NSGA-II, SPEA2 and MOEA/D are not,
+because their variation operators are not the published ones; that page says how they differ.
+
 ## Algorithms Supported
 
 We support 15+ algorithms across various families:
