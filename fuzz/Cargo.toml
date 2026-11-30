@@ -1,0 +1,71 @@
+# Coverage-guided fuzz targets (#2206). Built by `cargo fuzz`, which needs a
+# nightly toolchain, so this crate is outside the workspace (see the root
+# Cargo.toml's `exclude`) and an ordinary `cargo build` never compiles it.
+#
+# The properties themselves are in src/checks.rs, which tests/fuzz_properties.rs
+# also includes: see docs/FUZZING.md.
+[package]
+name = "samyama-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1.5"
+flate2 = "1.0"
+# Default features off: mimalloc is the server's allocator, not the library's,
+# and the fuzzer's own allocator hooks are the ones that matter here.
+samyama = { path = "..", default-features = false }
+
+# Its own workspace, so cargo does not look for a parent one to join.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "cypher"
+path = "fuzz_targets/cypher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sparql"
+path = "fuzz_targets/sparql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdf"
+path = "fuzz_targets/rdf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resp"
+path = "fuzz_targets/resp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sgsnap"
+path = "fuzz_targets/sgsnap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sgsnap_body"
+path = "fuzz_targets/sgsnap_body.rs"
+test = false
+doc = false
+bench = false
