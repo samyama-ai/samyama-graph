@@ -95,10 +95,27 @@ jobs:
       # one will do. Neither gates a merge -- see their files.
       catalogs: ${{ steps.filter.outputs.catalogs }}
       sortcost: ${{ steps.filter.outputs.sortcost }}
+      # Does the pull request change Rust that cargo-mutants can mutate? Only a
+      # pull request has a diff to restrict the mutants to, so a push never
+      # runs that job (#2205).
+      mutants: ${{ steps.filter.outputs.mutants }}
+      # Is a SonarCloud token configured? A job-level `if:` cannot read
+      # `secrets`, so the question is asked here and the job conditions on the
+      # answer. Unset -- which includes every pull request from a fork -- the
+      # SonarCloud job is skipped rather than failed (#2205).
+      sonar: ${{ steps.sonar.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Is SonarCloud configured
+        id: sonar
+        env:
+          HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+        run: |
+          echo "SONAR_TOKEN present: $HAS_SONAR_TOKEN"
+          echo "enabled=$HAS_SONAR_TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether the code suites need to run
         id: filter
@@ -112,7 +129,9 @@ jobs:
 
           # Anything that is not a PR -- a push to main, a re-run, a dispatch --
           # runs everything. main's history is what releases are cut from.
+          # Except the mutation run, which needs a pull request's diff.
           if [ "$EVENT" != "pull_request" ]; then
+            echo "mutants=false" >> "$GITHUB_OUTPUT"
             echo "event $EVENT: running the full suite"
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
@@ -125,6 +144,7 @@ jobs:
 
           if [ -z "${BASE:-}" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "::warning::base commit unavailable; running the full suite"
+            echo "mutants=false" >> "$GITHUB_OUTPUT"
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
             echo "docs=true" >> "$GITHUB_OUTPUT"
@@ -263,6 +283,24 @@ jobs:
             echo "sort-cost probe untouched; that measurement will be skipped"
           fi
           echo "sortcost=$SORTCOST" >> "$GITHUB_OUTPUT"
+
+          # Library Rust that cargo-mutants can mutate: `src/` of the engine or
+          # of a workspace crate. Test files are excluded because cargo-mutants
+          # does not mutate tests, so a test-only change would start a
+          # twenty-minute build that finds nothing to do.
+          MUTANTS=false
+          for f in $CHANGED; do
+            if printf '%s' "$f" | grep -qE '^(src|crates/[^/]+/src)/.*\.rs$' \
+               && ! printf '%s' "$f" | grep -qE '(_cov_tests|_tests|/tests)\.rs$'; then
+              echo "requires the mutation run: $f"
+              MUTANTS=true
+              break
+            fi
+          done
+          if [ "$MUTANTS" = "false" ]; then
+            echo "no library Rust touched; the mutation run will be skipped"
+          fi
+          echo "mutants=$MUTANTS" >> "$GITHUB_OUTPUT"
 
   docs-gate:
     # CH-DOC-EXEC for a PR that changes documentation and no code (#1854).
@@ -1634,6 +1672,283 @@ jobs:
         run: |
           git clone --quiet --depth 1 --branch v3.2.5 https://github.com/testssl/testssl.sh "$RUNNER_TEMP/testssl"
           python3 scripts/tls_scan.py --bin target/release/samyama --testssl "$RUNNER_TEMP/testssl/testssl.sh"
+
+  # ---- Report-only quality signals (#2205) ----------------------------------
+  #
+  # The three jobs below REPORT; none of them can block a merge. They are listed
+  # in UNGATED in tests/ci_gate_enumeration.rs, not in `ci-ok`'s needs, and none
+  # of them fails on what it measures -- only on failing to measure it. A gate
+  # that is red on arrival is a gate everybody learns to ignore (#487), so each
+  # starts as a number on the run page and becomes a gate, if it does, by a
+  # decision recorded in a diff.
+
+  # Diff coverage: of the lines this pull request adds or changes, how many does
+  # any test execute? Global coverage rewards assertion-free tests of old code;
+  # the changed lines are the ones a reviewer can do something about.
+  #
+  # `cargo llvm-cov nextest` runs the same suite as `test`, instrumented, in the
+  # dev profile. The lcov report also feeds the SonarCloud job; the Cobertura
+  # one feeds diff-cover, which writes the per-file table into the job summary.
+  coverage:
+    name: coverage (changed lines, report-only)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    # An instrumented build is a third full compilation of the workspace. The
+    # first run measures it; lower this once there is a number.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # diff-cover needs the base commit to diff against.
+          fetch-depth: 0
+
+      - name: Free runner disk
+        # Instrumented test binaries are larger than plain ones, and the plain
+        # ones already fill most of a hosted runner (see nightly.yml).
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Its own key: instrumented artifacts are useless to `test`, and
+          # `test`'s are useless here.
+          shared-key: ci-coverage
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151,cargo-llvm-cov@0.9.1
+
+      - name: Run the suite instrumented
+        # A failing test is `test`'s verdict to give, not this job's; the
+        # coverage of the tests that ran is still worth reporting.
+        continue-on-error: true
+        env:
+          NEXTEST_PROFILE: ci
+        run: cargo llvm-cov nextest --workspace --no-fail-fast --no-report
+
+      - name: Write the lcov and Cobertura reports
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --cobertura --output-path cobertura.xml
+          ls -la lcov.info cobertura.xml
+
+      - name: Diff coverage of the changed lines (report-only)
+        if: ${{ !cancelled() }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "::notice::no base commit to compare against; diff coverage not computed"
+            exit 0
+          fi
+          # Pinned: a new diff-cover can change what it counts as a changed line.
+          python3 -m pip install --quiet --user diff-cover==11.0.1
+          # No --fail-under. Report-only until a threshold is chosen on purpose.
+          diff-cover cobertura.xml --compare-branch="$BASE" \
+            --format markdown:diff-cover.md,json:diff-cover.json
+          {
+            echo "## Diff coverage of the changed lines (report-only, does not gate)"
+            echo
+            cat diff-cover.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the coverage reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            cobertura.xml
+            diff-cover.md
+            diff-cover.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  # Mutation testing of the changed code: does any test FAIL when the new code
+  # is wrong? Coverage says a line ran; a surviving mutant says no assertion
+  # noticed it change. That is the gap `*_cov_tests.rs`-style tests leave.
+  #
+  # Pull requests only, and only the mutants that overlap the diff
+  # (`--in-diff`). Bounded twice so it fits in a pull request:
+  #
+  #   - at most MAX_MUTANTS: a larger set is split into shards and shard 0 is
+  #     run, round-robin so the sample spans every changed file. The summary
+  #     says how many were skipped.
+  #   - each mutant is tested against its crate's UNIT tests (`-- --lib`). Every
+  #     mutant otherwise relinks ~550 integration-test binaries, which is hours
+  #     for a handful of mutants. The cost of this is a false "missed": a mutant
+  #     only an integration test catches. Read the list as "check these", not
+  #     as "these are untested".
+  #
+  # `--in-place` reuses the dev build `test` caches (the `ci-test` key, read
+  # only), and `--baseline skip` because `test` already proves the unmutated
+  # tree passes.
+  mutants:
+    name: mutants (changed code, report-only)
+    needs: changes
+    if: needs.changes.outputs.mutants == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      MAX_MUTANTS: "30"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          # Read only. `test` owns this key, and a mutated tree is not a build
+          # anyone should restore.
+          save-if: false
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.151
+
+      - name: The pull request's diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git diff "$BASE" "$HEAD" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          echo "$(grep -c '^+++ ' "$RUNNER_TEMP/pr.diff" || true) Rust files changed"
+
+      - name: Mutate the changed code (report-only)
+        run: |
+          set -uo pipefail
+          diff="$RUNNER_TEMP/pr.diff"
+          total=$(cargo mutants --in-diff "$diff" --list | grep -c . || true)
+          if [ "$total" -eq 0 ]; then
+            echo "no mutants overlap the diff"
+            echo "## Mutation testing: no mutants overlap the diff" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          shards=$(( (total + MAX_MUTANTS - 1) / MAX_MUTANTS ))
+          echo "$total mutants overlap the diff; testing shard 0 of $shards"
+          echo "MUTANTS_TOTAL=$total" >> "$GITHUB_ENV"
+          echo "MUTANTS_SHARDS=$shards" >> "$GITHUB_ENV"
+          cargo mutants --in-place --in-diff "$diff" \
+            --test-tool nextest --baseline skip \
+            --shard "0/$shards" --sharding round-robin \
+            --timeout 300 --build-timeout 1200 \
+            -- --lib
+          status=$?
+          # 2 (mutants missed) and 3 (timeouts) are findings, and findings do
+          # not fail this job. Anything else means nothing was measured.
+          case "$status" in
+            0|2|3) echo "cargo-mutants exited $status" ;;
+            *) echo "::error::cargo-mutants exited $status, which is not a verdict on any mutant"; exit "$status" ;;
+          esac
+
+      - name: Summarise into the run page
+        if: ${{ !cancelled() }}
+        run: |
+          count() { cat "mutants.out/$1.txt" 2>/dev/null | grep -c . || true; }
+          {
+            echo "## Mutation testing of the changed code (report-only, does not gate)"
+            echo
+            echo "${MUTANTS_TOTAL:-0} mutants overlap the diff; shard 0 of ${MUTANTS_SHARDS:-1} tested against each crate's unit tests."
+            echo
+            for k in caught missed timeout unviable; do
+              echo "- $k: $(count "$k")"
+            done
+            if [ -s mutants.out/missed.txt ]; then
+              echo
+              echo "Missed by the unit tests -- an integration test may still catch these:"
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep mutants.out
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: mutants.out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # SonarCloud New-Code analysis: clippy findings and the coverage above,
+  # judged on new code only, alongside the lint ratchet rather than instead of
+  # it (#487).
+  #
+  # SKIPPED unless a SONAR_TOKEN secret exists (the `changes` job reports
+  # whether it does), which includes every pull request from a fork. Nothing
+  # here waits for the quality gate, so this job cannot block a merge; the gate
+  # appears as SonarCloud's own check on the pull request, and requiring it is a
+  # branch-protection decision. Configuration is in sonar-project.properties.
+  sonarcloud:
+    name: sonarcloud (new-code analysis, report-only)
+    needs: [changes, coverage]
+    if: ${{ !cancelled() && needs.changes.outputs.sonar == 'true' && needs.coverage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # SonarCloud attributes new code by blame; a shallow clone has none.
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          save-if: false
+
+      - name: Take the coverage reports
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage
+
+      - name: Clippy findings as JSON
+        # SonarCloud imports a report; it does not run clippy itself. The
+        # findings are not a verdict here -- LINT-RATCHET gives that.
+        run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json || true
+
+      - name: SonarCloud scan
+        uses: SonarSource/sonarqube-scan-action@v8.4.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
   # Folded in from `kg-catalogs.yml` and `sort-measurement.yml`, which were the
   # only other workflows a pull request triggered. Called rather than copied, so

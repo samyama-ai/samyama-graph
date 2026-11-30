@@ -50,7 +50,7 @@ path = "junit.xml"
 store-success-output = false
 store-failure-output = true
 
-# The nightly flake hunt: the same suite under `--stress-count`, so a test that
+# The nightly flake hunt: the same suite under `--stress-duration`, so a test that
 # depends on scheduling fails on a schedule rather than on someone's PR.
 [profile.stress]
 retries = 0
