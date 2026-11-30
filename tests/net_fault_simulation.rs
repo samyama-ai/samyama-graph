@@ -218,7 +218,7 @@ enum Fault {
     Crash,
     Restart,
     /// The server's next WAL sync fails with `EIO`.
-    DiskFault,
+    FailingSync,
 }
 
 fn schedule(rng: &mut Rng, disk_faults: bool) -> Vec<(u64, Fault)> {
@@ -230,7 +230,7 @@ fn schedule(rng: &mut Rng, disk_faults: bool) -> Vec<(u64, Fault)> {
             0 => (Fault::Partition, Fault::Repair),
             1 => (Fault::Hold, Fault::Release),
             2 => (Fault::Crash, Fault::Restart),
-            _ => (Fault::DiskFault, Fault::Restart),
+            _ => (Fault::FailingSync, Fault::Restart),
         };
         out.push((at, start));
         out.push((at + len, end));
@@ -271,7 +271,7 @@ fn run_seed(seed: u64, writes: i64, disk_faults: bool) -> Result<(), String> {
                         sim.crash("server");
                         down = true;
                     }
-                    Fault::DiskFault => {
+                    Fault::FailingSync => {
                         fail::cfg(samyama::failpoints::WAL_SYNC, "1*return(eio)").unwrap();
                     }
                     Fault::Restart => {
