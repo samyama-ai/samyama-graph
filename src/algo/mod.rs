@@ -4,6 +4,8 @@
 //! Algorithms are implemented in `samyama-graph-algorithms` crate.
 //! This module provides the integration/adapter layer.
 
+pub mod incremental;
+
 use crate::graph::{GraphStore, EdgeType, Label, PropertyValue};
 pub use samyama_graph_algorithms::GraphView;
 use samyama_graph_algorithms::NodeId as AlgoNodeId;
@@ -14,6 +16,7 @@ pub use samyama_graph_algorithms::{
     page_rank, page_rank_with, PageRankConfig,
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
     Progress, NoProgress, Stopped,
+    RESIDUAL_TOLERANCE,
     weakly_connected_components, WccResult,
     strongly_connected_components, SccResult,
     bfs, dijkstra, bfs_all_shortest_paths, PathResult,
@@ -44,6 +47,7 @@ pub use samyama_graph_algorithms::{
     a_star, all_shortest_paths, article_rank, random_walk, yens_k_shortest,
     fastrp, node2vec, FastRpConfig, Node2VecConfig,
     assign_groups, entity_leaks, group_leaks, split_names, time_leaks, time_split, GroupLeak,
+    ngram_contamination, Contamination, DEFAULT_NGRAM,
 };
 
 /// Build a GraphView from the store for algorithm execution
@@ -274,7 +278,7 @@ fn edge_time(edge: &crate::graph::Edge, property: Option<&str>) -> i64 {
             Some(PropertyValue::DateTime(ms)) => return *ms,
             Some(PropertyValue::LocalDateTime { secs, .. }) => return *secs,
             Some(PropertyValue::ZonedDateTime { secs, .. }) => return *secs,
-            Some(PropertyValue::Date(days)) => return *days as i64 * 86_400,
+            Some(PropertyValue::Date(days)) => return days.saturating_mul(86_400),
             Some(PropertyValue::Float(f)) => return *f as i64,
             // A property that is present but not a time is not silently
             // treated as zero -- zero is a real instant, and using it would

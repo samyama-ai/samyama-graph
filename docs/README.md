@@ -34,6 +34,7 @@ eight of eighteen documents (#1450).
 - **[MIGRATING-FROM-FALKORDB.md](./MIGRATING-FROM-FALKORDB.md)** — FalkorDB and RedisGraph: the RESP differences (graph key, parameters, reply shape, `--compact`), the Cypher to rewrite, and how to move the data.
 - **[LEAVING-SAMYAMA.md](./LEAVING-SAMYAMA.md)** — getting your data out. Documented on purpose: an exit you cannot find is not an exit.
 - **[KG-CATALOG.md](./KG-CATALOG.md)** — every public knowledge graph built for Samyama: what it holds, its scale, schema and data licence, where to download it, and a query to start with.
+- **[EVALUATION-SETS.md](./EVALUATION-SETS.md)** — `samyama eval-gen`: a question set with gold answers, difficulty labels and unanswerable items generated from any knowledge graph snapshot, re-checkable with `samyama verify` (ML-14).
 - **[MOVING-DATA.md](./MOVING-DATA.md)** — `samyama convert`: which formats convert to and from `.sgsnap`, the RDF mapping file and presets, loss reports and exit codes.
 
 ### The query language
@@ -43,6 +44,7 @@ eight of eighteen documents (#1450).
 - **[FULL-TEXT-SEARCH.md](./FULL-TEXT-SEARCH.md)** — the full-text index and how it is queried.
 - **[HYBRID-RETRIEVAL.md](./HYBRID-RETRIEVAL.md)** — `db.hybrid.search`: BM25 and vector search fused, a bounded graph expansion around the hits, a rerank, and per-stage timings.
 - **[INDEX-CONTRACT.md](./INDEX-CONTRACT.md)** — the six clauses every index structure implements (build, maintain under MVCC, cost, plan, persist, snapshot), and how to add one.
+- **[NAMED-SUBGRAPHS.md](./NAMED-SUBGRAPHS.md)** — saved, read-only views of the tenant graph (labels, relationship types and per-label predicates), addressed by name where a graph name goes; nothing is copied.
 - **[GDS-COMPATIBILITY.md](./GDS-COMPATIBILITY.md)** — which `gds.*` names resolve here, and which deliberately do not.
 - **[ALGORITHM-CONVENTIONS.md](./ALGORITHM-CONVENTIONS.md)** — directedness, weights, self-loops, disconnected components, tie-breaking.
 
@@ -50,6 +52,7 @@ eight of eighteen documents (#1450).
 
 - **[ACID-GUARANTEES.md](./ACID-GUARANTEES.md)** — the transaction model: MVCC, the logical WAL, what durability `SAMYAMA_FSYNC` does and does not buy, and why there is no Raft replication to rely on.
 - **[FAILURE-MODES.md](./FAILURE-MODES.md)** — how the engine behaves when things go wrong.
+- **[QUERY-MEMORY.md](./QUERY-MEMORY.md)** — heap a Cypher query uses while it runs: peak per workload, what is released after success, failure and timeout, behaviour under concurrency, and the CI regression gate.
 - **[SOC2-CONTROL-SET.md](./SOC2-CONTROL-SET.md)** — SOC 2 gap analysis (documented, not certified): access control, audit, change management, backup and incident response, each control with its evidence and its gap.
 - **[BI-CONNECTIVITY.md](./BI-CONNECTIVITY.md)** — connecting BI tools.
 - **[ORCHESTRATION.md](./ORCHESTRATION.md)** — loading the graph from a scheduled pipeline: a retry-safe, parameter-bound load with validation, as reference pipelines for Airflow and Dagster that the test suite runs against a real server.
@@ -100,4 +103,4 @@ Retired 2026-10-14 because it no longer described anything in the repository (#1
 
 ### Vector benchmark methodology
 
-- **[benchmarks/](./benchmarks/)** — vector benchmark protocols, filtered-search strategy costs, graph + vector hybrid queries, recall under churn and checkpoint methodology; documents distinguish implemented scope from measurements still required.
+- **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn and checkpoint methodology; documents distinguish implemented scope from measurements still required.
