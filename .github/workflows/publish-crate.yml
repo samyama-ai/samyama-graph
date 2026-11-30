@@ -352,4 +352,4 @@ jobs:
             --method POST \
             -f event_type=engine-released \
             -f "client_payload[version]=$VERSION" \
-            -f 'client_payload[repository]=Samyama.ai/samyama-graph'
+            -f 'client_payload[repository]=samyama-ai/samyama-graph'
