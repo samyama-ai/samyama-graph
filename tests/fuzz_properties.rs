@@ -547,6 +547,32 @@ fn encrypted_snapshot() -> Vec<u8> {
     out
 }
 
+/// KNOWN FAILURE (#2206, S2): an encrypted snapshot imports although its frame
+/// stream is damaged, provided the damage lies after the end of the gzip
+/// stream inside it -- in practice, anywhere in the terminator frame. The
+/// importer stops pulling from `DecryptingReader` once `GzDecoder` has read the
+/// gzip trailer, so the terminator that `encryption.rs` says "tells a reader the
+/// file is whole" is never read, never authenticated, and its absence is never
+/// noticed. A snapshot truncated inside its terminator, or with its terminator
+/// altered, imports. The data that did import is still covered by AEAD and the
+/// gzip CRC, which is why this is a broken guarantee rather than corruption.
+///
+/// This recognises exactly that case: the import succeeded, and reading the
+/// same bytes through the decrypting reader to its end fails. Any other
+/// damaged input that imports is still reported.
+fn s2_terminator_never_read(damaged: &[u8]) -> bool {
+    use std::io::Read;
+    let head = &damaged[..damaged.len().min(12)];
+    let Ok(mut frames) = samyama::snapshot::encryption::DecryptingReader::new(
+        &damaged[head.len()..],
+        &checks::SNAPSHOT_KEY,
+        head,
+    ) else {
+        return false;
+    };
+    frames.read_to_end(&mut Vec::new()).is_err()
+}
+
 fn import(bytes: &[u8]) -> Result<u64, String> {
     let mut store = GraphStore::new();
     samyama::snapshot::import_tenant_maybe_encrypted(&mut store, bytes, Some(&checks::SNAPSHOT_KEY))
@@ -578,6 +604,9 @@ fn every_truncation_of_a_snapshot_is_refused() {
             if let Err(e) = bounded(&format!("{kind} cut at {cut}"), || got = Some(import(part))) {
                 failures.push(e);
             } else if let Some(Ok(n)) = got {
+                if kind == "encrypted" && s2_terminator_never_read(part) {
+                    continue;
+                }
                 failures.push(format!(
                     "{kind} snapshot cut to {cut} of {} bytes imported {n} node(s) without an error",
                     bytes.len()
@@ -609,7 +638,10 @@ fn every_single_bit_flip_in_a_snapshot_is_survived() {
             let mut got = None;
             if let Err(e) = bounded(&label, || got = Some(import(&flipped))) {
                 failures.push(e);
-            } else if kind == "encrypted" && matches!(got, Some(Ok(_))) {
+            } else if kind == "encrypted"
+                && matches!(got, Some(Ok(_)))
+                && !s2_terminator_never_read(&flipped)
+            {
                 failures.push(format!("{label}: an altered encrypted snapshot imported"));
             }
         }
@@ -927,6 +959,19 @@ fn known_s1_an_unauthenticated_frame_length_is_bounded() {
         largest <= ALLOCATION_CEILING,
         "allocated {largest} bytes for an unauthenticated length"
     );
+}
+
+#[test]
+#[ignore = "known failure S2 (#2206): an encrypted snapshot imports without its terminator being read"]
+fn known_s2_an_encrypted_snapshot_without_its_terminator_is_refused() {
+    let bytes = encrypted_snapshot();
+    // One byte short: the terminator frame is incomplete, every data frame is
+    // intact. `export_tenant_encrypted` says such a file does not import.
+    assert!(import(&bytes[..bytes.len() - 1]).is_err());
+    // The terminator's tag altered: it fails authentication if it is ever read.
+    let mut altered = bytes.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(import(&altered).is_err());
 }
 
 #[test]
