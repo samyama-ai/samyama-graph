@@ -6,6 +6,7 @@ members = [
     "crates/samyama-convert",
     "crates/samyama-gpu",
     "crates/samyama-cli",
+    "crates/samyama-observability",
 ]
 exclude = ["sdk/python"]
 

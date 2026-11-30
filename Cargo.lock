@@ -4209,6 +4209,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "samyama-observability"
+version = "1.16.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
 name = "samyama-optimization"
 version = "1.17.0"
 dependencies = [
