@@ -24,7 +24,10 @@
 
 use samyama_optimization::benchmarks::cec2017::{Cec2017Function, FUNCTIONS, H1_DIMENSIONS};
 use samyama_optimization::benchmarks::cec_protocol::{
-    calibrate_iterations, max_fes, run_one, RunRecord, CHECKPOINTS, SO_SOLVERS,
+    calibrate_iterations, max_fes, run_one, CHECKPOINTS, SO_SOLVERS,
+};
+use samyama_optimization::benchmarks::cec_report::{
+    dominated_pairs, error_stats, from_csv, to_csv, CSV_HEADER,
 };
 use samyama_optimization::stats::{friedman, holm_adjust, wilcoxon_signed_rank};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -55,31 +58,6 @@ fn main() {
             std::process::exit(2);
         }
     }
-}
-
-const HEADER: &str = "solver,function,dim,run,seed,max_fes,evals_used,final_error,\
-cp_0.01,cp_0.02,cp_0.03,cp_0.05,cp_0.1,cp_0.2,cp_0.3,cp_0.4,cp_0.5,cp_0.6,cp_0.7,cp_0.8,cp_0.9,cp_1.0,\
-out_of_bounds,non_finite,population,iterations,wall_ms";
-
-fn row(r: &RunRecord) -> String {
-    let cps: Vec<String> = r.checkpoints.iter().map(|c| format!("{c:e}")).collect();
-    format!(
-        "{},{},{},{},{},{},{},{:e},{},{},{},{},{},{}",
-        r.solver,
-        r.function,
-        r.dim,
-        r.run,
-        r.seed,
-        r.max_fes,
-        r.evals_used,
-        r.final_error,
-        cps.join(","),
-        r.out_of_bounds,
-        r.non_finite,
-        r.population,
-        r.iterations,
-        r.wall_ms
-    )
 }
 
 /// Iteration counts per (solver, dimension), measured once and kept.
@@ -214,7 +192,7 @@ fn run(args: &[String]) {
         .open(&csv)
         .unwrap();
     if fresh {
-        writeln!(file, "{HEADER}").unwrap();
+        writeln!(file, "{CSV_HEADER}").unwrap();
     }
     let file = Arc::new(Mutex::new(file));
 
@@ -255,7 +233,7 @@ fn run(args: &[String]) {
                     let f = &fns[&(id, d)];
                     let n_iter = iters[&(s.clone(), d)];
                     let rec = pool.install(|| run_one(&s, f, r, r as u64, n_iter));
-                    let line = row(&rec);
+                    let line = to_csv(&rec);
                     writeln!(file.lock().unwrap(), "{line}").unwrap();
                     let mut n = finished.lock().unwrap();
                     *n += 1;
@@ -291,33 +269,12 @@ struct Cell {
     non_finite: u64,
 }
 
-fn sorted(v: &[f64]) -> Vec<f64> {
-    let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    s
-}
-
 fn median(v: &[f64]) -> f64 {
-    let s = sorted(v);
-    let n = s.len();
-    if n % 2 == 1 {
-        s[n / 2]
-    } else {
-        (s[n / 2 - 1] + s[n / 2]) / 2.0
-    }
+    error_stats(v).map_or(f64::NAN, |s| s.median)
 }
 
 fn mean(v: &[f64]) -> f64 {
-    v.iter().sum::<f64>() / v.len() as f64
-}
-
-/// Sample standard deviation (`n - 1`), as the competition's tables report.
-fn std_dev(v: &[f64]) -> f64 {
-    if v.len() < 2 {
-        return 0.0;
-    }
-    let m = mean(v);
-    (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (v.len() - 1) as f64).sqrt()
+    error_stats(v).map_or(f64::NAN, |s| s.mean)
 }
 
 fn summarize(args: &[String]) {
@@ -326,48 +283,35 @@ fn summarize(args: &[String]) {
     std::fs::create_dir_all(&docs).unwrap();
     let text = std::fs::read_to_string(results.join("runs.csv")).expect("runs.csv");
     let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
-    let col = |name: &str| header.iter().position(|h| *h == name).unwrap();
-    let (c_s, c_f, c_d, c_err, c_ev, c_max, c_oob, c_nf) = (
-        col("solver"),
-        col("function"),
-        col("dim"),
-        col("final_error"),
-        col("evals_used"),
-        col("max_fes"),
-        col("out_of_bounds"),
-        col("non_finite"),
-    );
-    let c_cp0 = col("cp_0.01");
+    if lines.next() != Some(CSV_HEADER) {
+        panic!("runs.csv does not start with the header this summary reads");
+    }
 
     let mut cells: BTreeMap<(usize, String, u32), Cell> = BTreeMap::new();
+    let mut skipped = 0;
     for line in lines {
-        let c: Vec<&str> = line.split(',').collect();
-        if c.len() != header.len() {
-            continue; // a row cut short by an interrupted run
-        }
-        let key = (
-            c[c_d].parse().unwrap(),
-            c[c_s].to_string(),
-            c[c_f].parse().unwrap(),
-        );
-        let cell = cells.entry(key).or_insert_with(|| Cell {
-            min_evals: u64::MAX,
-            ..Default::default()
-        });
-        cell.errors.push(c[c_err].parse().unwrap());
-        let mut cp = [0.0; 14];
-        for (i, v) in cp.iter_mut().enumerate() {
-            *v = c[c_cp0 + i].parse().unwrap();
-        }
-        cell.curves.push(cp);
-        let ev: u64 = c[c_ev].parse().unwrap();
-        cell.min_evals = cell.min_evals.min(ev);
-        if ev < c[c_max].parse::<u64>().unwrap() {
+        // The last row of a run killed mid-write is cut short.
+        let Ok(r) = from_csv(line) else {
+            skipped += 1;
+            continue;
+        };
+        let cell = cells
+            .entry((r.dim, r.solver.clone(), r.function))
+            .or_insert_with(|| Cell {
+                min_evals: u64::MAX,
+                ..Default::default()
+            });
+        cell.errors.push(r.final_error);
+        cell.curves.push(r.checkpoints);
+        cell.min_evals = cell.min_evals.min(r.evals_used);
+        if r.evals_used < r.max_fes {
             cell.under_budget += 1;
         }
-        cell.out_of_bounds += c[c_oob].parse::<u64>().unwrap();
-        cell.non_finite += c[c_nf].parse::<u64>().unwrap();
+        cell.out_of_bounds += r.out_of_bounds;
+        cell.non_finite += r.non_finite;
+    }
+    if skipped > 0 {
+        eprintln!("skipped {skipped} unreadable rows");
     }
 
     let dims: BTreeSet<usize> = cells.keys().map(|k| k.0).collect();
@@ -395,14 +339,14 @@ fn summarize(args: &[String]) {
         for s in &solvers {
             for &f in &functions {
                 let c = &cells[&(d, s.clone(), f)];
+                let st = error_stats(&c.errors).expect("finite errors");
                 let med_curve: Vec<f64> = (0..14)
                     .map(|i| median(&c.curves.iter().map(|cp| cp[i]).collect::<Vec<_>>()))
                     .collect();
                 cell_json.push(serde_json::json!({
-                    "solver": s, "function": f, "dim": d, "runs": c.errors.len(),
-                    "best": sorted(&c.errors)[0], "worst": sorted(&c.errors)[c.errors.len() - 1],
-                    "median": median(&c.errors), "mean": mean(&c.errors), "std": std_dev(&c.errors),
-                    "solved_runs": c.errors.iter().filter(|e| **e == 0.0).count(),
+                    "solver": s, "function": f, "dim": d, "runs": st.runs,
+                    "best": st.best, "worst": st.worst, "median": st.median,
+                    "mean": st.mean, "std": st.std, "solved_runs": st.solved,
                     "median_error_at_checkpoints": med_curve,
                     "min_evals_used": c.min_evals, "runs_under_budget": c.under_budget,
                     "out_of_bounds_evaluations": c.out_of_bounds, "non_finite_evaluations": c.non_finite,
@@ -433,14 +377,10 @@ fn summarize(args: &[String]) {
 
         // Dominance (spec 07, CH-OPT-BENCH pass rule): a solver whose mean
         // error is beaten by one other solver on every function.
-        let mut dominated = Vec::new();
-        for (a, sa) in solvers.iter().enumerate() {
-            for (b, sb) in solvers.iter().enumerate() {
-                if a != b && means.iter().all(|row| row[b] < row[a]) {
-                    dominated.push(serde_json::json!({"solver": sa, "dominated_by": sb}));
-                }
-            }
-        }
+        let dominated: Vec<_> = dominated_pairs(&means)
+            .into_iter()
+            .map(|(a, b)| serde_json::json!({"solver": solvers[a], "dominated_by": solvers[b]}))
+            .collect();
 
         // Wilcoxon signed-rank on mean errors over functions, every pair,
         // Holm across the family.

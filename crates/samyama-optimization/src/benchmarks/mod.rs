@@ -21,6 +21,7 @@
 
 pub mod cec2017;
 pub mod cec_protocol;
+pub mod cec_report;
 pub mod cec_data;
 pub mod multi_objective;
 pub mod runner;
