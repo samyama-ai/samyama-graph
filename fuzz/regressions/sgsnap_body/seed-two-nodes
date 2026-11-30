@@ -1,0 +1,4 @@
+{"format":"sgsnap","version":2,"tenant":"default","node_count":2,"edge_count":1,"labels":["P"],"edge_types":["K"],"created_at":"2026-01-01T00:00:00Z","samyama_version":"1.16.0"}
+{"t":"n","id":1,"labels":["P"],"props":{"name":"a","age":3}}
+{"t":"n","id":2,"labels":["P"],"props":{"name":"b","xs":[1,2.5,null]}}
+{"t":"e","id":7,"src":1,"tgt":2,"type":"K","props":{"w":1.5}}
