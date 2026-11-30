@@ -1673,6 +1673,127 @@ jobs:
           git clone --quiet --depth 1 --branch v3.2.5 https://github.com/testssl/testssl.sh "$RUNNER_TEMP/testssl"
           python3 scripts/tls_scan.py --bin target/release/samyama --testssl "$RUNNER_TEMP/testssl/testssl.sh"
 
+  # ---- Public-surface compatibility (#2205) ---------------------------------
+  #
+  # Both jobs below GATE (they are in `ci-ok`'s needs). Each compares this
+  # change's public surface with the base commit's and fails on a breaking
+  # difference, because the alternative is finding out from a user. A break
+  # that is intended is acknowledged by putting the `breaking-change` label on
+  # the pull request and re-running the job: the label is read when the job
+  # runs, so the acknowledgement is visible on the pull request, not hidden in
+  # a diff. docs/VERSIONING.md says which release a break belongs in.
+
+  # The library crates other people link against. `--release-type minor`
+  # because dev accumulates the next minor release: additions pass, removals
+  # and signature changes do not.
+  semver:
+    name: semver (public Rust API of the library crates)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      # Pinned, unlike the other jobs: cargo-semver-checks reads rustdoc's JSON,
+      # whose format changes between Rust releases, and each release of the
+      # tool supports a known range. 0.51.0 supports 1.99.
+      - uses: dtolnay/rust-toolchain@1.99.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-semver
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-semver-checks@0.51.0
+
+      - name: Compare with the base commit
+        id: check
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "::notice::no base commit to compare against; nothing checked"
+            exit 0
+          fi
+          cargo semver-checks --baseline-rev "$BASE" --release-type minor \
+            -p samyama-sdk -p samyama-graph-algorithms -p samyama-optimization -p samyama-gpu
+
+      - name: A break is acknowledged or it fails
+        if: steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: scripts/ci_breaking_change_ack.sh "the public Rust API of a library crate"
+
+  # The HTTP API's contract. oasdiff's `breaking` check knows which OpenAPI
+  # differences break a client (a removed path, a newly required parameter, a
+  # narrowed response) and which do not.
+  openapi-breaking:
+    name: openapi-breaking (openapi/openapi.yaml against the base)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      OASDIFF_VERSION: "1.37.0"
+      OASDIFF_SHA256: eac87307d31d08c36800c58a409c247f1c5db37fbb72e2544402f22a87cbca3c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install oasdiff
+        # Pinned by version and checksum; not available from install-action.
+        run: |
+          set -euo pipefail
+          tarball="oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}/$tarball"
+          echo "$OASDIFF_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/oasdiff"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/oasdiff" oasdiff
+          echo "$RUNNER_TEMP/oasdiff" >> "$GITHUB_PATH"
+
+      - name: Compare with the base commit
+        id: check
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BASE:openapi/openapi.yaml" 2>/dev/null; then
+            echo "::notice::the base commit has no openapi/openapi.yaml; nothing to compare"
+            exit 0
+          fi
+          git show "$BASE:openapi/openapi.yaml" > "$RUNNER_TEMP/base-openapi.yaml"
+          oasdiff breaking "$RUNNER_TEMP/base-openapi.yaml" openapi/openapi.yaml --fail-on ERR
+
+      - name: A break is acknowledged or it fails
+        if: steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: scripts/ci_breaking_change_ack.sh "the HTTP API in openapi/openapi.yaml"
+
   # ---- Report-only quality signals (#2205) ----------------------------------
   #
   # The three jobs below REPORT; none of them can block a merge. They are listed
@@ -1996,6 +2117,8 @@ jobs:
       - excluded-lockfiles
       - platforms
       - tls-scan
+      - semver
+      - openapi-breaking
     runs-on: ubuntu-24.04
     steps:
       - name: Every suite either succeeded or was skipped
