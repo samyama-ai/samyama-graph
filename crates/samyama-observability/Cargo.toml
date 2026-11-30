@@ -10,8 +10,9 @@ readme = "README.md"
 keywords = ["observability", "opentelemetry", "prometheus", "kubernetes", "graph"]
 categories = ["parser-implementations", "data-structures"]
 
-# Deliberately free of the engine: the engine depends on this crate, so this
-# crate cannot depend on it, and parsing is testable without building it.
+# Deliberately free of the engine, so parsing is testable without building it.
+# The graph reaches the engine as Neo4j JSON lines through `samyama convert`;
+# that path is tested in crates/samyama-convert/tests/observability.rs.
 [dependencies]
 serde = "1.0"
 serde_json = "1.0"

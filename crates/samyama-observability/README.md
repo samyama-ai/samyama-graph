@@ -11,6 +11,16 @@ and resolved to one set of entities.
 | objects | Kubernetes YAML (multi-document) or JSON, `List`s included | one node per object, labelled by its kind; `OWNED_BY` (from `ownerReferences`), `SCHEDULED_ON`, `SELECTS`, `IN_NAMESPACE` |
 | alerts | Alertmanager webhook, Alertmanager API v2, Prometheus `/api/v1/alerts` | `(:Alert {name, status, severity, starts_at_ms, ends_at_ms, labels})-[:FIRED_ON]->(entity)` |
 
+Into the engine, through `samyama convert`
+([docs/OBSERVABILITY-INGEST.md](../../docs/OBSERVABILITY-INGEST.md)):
+
+```bash
+cargo run --release -p samyama-observability -- scenario/ -o scenario.json
+samyama convert scenario.json scenario.sgsnap
+```
+
+From Rust:
+
 ```rust
 let (graph, report) = samyama_observability::load_dir("scenario/".as_ref());
 println!("{} nodes, {} edges, {} samples unattached", graph.nodes.len(), graph.edges.len(), report.unattached_samples);
@@ -31,6 +41,5 @@ contains no names of particular services, scenarios or clusters.
 parent is absent, an owner that is referenced but not loaded, and a line or file
 that cannot be read are all counted in the `Report`.
 
-Not here yet:
-- loading into the engine (`samyama convert`);
-- a live OTLP receiver or Prometheus scrape, and incremental topology updates (spec 14, H2).
+Not here yet (spec 14, H2):
+- a live OTLP receiver or Prometheus scrape, and incremental topology updates.

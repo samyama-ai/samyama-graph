@@ -4179,6 +4179,7 @@ name = "samyama-convert"
 version = "1.17.0"
 dependencies = [
  "samyama",
+ "samyama-observability",
  "serde",
  "tempfile",
  "thiserror 1.0.69",
@@ -4210,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-observability"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "chrono",
  "serde",

@@ -31,10 +31,20 @@
 //! present, a line that cannot be parsed, a file whose format is not
 //! recognised: each is counted in the [`Report`], with the first few reasons.
 //!
+//! **Into the engine.** [`export::write_neo4j_jsonl`] writes the graph as
+//! Neo4j `apoc.export.json` lines, which `samyama convert` reads into a
+//! `.sgsnap`; the `samyama-observability` binary does both steps' first half:
+//!
+//! ```text
+//! samyama-observability scenario/ -o scenario.json
+//! samyama convert scenario.json scenario.sgsnap
+//! ```
+//!
 //! Not here (spec 14's H2): a live OTLP receiver or Prometheus scrape, and
 //! incremental topology updates. Logs are not one of INT-13's four sources.
 
 pub mod alerts;
+pub mod export;
 pub mod graph;
 pub mod k8s;
 pub mod otlp;
@@ -446,6 +456,49 @@ impl Loader {
             self.graph.edge(&from, &to, "CALLS", props);
         }
         (self.graph, self.report)
+    }
+}
+
+impl std::fmt::Display for Report {
+    /// The counts, one per line, then the problems recorded.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let read = self
+            .files
+            .values()
+            .filter(|v| *v != "not recognised")
+            .count();
+        writeln!(f, "files read: {read} of {}", self.files.len())?;
+        for (name, n) in [
+            ("kubernetes objects", self.k8s_objects),
+            ("spans", self.spans),
+            ("samples", self.samples),
+            ("alerts", self.alerts),
+            ("samples naming no entity", self.unattached_samples),
+            ("alerts naming no entity", self.unattached_alerts),
+            (
+                "spans whose parent is not in the input",
+                self.spans_missing_parent,
+            ),
+            ("spans with no service", self.spans_without_service),
+            (
+                "owners referenced but not in the input",
+                self.owners_not_in_input,
+            ),
+            ("problems", self.problem_count),
+        ] {
+            writeln!(f, "{name}: {n}")?;
+        }
+        for p in &self.problems {
+            writeln!(f, "  {p}")?;
+        }
+        if self.problem_count > self.problems.len() {
+            writeln!(
+                f,
+                "  ... and {} more",
+                self.problem_count - self.problems.len()
+            )?;
+        }
+        Ok(())
     }
 }
 
