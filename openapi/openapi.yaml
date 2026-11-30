@@ -1351,7 +1351,23 @@ paths:
       description: >
         The body is **multipart/form-data**, not a raw octet stream — posting the
         bytes directly is the mistake this description exists to prevent. Import
-        merges into the target tenant rather than replacing it.
+        merges into the target tenant rather than replacing it, unless
+        `replace_key` is given.
+      parameters:
+        - name: replace_key
+          in: query
+          required: false
+          description: >
+            Replace the graph's reference data with this snapshot instead of
+            adding it (#2217). Nodes carrying a label the snapshot uses are
+            matched on this property: a match keeps its id and takes the
+            snapshot's labels and properties, a node only in the snapshot is
+            added, one only in the graph is removed, and the relationships
+            between them are the snapshot's. Nodes with none of those labels
+            are local data and are left alone. The file is checked whole before
+            anything changes, and the replace lands whole or not at all.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
