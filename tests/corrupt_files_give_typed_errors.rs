@@ -64,6 +64,8 @@ fn seeds(base: u64, default: u64) -> Vec<u64> {
 }
 
 #[derive(Clone, Copy, Debug)]
+// The fields are read through `Debug`, in the message that names a failing case.
+#[allow(dead_code)]
 enum Damage {
     /// Cut the file to this many bytes.
     Truncate(usize),
