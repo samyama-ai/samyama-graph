@@ -98,6 +98,17 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         _ => {}
     }
 
+    // The runtime profile and RocksDB budget (#2374), resolved before anything
+    // else runs so a bad value stops the process at once, with status 2 like
+    // the other usage errors, rather than after the demos have printed.
+    let budget = match samyama::persistence::budget::resolve(&argv, |k| std::env::var(k).ok()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(2);
+        }
+    };
+
     println!("Samyama Graph Database v{}", samyama::version());
     println!("==========================================");
     println!();
@@ -110,7 +121,7 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     println!("Try: GRAPH.QUERY default \"MATCH (n) RETURN labels(n), count(n)\"");
     println!();
 
-    start_server().await;
+    start_server(budget).await;
     // Spans still waiting in the export batch (#2077).
     samyama::logging::shutdown();
 }
@@ -2219,7 +2230,7 @@ fn load_graphalytics_dataset(
     true
 }
 
-async fn start_server() {
+async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     let (mut graph, rx) = GraphStore::with_async_indexing();
 
     let mut config = ServerConfig::default();
@@ -2438,6 +2449,16 @@ async fn start_server() {
         .position(|a| a == "--demo")
         .and_then(|pos| std::env::args().nth(pos + 1));
 
+    // Logged once, here, where it is known whether RocksDB is opened at all.
+    if config.data_path.is_some() {
+        println!("{}", budget.describe());
+    } else {
+        println!(
+            "runtime profile {}: --ephemeral, so no RocksDB is opened and its budget does not apply",
+            budget.profile
+        );
+    }
+
     // Initialize persistence FIRST (before loading data)
     // A data directory that cannot be opened stops the server. It used to
     // print the error and carry on with persistence off: the process answered
@@ -2447,7 +2468,7 @@ async fn start_server() {
     // without the data is a choice an operator makes with `--ephemeral`, not
     // one the server makes for them.
     let persistence = if let Some(path) = &config.data_path {
-        match samyama::PersistenceManager::new(path) {
+        match samyama::PersistenceManager::with_budget(path, &budget.storage) {
             Ok(pm) => Some(Arc::new(pm)),
             Err(e) => refuse_to_start(&format!(
                 "cannot open the data directory {}: {e}",
