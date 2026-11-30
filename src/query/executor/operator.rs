@@ -19170,6 +19170,7 @@ impl AlgorithmOperator {
         ("contaminationcheck", "it compares node text properties, which a projection does not keep"),
         ("or.constrainedshortestpath", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
         ("or.shortestpathwithconstraints", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
+        ("or.remediationcut", "it reads a cost on nodes as well as on relationships, and a projection keeps neither node properties nor which relationships have no cost"),
     ];
 
     /// The projection `graph` names, or `None` when the call names none.
@@ -22834,6 +22835,175 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// `algo.or.remediationCut(sources, targets, {nodeCost, edgeCost [,
+    /// label, edgeType]})` (OPT-06, #2213).
+    ///
+    /// The cheapest set of nodes and relationships whose removal leaves no
+    /// path from any source to any target, following relationship direction.
+    /// A node costs `nodeCost` to cut and a relationship `edgeCost`; one
+    /// without the property cannot be cut. Exact: a minimum cut, see
+    /// `samyama_graph_algorithms::remediation_cut`.
+    ///
+    /// Always one row: `nodes` and `relationships` (ids) and `cost`, then the
+    /// result envelope (OPT-09): `objective` (the cost), `feasible`, `gap`
+    /// (0), `iterations` (augmenting paths) and `total_time_ms`. When nothing
+    /// that can be cut separates them, `feasible` is false and the rest null.
+    fn execute_remediation_cut(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let call = "algo.or.remediationCut";
+        Self::reject_unknown_config_keys(&self.args, call, &["edgeCost", "edgeType", "label", "nodeCost"])?;
+        let ids = |i: usize, what: &str| -> ExecutionResult<Vec<u64>> {
+            let bad = |got: &dyn std::fmt::Debug| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: {what} must be a node id or a list of node ids, got {got:?}"
+                ))
+            };
+            match self.args.get(i) {
+                Some(Expression::Literal(PropertyValue::Integer(id))) if *id >= 0 => Ok(vec![*id as u64]),
+                Some(Expression::Literal(PropertyValue::Array(items))) => items
+                    .iter()
+                    .map(|v| match v {
+                        PropertyValue::Integer(id) if *id >= 0 => Ok(*id as u64),
+                        other => Err(bad(other)),
+                    })
+                    .collect(),
+                other => Err(bad(&other)),
+            }
+        };
+        let (sources, targets) = (ids(0, "the sources")?, ids(1, "the targets")?);
+        let config = match self.args.get(2) {
+            Some(Expression::Literal(PropertyValue::Map(m))) => m.clone(),
+            _ => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: the third argument must be a map naming what each cut costs, \
+                     e.g. {{nodeCost: 'fix_hours', edgeCost: 'close_hours'}}. A parameter inside \
+                     the map is not read here; pass the whole map as one parameter instead"
+                )))
+            }
+        };
+        let text = |key: &str| match config.get(key) {
+            None => Ok(None),
+            Some(PropertyValue::String(v)) if !v.trim().is_empty() => Ok(Some(v.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` must be a non-empty string, got {other:?}"
+            ))),
+        };
+        let (node_cost, edge_cost) = (text("nodeCost")?, text("edgeCost")?);
+        let (label, edge_type) = (text("label")?, text("edgeType")?);
+        if node_cost.is_none() && edge_cost.is_none() {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: give `nodeCost`, `edgeCost` or both: the property that says what cutting \
+                 a node or a relationship costs. Without either, nothing can be cut"
+            )));
+        }
+        let number = |what: &str, key: &str, v: Option<PropertyValue>| match v {
+            None | Some(PropertyValue::Null) => Ok(None),
+            Some(PropertyValue::Integer(x)) => Ok(Some(x as f64)),
+            Some(PropertyValue::Float(x)) => Ok(Some(x)),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` on {what} must be a number, got {other:?}"
+            ))),
+        };
+
+        // The network, read from the store rather than a view: a view gives
+        // a relationship without the property a default weight, and here
+        // "no cost" has to mean "cannot be cut", not "costs 1".
+        let mut ids_in: Vec<NodeId> = match &label {
+            Some(l) => store.get_nodes_by_label(&Label::new(l.as_str())).into_iter().map(|n| n.id).collect(),
+            None => store.all_nodes().into_iter().map(|n| n.id).collect(),
+        };
+        ids_in.sort_unstable();
+        let index: std::collections::HashMap<NodeId, usize> =
+            ids_in.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let mut net = crate::algo::CutNetwork { node_count: ids_in.len(), ..Default::default() };
+        let mut edge_ids = Vec::new();
+        for (i, &id) in ids_in.iter().enumerate() {
+            if i % 4096 == 0 {
+                check_deadline()?;
+            }
+            let cost = match &node_cost {
+                Some(key) => number(&format!("node {}", id.as_u64()), key, store.node_property(id, key))?,
+                None => None,
+            };
+            net.node_cost.push(cost);
+            let mut out = store.get_outgoing_edges(id);
+            out.sort_unstable_by_key(|e| e.id);
+            for edge in out {
+                if edge_type.as_deref().is_some_and(|t| edge.edge_type.as_str() != t) {
+                    continue;
+                }
+                let Some(&to) = index.get(&edge.target) else { continue };
+                let cost = match &edge_cost {
+                    Some(key) => number(
+                        &format!("relationship {}", edge.id.as_u64()),
+                        key,
+                        store.edge_properties_merged(edge.id).get(key).cloned(),
+                    )?,
+                    None => None,
+                };
+                net.edges.push((i, to, cost));
+                edge_ids.push(edge.id);
+            }
+        }
+        let place = |id: u64, what: &str| {
+            index.get(&NodeId::new(id)).copied().ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: {what} {id} is not a node{}",
+                    label.as_deref().map(|l| format!(" labelled :{l}")).unwrap_or_default()
+                ))
+            })
+        };
+        net.sources = sources.iter().map(|&id| place(id, "source")).collect::<ExecutionResult<_>>()?;
+        net.targets = targets.iter().map(|&id| place(id, "target")).collect::<ExecutionResult<_>>()?;
+
+        let started = std::time::Instant::now();
+        let cut = crate::algo::min_remediation_cut(&net, &|| check_deadline().is_err()).map_err(|e| match e {
+            crate::algo::CutError::Interrupted => {
+                ExecutionError::RuntimeError(format!("Query timed out: {call} was still searching"))
+            }
+            other => ExecutionError::bad_argument(format!("{call}: {other}")),
+        })?;
+        let total_time_ms = duration_ms(started.elapsed());
+
+        let mut record = Record::new();
+        let float = |v: f64| Value::Property(PropertyValue::Float(v));
+        let null = || Value::Property(PropertyValue::Null);
+        let list = |xs: Vec<u64>| {
+            Value::Property(PropertyValue::Array(xs.into_iter().map(|x| PropertyValue::Integer(x as i64)).collect()))
+        };
+        match cut.cost {
+            Some(cost) => {
+                record.bind("nodes".to_string(), list(cut.nodes.iter().map(|&i| ids_in[i].as_u64()).collect()));
+                record.bind(
+                    "relationships".to_string(),
+                    list(cut.edges.iter().map(|&i| edge_ids[i].as_u64()).collect()),
+                );
+                record.bind("cost".to_string(), float(cost));
+                Self::bind_result_envelope(
+                    &mut record,
+                    float(cost),
+                    Value::Property(PropertyValue::Boolean(true)),
+                    float(0.0),
+                    total_time_ms,
+                );
+            }
+            None => {
+                for column in ["nodes", "relationships", "cost"] {
+                    record.bind(column.to_string(), null());
+                }
+                Self::bind_result_envelope(
+                    &mut record,
+                    null(),
+                    Value::Property(PropertyValue::Boolean(false)),
+                    null(),
+                    total_time_ms,
+                );
+            }
+        }
+        record.bind("iterations".to_string(), Value::Property(PropertyValue::Integer(cut.augmentations as i64)));
+        self.results.push(record);
+        Ok(())
+    }
+
     fn execute_weighted_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         // Arguments: (source_node_id, target_node_id, weight_property)
         if self.args.len() < 3 {
@@ -23742,6 +23912,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -23868,6 +24039,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,

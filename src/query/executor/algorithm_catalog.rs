@@ -213,6 +213,16 @@ pub const ALGORITHM_CATALOG: &[AlgorithmEntry] = &[
         // The path and its totals, then the result envelope (OPT-09, #2265).
         &["path", "cost", "resource", "objective", "feasible", "gap", "iterations", "total_time_ms"],
     ),
+    // The cheapest set of nodes and relationships separating sources from
+    // targets: the attack-graph remediation cut (OPT-06, #2213). A read: it
+    // returns the cut and its cost with the result envelope, one row even
+    // when nothing that can be cut separates them, and changes nothing.
+    read(
+        "algo.or.remediationCut",
+        &[],
+        Optimization,
+        &["nodes", "relationships", "cost", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
 ];
 
 /// How an argument is passed: by position, or as a key of the config map.
@@ -503,6 +513,14 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
         key("k", T::Integer, D::Integer(2)),
         key("seed", T::Integer, D::Integer(42)),
     ]),
+    ("algo.or.remediationCut", &[
+        pos("sources", T::List, true),
+        pos("targets", T::List, true),
+        opt("nodeCost", T::String),
+        opt("edgeCost", T::String),
+        LABEL,
+        EDGE_TYPE,
+    ]),
     ("algo.or.constrainedShortestPath", &[
         SOURCE,
         TARGET,
@@ -679,6 +697,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("algo.or.solve", "Optimises a numeric property on each node of a label with a metaheuristic solver (Jaya by default), each value within the bounds, minimising the sum of value times its cost property."),
     ("algo.negativeSampling", "Node pairs that are not edges, for training link prediction (random, degree-matched or k-hop)."),
     ("algo.or.constrainedShortestPath", "The cheapest source-to-target path whose resource property sums to at most maxResource; cost is the hop count without a cost property."),
+    ("algo.or.remediationCut", "The cheapest set of nodes and relationships whose removal leaves no path from the sources to the targets; nodeCost and edgeCost name what each cut costs, and one without it cannot be cut."),
     ("algo.split", "Assigns each node to train, validation or test so that related nodes (a component, a community, a source, or a time window) land in the same split."),
     ("algo.splitLeakage", "The pairs of related nodes that a split put in different splits, each with the reason they count as a leak."),
     ("algo.sample.neighbors", "Samples up to fanout neighbours per node at each hop out from the seed nodes, in minibatches, as a GNN trainer draws them; seeded, so the same seed returns the same rows."),
