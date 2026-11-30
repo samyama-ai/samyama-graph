@@ -55,6 +55,7 @@ scripts/coverage.sh --lcov       # coverage/lcov.info
 |---|---|---|
 | `regression-test.sh` | Runs the broader regression sequence: tests, feature checks, example and benchmark builds, GPU smoke runs where available, Clippy, and formatting. `--quick` skips the longer stages. | `scripts/regression-test.sh --quick` |
 | `crash_consistency.py` | Force-kills the server during writes, restarts it, and reports whether acknowledged data survived consistently. This is a process-level probe, not an in-process unit test. | `python3 scripts/crash_consistency.py --cycles 50 --json out.json` |
+| `lazyfs_power_loss.py` | Runs the server on a LazyFS mount, then SIGKILLs it and discards every unsynced byte (a power cut), restarts it and checks that every write acknowledged under `SAMYAMA_FSYNC=1` survived. Linux and FUSE 3 only; the nightly runs it. See `docs/FAULT-INJECTION.md`. | `python3 scripts/lazyfs_power_loss.py --lazyfs ~/lazyfs --binary target/debug/samyama --cycles 25` |
 | `run_all_examples.sh` | Starts a local server and runs the example demos interactively or with `--batch`; `--port N` changes the server port. It clears its named demo data directories between examples. | `scripts/run_all_examples.sh --batch` |
 
 ### Live comparisons
