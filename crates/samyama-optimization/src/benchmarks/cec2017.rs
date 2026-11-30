@@ -331,8 +331,8 @@ fn ellips(
 ) -> f64 {
     sr(x, s, nx, os, mr, 1.0, sf, rf);
     let mut f = 0.0;
-    for i in 0..nx {
-        f += 10f64.powf(6.0 * i as f64 / (nx as f64 - 1.0)) * s.z[i] * s.z[i];
+    for (i, &zi) in s.z[..nx].iter().enumerate() {
+        f += 10f64.powf(6.0 * i as f64 / (nx as f64 - 1.0)) * zi * zi;
     }
     f
 }
@@ -348,8 +348,7 @@ fn zakharov(
 ) -> f64 {
     sr(x, s, nx, os, mr, 1.0, sf, rf);
     let (mut sum1, mut sum2) = (0.0, 0.0);
-    for i in 0..nx {
-        let xi = s.z[i];
+    for (i, &xi) in s.z[..nx].iter().enumerate() {
         sum1 += xi.powf(2.0);
         sum2 += 0.5 * (i + 1) as f64 * xi;
     }
@@ -379,8 +378,8 @@ fn bent_cigar(
 ) -> f64 {
     sr(x, s, nx, os, mr, 1.0, sf, rf);
     let mut f = s.z[0] * s.z[0];
-    for i in 1..nx {
-        f += 1e6 * s.z[i] * s.z[i];
+    for &zi in &s.z[1..nx] {
+        f += 1e6 * zi * zi;
     }
     f
 }
@@ -396,8 +395,8 @@ fn discus(
 ) -> f64 {
     sr(x, s, nx, os, mr, 1.0, sf, rf);
     let mut f = 1e6 * s.z[0] * s.z[0];
-    for i in 1..nx {
-        f += s.z[i] * s.z[i];
+    for &zi in &s.z[1..nx] {
+        f += zi * zi;
     }
     f
 }
