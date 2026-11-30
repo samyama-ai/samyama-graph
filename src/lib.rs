@@ -115,6 +115,28 @@
 #![allow(missing_docs)]
 #![warn(clippy::all)]
 
+/// A named fault-injection point (#2208).
+///
+/// With the `failpoints` feature this is `fail::fail_point!`, configured at run
+/// time by `fail::cfg` or the `FAILPOINTS` environment variable. Without it the
+/// macro expands to nothing: the arguments are not even type-checked, so a
+/// release build has no branch, no lookup and no dependency where one stands.
+/// The points and what each one injects are listed in docs/FAULT-INJECTION.md.
+///
+/// Defined before the modules because `macro_rules!` is in scope only for the
+/// code that follows it.
+#[cfg(feature = "failpoints")]
+macro_rules! failpoint {
+    ($($t:tt)*) => { fail::fail_point!($($t)*) };
+}
+#[cfg(not(feature = "failpoints"))]
+macro_rules! failpoint {
+    ($($t:tt)*) => {};
+}
+
+#[cfg(feature = "failpoints")]
+pub mod failpoints;
+
 pub mod auth;
 pub mod logging;
 pub mod sandbox;
