@@ -202,10 +202,18 @@ graph.create_edge(source_id, target_id, "KNOWS")?;
 
 ## Testing
 
-**CI runs `cargo test --workspace --no-fail-fast` — a debug build, not `--release`.**
+**CI runs `cargo nextest run --workspace --no-fail-fast --profile ci`, then
+`cargo test --doc --workspace` — a debug build, not `--release`.**
 A suite that passes in release can still fail the gate: the engine is more than
 an order of magnitude slower in debug. Run the profile CI runs before claiming a
 suite is green, and say which profile a claim was measured in.
+
+nextest runs **every test in its own process** (`.config/nextest.toml`, #2205),
+and tests from different binaries at the same time. A test cannot rely on state
+another test left in the process, and two binaries cannot share a fixed path or
+port: use `tempfile`, a path with `std::process::id()` in it, and port `0`. The
+`ci` profile has `retries = 0` — a flaky test fails the run. Doctests do not run
+under nextest, which is why they are a separate step.
 
 ### Diagnosing a slow query
 
