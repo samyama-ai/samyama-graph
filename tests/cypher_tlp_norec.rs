@@ -276,6 +276,19 @@ impl fmt::Display for Pred {
 }
 
 impl Pred {
+    /// Every comparison, test or literal the predicate is built from.
+    fn atoms(&self) -> Vec<&str> {
+        match self {
+            Pred::Atom(a) => vec![a.as_str()],
+            Pred::Not(p) => p.atoms(),
+            Pred::And(l, r) | Pred::Or(l, r) | Pred::Xor(l, r) => {
+                let mut out = l.atoms();
+                out.extend(r.atoms());
+                out
+            }
+        }
+    }
+
     /// Strictly smaller predicates, for shrinking: each operand on its own,
     /// then the same operator over a shrunk operand.
     fn shrinks(&self) -> Vec<Pred> {
@@ -544,10 +557,51 @@ fn check(graph: &Graph, shape: Shape, pred: &Pred, t: &Templates) -> Result<Seen
 }
 
 /// Engine bugs these oracles have found and that are not fixed yet, matched as
-/// narrowly as the bug. `Some(what)` skips the case. Empty today; an entry
-/// names the defect, the minimal reproduction and the PR that recorded it.
-fn known_failure(_graph: &Graph, _shape: Shape, _pred: &Pred) -> Option<&'static str> {
+/// narrowly as the bug. `Some(what)` skips the case. Each entry names the
+/// defect, the minimal reproduction and the PR that recorded it.
+fn known_failure(graph: &Graph, _shape: Shape, pred: &Pred) -> Option<&'static str> {
+    // KNOWN FAILURE (#2206, O1), found by TLP on the indexed store:
+    //
+    //   CREATE INDEX ON :N(a)
+    //   CREATE (:N {id: 0, a: 1})
+    //   MATCH (n:N) WHERE n.a >= 1.0 RETURN n.id    -- no rows; without the index, one
+    //
+    // `PropertyValue::cmp` breaks a numeric tie between variants toward
+    // `Integer`, so `Integer(1) < Float(1.0)`. A B-tree range or point lookup on
+    // the index with a float bound that equals an integer key in value puts the
+    // key on the wrong side of the bound. `>=` was seen to miss it; by the same
+    // ordering, `=` misses it and `<` keeps it when the index serves them.
+    // Matched only for an `a` comparison with one of those operators against an
+    // integral float literal that some node's `a` equals; every other
+    // integer-against-float comparison is still checked.
+    if pred
+        .atoms()
+        .iter()
+        .any(|atom| tie_on_an_indexed_integer(graph, atom))
+    {
+        return Some(
+            "O1: an indexed integer and an equal float literal tie on the wrong side of the bound",
+        );
+    }
     None
+}
+
+fn tie_on_an_indexed_integer(graph: &Graph, atom: &str) -> bool {
+    let words: Vec<&str> = atom.split(' ').collect();
+    let [lhs, op, rhs] = words[..] else {
+        return false;
+    };
+    if !lhs.ends_with(".a") || !matches!(op, ">=" | "<" | "=") || !rhs.contains('.') {
+        return false;
+    }
+    let Ok(x) = rhs.parse::<f64>() else {
+        return false;
+    };
+    graph.nodes.iter().any(|n| {
+        n.props
+            .iter()
+            .any(|(p, v)| *p == Prop::A && matches!(v, Lit::Int(i) if *i as f64 == x))
+    })
 }
 
 /// Greedy shrinking: fewer edges, fewer nodes, fewer properties, a smaller
@@ -712,6 +766,24 @@ fn caught(t: &Templates) -> bool {
             .iter()
             .any(|(shape, pred)| check(&graph, *shape, pred, t).is_err())
     })
+}
+
+#[test]
+#[ignore = "known failure O1 (#2206): an indexed integer and an equal float literal tie on the wrong side of the bound"]
+fn known_o1_an_indexed_integer_matches_an_equal_float_bound() {
+    let graph = Graph {
+        nodes: vec![NodeSpec {
+            id: 0,
+            props: vec![(Prop::A, Lit::Int(1))],
+        }],
+        edges: Vec::new(),
+    };
+    for pred in ["n.a >= 1.0", "n.a = 1.0", "n.a < 1.0"] {
+        let pred = Pred::Atom(pred.to_string());
+        if let Err(why) = check(&graph, Shape::Node, &pred, &Templates::CORRECT) {
+            panic!("{pred}: {why}");
+        }
+    }
 }
 
 #[test]
