@@ -1,0 +1,67 @@
+# cargo-nextest configuration (#2205).
+#
+# CI runs the workspace tests with `cargo nextest run --profile ci`, in the dev
+# profile, exactly as it ran `cargo test` before. What changes is the runner:
+# nextest runs every test in its own process, so a test can no longer see the
+# process-global state another test left behind (the persistence health flag,
+# the slow-query ring, the latency histogram, the allocator counters -- each of
+# which today needs a `static SERIAL` mutex under libtest), and tests from
+# different binaries run concurrently instead of one binary after another.
+#
+# Doctests do not run under nextest. CI runs them as a separate
+# `cargo test --doc --workspace` step, so no test is lost.
+
+# `flaky-result` below needs 0.9.131; an older nextest should say so up front
+# rather than fail on an unknown key. CI pins 0.9.151.
+nextest-version = { required = "0.9.131" }
+
+[profile.default]
+# No retries, anywhere. A retry turns "fails one run in ten" into green, and an
+# intermittent failure is a bug -- in the test or in the engine -- to be found,
+# not averaged away (#2120). `flaky-result = "fail"` makes the point twice: a
+# test that only passes on a retry is reported as failed if anyone ever adds
+# `--retries` on the command line.
+retries = 0
+flaky-result = "fail"
+# A test is "slow" after 60 s and is killed after 10 periods. The longest
+# integration tests in the debug build take a few minutes; anything at ten is
+# hung, and killing it reports which test hung instead of letting the job's
+# own timeout cancel the run without saying.
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+# What CI runs on every pull request and push. `--no-fail-fast` on the command
+# line says the same; it is here as well so that the profile alone describes
+# the run.
+[profile.ci]
+retries = 0
+flaky-result = "fail"
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 10 }
+# Print a failure as it happens and again in the summary, so it is at the
+# bottom of a long log and not only somewhere in the middle of it.
+failure-output = "immediate-final"
+# One line per test is ~8,800 lines; the passes say nothing a count does not.
+status-level = "slow"
+final-status-level = "slow"
+
+[profile.ci.junit]
+# Written to target/nextest/ci/junit.xml and uploaded as an artifact.
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true
+
+# The nightly flake hunt: the same suite under `--stress-count`, so a test that
+# depends on scheduling fails on a schedule rather than on someone's PR.
+[profile.stress]
+retries = 0
+flaky-result = "fail"
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 10 }
+failure-output = "immediate-final"
+status-level = "fail"
+final-status-level = "fail"
+
+[profile.stress.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true

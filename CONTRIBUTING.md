@@ -216,8 +216,8 @@ Small, well-scoped PRs are reviewed and merged faster than large ones.
 
 | Workflow | Trigger | What it does | Typical time |
 |---|---|---|---|
-| **CI** (`ci.yml`) | every PR, push to `main` | `cargo test --workspace` (dev profile) and `cargo check --all-targets` | ~7 min |
-| **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study | ~50 min |
+| **CI** (`ci.yml`) | every PR, push to `main` | `cargo nextest run --workspace` and `cargo test --doc --workspace` (dev profile), `cargo check --all-targets` | ~7 min |
+| **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study; and the nextest stress run (the whole suite repeated for two hours, to surface flakes) | ~50 min |
 | **GPU CI** (`gpu-ci.yml`) | manual dispatch only | GPU-path tests on a self-hosted runner | — |
 | **Triage SLA** (`triage-sla.yml`) | 03:30 UTC on weekdays, or manual dispatch | `scripts/triage_sla.py` — fails if an outside issue waited more than 2 business days for a first response ([SUPPORT.md](SUPPORT.md)) | ~1 min |
 
@@ -228,7 +228,7 @@ path filter, so a PR cannot merge until it does.
 The `test` matrix runs on **x86-64 Linux** (`ubuntu-latest`) and **ARM64 Linux**
 (`ubuntu-24.04-arm`) for every PR that touches code. The `platforms` job adds
 **macOS ARM64** (`macos-15`) and **Windows x64** (`windows-2022`) and runs
-`cargo test --workspace` there for every PR into `main`, every push to `main`,
+the same nextest run there for every PR into `main`, every push to `main`,
 and any PR that edits `ci.yml`. Releases are tagged from `main`, so a release
 PR cannot merge until it has passed on all four (HW-16, #1696). A PR into
 `dev` skips them to stay fast; if your change is platform-sensitive (paths,
@@ -247,12 +247,25 @@ be red from its first run. Adopting them is tracked in
 reformat files you are not otherwise touching; it makes review harder and the
 mechanical reformat is planned as a single reviewable commit.
 
+Tests run under [cargo-nextest](https://nexte.st), which runs **each test in
+its own process** and runs test binaries concurrently (`.config/nextest.toml`).
+So a test must not depend on what another test left in the process, and must
+not share a fixed file path or port with any other test: use `tempfile`, a path
+that includes `std::process::id()`, and port `0`. There are **no retries** — a
+test that fails one run in ten fails CI. Doctests do not run under nextest and
+are a separate step.
+
 You can run the fast lane locally before pushing:
 
 ```bash
-cargo test --workspace          # what the PR check runs
-./scripts/verify-sweep.sh       # what the nightly runs
+cargo install cargo-nextest --locked                   # once
+cargo nextest run --workspace --no-fail-fast --profile ci   # what the PR check runs
+cargo test --doc --workspace                           # ...and its doctest step
+./scripts/verify-sweep.sh                              # what the nightly runs
 ```
+
+`cargo test --workspace` still works and runs the same tests, but in shared
+processes: it can pass a test that nextest fails, and the other way round.
 
 The nightly's bench timings come from a shared hosted runner and are **not
 comparable between runs** — they answer "does it still run", not "how fast".

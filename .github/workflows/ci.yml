@@ -408,10 +408,41 @@ jobs:
       # touches a file, and the big-bang stays available as a deliberate choice
       # rather than a prerequisite (#487).
 
+      # cargo-nextest, pinned: a runner upgrade changes how tests are scheduled
+      # and reported, so it should arrive in a diff, not overnight (#2205).
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151
+
       - name: Tests
+        # cargo-nextest rather than `cargo test` (#2205). Each test runs in its
+        # own process, so process-global state -- the persistence health flag,
+        # the slow-query ring, allocator counters -- cannot leak from one test
+        # into another, and binaries run concurrently instead of one after
+        # another. Same dev profile, same targets (lib, bins, tests and the
+        # `test = true` examples).
+        #
         # --no-fail-fast so one failing crate does not hide the rest; a PR
-        # author should see every failure in one run, not one per push.
-        run: cargo test --workspace --no-fail-fast
+        # author should see every failure in one run, not one per push. The
+        # `ci` profile in .config/nextest.toml has `retries = 0`: a test that
+        # fails once fails the run, on dev and main alike (#2120).
+        run: cargo nextest run --workspace --no-fail-fast --profile ci
+
+      - name: Doctests
+        # nextest does not run doctests, so they are a step of their own. Without
+        # it the ~20 doctests `cargo test` ran would silently stop running.
+        # Runs after a failed nextest step too, so both sets of failures show.
+        if: ${{ !cancelled() }}
+        run: cargo test --doc --workspace --no-fail-fast
+
+      - name: Keep the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+          if-no-files-found: warn
 
       # The image is pinned; CI is not. v1.10.0 shipped with no container
       # because the Dockerfile still said rust:1.85 while the resolved tree had
@@ -854,9 +885,29 @@ jobs:
           # Separate from ci-test: nothing compiled for Linux is reusable here.
           shared-key: ci-platforms
 
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151
+
+      # The same runner and profile as `test` (#2205), so a failure here and a
+      # failure there mean the same thing.
       - name: Tests
         shell: bash
-        run: cargo test --workspace --no-fail-fast
+        run: cargo nextest run --workspace --no-fail-fast --profile ci
+
+      - name: Doctests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo test --doc --workspace --no-fail-fast
+
+      - name: Keep the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+          if-no-files-found: warn
 
   # CH-OBS (#2219, REL-10): the shipped bpftrace scripts against a live server.
   # bpftrace must list every USDT probe in src/usdt.rs; samyama-tail-latency.bt
