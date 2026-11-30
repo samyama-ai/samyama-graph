@@ -14,9 +14,13 @@
 //! entropy and replicate variance is reported in mean/std/min/max.
 //!
 //! CEC2017/CEC2022 shifted+rotated functions require data files distributed
-//! with the official CEC test packages. Loader stubs live in
-//! [`cec_data`]; populate `data/cec/` from the official source to activate.
+//! with the official CEC test packages, read from `data/cec/` (see
+//! [`cec_data`]). [`cec2017`] is the CEC2017 suite, ported from the official
+//! C code; `scripts/fetch_cec2017_data.py` downloads its data. CEC2022 has a
+//! loader stub and no functions yet.
 
+pub mod cec2017;
+pub mod cec_protocol;
 pub mod cec_data;
 pub mod multi_objective;
 pub mod runner;
