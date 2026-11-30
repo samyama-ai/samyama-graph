@@ -225,6 +225,14 @@ Small, well-scoped PRs are reviewed and merged faster than large ones.
 suite in `ci.yml` and passes only if each one succeeded or was skipped by the
 path filter, so a PR cannot merge until it does.
 
+Among those suites, `semver` (cargo-semver-checks on the library crates) and
+`openapi-breaking` (oasdiff on `openapi/openapi.yaml`) fail a pull request that
+breaks a public API; an intended break is acknowledged with the
+`breaking-change` label. Three more jobs only **report**, in their job summary:
+diff coverage of the changed lines, mutation testing of the changed code, and
+SonarCloud's New-Code analysis. [docs/CI-QUALITY-GATES.md](docs/CI-QUALITY-GATES.md)
+lists which job blocks and which reports, and why.
+
 The `test` matrix runs on **x86-64 Linux** (`ubuntu-latest`) and **ARM64 Linux**
 (`ubuntu-24.04-arm`) for every PR that touches code. The `platforms` job adds
 **macOS ARM64** (`macos-15`) and **Windows x64** (`windows-2022`) and runs
