@@ -203,6 +203,14 @@ version = "0.1"
 optional = true
 default-features = false
 
+
+# `samyama --sandbox` (#2218): Landlock and seccomp are Linux kernel features,
+# so the crates are built for Linux only; elsewhere the flag is refused.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.7"
+seccompiler = "0.5.0"
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.8"
 criterion = "0.5"
@@ -334,6 +342,14 @@ harness = false
 # is in benches/churn_common and is tested by tests/vector_churn_harness.rs.
 [[bench]]
 name = "vector_churn_benchmark"
+harness = false
+
+# Modern-embedding scale benchmark (#1984): VectorDBBench's Cohere/OpenAI
+# cases, load/build time, recall@100/@10, p99, max QPS, $ per million queries
+# and the NDS-05 line. Its arithmetic is in benches/vector_scale_common,
+# tested by tests/vector_scale.rs.
+[[bench]]
+name = "vector_scale_benchmark"
 harness = false
 
 [[bench]]
