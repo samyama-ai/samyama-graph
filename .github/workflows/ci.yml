@@ -1730,15 +1730,35 @@ jobs:
             echo "::notice::no base commit to compare against; nothing checked"
             exit 0
           fi
-          cargo semver-checks --baseline-rev "$BASE" --release-type minor \
+          # --default-features: by default the tool enables every feature it
+          # does not think unstable, which includes `cuda`, whose build script
+          # needs nvcc. The `gpu`/`cuda` feature-gated API is therefore not
+          # compared; everything a default build exposes is.
+          set +e
+          cargo semver-checks --baseline-rev "$BASE" --release-type minor --default-features \
             -p samyama-sdk -p samyama-graph-algorithms -p samyama-optimization -p samyama-gpu
+          status=$?
+          set -e
+          # 1 is "a semver violation was found". Anything else non-zero (101:
+          # a crate's rustdoc did not build) is not a verdict on the API, and
+          # the label must not be able to wave it through.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            echo "::error::cargo-semver-checks exited $status without comparing the APIs"
+            echo "verdict=error" >> "$GITHUB_OUTPUT"
+            exit "$status"
+          fi
+          exit "$status"
 
       - name: A break is acknowledged or it fails
-        if: steps.check.outcome == 'failure'
+        if: steps.check.outcome == 'failure' && steps.check.outputs.verdict != 'error'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
         run: scripts/ci_breaking_change_ack.sh "the public Rust API of a library crate"
+
+      - name: The check could not run
+        if: steps.check.outputs.verdict == 'error'
+        run: exit 1
 
   # The HTTP API's contract. oasdiff's `breaking` check knows which OpenAPI
   # differences break a client (a removed path, a newly required parameter, a
@@ -1785,10 +1805,21 @@ jobs:
             exit 0
           fi
           git show "$BASE:openapi/openapi.yaml" > "$RUNNER_TEMP/base-openapi.yaml"
+          # Parse both first, so that a document oasdiff cannot read fails as
+          # an error rather than as a break the label could acknowledge.
+          if ! oasdiff diff "$RUNNER_TEMP/base-openapi.yaml" openapi/openapi.yaml > /dev/null; then
+            echo "::error::oasdiff could not read one of the documents"
+            echo "verdict=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           oasdiff breaking "$RUNNER_TEMP/base-openapi.yaml" openapi/openapi.yaml --fail-on ERR
 
+      - name: The check could not run
+        if: steps.check.outputs.verdict == 'error'
+        run: exit 1
+
       - name: A break is acknowledged or it fails
-        if: steps.check.outcome == 'failure'
+        if: steps.check.outcome == 'failure' && steps.check.outputs.verdict != 'error'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}

@@ -10,7 +10,7 @@ fall behind `ci.yml` in that respect.
 |---|---|---|
 | `test` | The workspace suite under `cargo nextest run --profile ci`, then `cargo test --doc` | **blocks** |
 | `platforms` | The same on macOS and Windows | **blocks** (runs on PRs into `main`, and when `ci.yml` changes) |
-| `semver` | `cargo-semver-checks` on samyama-sdk, samyama-graph-algorithms, samyama-optimization, samyama-gpu against the base commit, as a minor release | **blocks**, unless the PR has the `breaking-change` label |
+| `semver` | `cargo-semver-checks` on samyama-sdk, samyama-graph-algorithms, samyama-optimization, samyama-gpu (default features; the `gpu`/`cuda`-gated API is not compared) against the base commit, as a minor release | **blocks**, unless the PR has the `breaking-change` label |
 | `openapi-breaking` | `oasdiff breaking` on `openapi/openapi.yaml` against the base commit's copy | **blocks**, unless the PR has the `breaking-change` label |
 | `coverage` | Diff coverage: the share of changed lines any test executes (`cargo llvm-cov nextest` + diff-cover) | reports, in the job summary |
 | `mutants` | `cargo-mutants --in-diff`: mutants in the changed code that no unit test catches | reports, in the job summary |
@@ -96,6 +96,9 @@ And for the breaking-change gates: create a **`breaking-change`** label.
   tests are not measured.
 - The Python and TypeScript SDKs' public signatures are not compared with the
   base; `semver` covers the Rust crates.
+- `semver` compares the default-feature API only: enabling `cuda` needs a CUDA
+  toolkit (`nvcc`) the runner does not have, so the `gpu`/`cuda`-gated API of
+  samyama-graph-algorithms and samyama-gpu is not compared.
 - `semver` and `openapi-breaking` compare with the base commit, not with the
   last released tag, so a sequence of individually-acknowledged breaks is not
   summarised anywhere but the labels.
