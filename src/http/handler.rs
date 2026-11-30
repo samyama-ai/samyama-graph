@@ -3668,6 +3668,99 @@ pub struct SnapshotImportParams {
     pub dedup_allow_conflicts: bool,
     #[serde(default)]
     pub merge_edges: crate::snapshot::MergeEdges,
+    /// Record each merge on the node it merged into, so
+    /// `POST /api/snapshot/unmerge` can undo it (#1796). On unless
+    /// `merge_provenance=false`.
+    #[serde(default = "merge_provenance_default")]
+    pub merge_provenance: bool,
+}
+
+fn merge_provenance_default() -> bool {
+    true
+}
+
+/// POST /api/snapshot/unmerge — undo the most recent dedup merge into a node
+/// (KG-10, #1796).
+///
+/// The body names the node: `{"node_id": 7}`, or properties it carries,
+/// `{"name": "Pregabalin"}`. Only nodes with a merge record are candidates, so
+/// a property selector finds the merged node and not the one that never took
+/// part. More than one candidate is refused with their ids rather than
+/// guessed at.
+pub async fn unmerge_handler(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use crate::snapshot::unmerge::{self, UnmergeError};
+    let Some(fields) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "the body must be an object: {\"node_id\": 7} or {\"name\": \"...\"}" })),
+        )
+            .into_response();
+    };
+    let by_id = match fields.get("node_id") {
+        None => None,
+        // `7.0` is an integer to JSON Schema, so it is one here too.
+        Some(v) => match v
+            .as_u64()
+            .or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f < u64::MAX as f64).map(|f| f as u64))
+        {
+            Some(id) => Some(id),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "`node_id` must be a non-negative integer" })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    let selector: crate::graph::property::PropertyMap = fields
+        .iter()
+        .filter(|(k, _)| k.as_str() != "node_id")
+        .map(|(k, v)| (k.clone(), crate::snapshot::codec::json_to_property(v)))
+        .collect();
+    if by_id.is_none() && selector.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "name the node: `node_id`, or properties it carries" })),
+        )
+            .into_response();
+    }
+
+    let outcome = state
+        .mutate(&default_graph(), |store| {
+            let target = match by_id {
+                Some(id) => crate::graph::NodeId::new(id),
+                None => {
+                    let found = unmerge::merged_nodes_matching(store, &selector);
+                    match found.as_slice() {
+                        [one] => *one,
+                        [] => return Err((StatusCode::NOT_FOUND, json!({
+                            "error": "no merged node carries those properties",
+                        }))),
+                        many => return Err((StatusCode::CONFLICT, json!({
+                            "error": "more than one merged node carries those properties; name one by `node_id`",
+                            "node_ids": many.iter().map(|n| n.as_u64()).collect::<Vec<_>>(),
+                        }))),
+                    }
+                }
+            };
+            unmerge::unmerge(store, target).map_err(|e| {
+                let status = match e {
+                    UnmergeError::NodeNotFound(_) | UnmergeError::NotMerged(_) => StatusCode::NOT_FOUND,
+                    UnmergeError::CorruptRecord { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+                    UnmergeError::Refused(_) => StatusCode::CONFLICT,
+                };
+                (status, json!({ "error": e.to_string() }))
+            })
+        })
+        .await;
+    match outcome {
+        Ok(report) => (StatusCode::OK, Json(json!({ "status": "ok", "unmerged": report }))).into_response(),
+        Err((status, body)) => (status, Json(body)).into_response(),
+    }
 }
 
 /// POST /api/snapshot/import — import a .sgsnap snapshot
@@ -3794,12 +3887,13 @@ pub async fn restore_snapshot_handler(
                 Some(k) => crate::snapshot::import_tenant_maybe_encrypted(store, cursor, Some(k)),
             }
         } else {
-            crate::snapshot::import_tenant_with_merge_policy(
+            crate::snapshot::import_tenant_with_merge_options(
                 store,
                 cursor,
                 &dedup_key_refs,
                 params.dedup_allow_conflicts,
                 params.merge_edges,
+                params.merge_provenance,
             )
         }
     });

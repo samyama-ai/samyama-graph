@@ -263,6 +263,11 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             "application/json",
             "{}",
         )],
+        ("POST", "/api/snapshot/unmerge") => vec![
+            json("no fields", "/api/snapshot/unmerge", r#"{}"#),
+            json("a node that never merged", "/api/snapshot/unmerge", r#"{"name": "nobody"}"#),
+            json("broken JSON", "/api/snapshot/unmerge", BROKEN),
+        ],
         ("POST", "/api/enrich/policy") => vec![
             json("no fields", "/api/enrich/policy", r#"{}"#),
             json("broken JSON", "/api/enrich/policy", BROKEN),
