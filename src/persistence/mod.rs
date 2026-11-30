@@ -50,6 +50,7 @@
 //! used to say the WAL was written first and replayed on start-up; neither has
 //! been true (#1592).
 
+pub mod budget;
 pub mod cdc;
 pub mod format;
 pub mod health;
@@ -58,6 +59,7 @@ pub mod tenant;
 pub mod wal;
 pub mod writer;
 
+pub use budget::{RuntimeBudget, RuntimeProfile, StorageBudgetConfig};
 pub use storage::{PersistentStorage, StallStats, StorageError, StorageResult};
 pub use tenant::{
     ConnectionSlot, ResourceQuotas, ResourceUsage, Tenant, TenantError, TenantManager, TenantResult,
@@ -111,8 +113,17 @@ struct Before {
 }
 
 impl PersistenceManager {
-    /// Create a new persistence manager
+    /// Create a new persistence manager with the `server` storage budget.
     pub fn new(base_path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
+        Self::with_budget(base_path, &StorageBudgetConfig::server())
+    }
+
+    /// Create a persistence manager whose RocksDB is opened within `budget`
+    /// (#2374).
+    pub fn with_budget(
+        base_path: impl AsRef<Path>,
+        budget: &StorageBudgetConfig,
+    ) -> Result<Self, PersistenceError> {
         let base_path = base_path.as_ref().to_path_buf();
 
         // Which format wrote this directory, asked before anything is created
@@ -132,7 +143,7 @@ impl PersistenceManager {
         info!("Initializing persistence manager at: {:?}", base_path);
 
         // Initialize storage
-        let storage = PersistentStorage::open(&storage_path)?;
+        let storage = PersistentStorage::open_with_budget(&storage_path, budget)?;
         info!("Storage initialized");
 
         // Initialize WAL
