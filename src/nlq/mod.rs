@@ -1177,6 +1177,70 @@ mod text_answers_are_read_as_cypher {
         assert!(sent.contains("Return ONLY the Cypher query"), "{sent}");
     }
 
+    /// An answer that salvages to nothing reports the runner's error, not a
+    /// refusal about writes.
+    ///
+    /// Without the `!cypher.is_empty()` guard this returns `Ok("")`,
+    /// `is_safe_query("")` fails to parse it, and the caller is told the model
+    /// "contains write operations or unsafe keywords" -- #2362's confusion,
+    /// reached by a different road. The structured error names the real
+    /// problem, so it is what comes back.
+    ///
+    /// cargo-mutants found this: replacing the guard with `true` survived
+    /// every other test in this module.
+    #[tokio::test]
+    async fn an_answer_that_salvages_to_nothing_reports_the_structured_error() {
+        let empty = openai_says("");
+        let srv = MockHttp::serve(vec![
+            (200, empty.clone()),
+            (200, empty.clone()),
+            (200, empty.clone()),
+            (200, empty),
+        ]);
+        let pipeline =
+            NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv.base_url))).unwrap();
+
+        let err = pipeline
+            .translate("q", "")
+            .await
+            .expect_err("nothing to run is not a translation");
+        let message = err.to_string();
+        assert!(
+            message.contains("failed after 3 attempt(s)"),
+            "the runner's own error is the useful one: {message}"
+        );
+        assert!(
+            !message.contains("write operations"),
+            "an empty answer is not a write: {message}"
+        );
+    }
+
+    /// The capability the branch in `translate` turns on, pinned per provider.
+    ///
+    /// `the_mock_translates_through_the_text_path` cannot stand in for this:
+    /// the mock's canned structured answer is valid JSON, so it translates
+    /// either way and the branch is invisible to it. cargo-mutants showed
+    /// that by surviving `supports_response_schema -> true`.
+    #[test]
+    fn the_client_reports_whether_its_provider_can_take_a_schema() {
+        for (provider, expected) in [
+            (LLMProvider::OpenAI, true),
+            (LLMProvider::Ollama, true),
+            (LLMProvider::Gemini, true),
+            (LLMProvider::Mock, false),
+            (LLMProvider::ClaudeCode, false),
+        ] {
+            let client =
+                client::NLQClient::new(&cfg(provider.clone(), Some("http://127.0.0.1:1")))
+                    .expect("the provider is implemented");
+            assert_eq!(
+                client.supports_response_schema(),
+                expected,
+                "{provider:?} reported the wrong schema capability"
+            );
+        }
+    }
+
     /// A provider that is failing is not asked again in another format.
     ///
     /// The fallback exists for an answer of the wrong shape, not for a
