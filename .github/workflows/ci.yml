@@ -532,6 +532,45 @@ jobs:
         # what actually breaks when a signature changes.
         run: cargo check --workspace --all-targets
 
+  # Fault injection (#2208): failpoints at WAL append and sync, the RocksDB
+  # batch write and `.sgsnap` export and import, and a deterministic network
+  # simulation of the HTTP write path. Both suites need `--features
+  # failpoints`, which `cargo test --workspace` does not build, so they run
+  # here, beside `test` rather than inside it: the `test` job's time is
+  # unchanged. x86 only -- what they check is the engine's error handling,
+  # which does not differ by architecture. A short seed count here; the
+  # nightly runs a thousand. See docs/FAULT-INJECTION.md.
+  fault-injection:
+    name: fault injection
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-fault-injection
+
+      - name: Failpoint and network-simulation suites
+        # One thread: the fail registry and the persistence health flag are
+        # process-wide, so two of these tests at once would arm each other's
+        # faults.
+        env:
+          SAMYAMA_SIM_SEEDS: "12"
+        run: >-
+          cargo test --features failpoints
+          --test failpoint_recovery --test net_fault_simulation
+          -- --test-threads=1
+
   # The conformance gates, lifted out of `test` (#2173).
   #
   # They were steps in `test`, after a 36-minute `cargo test`, which put two full
@@ -2210,6 +2249,7 @@ jobs:
       - triage-sla-contract
       - supply-chain
       - test
+      - fault-injection
       - gates
       - docs-gate
       - apparmor
