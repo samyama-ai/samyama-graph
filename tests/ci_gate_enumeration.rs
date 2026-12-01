@@ -55,6 +55,21 @@ const UNGATED: &[(&str, &str)] = &[
          from folding it into this one (#2117)",
     ),
     (
+        "coverage",
+        "diff coverage is report-only until a threshold is chosen on purpose; \
+         a gate red on arrival is one everybody learns to ignore (#2205)",
+    ),
+    (
+        "mutants",
+        "mutation testing is advisory: it samples the diff and runs unit tests \
+         only, so a missed mutant is a prompt to look, not a defect (#2205)",
+    ),
+    (
+        "sonarcloud",
+        "runs only where a SONAR_TOKEN is configured, and its quality gate is \
+         SonarCloud's own check, which branch protection can require (#2205)",
+    ),
+    (
         "sort-measurement",
         "a measurement rather than a test -- it records three trials and uploads \
          them, and there is no pass to assert; it did not gate a merge as its own \
