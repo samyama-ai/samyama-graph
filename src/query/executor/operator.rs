@@ -9484,8 +9484,24 @@ impl ExpandOperator {
         // The half the *closing segment* requires, not the half this expand
         // walks. `(c)-[:R]->(a)` is proved by `a`'s incoming list; `(c)<-[:R]-(a)`
         // by its outgoing one; an undirected close by either.
+        //
+        // The index answers the close only when it holds *every* half the
+        // close reads. `usable` judged the walk's halves, not these (#1090).
+        // This used to test the halves the wrong way round -- an outgoing
+        // close asked for the outgoing index -- which never showed while the
+        // only index this expand saw was one it built itself, with the close
+        // halves included. An index peeked from the store (#1066) can hold
+        // the walk's half alone: the inverted test then took the close from
+        // an empty list and dropped every closing edge, and an undirected
+        // close with one half would have pruned on that half alone.
+        let close_dir = self.co_neighbour_dir.clone();
+        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| match close_dir {
+            Direction::Outgoing => inc.is_some(),
+            Direction::Incoming => out.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        });
         let co_lists: Vec<&[(NodeId, crate::graph::EdgeId)]> = match co_node {
-            Some(c) if typed.is_some() => {
+            Some(c) if close_via_index => {
                 let mut v: Vec<&[(NodeId, crate::graph::EdgeId)]> = Vec::new();
                 if !matches!(self.co_neighbour_dir, Direction::Outgoing) {
                     let l = out_of(&typed, c);
@@ -9603,13 +9619,7 @@ impl ExpandOperator {
         // other and relationship isomorphism applies to it. A self-loop on the
         // closing node sits in both of its lists and is taken once (#640).
         let fused = self.fused_close.is_some();
-        let close_dir = self.co_neighbour_dir.clone();
-        // The index answers the close only when it holds the half the close
-        // reads. `usable` above judged the walk's halves, not these (#1090).
-        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| {
-            (matches!(close_dir, Direction::Incoming) || out.is_some())
-                && (matches!(close_dir, Direction::Outgoing) || inc.is_some())
-        });
+        // `close_via_index` is resolved with `co_lists` above.
         let closing_edges = |target: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<crate::graph::EdgeId>| {
             out.clear();
             let Some(c) = co_node else { return };
