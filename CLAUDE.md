@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Samyama is a high-performance graph database written in Rust with Redis protocol (RESP) compatibility, multi-tenancy, vector search, NLQ, and graph algorithms. Raft configuration and state-machine scaffolding exist, but writes currently apply only on the local node; replication and quorum are not implemented. Version v1.16.0.
+Samyama is a high-performance graph database written in Rust with Redis protocol (RESP) compatibility, multi-tenancy, vector search, NLQ, and graph algorithms. Raft configuration and state-machine scaffolding exist, but writes currently apply only on the local node; replication and quorum are not implemented. Version v1.17.0.
 
 Cypher conformance is **measured, not estimated**: 99.9% of the openCypher TCK's evaluated scenarios pass (3,845 of 3,847, 98.7% coverage of 3,897, 2026-09-15, `d2df42a`). The `~90% OpenCypher support` this line used to claim was a self-assessment withdrawn in `#437` as unmeasured; the measured figure has now passed it, which settles nothing, because only one of the two can be reproduced. Quote the pass rate **with** its coverage: a high rate over a small evaluated set is how this measurement is usually inflated, and that is exactly what the earlier 87.1% turned out to be.
 
@@ -202,10 +202,18 @@ graph.create_edge(source_id, target_id, "KNOWS")?;
 
 ## Testing
 
-**CI runs `cargo test --workspace --no-fail-fast` — a debug build, not `--release`.**
+**CI runs `cargo nextest run --workspace --no-fail-fast --profile ci`, then
+`cargo test --doc --workspace` — a debug build, not `--release`.**
 A suite that passes in release can still fail the gate: the engine is more than
 an order of magnitude slower in debug. Run the profile CI runs before claiming a
 suite is green, and say which profile a claim was measured in.
+
+nextest runs **every test in its own process** (`.config/nextest.toml`, #2205),
+and tests from different binaries at the same time. A test cannot rely on state
+another test left in the process, and two binaries cannot share a fixed path or
+port: use `tempfile`, a path with `std::process::id()` in it, and port `0`. The
+`ci` profile has `retries = 0` — a flaky test fails the run. Doctests do not run
+under nextest, which is why they are a separate step.
 
 ### Diagnosing a slow query
 
