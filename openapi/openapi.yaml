@@ -1346,6 +1346,72 @@ paths:
               schema:
                 type: object
 
+  /mcp:
+    post:
+      operationId: mcp
+      summary: Model Context Protocol server (Streamable HTTP)
+      description: |
+        The engine's MCP server (#2215): one JSON-RPC 2.0 message per request,
+        answered with one JSON-RPC message. `initialize`, `ping`, `tools/list`
+        and `tools/call` are served; the tool set is fixed and read-only
+        (`graph_discover_schema`, `graph_search_tools`, `graph_query_readonly`,
+        `graph_lookup_entity`, `graph_traverse`, `graph_hybrid_search`,
+        `graph_run_algorithm`), every value is bound as a parameter, and each
+        answer is cut to a bounded number of rows and bytes. A protocol error
+        is a JSON-RPC `error` in a 200 response, as JSON-RPC carries it; a
+        notification is accepted with 202 and no body. The same server runs
+        over stdio as `samyama mcp --snapshot <file>`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc:
+                  type: string
+                  enum: ['2.0']
+                id: {}
+                method:
+                  type: string
+                params:
+                  type: object
+      responses:
+        '200':
+          description: The JSON-RPC response (a `result` or an `error`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jsonrpc]
+                properties:
+                  jsonrpc:
+                    type: string
+                  id: {}
+                  result:
+                    type: object
+                  error:
+                    type: object
+                    required: [code, message]
+                    properties:
+                      code:
+                        type: integer
+                      message:
+                        type: string
+        '202':
+          description: A notification, accepted; no body
+        '403':
+          description: The credential may not read the default graph
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+
   /api/vector/indexes:
     get:
       operationId: listVectorIndexes
