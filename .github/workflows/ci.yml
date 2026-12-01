@@ -2052,6 +2052,9 @@ jobs:
             exit 0
           fi
           shards=$(( (total + MAX_MUTANTS - 1) / MAX_MUTANTS ))
+          # The step runs under `bash -e`, so a non-zero exit would end it
+          # before the verdict below is read; `|| status=$?` keeps it alive.
+          status=0
           echo "$total mutants overlap the diff; testing shard 0 of $shards"
           echo "MUTANTS_TOTAL=$total" >> "$GITHUB_ENV"
           echo "MUTANTS_SHARDS=$shards" >> "$GITHUB_ENV"
@@ -2059,8 +2062,7 @@ jobs:
             --test-tool nextest --baseline skip \
             --shard "0/$shards" --sharding round-robin \
             --timeout 300 --build-timeout 1200 \
-            -- --lib
-          status=$?
+            -- --lib || status=$?
           # 2 (mutants missed) and 3 (timeouts) are findings, and findings do
           # not fail this job. Anything else means nothing was measured.
           case "$status" in
