@@ -63,6 +63,17 @@ class Rule(unittest.TestCase):
             self.assertFalse(c["separates"])
         self.assertIn("the data cannot separate them", sel.render(out))
 
+    def test_solvers_exactly_level_on_the_best_rank_are_all_named_first(self):
+        # Without this the first in alphabetical order would be "try first",
+        # which is choosing by name (CMAES and LSHADE are level on unimodal).
+        out = sel.derive(summary({"Zed": 1.0, "Alpha": 1.0, "Mid": 5.0, "Low": 9.0}))
+        for c in out["classes"]:
+            self.assertEqual(c["joint_best"], ["Alpha", "Zed"], c["class"])
+        md = sel.render(out)
+        self.assertIn("**Alpha** / **Zed** (joint)", md)
+        single = sel.render(sel.derive(summary({"A": 1.0, "B": 2.0})))
+        self.assertNotIn("(joint)", single.split("## The rule")[0])
+
     def test_a_dimension_missing_a_cell_is_left_out(self):
         s = summary({"A": 1.0, "B": 2.0}, dims=(10, 30))
         s["cells"] = [c for c in s["cells"] if not (c["dim"] == 30 and c["function"] == 5 and c["solver"] == "B")]

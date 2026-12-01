@@ -96,8 +96,11 @@ def rank_class(means: dict[tuple[str, int, int], float], solvers: list[str],
     ordered = sorted(solvers, key=lambda s: (avg[s], s))
     tied = [s for s in ordered if avg[s] - avg[control] < cd]
     worse = [s for s in ordered if avg[s] - avg[control] >= cd]
+    # Solvers exactly level with the best average rank are all "try first":
+    # naming one of them would be choosing by name, not by the data.
+    joint = [s for s in ordered if avg[s] == avg[control]]
     return {
-        "blocks": n, "critical_difference": cd, "best": control,
+        "blocks": n, "critical_difference": cd, "best": control, "joint_best": joint,
         "recommended": tied, "worse_than_best": worse,
         # The data separates nothing when even the last solver is tied with the first.
         "separates": bool(worse),
@@ -136,6 +139,14 @@ def fmt(names: list[str], limit: int = 12) -> str:
     return shown + (f", and {len(names) - limit} more" if len(names) > limit else "")
 
 
+def first(row: dict) -> str:
+    """The "try first" cell: the best solver, or every solver exactly level with it."""
+    joint = row["joint_best"]
+    if len(joint) == 1:
+        return f"**{joint[0]}**"
+    return " / ".join(f"**{s}**" for s in joint) + " (joint)"
+
+
 def render(sel: dict) -> str:
     dims = "/".join(f"D{d}" for d in sel["dimensions"])
     lines = [
@@ -156,12 +167,13 @@ def render(sel: dict) -> str:
     for c in sel["classes"]:
         fns = f"F{c['functions'][0]}-F{c['functions'][-1]}" if len(c["functions"]) > 2 else \
             ", ".join(f"F{f}" for f in c["functions"])
-        tied = [s for s in c["recommended"] if s != c["best"]]
+        tied = [s for s in c["recommended"] if s not in c["joint_best"]]
         if not c["separates"]:
-            tied_txt = f"**all {len(c['recommended']) - 1} others** -- the data cannot separate them"
+            tied_txt = (f"**all {len(tied)} others** -- the data cannot separate them" if tied
+                        else "none left -- the data cannot separate them")
         else:
             tied_txt = fmt(tied)
-        lines.append(f"| **{c['class']}**: {c['description']} | {fns} | **{c['best']}** | "
+        lines.append(f"| **{c['class']}**: {c['description']} | {fns} | {first(c)} | "
                      f"{tied_txt} | {fmt(c['worse_than_best'])} |")
     lines += [
         "",
@@ -171,8 +183,8 @@ def render(sel: dict) -> str:
         "|---|---|---|---|",
     ]
     for d in sel["by_dimension"]:
-        tied = [s for s in d["recommended"] if s != d["best"]]
-        lines.append(f"| D{d['dim']} | **{d['best']}** | {fmt(tied)} | {fmt(d['worse_than_best'])} |")
+        tied = [s for s in d["recommended"] if s not in d["joint_best"]]
+        lines.append(f"| D{d['dim']} | {first(d)} | {fmt(tied)} | {fmt(d['worse_than_best'])} |")
     lines += [
         "",
         "## The rule",
@@ -180,7 +192,8 @@ def render(sel: dict) -> str:
         "- Each solver is ranked on each (function, dimension) by its **mean error over 30",
         "  runs**, ties sharing the average rank, and its ranks averaged over the class",
         "  (Friedman).",
-        "- **Try first** is the best average rank. **Statistically tied** means within the",
+        "- **Try first** is the best average rank; solvers exactly level on it are all named,",
+        "  as *joint*. **Statistically tied** means within the",
         "  Bonferroni-Dunn critical difference of it at alpha = 0.05 (Demsar 2006): the data",
         "  does not show that solver to be worse. **Worse than the best** is beyond it.",
         "- The control is chosen after seeing the ranks, which makes \"worse than the best\"",
