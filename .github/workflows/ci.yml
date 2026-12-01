@@ -366,6 +366,30 @@ jobs:
         with:
           command: check
 
+      # The root workspace `exclude`s `sdk/python`, which resolves its own
+      # Cargo.lock. cargo-deny reads one workspace, so that lockfile was never
+      # audited -- and `excluded-lockfiles` only proves it resolves with
+      # `--locked`, not that what it pins is free of advisories. The two gates
+      # between them reported green while the Python wheel shipped three
+      # advisories that had each been fixed in the root lockfile and never
+      # mirrored here: url 2.5.8 (RUSTSEC-2026-0592, root fixed in #2342),
+      # rustls-webpki 0.103.15 and webpki-root-certs 1.0.9 (RUSTSEC-2026-0382
+      # and -0383, root fixed in #1933). publish-pypi.yml builds the wheel from
+      # this manifest, so an advisory here reaches users.
+      #
+      # `advisories bans sources` and not `check`: this workspace builds pyo3,
+      # whose build dependency `target-lexicon` is `Apache-2.0 WITH
+      # LLVM-exception`. That is not in deny.toml's allow list, and the root
+      # workspace never meets it because nothing there depends on pyo3. Adding
+      # it is a licence-policy decision that would apply to the root check too,
+      # so it is left alone rather than widened as a side effect of closing a
+      # security hole.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: advisories bans sources
+          manifest-path: sdk/python/Cargo.toml
+
       # The release generates an SBOM. Generating one here too means a broken SBOM
       # step is found on a pull request instead of during a release, which is the
       # failure mode of anything that only runs on a tag.
@@ -2052,6 +2076,9 @@ jobs:
             exit 0
           fi
           shards=$(( (total + MAX_MUTANTS - 1) / MAX_MUTANTS ))
+          # The step runs under `bash -e`, so a non-zero exit would end it
+          # before the verdict below is read; `|| status=$?` keeps it alive.
+          status=0
           echo "$total mutants overlap the diff; testing shard 0 of $shards"
           echo "MUTANTS_TOTAL=$total" >> "$GITHUB_ENV"
           echo "MUTANTS_SHARDS=$shards" >> "$GITHUB_ENV"
@@ -2059,8 +2086,7 @@ jobs:
             --test-tool nextest --baseline skip \
             --shard "0/$shards" --sharding round-robin \
             --timeout 300 --build-timeout 1200 \
-            -- --lib
-          status=$?
+            -- --lib || status=$?
           # 2 (mutants missed) and 3 (timeouts) are findings, and findings do
           # not fail this job. Anything else means nothing was measured.
           case "$status" in
