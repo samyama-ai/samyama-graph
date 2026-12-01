@@ -124,3 +124,56 @@ fn running_a_query_a_hundred_times_does_not_grow_the_heap() {
                 "{q}: the heap grew {grew} bytes over 100 runs, {} per run", grew / 100);
     }
 }
+
+impl peak_alloc::Summarise for Result<samyama::query::StreamedResult, Box<dyn std::error::Error>> {
+    /// `Ok(rows)` or `Err(())`.
+    type Summary = Result<usize, ()>;
+    fn summarise(&self) -> Self::Summary {
+        self.as_ref().map(|r| r.rows).map_err(|_| ())
+    }
+}
+
+/// Stream `q` in chunks of `CHUNK` rows to a client that goes away after
+/// `keep` chunks, which is how the NDJSON route sees a closed connection: its
+/// send fails and the sink returns the error. Returns the cost, the outcome,
+/// and how many chunks the sink was handed.
+fn stream_and_hang_up(e: &QueryEngine, g: &GraphStore, q: &str, keep: usize) -> (Cost, Result<usize, ()>, usize) {
+    const CHUNK: usize = 100;
+    let mut chunks = 0usize;
+    let (cost, out) = measure(|| {
+        e.execute_streaming_with_params(q, g, &BoundParams::new(), CHUNK, &mut |_, rows| {
+            drop(rows);
+            chunks += 1;
+            if chunks >= keep { Err("the client went away; stream aborted".to_string()) } else { Ok(()) }
+        })
+    });
+    (cost, out, chunks)
+}
+
+/// The cancelled case (#2084): a streamed read whose client hangs up part way
+/// is the one running query the server stops on request, at the next batch
+/// boundary. It gives back what it allocated, every time.
+#[test]
+fn a_streamed_query_whose_client_goes_away_gives_back_what_it_allocated() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let g = graph(2_000, 3);
+    let e = QueryEngine::new();
+    // 6,000 rows: 60 chunks if the client stayed.
+    let q = "MATCH (a:P)-[:R]->(b) RETURN a.i AS a, b.i AS b";
+    let _ = stream_and_hang_up(&e, &g, q, 2);
+    let (cost, out, chunks) = stream_and_hang_up(&e, &g, q, 2);
+    assert!(out.is_err(), "a client that went away ends the query with an error");
+    assert_eq!(chunks, 2, "the query stops at the next batch, not after pulling every row");
+    assert!(cost.peak_bytes > 0, "the measurement saw nothing");
+    assert!(cost.retained_bytes <= RETAINED_TOLERANCE,
+            "a cancelled query kept {} bytes ({cost:?})", cost.retained_bytes);
+
+    let start = peak_alloc::live();
+    for _ in 0..100 {
+        let (_, out, _) = stream_and_hang_up(&e, &g, q, 2);
+        assert!(out.is_err());
+    }
+    let grew = peak_alloc::live() - start;
+    assert!(grew <= RETAINED_TOLERANCE,
+            "100 cancelled queries grew the heap {grew} bytes, {} per query", grew / 100);
+}
