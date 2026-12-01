@@ -30,6 +30,7 @@ cargo bench --bench ann_benchmark -- --dataset data/ann/sift-128-euclidean  # af
 cargo bench --bench vector_cost_profile -- --synthetic 1000000x768 --dollars-per-hour 0.252  # bytes/vector, build/restart, $ per 1M queries per quantization
 cargo bench --bench graph_vector_hybrid_benchmark  # GraphRAG-shaped vector + traversal queries vs a brute-force reference (--export DIR for the Neo4j/Qdrant script)
 cargo bench --bench vector_churn_benchmark -- --synthetic 100000x128 --cycles 20  # recall under insert/delete/update (--mode drift, --runbook)
+cargo bench --bench vector_scale_benchmark -- --dataset data/vdbb/cohere-1m --price-per-hour 0.40  # after scripts/download_vectordbbench_datasets.py; NDS-05 line
 cargo bench --bench graphalytics_benchmark     # LDBC Graphalytics algorithms
 cargo bench --bench mvcc_benchmark             # MVCC & arena allocation
 cargo bench --bench late_materialization_bench  # Late materialization traversal
@@ -40,6 +41,7 @@ cargo bench --bench ldbc_benchmark -- --derive-params 50 # parameters valid for 
 cargo bench --bench ldbc_bi_benchmark          # LDBC SNB BI queries (needs data)
 cargo bench --bench finbench_benchmark         # LDBC FinBench queries (synthetic data)
 cargo bench --bench hierarchy_benchmark        # OEH index: build, order test, roll-up vs subtree size
+cargo bench --bench rocksdb_write_stalls       # Read latency while persisting writes stall RocksDB
 
 # Run examples
 cargo run --example banking_demo              # Banking fraud detection + NLQ
@@ -200,10 +202,18 @@ graph.create_edge(source_id, target_id, "KNOWS")?;
 
 ## Testing
 
-**CI runs `cargo test --workspace --no-fail-fast` — a debug build, not `--release`.**
+**CI runs `cargo nextest run --workspace --no-fail-fast --profile ci`, then
+`cargo test --doc --workspace` — a debug build, not `--release`.**
 A suite that passes in release can still fail the gate: the engine is more than
 an order of magnitude slower in debug. Run the profile CI runs before claiming a
 suite is green, and say which profile a claim was measured in.
+
+nextest runs **every test in its own process** (`.config/nextest.toml`, #2205),
+and tests from different binaries at the same time. A test cannot rely on state
+another test left in the process, and two binaries cannot share a fixed path or
+port: use `tempfile`, a path with `std::process::id()` in it, and port `0`. The
+`ci` profile has `retries = 0` — a flaky test fails the run. Doctests do not run
+under nextest, which is why they are a separate step.
 
 ### Diagnosing a slow query
 
@@ -237,7 +247,7 @@ Benchmarks are the opposite — always `--release`, on a quiet host, with the
 calibration line compared before the timings (#529).
 
 - **Unit and integration tests** across the workspace; `scripts/coverage.sh` measures coverage for the current checkout.
-- **35 benchmark binaries** in `benches/` (Criterion micro-benchmarks + domain benchmarks)
+- **36 benchmark binaries** in `benches/` (Criterion micro-benchmarks + domain benchmarks)
 - **Integration tests**: Rust suites in `tests/` and Python scripts in `tests/integration/`
 - **20 demos on built-in data** in `examples/`
 - **17 dataset loaders and post-processing passes** in `examples/`

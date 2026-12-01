@@ -1,4 +1,4 @@
-# ADR-041: Read-Only `SQL/PGQ`-Style Relational-Graph Frontend (`GRAPH_TABLE` & Virtual Graph Views)
+# ADR-044: Read-Only `SQL/PGQ`-Style Relational-Graph Frontend (`GRAPH_TABLE` & Virtual Graph Views)
 
 ## Status
 **Proposed**
@@ -126,7 +126,7 @@ Two engine invariants require explicit enforcement in the SQL binder/planner:
 
 | Phase | Scope | Verification Gate |
 | :---: | :--- | :--- |
-| **Phase 0** | Ratify `ADR-041`; publish exact BNF grammar for supported `GRAPH_TABLE` + virtual-view subset and type-mapping matrix. | Grammar & unsupported-construct error catalog documented (`error_code.rs`). |
+| **Phase 0** | Ratify `ADR-044`; publish exact BNF grammar for supported `GRAPH_TABLE` + virtual-view subset and type-mapping matrix. | Grammar & unsupported-construct error catalog documented (`error_code.rs`). |
 | **Phase 1** | Read-only `src/sql/` parser, binder, `LogicalPlanNode` lowering (`GRAPH_TABLE`, virtual node/edge tables, `JOIN`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `EXPLAIN`), and `/api/sql` + `GRAPH.SQL`. | Differential test suite (`>= 100` queries) verifying row-for-row equivalence against `OpenCypher`/`GQL` on LDBC SNB, FinBench, and HIER in CI debug profile (`cargo test --workspace --no-fail-fast`). |
 | **Phase 2** | `INFORMATION_SCHEMA`, window functions, `FILTER (WHERE ...)`, and Arrow Flight SQL vs. `pgwire` BI connector spike + benchmark. | End-to-end headless integration test connecting a standard SQL/BI client (`DuckDB` / `PyArrow Flight` / `psql`) against a multi-tenant snapshot with RBAC and `budget.rs` limits enforced. |
 
