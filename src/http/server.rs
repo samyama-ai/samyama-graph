@@ -1432,3 +1432,33 @@ mod tests {
 #[cfg(test)]
 #[path = "server_cov_tests.rs"]
 mod cov_tests;
+
+/// Who may call what (#1693, #2079): the running-algorithms routes list every
+/// tenant's calls and can stop any of them, so they are an operator's, as the
+/// other admin routes are.
+#[cfg(test)]
+mod role_tests {
+    use super::required_role;
+    use crate::auth::Role;
+    use axum::http::Method;
+
+    #[test]
+    fn each_admin_route_needs_admin_and_a_read_route_does_not() {
+        for (method, path) in [
+            (Method::GET, "/api/tenants"),
+            (Method::POST, "/api/snapshot/import"),
+            (Method::PUT, "/api/enrich/policy"),
+            (Method::POST, "/api/retract"),
+            (Method::GET, "/api/slowlog"),
+            (Method::GET, "/api/algorithms/running"),
+            (Method::POST, "/api/algorithms/running/7/cancel"),
+        ] {
+            assert_eq!(required_role(&method, path), Role::Admin, "{method} {path}");
+        }
+        assert_eq!(
+            required_role(&Method::GET, "/api/algorithms/catalog"),
+            Role::Read
+        );
+        assert_eq!(required_role(&Method::GET, "/api/status"), Role::Read);
+    }
+}

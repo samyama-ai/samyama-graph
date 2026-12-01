@@ -30430,3 +30430,43 @@ mod cov_tests_a;
 #[cfg(test)]
 #[path = "operator_cov_tests_b.rs"]
 mod cov_tests_b;
+
+/// The progress hook an algorithm calls between steps (#1693): it continues
+/// only while there is no cancel and the deadline has not passed, and the
+/// error says which of the two stopped it.
+#[cfg(test)]
+mod progress_tests {
+    use super::{set_query_deadline, stop_reason, CANCELLED, RUN_PROGRESS, VIEW_PROGRESS};
+    use crate::algo::Progress;
+    use crate::query::running;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_step_continues_with_no_deadline_and_no_cancel() {
+        set_query_deadline(None);
+        let _call = running::enter("algo.test");
+        assert!(VIEW_PROGRESS.step(1, 10));
+        assert!(RUN_PROGRESS.step(2, 10));
+        assert_eq!(stop_reason(), "Query timed out");
+    }
+
+    #[test]
+    fn a_step_stops_once_the_deadline_has_passed() {
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        set_query_deadline(Some(past));
+        let stopped = !RUN_PROGRESS.step(3, 10);
+        set_query_deadline(None);
+        assert!(stopped, "a step past the deadline continued");
+        assert_eq!(stop_reason(), "Query timed out", "no cancel was requested");
+    }
+
+    #[test]
+    fn a_step_stops_on_a_cancel_and_says_so() {
+        set_query_deadline(None);
+        let call = running::enter("algo.test");
+        assert!(RUN_PROGRESS.step(1, 10));
+        assert!(running::cancel(call.id()));
+        assert!(!RUN_PROGRESS.step(2, 10), "a cancelled call continued");
+        assert_eq!(stop_reason(), CANCELLED);
+    }
+}
