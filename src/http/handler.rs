@@ -685,6 +685,16 @@ async fn run_query(
     headers: axum::http::HeaderMap,
     Json(payload): Json<QueryRequest>,
 ) -> impl IntoResponse {
+    // A capability grant's caveats (#2216), before anything else looks at the
+    // statement: a subgraph is a graph name like any other to a grant, and a
+    // refused statement must not reach the subgraph path either. Checking also
+    // charges the grant's budgets, so this runs once per request.
+    if let Some(Extension(Subject(user))) = &subject {
+        if let Err(e) = user.authorize_grant_query(&payload.graph, &payload.query) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
+        }
+    }
+
     // A named subgraph of the tenant graph is addressed by `graph` (#337).
     if payload.graph != default_graph() {
         let scope = crate::store_lock::read(&state.store).await.subgraph(&payload.graph);
