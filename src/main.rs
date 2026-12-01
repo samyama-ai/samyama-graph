@@ -87,6 +87,8 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("catalog-gate") => std::process::exit(cmd_catalog_gate(&argv)),
         Some("auth-token") => std::process::exit(cmd_auth_token(&argv)),
         Some("snapshot-key") => std::process::exit(cmd_snapshot_key()),
+        Some("grant-key") => std::process::exit(cmd_grant_key()),
+        Some("grant-attenuate") => std::process::exit(cmd_grant_attenuate(&argv)),
         Some("schema") => std::process::exit(cmd_schema(&argv)),
         Some("auth-user") => std::process::exit(cmd_auth_user(&argv)),
         Some("pii-scan") => std::process::exit(cmd_pii_scan(&argv)),
@@ -724,6 +726,68 @@ fn cmd_snapshot_key() -> i32 {
         Ok(k) => {
             println!("# write this to a file and pass it to --snapshot-key");
             println!("{k}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `samyama grant-key`
+///
+/// Prints a fresh Ed25519 seed for `--grant-key`, and the public key the
+/// server will report, from the OS random source (#2216).
+fn cmd_grant_key() -> i32 {
+    let made = samyama::snapshot::encryption::generate_key().and_then(|seed_hex| {
+        let mut seed = [0u8; 32];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&seed_hex[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+        }
+        Ok((seed_hex, samyama::auth::grant::public_key(&seed)?))
+    });
+    match made {
+        Ok((seed_hex, public)) => {
+            println!("# write this to a file and pass it to --grant-key");
+            println!("# public key: {}", samyama::auth::grant::hex(&public));
+            println!("{seed_hex}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `samyama grant-attenuate '<caveats JSON>'` — reads a grant token on stdin,
+/// prints a narrower one (#2216).
+///
+/// Needs no server and no key: the token carries what extending it takes.
+/// The token is read from stdin for the reason a password is: on the command
+/// line it is visible in `ps`.
+fn cmd_grant_attenuate(argv: &[String]) -> i32 {
+    let Some(json) = argv.get(2) else {
+        eprintln!("usage: samyama grant-attenuate '<caveats JSON>'   (the token is read from stdin)");
+        return 2;
+    };
+    let caveats: samyama::auth::grant::Caveats = match serde_json::from_str(json) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("caveats: {e}");
+            return 2;
+        }
+    };
+    let mut token = String::new();
+    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut token) {
+        eprintln!("cannot read the token from stdin: {e}");
+        return 1;
+    }
+    match samyama::auth::grant::attenuate(token.trim(), &caveats) {
+        Ok((token, id)) => {
+            println!("# id (revokes this attenuation alone): {id}");
+            println!("{token}");
             0
         }
         Err(e) => {
@@ -2400,6 +2464,48 @@ async fn start_server() {
             },
         }
     };
+
+    // Capability grants for agents (#2216). The key signs grants; the
+    // revocation file keeps revocations across a restart. Paths, not values,
+    // for the reason --auth-file is one.
+    {
+        let args: Vec<String> = std::env::args().collect();
+        let flag = |name: &str, env: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1).cloned())
+                .or_else(|| std::env::var(env).ok())
+        };
+        if let Some(p) = flag("--grant-key", "SAMYAMA_GRANT_KEY") {
+            // Grants narrow what an authenticated caller may do. Without
+            // credentials nothing is authenticated, so a grant would narrow
+            // nothing and a deployment that thought it had confined its agents
+            // would not have.
+            if credentials.is_empty() {
+                eprintln!("FATAL: --grant-key needs --auth-file: grants are checked only where credentials are");
+                std::process::exit(1);
+            }
+            let registry = match flag("--grant-revocations", "SAMYAMA_GRANT_REVOCATIONS") {
+                Some(r) => samyama::auth::grant::GrantRegistry::with_revocation_log(std::path::Path::new(&r)),
+                None => Ok(samyama::auth::grant::GrantRegistry::new()),
+            };
+            let authority = samyama::snapshot::encryption::read_key(std::path::Path::new(&p))
+                .and_then(|seed| samyama::auth::grant::GrantAuthority::new(seed, registry?));
+            match authority.and_then(|a| {
+                let public = a.public_key();
+                samyama::auth::grant::install(std::sync::Arc::new(a)).map(|()| public)
+            }) {
+                Ok(public) => println!(
+                    "Capability grants: enabled, public key {}",
+                    samyama::auth::grant::hex(&public)
+                ),
+                Err(e) => {
+                    eprintln!("FATAL: --grant-key {p}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
 
     // Parse --data-path <dir> (snapshot/RocksDB persistence dir) and --ephemeral
     // (no persistence — guarantees an empty store, no CWD-relative ./samyama_data
