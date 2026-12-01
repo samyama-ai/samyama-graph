@@ -25,6 +25,8 @@ use std::sync::Arc;
 
 use crate::query::executor::rag_policy::RagPolicy;
 
+pub mod grant;
+
 /// What a credential may do. Ordered: each role includes the ones below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -70,6 +72,10 @@ pub enum Secret {
     /// An argon2 PHC string for a human-chosen password. Slow on purpose:
     /// against a stolen file the cost of each guess is the defence.
     Password(String),
+    /// A capability grant (#2216). Nothing is stored: the token was verified
+    /// against the server's grant key when it was presented, and the session
+    /// in [`Credential::grant`] is what it allows.
+    Grant,
 }
 
 /// Never prints the stored secret, so a credential can be logged.
@@ -78,6 +84,7 @@ impl std::fmt::Debug for Secret {
         match self {
             Secret::Token(_) => f.write_str("Token(..)"),
             Secret::Password(_) => f.write_str("Password(..)"),
+            Secret::Grant => f.write_str("Grant(..)"),
         }
     }
 }
@@ -95,6 +102,9 @@ pub struct Credential {
     /// What this principal's GraphRAG contexts must leave out (`rag_hide=`),
     /// or `None` for nothing.
     pub rag_hide: Option<Arc<RagPolicy>>,
+    /// Set when this credential is a capability grant. Every statement it runs
+    /// is checked against the grant's caveats as well as against `roles`.
+    pub grant: Option<std::sync::Arc<grant::GrantSession>>,
 }
 
 impl Credential {
@@ -164,6 +174,7 @@ impl Credential {
             tenant: tenant.clone(),
             roles: roles.clone().unwrap_or_else(|| vec![Role::Admin]),
             rag_hide: rag_hide.clone(),
+            grant: None,
         };
 
         if secret_str.starts_with("$argon2") {
@@ -210,7 +221,27 @@ impl Credential {
                     })
                     .unwrap_or(false)
             }
+            // Never a password: a grant is presented as a token, not looked up.
+            Secret::Grant => false,
         }
+    }
+
+    /// Whether this credential is a capability grant.
+    pub fn is_grant(&self) -> bool {
+        self.grant.is_some()
+    }
+
+    /// Whether this credential's grant, if it has one, allows `query` on
+    /// `graph`. `Ok` for an ordinary credential.
+    ///
+    /// The statement is parsed here, and one that does not parse is refused:
+    /// a grant's limits are read from the statement, and a statement that
+    /// cannot be read cannot be shown to be inside them.
+    pub fn authorize_grant_query(&self, graph: &str, query: &str) -> Result<(), String> {
+        let Some(g) = &self.grant else { return Ok(()) };
+        let q = crate::query::parse_query(query)
+            .map_err(|e| format!("unauthorized: grant cannot check a statement that does not parse: {e}"))?;
+        g.authorize(graph, &q).map_err(|e| format!("unauthorized: {e}"))
     }
 
     /// Whether this credential may run a statement against `graph`.
@@ -301,6 +332,33 @@ pub fn digests_match(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+/// The credential a capability grant token stands for, or why there is none.
+///
+/// `Err` when grants are not configured on this server, or the token does not
+/// verify, has expired or has been revoked. The credential is never `Admin`,
+/// and is `Read` when no block of the grant allows anything but reads, so the
+/// role checks that run before a grant's own checks refuse what a role would.
+pub fn authenticate_grant(token: &str) -> Result<Credential, String> {
+    let authority = grant::authority().ok_or("capability grants are not enabled on this server")?;
+    let session = authority.open(token)?;
+    let role = if session.may_write() { Role::Write } else { Role::Read };
+    // A grant for one graph is bound to it as a credential line would be, so
+    // the ordinary tenant check holds it there as well as the grant's own.
+    let tenant = match session.blocks()[0].caveats.tenants.as_deref() {
+        Some([only]) => Some(only.clone()),
+        _ => None,
+    };
+    Ok(Credential {
+        name: session.subject(),
+        secret: Secret::Grant,
+        tenant,
+        roles: vec![role],
+        // A grant's limits are its caveats; it carries no `rag_hide=` line.
+        rag_hide: None,
+        grant: Some(std::sync::Arc::new(session)),
+    })
 }
 
 /// The credential named `username` whose secret is `presented`, for RESP `AUTH`.
