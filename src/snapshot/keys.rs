@@ -322,7 +322,7 @@ fn is_namespace_like(raw: &Value) -> bool {
     }
 }
 
-fn visit_snapshot_nodes(
+pub(crate) fn visit_snapshot_nodes(
     path: &Path,
     mut visit: impl FnMut(SnapshotNode, u32),
 ) -> Result<(), Box<dyn std::error::Error>> {

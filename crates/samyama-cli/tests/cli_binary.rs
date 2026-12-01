@@ -583,3 +583,45 @@ fn an_unreachable_server_is_a_connection_error() {
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).starts_with("Error: "), "{}", stderr(&o));
 }
+
+// ─────────────────────────────────────────────────────────────── snapshot audit
+
+/// A snapshot of `n` `:SideEffect` nodes, named as SIDER's published one was
+/// (`PT`/`LLT`, the term type) or properly.
+fn side_effects(dir: &std::path::Path, file: &str, broken: bool) -> PathBuf {
+    let mut g = samyama::graph::GraphStore::new();
+    for i in 0..120 {
+        let id = g.create_node("SideEffect");
+        let name = if broken { ["PT", "LLT"][i % 2].to_string() } else { format!("effect {i}") };
+        g.set_node_property("default", id, "name", name).unwrap();
+        g.set_node_property("default", id, "umls_cui", format!("C{i:07}")).unwrap();
+    }
+    let path = dir.join(file);
+    let mut out = std::fs::File::create(&path).unwrap();
+    samyama::snapshot::export_tenant(&g, &mut out).unwrap();
+    path
+}
+
+#[test]
+fn snapshot_audit_passes_a_snapshot_with_content_and_fails_one_without() {
+    let dir = temp_home("audit");
+    let good = side_effects(&dir, "good.sgsnap", false);
+    let bad = side_effects(&dir, "bad.sgsnap", true);
+
+    let ok = run(&["snapshot", "audit", good.to_str().unwrap()]);
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert!(stdout(&ok).contains("0 defect(s)"), "{}", stdout(&ok));
+
+    // The published SIDER shape: exit 1, and the report says which property.
+    let fail = run(&["snapshot", "audit", good.to_str().unwrap(), bad.to_str().unwrap(), "--json"]);
+    assert_eq!(fail.status.code(), Some(1));
+    let reports: serde_json::Value = serde_json::from_str(&stdout(&fail)).expect("a JSON report");
+    assert_eq!(reports[0]["defects"], 0);
+    assert_eq!(reports[1]["defects"], 1);
+    assert_eq!(reports[1]["findings"][0]["kind"], "name_without_content");
+    assert_eq!(reports[1]["findings"][0]["property"], "name");
+    // With --json the error is JSON too, for a script parsing the output.
+    let err: serde_json::Value = serde_json::from_str(stderr(&fail).trim()).expect("a JSON error");
+    assert!(err["error"].as_str().unwrap().contains("1 defect"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
