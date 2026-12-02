@@ -36,7 +36,7 @@ Three of the techniques below are already implemented in some form. This ADR is 
 | Capability | Where | State |
 |---|---|---|
 | Predicate pushdown (inline, AND-chain decomposition during `plan_match`) | `src/query/executor/planner.rs` (QP-01, `can_pushdown_match`) | Shipped, on by default |
-| Predicate pushdown below `Expand` (logical rewrite) | `src/query/executor/logical_optimizer.rs` (`test_predicate_pushdown_below_expand`) | Shipped, but reached only via `plan_enumerator`, which is on by default since #1729 (`graph_native_enabled()` in `src/query/mod.rs`; `SAMYAMA_GRAPH_NATIVE=false` turns it off) |
+| Predicate pushdown below `Expand` (logical rewrite) | `src/query/executor/logical_optimizer.rs` (`test_predicate_pushdown_below_expand`) | Shipped, but reached only via `plan_enumerator`, which is opt-in (`graph_native_enabled()` in `src/query/mod.rs`; `SAMYAMA_GRAPH_NATIVE=true`, or `CYPHER planner=cost` per query). It was the default from #1729 until v1.18.0's BI regressions |
 | Cardinality / selectivity estimation per plan node | `src/query/executor/cost_model.rs` + `GraphCatalog` (`estimate_label_scan`, `estimate_expand_out`, `estimate_expand_in`) | Shipped, same gating |
 | Early `LIMIT` propagation into scans | `src/query/executor/planner.rs` (QP-04, `try_push_limit`, `NodeScanOperator::with_early_limit`) | Shipped, on by default |
 | Plan visibility | `EXPLAIN` / `PROFILE` (ADR-014) | Shipped |
@@ -72,7 +72,7 @@ The cost model uses fixed default selectivities in several branches (`0.5` for a
 * [ ] Inventory which filter kinds are pushable on each path (default vs graph-native)
 * [ ] Close the post-`WITH` `WHERE` pushdown gap
 * [ ] Replace default selectivities with degree statistics where they drive multi-hop plans
-* [x] Define the exit criteria for `SAMYAMA_GRAPH_NATIVE` defaulting to on (on by default since #1729; `=false` falls back)
+* [ ] Define the exit criteria for `SAMYAMA_GRAPH_NATIVE` defaulting to on. It was on from #1729 and is opt-in again: v1.18.0's CH-REGRESS run measured 12 BI-family regressions with it on, so the exit criterion is now a CH-REGRESS run with no PERF-18 regression (#1729)
 * [ ] Surface pushed predicates and Top-N in `EXPLAIN` / `PROFILE`
 * [ ] Add correctness and performance tests
 
