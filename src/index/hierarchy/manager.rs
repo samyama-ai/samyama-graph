@@ -4,9 +4,10 @@
 //! edge changes in place and tracks staleness for mutations the current embedding cannot
 //! safely absorb:
 //!
-//! - Compatible edge changes within an existing node set update chain reachability or
-//!   near-tree exceptions in place. New nodes, unsupported reorderings, and unsupported
-//!   deletions mark the affected index stale. Measure writes update roll-ups in place.
+//! - Compatible edge changes update chain reachability or near-tree exceptions in place.
+//!   New maximal nodes can be appended incrementally; new children, unsupported
+//!   reorderings, and unsupported deletions mark the affected index stale. Measure writes
+//!   update roll-ups in place.
 //! - A stale index is invisible to the planner by default, so a query silently falls back
 //!   to variable-length expansion and returns a *correct* answer rather than a fast wrong
 //!   one. `EXPLAIN` reports the fallback and its reason.
@@ -404,6 +405,7 @@ impl HierarchyIndexManager {
     /// whose encoding cannot absorb it stale.
     pub fn edge_inserted(
         &self,
+        store: &GraphStore,
         edge_type: &EdgeType,
         source: NodeId,
         target: NodeId,
@@ -425,10 +427,28 @@ impl HierarchyIndexManager {
             } else {
                 (source, target)
             };
+            let parent_is_new = g
+                .index
+                .as_ref()
+                .is_some_and(|index| index.poset().idx(parent).is_none());
+            let parent_measure = if parent_is_new {
+                match g.spec.measure.as_ref() {
+                    Some(measure) => read_node_measure(store, parent, measure),
+                    None => None,
+                }
+            } else {
+                None
+            };
             let applied = g
                 .index
                 .as_mut()
-                .is_some_and(|index| index.insert_covering_edge(child, parent));
+                .is_some_and(|index| {
+                    if parent_is_new {
+                        index.insert_covering_edge_with_measure(child, parent, parent_measure)
+                    } else {
+                        index.insert_covering_edge(child, parent)
+                    }
+                });
             if !applied {
                 g.stale = true;
             } else if let Some((nodes, edges)) = g
@@ -687,7 +707,7 @@ pub fn entry_encoding(entry: &HierarchyEntry) -> Option<Encoding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::GraphStore;
+    use crate::graph::{GraphStore, PropertyMap};
 
     /// A three-level ATC-shaped drug hierarchy with enrollment-style measures.
     fn drug_store() -> (GraphStore, Vec<NodeId>) {
@@ -1012,6 +1032,56 @@ mod tests {
                 .subsumes_ids(layers[1][0], layers[0][0]),
             Some(true)
         );
+    }
+
+    #[test]
+    fn store_edge_insert_appends_a_new_parent_and_reads_its_measure() {
+        let mut store = GraphStore::new();
+        let root = store.create_node("Term");
+        store.get_node_mut(root).unwrap().set_property("units", 1_i64);
+        for value in 2..=25 {
+            let child = store.create_node("Term");
+            store
+                .get_node_mut(child)
+                .unwrap()
+                .set_property("units", value as i64);
+            store.create_edge(child, root, "MAPS_TO").unwrap();
+        }
+        let manager = Arc::clone(&store.hierarchy_index);
+        manager
+            .create(
+                &store,
+                HierarchySpec::new("h", vec![EdgeType::new("MAPS_TO")]).with_measure(
+                    None,
+                    "units",
+                    vec![RollupOp::Sum],
+                ),
+            )
+            .unwrap();
+
+        let mut properties = PropertyMap::new();
+        properties.insert("units".to_string(), PropertyValue::Integer(100));
+        let new_parent = store.create_node_with_properties(
+            "default",
+            vec![Label::new("Term")],
+            properties,
+        );
+        let edge = store.create_edge(root, new_parent, "MAPS_TO").unwrap();
+
+        let entry = manager.usable_for_edge_type(&EdgeType::new("MAPS_TO")).unwrap();
+        let guard = entry.read().unwrap();
+        let index = guard.index.as_ref().unwrap();
+        assert_eq!(guard.nodes, 26);
+        assert_eq!(
+            index.rollup_id(new_parent, RollupOp::Sum),
+            Some(RollupValue::Int(425))
+        );
+        drop(guard);
+
+        // Removing its only covering edge would leave an isolated poset node, so this
+        // mutation must use the stale fallback instead of leaving the index oversized.
+        store.delete_edge(edge).unwrap();
+        assert!(manager.usable_for_edge_type(&EdgeType::new("MAPS_TO")).is_none());
     }
 
     #[test]

@@ -420,6 +420,25 @@ impl Poset {
         self.topo_rank.get(node as usize).copied()
     }
 
+    /// Append a new maximal element (a hierarchy parent) to the dense node set.
+    ///
+    /// It has no covering relations yet and is placed last in the existing child-before-
+    /// parent topological order. A subsequent edge from an indexed child to this node
+    /// therefore preserves that order without renumbering existing dense indices.
+    pub(crate) fn add_maximal_node(&mut self, id: NodeId) -> Option<u32> {
+        if self.index_of.contains_key(&id) {
+            return None;
+        }
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(id);
+        self.index_of.insert(id, idx);
+        self.parents.push(Vec::new());
+        self.children.push(Vec::new());
+        self.topo_up.push(idx);
+        self.topo_rank.push(idx);
+        Some(idx)
+    }
+
     /// Add one already-validated covering edge. Returns false for a duplicate.
     pub(crate) fn add_edge(&mut self, child: u32, parent: u32) -> bool {
         if self.parents[child as usize].contains(&parent) {

@@ -4957,7 +4957,8 @@ NodeDeleted { id, .. } => {
         target: NodeId,
     ) {
         if !self.hierarchy_index.is_empty() {
-            self.hierarchy_index.edge_inserted(edge_type, source, target);
+            self.hierarchy_index
+                .edge_inserted(self, edge_type, source, target);
         }
     }
 
