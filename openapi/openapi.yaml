@@ -1511,6 +1511,8 @@ paths:
                   format: binary
                 graph:
                   type: string
+                  enum: [default]
+                  description: The same as the `graph` query parameter.
       responses:
         '200':
           description: Loaded
@@ -1640,7 +1642,11 @@ paths:
                   additionalProperties: true
                 graph:
                   type: string
+                  enum: [default]
                   default: default
+                  description: >
+                    This build serves one graph, `default`; any other name is
+                    refused with 400.
       responses:
         '200':
           description: The result
@@ -2338,9 +2344,13 @@ components:
     Graph:
       name: graph
       in: query
-      description: "Target graph/tenant name (default: 'default')"
+      description: >
+        Target graph. This build serves one graph, `default`; any other name
+        is refused with 400, as `/api/query` refuses it. The enum widens when
+        more than one graph is served.
       schema:
         type: string
+        enum: [default]
         default: default
   responses:
     BadRequest:
