@@ -133,10 +133,51 @@ impl NLQPipeline {
             });
         }
 
-        let instruction = Self::build_prompt(question, schema_summary);
+        let (cleaned_cypher, usage, llm_latency) = if self.client.supports_response_schema() {
+            self.translate_structured(question, schema_summary).await?
+        } else {
+            self.translate_as_text(question, schema_summary).await?
+        };
+
+        if self.is_safe_query(&cleaned_cypher) {
+            self.cache.put(key, cleaned_cypher.clone());
+            Ok(Translation {
+                cypher: cleaned_cypher,
+                usage,
+                llm_latency,
+                cached: false,
+            })
+        } else {
+            Err(NLQError::ValidationError(
+                "Generated query contains write operations or unsafe keywords".to_string(),
+            ))
+        }
+    }
+
+    /// Ask a provider that can be held to a schema for the structured answer,
+    /// and read its text as Cypher if it answers with something else anyway.
+    ///
+    /// The salvage is not belt-and-braces. `Completion::schema_enforced` is
+    /// `sent.is_some()`, so an OpenAI-compatible endpoint that *accepts*
+    /// `response_format` and does not honour it -- LocalAI, llama.cpp, a
+    /// gateway that strips the field -- reports the schema as enforced and
+    /// returns bare Cypher. The runner only knows how to `serde_json::from_str`
+    /// that, so it spent its whole repair budget and then refused the
+    /// question. Reading the text is what the pipeline did before the
+    /// signature runner was wired in, and it is still the right answer for a
+    /// provider that gave us text.
+    ///
+    /// The original error is kept for the case where the fallback cannot help,
+    /// because "failed after 3 attempt(s)" names the real problem and a second
+    /// empty answer does not.
+    async fn translate_structured(
+        &self,
+        question: &str,
+        schema_summary: &str,
+    ) -> NLQResult<(String, client::TokenUsage, std::time::Duration)> {
         let signature = crate::agent::signature::SignatureSpec {
             id: "smriti.nlq_cypher.v1",
-            instruction,
+            instruction: Self::build_prompt(question, schema_summary, true),
             input_schema: serde_json::json!({"type":"object"}),
             output_schema: serde_json::json!({
                 "type":"object",
@@ -156,23 +197,59 @@ impl NLQPipeline {
                 &signature,
                 &serde_json::json!({"question":question, "schema_summary":schema_summary}),
             )
-            .await
-            .map_err(signature_error_to_nlq)?;
-        let cleaned_cypher = outcome.output.cypher.trim().to_string();
+            .await;
 
-        if self.is_safe_query(&cleaned_cypher) {
-            self.cache.put(key, cleaned_cypher.clone());
-            Ok(Translation {
-                cypher: cleaned_cypher,
-                usage: outcome.usage,
-                llm_latency: outcome.latency,
-                cached: false,
-            })
-        } else {
-            Err(NLQError::ValidationError(
-                "Generated query contains write operations or unsafe keywords".to_string(),
-            ))
+        match outcome {
+            Ok(outcome) => Ok((
+                outcome.output.cypher.trim().to_string(),
+                outcome.usage,
+                outcome.latency,
+            )),
+            // Only the runner giving up on the *shape* of the answer is worth
+            // a text call. `LLMError` is the provider call itself failing --
+            // a 503, a refused connection, a bad key -- and asking the same
+            // endpoint the same question in a different format will fail the
+            // same way, so it is reported rather than retried.
+            //
+            // An invariant violation arrives as `ExecutionError` too, so a
+            // model that keeps returning a write in well-formed JSON also
+            // reaches the text call. That costs one request on a translation
+            // that has already failed, and cannot pass anything unsafe: the
+            // salvaged text goes through `is_safe_query` like any other.
+            Err(crate::agent::AgentError::ExecutionError(message)) => {
+                match self.translate_as_text(question, schema_summary).await {
+                    Ok((cypher, usage, latency)) if !cypher.is_empty() => {
+                        Ok((cypher, usage, latency))
+                    }
+                    _ => Err(signature_error_to_nlq(
+                        crate::agent::AgentError::ExecutionError(message),
+                    )),
+                }
+            }
+            Err(other) => Err(signature_error_to_nlq(other)),
         }
+    }
+
+    /// Ask for the Cypher as text and read it out of the answer.
+    ///
+    /// Reached two ways: as the only path for a provider
+    /// [`client::supports_response_schema`] refuses -- the Claude Code CLI
+    /// takes a prompt and returns text with no request body to carry a
+    /// schema, and the mock calls no model, so asking either for JSON cannot
+    /// be enforced -- and as [`Self::translate_structured`]'s salvage when a
+    /// provider that accepted a schema answers with text anyway.
+    async fn translate_as_text(
+        &self,
+        question: &str,
+        schema_summary: &str,
+    ) -> NLQResult<(String, client::TokenUsage, std::time::Duration)> {
+        let prompt = Self::build_prompt(question, schema_summary, false);
+        let completion = self.client.complete(&prompt).await?;
+        Ok((
+            Self::extract_cypher(&completion.text),
+            completion.usage,
+            completion.latency,
+        ))
     }
 
     /// The prompt sent to the model for `question` over `schema_summary`.
@@ -181,7 +258,18 @@ impl NLQPipeline {
     /// is not supported and to write `count(x)` instead. It is supported, so
     /// the rule turned every "how many different ..." question into a count of
     /// rows with duplicates (#438).
-    fn build_prompt(question: &str, schema_summary: &str) -> String {
+    ///
+    /// `want_json` asks for the `{"cypher": "..."}` object the signature
+    /// runner parses. It is `false` for a provider that cannot be held to a
+    /// schema, which is asked for the query itself instead: telling a model
+    /// to answer in JSON and then reading its answer as Cypher would leave a
+    /// `{"cypher":` prefix in the query.
+    fn build_prompt(question: &str, schema_summary: &str, want_json: bool) -> String {
+        let output_rule = if want_json {
+            "- Return a JSON object with the Cypher query in its `cypher` string field"
+        } else {
+            "- Return ONLY the Cypher query, no markdown, no explanations"
+        };
         format!(
             "You are a Cypher query expert for a graph database. Given this schema:\n\n{}\n\n\
             Rules:\n\
@@ -189,16 +277,22 @@ impl NLQPipeline {
             - When a question involves two unrelated labels (e.g. Country + DiseaseCategory), join them through a shared node (e.g. Trial)\n\
             - Use property names from the Key Properties section\n\
             - To filter on aggregated values, use WITH to compute the aggregation first, then WHERE, then RETURN — never place WHERE after RETURN\n\
-            - Return a JSON object with the Cypher query in its `cypher` string field\n\n\
+            {}\n\n\
             Question: \"{}\"",
             schema_summary,
+            output_rule,
             question
         )
     }
 
     /// Extract a Cypher query from an LLM response that may contain markdown
     /// fences, explanations, or multiple code blocks.
-    #[cfg(test)]
+    ///
+    /// This was `#[cfg(test)]` from the commit that wired the signature runner
+    /// into this pipeline: the production path went through the runner, so the
+    /// ~20 tests below went on passing over code nothing called any more, and
+    /// the loss of the text path was invisible. It is reached again by
+    /// [`Self::translate_as_text`].
     fn extract_cypher(response: &str) -> String {
         let trimmed = response.trim();
 
@@ -877,7 +971,7 @@ mod tests {
 
     #[test]
     fn the_prompt_does_not_forbid_count_distinct_and_asks_for_with_before_where() {
-        let prompt = NLQPipeline::build_prompt("how many cities?", "Labels: City");
+        let prompt = NLQPipeline::build_prompt("how many cities?", "Labels: City", true);
         // count(DISTINCT x) is supported (tests/aggregate_identity_grouping.rs);
         // telling the model otherwise made it count duplicates.
         assert!(!prompt.contains("DISTINCT"), "{prompt}");
@@ -968,5 +1062,249 @@ mod tests {
             assert!(err.contains("not implemented"), "{name}: {err}");
             assert!(!err.contains("API_KEY"), "{name}: {err}");
         }
+    }
+}
+
+/// The two ways a provider can hand this pipeline Cypher as text rather than
+/// as the JSON the signature runner asks for, and what it does about each.
+///
+/// Both regressed together when the runner was wired in: `translate` went
+/// through it unconditionally, so a text answer spent the repair budget and
+/// then raised `signature smriti.nlq_cypher.v1 failed after 3 attempt(s):
+/// expected value at line 1 column 1`. No workflow ran
+/// `sdk/python/tests/test_nlq_embedded.py`, so the first execution of the
+/// tests that catch it was inside the v1.17.0 wheel job, after the tag -- the
+/// wheels failed their test step and PyPI took the sdist alone.
+#[cfg(test)]
+mod text_answers_are_read_as_cypher {
+    use super::*;
+    use crate::nlq::test_http::MockHttp;
+    use crate::persistence::tenant::{LLMProvider, NLQConfig};
+
+    fn cfg(provider: LLMProvider, base: Option<&str>) -> NLQConfig {
+        NLQConfig {
+            enabled: true,
+            provider,
+            model: "test-model".to_string(),
+            api_key: Some("sk-test".to_string()),
+            api_base_url: base.map(str::to_string),
+            system_prompt: None,
+        }
+    }
+
+    fn openai_says(content: &str) -> String {
+        serde_json::json!({ "choices": [ { "message": { "content": content } } ] }).to_string()
+    }
+
+    /// A provider that cannot carry a schema is asked for the query itself.
+    ///
+    /// `supports_response_schema` is false for the Claude Code CLI and the
+    /// mock, so asking them for JSON can never be enforced. The prompt has to
+    /// match what they can give, or the answer arrives with a `{"cypher":`
+    /// around it and is not Cypher.
+    #[test]
+    fn a_provider_that_cannot_be_constrained_is_asked_for_bare_cypher() {
+        let json = NLQPipeline::build_prompt("q", "Labels: City", true);
+        let text = NLQPipeline::build_prompt("q", "Labels: City", false);
+
+        assert!(json.contains("Return a JSON object"), "{json}");
+        assert!(
+            text.contains("Return ONLY the Cypher query"),
+            "the text prompt still asks for JSON: {text}"
+        );
+        assert!(!text.contains("JSON"), "{text}");
+        // The rules that are not about output shape are the same either way.
+        for prompt in [&json, &text] {
+            assert!(prompt.contains("Labels: City"), "{prompt}");
+            assert!(prompt.contains("never place WHERE after RETURN"), "{prompt}");
+        }
+    }
+
+    /// The mock takes no schema, so it goes through the text path end to end.
+    #[tokio::test]
+    async fn the_mock_translates_through_the_text_path() {
+        let pipeline = NLQPipeline::new(cfg(LLMProvider::Mock, None)).unwrap();
+        let out = pipeline
+            .translate("find people", "Labels: Person")
+            .await
+            .expect("the mock's text answer is read as Cypher");
+        assert_eq!(out.cypher, "MATCH (n) RETURN n LIMIT 10");
+        assert!(!out.cached);
+    }
+
+    /// The regression test for the v1.17.0 PyPI failure.
+    ///
+    /// This server is an OpenAI-compatible endpoint that accepts
+    /// `response_format` and ignores it, which is what LocalAI, llama.cpp and
+    /// schema-stripping gateways do. `Completion::schema_enforced` is
+    /// `sent.is_some()`, so the client reports the schema as enforced and the
+    /// runner still only knows how to parse JSON: before the fallback, every
+    /// such provider refused every question.
+    ///
+    /// Four canned answers: three for the runner's attempts
+    /// (`max_repairs: 2`), then one for the text call.
+    #[tokio::test]
+    async fn bare_cypher_from_a_schema_ignoring_provider_is_salvaged() {
+        let bare = "MATCH (p:Person) RETURN p.name";
+        let srv = MockHttp::serve(vec![
+            (200, openai_says(bare)),
+            (200, openai_says(bare)),
+            (200, openai_says(bare)),
+            (200, openai_says(bare)),
+        ]);
+        let pipeline =
+            NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv.base_url))).unwrap();
+
+        let out = pipeline
+            .translate("who is there?", "Labels: Person")
+            .await
+            .expect("text from a schema-ignoring provider must still translate");
+
+        assert_eq!(out.cypher, bare);
+
+        // The structured attempts really were spent first, and the last
+        // request is the text one -- it carries no response_format, and asks
+        // for the query rather than for JSON.
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), 4, "expected 3 structured attempts then 1 text");
+        let last = reqs[3].json();
+        assert!(
+            last["response_format"].is_null(),
+            "the fallback must not ask for a schema again: {}",
+            last["response_format"]
+        );
+        let sent = last["messages"][1]["content"].as_str().unwrap_or_default();
+        assert!(sent.contains("Return ONLY the Cypher query"), "{sent}");
+    }
+
+    /// An answer that salvages to nothing reports the runner's error, not a
+    /// refusal about writes.
+    ///
+    /// Without the `!cypher.is_empty()` guard this returns `Ok("")`,
+    /// `is_safe_query("")` fails to parse it, and the caller is told the model
+    /// "contains write operations or unsafe keywords" -- #2362's confusion,
+    /// reached by a different road. The structured error names the real
+    /// problem, so it is what comes back.
+    ///
+    /// cargo-mutants found this: replacing the guard with `true` survived
+    /// every other test in this module.
+    #[tokio::test]
+    async fn an_answer_that_salvages_to_nothing_reports_the_structured_error() {
+        let empty = openai_says("");
+        let srv = MockHttp::serve(vec![
+            (200, empty.clone()),
+            (200, empty.clone()),
+            (200, empty.clone()),
+            (200, empty),
+        ]);
+        let pipeline =
+            NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv.base_url))).unwrap();
+
+        let err = pipeline
+            .translate("q", "")
+            .await
+            .expect_err("nothing to run is not a translation");
+        let message = err.to_string();
+        assert!(
+            message.contains("failed after 3 attempt(s)"),
+            "the runner's own error is the useful one: {message}"
+        );
+        assert!(
+            !message.contains("write operations"),
+            "an empty answer is not a write: {message}"
+        );
+    }
+
+    /// The capability the branch in `translate` turns on, pinned per provider.
+    ///
+    /// `the_mock_translates_through_the_text_path` cannot stand in for this:
+    /// the mock's canned structured answer is valid JSON, so it translates
+    /// either way and the branch is invisible to it. cargo-mutants showed
+    /// that by surviving `supports_response_schema -> true`.
+    #[test]
+    fn the_client_reports_whether_its_provider_can_take_a_schema() {
+        for (provider, expected) in [
+            (LLMProvider::OpenAI, true),
+            (LLMProvider::Ollama, true),
+            (LLMProvider::Gemini, true),
+            (LLMProvider::Mock, false),
+            (LLMProvider::ClaudeCode, false),
+        ] {
+            let client =
+                client::NLQClient::new(&cfg(provider.clone(), Some("http://127.0.0.1:1")))
+                    .expect("the provider is implemented");
+            assert_eq!(
+                client.supports_response_schema(),
+                expected,
+                "{provider:?} reported the wrong schema capability"
+            );
+        }
+    }
+
+    /// A provider that is failing is not asked again in another format.
+    ///
+    /// The fallback exists for an answer of the wrong shape, not for a
+    /// provider that is down. One canned 503 and exactly one request: a
+    /// second would mean a broken endpoint gets asked twice for every
+    /// question, and the error reported would be about the second call.
+    #[tokio::test]
+    async fn a_provider_error_is_reported_not_retried_as_text() {
+        let srv = MockHttp::serve(vec![(503, "{}".to_string())]);
+        let pipeline =
+            NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv.base_url))).unwrap();
+
+        let err = pipeline
+            .translate("q", "")
+            .await
+            .expect_err("a 503 is an error, not a translation");
+        assert!(matches!(err, NLQError::ApiError(_)), "{err:?}");
+        assert_eq!(
+            srv.requests().len(),
+            1,
+            "a failing provider must be asked once, not once per output format"
+        );
+    }
+
+    /// Fenced and chatty text is still read, which is why `extract_cypher`
+    /// rather than a trim sits on the fallback.
+    #[tokio::test]
+    async fn a_fenced_answer_is_unwrapped_on_the_way_through() {
+        let fenced = "Here you go:\n\n```cypher\nMATCH (c:City) RETURN c.name\n```";
+        let srv = MockHttp::serve(vec![
+            (200, openai_says(fenced)),
+            (200, openai_says(fenced)),
+            (200, openai_says(fenced)),
+            (200, openai_says(fenced)),
+        ]);
+        let pipeline =
+            NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv.base_url))).unwrap();
+
+        let out = pipeline.translate("cities?", "Labels: City").await.unwrap();
+        assert_eq!(out.cypher, "MATCH (c:City) RETURN c.name");
+    }
+
+    /// The fallback does not launder a write past the safety check, and it
+    /// does not turn a genuinely unusable answer into a silent success: the
+    /// refusal that comes back names the real problem.
+    #[tokio::test]
+    async fn a_write_in_salvaged_text_is_still_refused() {
+        let write = "MATCH (n) DETACH DELETE n";
+        let srv = MockHttp::serve(vec![
+            (200, openai_says(write)),
+            (200, openai_says(write)),
+            (200, openai_says(write)),
+            (200, openai_says(write)),
+        ]);
+        let pipeline =
+            NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv.base_url))).unwrap();
+
+        let err = pipeline
+            .translate("delete everything", "Labels: Person")
+            .await
+            .expect_err("a write must not pass because it arrived as text");
+        assert!(
+            matches!(err, NLQError::ValidationError(ref m) if m.contains("write operations")),
+            "{err:?}"
+        );
     }
 }
