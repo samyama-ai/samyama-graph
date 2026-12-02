@@ -1,15 +1,15 @@
 {
   "suite": "CH-REGRESS",
-  "status": "fail",
+  "status": "pass",
   "scope": [
     "PERF-18"
   ],
-  "envelope_status": "fail",
-  "envelope_verdict": "fail",
-  "measured_at": "2026-12-01T04:07:22Z",
-  "run_id": "2026-12-01T04:07:22Z-91c40ae",
+  "envelope_status": "partial",
+  "envelope_verdict": "pass",
+  "measured_at": "2026-12-02T13:47:32Z",
+  "run_id": "2026-12-02T13:47:32Z-3d4344c",
   "host": "aws-r6a.4xlarge-spot",
-  "engine_commit": "91c40ae99b84c82e4fec3ec3271604d92e48da49",
+  "engine_commit": "3d4344c496da8e2a0bf3dd45f09d3575ca899d20",
   "edition": "opensource",
   "baseline_edition": "opensource",
   "note": "Compares against a stored baseline on the same host; refuses to compare across hosts."
