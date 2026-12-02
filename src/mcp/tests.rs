@@ -262,6 +262,45 @@ fn algorithms_run_from_the_catalogue_and_writing_ones_are_refused() {
 }
 
 #[test]
+fn an_algorithm_takes_positional_args_as_bound_values() {
+    // `args` is the other way to call an algorithm: positional values, each
+    // bound as `$a0`, `$a1`, ... -- here pageRank limited to one label.
+    let (store, engine) = graph();
+    let s = McpServer::default();
+    let (err, out) = call(&s, &store, &engine, "graph_run_algorithm", json!({"algorithm": "algo.pageRank", "args": ["Company"]}));
+    assert!(!err, "{out}");
+    assert_eq!(out["row_count"], 1, "only the one Company is ranked: {out}");
+    assert_eq!(out["rows"][0]["node"]["name"], "acme");
+    let (err, msg) = call(&s, &store, &engine, "graph_run_algorithm", json!({"algorithm": "algo.pageRank", "args": "Company"}));
+    assert!(err && msg.as_str().unwrap().contains("args must be an array"), "{msg}");
+}
+
+#[test]
+fn tool_search_ignores_one_letter_words() {
+    assert_eq!(words("a B cd, E fg"), ["cd", "fg"]);
+    let docs = vec![(json!({"name": "t"}), "find a node by a value".to_string())];
+    assert!(rank("a", &docs, 5).is_empty(), "a one-letter query matches nothing");
+}
+
+#[test]
+fn tool_search_scores_are_bm25() {
+    // Worked by hand: n = 3 documents, average length 7/3, k1 = 1.2, b = 0.75.
+    // "graph" is in 2 of them (idf = ln((3 - 2 + 0.5) / (2 + 0.5) + 1) = ln 1.6)
+    // and twice in the first, so both the document-frequency and the
+    // term-frequency parts of the formula decide the two scores.
+    let docs: Vec<(J, String)> = [("d0", "graph graph schema"), ("d1", "graph query"), ("d2", "pagerank algorithm")]
+        .iter()
+        .map(|(n, t)| (json!({"name": n}), t.to_string()))
+        .collect();
+    let ranked = rank("graph", &docs, 5);
+    let got: Vec<(String, f64)> = ranked
+        .iter()
+        .map(|d| (d["name"].as_str().unwrap().to_string(), d["score"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(got, [("d0".to_string(), 0.598), ("d1".to_string(), 0.499)], "a document without the word is left out");
+}
+
+#[test]
 fn hybrid_search_runs_a_full_text_query_and_refuses_an_empty_one() {
     let (store, engine) = graph();
     let s = McpServer::default();
