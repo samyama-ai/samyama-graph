@@ -73,6 +73,14 @@ pub enum StorageError {
     /// Column family error
     #[error("Column family error: {0}")]
     ColumnFamily(String),
+
+    /// An I/O error a fault-injection point raised in place of RocksDB's own
+    /// (#2208). `rocksdb::Error` cannot be constructed outside its crate, so
+    /// an injected disk failure needs a variant of its own; it exists only in
+    /// a `failpoints` build.
+    #[cfg(feature = "failpoints")]
+    #[error("I/O error: {0}")]
+    Io(std::io::Error),
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
@@ -498,6 +506,11 @@ impl PersistentStorage {
         }
         let staged = std::mem::take(&mut batch.inner);
         batch.rows = 0;
+        // The batch write failing as a whole, which is what RocksDB promises
+        // for a failed `write`: none of the batch is applied (#2208).
+        failpoint!(crate::failpoints::STORAGE_COMMIT, |arg: Option<String>| {
+            Err(StorageError::Io(crate::failpoints::io_error(arg.as_deref())))
+        });
         self.db.write_opt(staged, &self.write_opts)?;
         Ok(())
     }
