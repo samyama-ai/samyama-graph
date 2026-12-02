@@ -447,7 +447,54 @@ pub fn query_hash(query: &str) -> String {
 pub struct AuditLog {
     sink: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
     path: std::path::PathBuf,
-    changes: std::sync::Mutex<std::collections::HashMap<String, AuditedChange>>,
+    changes: std::sync::Mutex<ChangeIndex>,
+}
+
+/// How many agent changes stay addressable for revert.
+///
+/// The audit log is append-only and grows for the life of a deployment, so a
+/// map keyed by every change it has ever recorded grows with it, and holding
+/// each one's before/after images is the expensive part. Revert exists for a
+/// change an operator is still reasoning about, which is a recent one, so the
+/// newest `MAX_TRACKED_CHANGES` stay addressable and older ones are forgotten.
+/// A lookup for a forgotten change then 404s, which is the honest answer; the
+/// alternative is a process whose memory is a function of its whole history.
+const MAX_TRACKED_CHANGES: usize = 4_096;
+
+/// The most bytes of an existing log that are replayed on open.
+///
+/// A bound rather than trust, because `open` is handed whatever path the
+/// operator passed `--audit-log`. `/dev/full` is a legitimate target -- it
+/// accepts the open and fails every write with ENOSPC, which is exactly the
+/// disk-full behaviour `an_audit_log_on_a_full_disk_does_not_fail_the_request`
+/// pins -- and reading it yields zero bytes without end. Replaying such a path
+/// unbounded exhausts the machine's memory; on a CI runner it takes the runner
+/// down with it, which reads as an infrastructure failure rather than a bug.
+const MAX_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The addressable changes, newest-wins and bounded.
+#[derive(Default)]
+struct ChangeIndex {
+    by_id: std::collections::HashMap<String, AuditedChange>,
+    /// Insertion order, so the oldest can be dropped once the map is full.
+    order: std::collections::VecDeque<String>,
+    /// Lines that named a change and could not be read back into one.
+    unreadable_changes: usize,
+    /// Lines that were not JSON at all -- a truncated tail, most likely.
+    unreadable_lines: usize,
+}
+
+impl ChangeIndex {
+    fn insert(&mut self, id: String, change: AuditedChange) {
+        if self.by_id.insert(id.clone(), change).is_none() {
+            self.order.push_back(id);
+        }
+        while self.order.len() > MAX_TRACKED_CHANGES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_id.remove(&oldest);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -459,13 +506,30 @@ impl std::fmt::Debug for AuditLog {
 impl AuditLog {
     /// Open `path` for appending, creating it if absent.
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        use std::io::BufRead;
         let path = path.into();
-        let mut changes = std::collections::HashMap::new();
-        if let Ok(contents) = std::fs::read_to_string(&path) {
-            for line in contents.lines() {
-                let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let mut changes = ChangeIndex::default();
+        // Only a regular file within the bound is replayed. A character device
+        // accepts the open and never ends, so streaming it line by line
+        // exhausts memory just as surely as reading it whole: the bytes arrive
+        // with no newline to break on.
+        let replayable = std::fs::metadata(&path)
+            .map(|meta| meta.is_file() && meta.len() <= MAX_REPLAY_BYTES)
+            .unwrap_or(false);
+        let handle = if replayable { std::fs::File::open(&path).ok() } else { None };
+        if let Some(file) = handle {
+            // A line at a time, not `read_to_string`: the log is unbounded, and
+            // reading it whole would make start-up cost its entire history in
+            // memory even though only the newest entries are kept.
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    changes.unreadable_lines += 1;
+                    continue;
+                };
+                // Most entries are ordinary requests carrying no `change_id`.
+                // Those are not changes, so passing over them loses nothing.
                 let Some(change_id) = entry.get("change_id").and_then(serde_json::Value::as_str) else { continue };
-                let Ok(change) = serde_json::from_value::<AuditedChange>(serde_json::json!({
+                match serde_json::from_value::<AuditedChange>(serde_json::json!({
                     "statement": entry.get("statement").cloned().unwrap_or(serde_json::Value::Null),
                     "agent_id": entry.get("agent_id").cloned().unwrap_or(serde_json::Value::Null),
                     "change_id": change_id,
@@ -474,9 +538,28 @@ impl AuditLog {
                     "edge_ids": entry.get("edge_ids").cloned().unwrap_or(serde_json::Value::Null),
                     "before": entry.get("before").cloned().unwrap_or(serde_json::Value::Null),
                     "after": entry.get("after").cloned().unwrap_or(serde_json::Value::Null),
-                })) else { continue };
-                changes.insert(change_id.to_string(), change);
+                })) {
+                    Ok(change) => changes.insert(change_id.to_string(), change),
+                    // A line that names a change and cannot be read back is a
+                    // change nobody can revert. Skipping it quietly is the
+                    // failure that matters, so it is counted and reported.
+                    Err(_) => changes.unreadable_changes += 1,
+                }
             }
+        }
+        if changes.unreadable_changes > 0 {
+            tracing::warn!(
+                "{} entries in {} name an agent change that cannot be read back, so those changes cannot be reverted",
+                changes.unreadable_changes,
+                path.display(),
+            );
+        }
+        if changes.unreadable_lines > 0 {
+            tracing::warn!(
+                "{} lines in {} are not valid JSON and were passed over; the log has a hole",
+                changes.unreadable_lines,
+                path.display(),
+            );
         }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
@@ -484,6 +567,17 @@ impl AuditLog {
             path,
             changes: std::sync::Mutex::new(changes),
         })
+    }
+
+    /// How many entries named a change that could not be read back. Non-zero
+    /// means that many recorded changes are not revertable.
+    pub fn unreadable_changes(&self) -> usize {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).unreadable_changes
+    }
+
+    /// How many changes are addressable right now, at most `MAX_TRACKED_CHANGES`.
+    pub fn tracked_changes(&self) -> usize {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).by_id.len()
     }
 
     /// Keep the entity snapshots addressable for a safe revert. Records are
@@ -494,7 +588,7 @@ impl AuditLog {
     }
 
     pub fn change(&self, id: &str) -> Option<AuditedChange> {
-        self.changes.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).by_id.get(id).cloned()
     }
 
     /// Record one entry. Failures are reported and do not fail the request:
