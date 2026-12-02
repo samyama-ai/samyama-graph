@@ -2,7 +2,7 @@
 //!
 //! A high-performance graph database written in Rust with ~90% OpenCypher query support,
 //! RESP (Redis protocol) compatibility, multi-tenancy, HNSW vector search, natural language
-//! queries, and graph algorithms. Currently at v1.16.0.
+//! queries, and graph algorithms. Currently at v1.17.0.
 //!
 //! ## How a Graph Database Works
 //!
@@ -115,8 +115,31 @@
 #![allow(missing_docs)]
 #![warn(clippy::all)]
 
+/// A named fault-injection point (#2208).
+///
+/// With the `failpoints` feature this is `fail::fail_point!`, configured at run
+/// time by `fail::cfg` or the `FAILPOINTS` environment variable. Without it the
+/// macro expands to nothing: the arguments are not even type-checked, so a
+/// release build has no branch, no lookup and no dependency where one stands.
+/// The points and what each one injects are listed in docs/FAULT-INJECTION.md.
+///
+/// Defined before the modules because `macro_rules!` is in scope only for the
+/// code that follows it.
+#[cfg(feature = "failpoints")]
+macro_rules! failpoint {
+    ($($t:tt)*) => { fail::fail_point!($($t)*) };
+}
+#[cfg(not(feature = "failpoints"))]
+macro_rules! failpoint {
+    ($($t:tt)*) => {};
+}
+
+#[cfg(feature = "failpoints")]
+pub mod failpoints;
+
 pub mod auth;
 pub mod logging;
+pub mod sandbox;
 pub mod usdt;
 pub mod store_lock;
 pub mod healthcheck;
