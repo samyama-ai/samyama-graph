@@ -594,8 +594,8 @@ fn a_subsumption_predicate_plans_as_hierarchy_order_test() {
         &store,
     );
     assert!(
-        plan.contains("HierarchyOrderTest"),
-        "the predicate must become an O(1) interval test, not a per-row function call: {plan}"
+        plan.contains("HierarchyDescendantScan"),
+        "a positive subsumption scan should enumerate the indexed subtree, not call subsumes per row: {plan}"
     );
     assert!(
         !plan.contains("CartesianProduct"),
@@ -657,7 +657,7 @@ fn the_order_test_rewrite_can_return_the_rows_themselves() {
         "MATCH (d:Drug), (r:Class {code: \"C0\"}) WHERE subsumes(d, r) RETURN d",
         &store,
     );
-    assert!(plan.contains("HierarchyOrderTest"), "{plan}");
+    assert!(plan.contains("HierarchyDescendantScan"), "{plan}");
     let result = engine
         .execute(
             "MATCH (d:Drug), (r:Class {code: \"C0\"}) WHERE subsumes(d, r) RETURN d",
