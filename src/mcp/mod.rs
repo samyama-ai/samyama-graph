@@ -29,10 +29,23 @@
 //! there were, so one call cannot fill a model's context window. Handing the
 //! rest back as a resource to page through is #2220.
 //!
-//! Not here yet: the `lazy` and `progressive` tool modes with
-//! `notifications/tools/list_changed` (the next part of #2215), MCP resources
-//! and prompts and `graph_execute_plan` (#2220), and per-grant capability
-//! checks (#2216; the HTTP route is held to the server's roles today).
+//! **Tool modes** (`ToolMode`) decide how much of that set a client sees:
+//!
+//! - `eager`: the meta-tools plus one `find_<Label>` and one `expand_<TYPE>`
+//!   tool per label and relationship type -- the Python SDK's shape, which is
+//!   what a small graph is best served by;
+//! - `progressive`: the meta-tools only, a fixed list on any graph;
+//! - `lazy`: one entry point, `samyama_search_tools`. The tools a search
+//!   finds (or a call names) are added to *this session's* list and stay
+//!   there, and the client is told with `notifications/tools/list_changed`.
+//!
+//! Without a mode, a graph of more than [`EAGER_UP_TO`] labels and
+//! relationship types is served `progressive`, a smaller one `eager`.
+//!
+//! Not here yet: MCP resources and prompts, `graph_execute_plan` and the
+//! `samyama_execute_plan` / `samyama_read_resource` lazy entry points (#2220),
+//! and per-grant capability checks (#2216; the HTTP route is held to the
+//! server's roles today).
 
 use crate::graph::{GraphStore, NodeId, PropertyValue};
 use crate::query::executor::algorithm_catalog::{AlgorithmCategory, AlgorithmEntry, ALGORITHM_CATALOG};
@@ -59,6 +72,8 @@ pub struct McpConfig {
     pub time_limit: Option<Duration>,
     /// The graph's question catalogue (`*.queries.json`), when one is served.
     pub catalog: Option<QueryCatalog>,
+    /// Which tools a client sees; `None` picks by the graph's size.
+    pub tool_mode: Option<ToolMode>,
 }
 
 impl Default for McpConfig {
@@ -68,8 +83,126 @@ impl Default for McpConfig {
             inline_budget_bytes: 4096,
             time_limit: Some(Duration::from_secs(30)),
             catalog: None,
+            tool_mode: None,
         }
     }
+}
+
+/// How many of the server's tools a client is shown (#2215).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    /// One entry point; tools are added to the session as they are found.
+    Lazy,
+    /// The fixed meta-tools.
+    Progressive,
+    /// The meta-tools and a tool per label and relationship type.
+    Eager,
+}
+
+impl ToolMode {
+    /// `lazy`, `progressive`, `eager`, or `auto` (`None`: pick by graph size).
+    pub fn parse(s: &str) -> Result<Option<ToolMode>, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(None),
+            "lazy" => Ok(Some(ToolMode::Lazy)),
+            "progressive" => Ok(Some(ToolMode::Progressive)),
+            "eager" => Ok(Some(ToolMode::Eager)),
+            other => Err(format!("tool mode must be lazy, progressive, eager or auto, not {other:?}")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolMode::Lazy => "lazy",
+            ToolMode::Progressive => "progressive",
+            ToolMode::Eager => "eager",
+        }
+    }
+}
+
+/// Up to this many labels plus relationship types, `auto` serves `eager`:
+/// a tool per label is then a short list, and the clearest one.
+pub const EAGER_UP_TO: usize = 12;
+
+/// The mode `auto` picks for this graph.
+pub fn auto_mode(store: &GraphStore) -> ToolMode {
+    if store.all_labels().len() + store.all_edge_types().len() > EAGER_UP_TO {
+        ToolMode::Progressive
+    } else {
+        ToolMode::Eager
+    }
+}
+
+/// The lazy entry point.
+pub const LAZY_SEARCH: &str = "samyama_search_tools";
+
+/// What one client has been shown. Over stdio there is one per process; over
+/// HTTP one per `Mcp-Session-Id`. The mode is fixed at the first message, so
+/// the list a client was given does not change shape under it, and in `lazy`
+/// mode the tools it has found stay found.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    mode: Option<ToolMode>,
+    active: BTreeSet<String>,
+}
+
+impl Session {
+    /// The mode, once a message has fixed it.
+    pub fn mode(&self) -> Option<ToolMode> {
+        self.mode
+    }
+
+    /// Tools added to a `lazy` session so far.
+    pub fn active_tools(&self) -> impl Iterator<Item = &str> {
+        self.active.iter().map(String::as_str)
+    }
+}
+
+/// A message's answer: the reply (none for a notification) and any
+/// notifications the server sends with it.
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    pub reply: Option<J>,
+    pub notifications: Vec<J>,
+}
+
+/// One tool generated from the graph's shape in `eager` mode.
+#[derive(Debug, Clone)]
+enum Generated {
+    Find(String),
+    Expand(String),
+}
+
+/// `name` made into an MCP tool name: anything outside `[A-Za-z0-9_]` becomes
+/// `_`, and the result is cut to 128 characters with its prefix.
+fn tool_name(prefix: &str, name: &str) -> String {
+    let body: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    format!("{prefix}{body}").chars().take(128).collect()
+}
+
+/// The `eager` tools for this graph, by tool name. Two labels that sanitise
+/// to the same name keep the first, in sorted order; the other is still
+/// reached through `graph_lookup_entity`.
+fn generated_tools(store: &GraphStore) -> BTreeMap<String, Generated> {
+    let mut out = BTreeMap::new();
+    let labels: BTreeSet<&str> = store.all_labels().iter().map(|l| l.as_str()).collect();
+    for l in labels {
+        out.entry(tool_name("find_", l)).or_insert_with(|| Generated::Find(l.to_string()));
+    }
+    let types: BTreeSet<&str> = store.all_edge_types().iter().map(|t| t.as_str()).collect();
+    for t in types {
+        out.entry(tool_name("expand_", t)).or_insert_with(|| Generated::Expand(t.to_string()));
+    }
+    out
+}
+
+/// Tokens a JSON value costs a model, estimated at four bytes a token. An
+/// estimate, not a tokenizer's count: the budgets in #2215 are held to it.
+pub fn estimated_tokens(value: &J) -> usize {
+    value.to_string().len().div_ceil(4)
 }
 
 /// Deepest traversal `graph_traverse` will run.
@@ -114,18 +247,53 @@ impl McpServer {
         McpServer { config }
     }
 
-    /// One line (or HTTP body) of JSON-RPC, answered. `None` for a
-    /// notification, which has no answer.
+    /// One line (or HTTP body) of JSON-RPC, answered outside any session.
+    /// `None` for a notification, which has no answer.
     pub fn handle_text(&self, text: &str, store: &GraphStore, engine: &QueryEngine) -> Option<String> {
-        let reply = match serde_json::from_str::<J>(text) {
-            Err(e) => Some(rpc_error(J::Null, PARSE_ERROR, format!("not JSON: {e}"))),
-            Ok(msg) => self.handle(&msg, store, engine),
-        };
-        reply.map(|r| r.to_string())
+        self.handle_text_in(text, &mut Session::default(), store, engine)
+            .reply
+            .map(|r| r.to_string())
     }
 
-    /// One JSON-RPC message, answered; `None` for a notification or a response.
+    /// One line (or HTTP body) of JSON-RPC, answered within `session`.
+    pub fn handle_text_in(&self, text: &str, session: &mut Session, store: &GraphStore, engine: &QueryEngine) -> Outcome {
+        match serde_json::from_str::<J>(text) {
+            Err(e) => Outcome {
+                reply: Some(rpc_error(J::Null, PARSE_ERROR, format!("not JSON: {e}"))),
+                notifications: Vec::new(),
+            },
+            Ok(msg) => self.handle_in(&msg, session, store, engine),
+        }
+    }
+
+    /// One JSON-RPC message, answered outside any session; `None` for a
+    /// notification or a response.
     pub fn handle(&self, msg: &J, store: &GraphStore, engine: &QueryEngine) -> Option<J> {
+        self.handle_in(msg, &mut Session::default(), store, engine).reply
+    }
+
+    /// The mode `session` is served in, fixed the first time it is asked.
+    pub fn session_mode(&self, session: &mut Session, store: &GraphStore) -> ToolMode {
+        *session
+            .mode
+            .get_or_insert_with(|| self.config.tool_mode.unwrap_or_else(|| auto_mode(store)))
+    }
+
+    /// One JSON-RPC message, answered within `session`.
+    pub fn handle_in(&self, msg: &J, session: &mut Session, store: &GraphStore, engine: &QueryEngine) -> Outcome {
+        let mut notifications = Vec::new();
+        let reply = self.dispatch(msg, session, store, engine, &mut notifications);
+        Outcome { reply, notifications }
+    }
+
+    fn dispatch(
+        &self,
+        msg: &J,
+        session: &mut Session,
+        store: &GraphStore,
+        engine: &QueryEngine,
+        notifications: &mut Vec<J>,
+    ) -> Option<J> {
         let Some(obj) = msg.as_object() else {
             // Batches were removed from MCP in 2025-06-18.
             return Some(rpc_error(J::Null, INVALID_REQUEST, "expected one JSON-RPC object"));
@@ -146,32 +314,45 @@ impl McpServer {
             return None;
         };
         let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+        let mode = self.session_mode(session, store);
         Some(match method {
-            "initialize" => rpc_result(id, self.initialize(&params)),
+            "initialize" => rpc_result(id, self.initialize(&params, mode)),
             "ping" => rpc_result(id, json!({})),
-            "tools/list" => rpc_result(id, json!({"tools": self.tool_definitions()})),
-            "tools/call" => match self.call_tool(&params, store, engine) {
-                Ok(result) => rpc_result(id, result),
+            "tools/list" => rpc_result(id, json!({"tools": self.listed_tools(mode, session, store)})),
+            "tools/call" => match self.call_tool(&params, session, store, engine) {
+                Ok((result, changed)) => {
+                    if changed {
+                        notifications.push(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+                    }
+                    rpc_result(id, result)
+                }
                 Err((code, message)) => rpc_error(id, code, message),
             },
             other => rpc_error(id, METHOD_NOT_FOUND, format!("method not found: {other}")),
         })
     }
 
-    fn initialize(&self, params: &J) -> J {
+    fn initialize(&self, params: &J, mode: ToolMode) -> J {
         let asked = params.get("protocolVersion").and_then(J::as_str).unwrap_or("");
         let version = PROTOCOL_VERSIONS
             .iter()
             .find(|v| **v == asked)
             .copied()
             .unwrap_or(PROTOCOL_VERSIONS[0]);
-        json!({
-            "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": false}},
-            "serverInfo": {"name": "samyama", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "A Samyama graph. Call graph_discover_schema first to see its labels, \
+        let instructions = match mode {
+            ToolMode::Lazy => "A Samyama graph. Call samyama_search_tools with what you want to do: \
+                the tools it finds are added to your tool list for this session. Start with \
+                \"graph schema\". Every tool is read-only and returns a bounded number of rows.",
+            _ => "A Samyama graph. Call graph_discover_schema first to see its labels, \
                 properties and relationships; graph_search_tools finds a catalogued question or \
                 tool by intent. Every tool is read-only and returns at most a bounded number of rows.",
+        };
+        json!({
+            "protocolVersion": version,
+            // Only a lazy session's list changes, so only it promises to say so.
+            "capabilities": {"tools": {"listChanged": mode == ToolMode::Lazy}},
+            "serverInfo": {"name": "samyama", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": instructions,
         })
     }
 
@@ -241,39 +422,150 @@ impl McpServer {
         tools
     }
 
-    fn call_tool(&self, params: &J, store: &GraphStore, engine: &QueryEngine) -> Result<J, (i64, String)> {
+    /// The lazy mode's one entry point.
+    fn lazy_search_definition() -> J {
+        json!({"name": LAZY_SEARCH, "title": "Find graph tools",
+            "description": "Find this graph's tools and catalogued questions for a task, e.g. \"graph schema\" or \"who knows alice\". Found tools join your tool list.",
+            "inputSchema": {"type": "object", "required": ["intent_query"], "properties": {
+                "intent_query": {"type": "string"}, "k": {"type": "integer", "minimum": 1, "maximum": 20}}},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}})
+    }
+
+    /// The `eager` tools' definitions for this graph.
+    fn generated_definitions(store: &GraphStore) -> Vec<J> {
+        let read_only = json!({
+            "readOnlyHint": true, "destructiveHint": false,
+            "idempotentHint": true, "openWorldHint": false,
+        });
+        generated_tools(store)
+            .into_iter()
+            .map(|(name, g)| match g {
+                Generated::Find(label) => json!({"name": name, "title": format!("Find {label}"),
+                    "description": format!("{label} nodes whose property equals a value."),
+                    "inputSchema": {"type": "object", "required": ["key", "value"], "properties": {
+                        "key": {"type": "string", "description": "Property name."},
+                        "value": {"description": "String, number or boolean."},
+                        "limit": {"type": "integer", "minimum": 1}}},
+                    "annotations": read_only}),
+                Generated::Expand(ty) => json!({"name": name, "title": format!("Expand {ty}"),
+                    "description": format!("Nodes reached from a node id over {ty} relationships."),
+                    "inputSchema": {"type": "object", "required": ["start_id"], "properties": {
+                        "start_id": {"type": "integer", "minimum": 0},
+                        "direction": {"type": "string", "enum": ["out", "in", "both"]},
+                        "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS},
+                        "limit": {"type": "integer", "minimum": 1}}},
+                    "annotations": read_only}),
+            })
+            .collect()
+    }
+
+    /// What `tools/list` shows a session in `mode`.
+    pub fn listed_tools(&self, mode: ToolMode, session: &Session, store: &GraphStore) -> Vec<J> {
+        match mode {
+            ToolMode::Progressive => self.tool_definitions(),
+            ToolMode::Eager => {
+                let mut tools = self.tool_definitions();
+                tools.extend(Self::generated_definitions(store));
+                tools
+            }
+            ToolMode::Lazy => {
+                let mut tools = vec![Self::lazy_search_definition()];
+                tools.extend(
+                    self.tool_definitions()
+                        .into_iter()
+                        .filter(|t| t["name"].as_str().is_some_and(|n| session.active.contains(n))),
+                );
+                tools
+            }
+        }
+    }
+
+    /// `tools/call`: the result, and whether the session's list changed.
+    fn call_tool(
+        &self,
+        params: &J,
+        session: &mut Session,
+        store: &GraphStore,
+        engine: &QueryEngine,
+    ) -> Result<(J, bool), (i64, String)> {
         let name = params
             .get("name")
             .and_then(J::as_str)
             .ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
-        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
         if !args.is_object() {
             return Err((INVALID_PARAMS, "arguments must be an object".into()));
         }
-        let outcome = match name {
-            "graph_discover_schema" => self.discover_schema(&args, store, engine),
-            "graph_search_tools" => self.search_tools(&args),
-            "graph_query_readonly" => self.query_readonly(&args, store, engine),
-            "graph_lookup_entity" => self.lookup_entity(&args, store, engine),
-            "graph_traverse" => self.traverse(&args, store, engine),
-            "graph_hybrid_search" => self.hybrid_search(&args, store, engine),
-            "graph_run_algorithm" => self.run_algorithm(&args, store, engine),
-            "graph_invoke_catalog_query" if self.config.catalog.is_some() => {
-                self.invoke_catalog_query(&args, store)
+        let mode = self.session_mode(session, store);
+        let meta = self.tool_definitions().iter().any(|t| t["name"] == name);
+        let unknown = || Err((INVALID_PARAMS, format!("unknown tool: {name}")));
+        let mut changed = false;
+        // Which names this session may call: what its mode lists, and in lazy
+        // mode any meta-tool, which calling adds to the session's list.
+        // `samyama_search_tools` is no meta-tool and no generated name
+        // (those start `find_`/`expand_`), so other modes refuse it below.
+        let generated = match mode {
+            ToolMode::Lazy if name == LAZY_SEARCH => None,
+            ToolMode::Lazy if meta => {
+                changed |= session.active.insert(name.to_string());
+                None
             }
-            other => return Err((INVALID_PARAMS, format!("unknown tool: {other}"))),
+            _ if meta => None,
+            ToolMode::Eager => match generated_tools(store).remove(name) {
+                Some(g) => Some(g),
+                None => return unknown(),
+            },
+            _ => return unknown(),
         };
-        Ok(match outcome {
-            Ok(structured) => json!({
-                "content": [{"type": "text", "text": structured.to_string()}],
-                "structuredContent": structured,
-                "isError": false,
-            }),
-            Err(ToolError(message)) => json!({
-                "content": [{"type": "text", "text": message}],
-                "isError": true,
-            }),
-        })
+        let outcome = match generated {
+            Some(Generated::Find(label)) => {
+                args["label"] = json!(label);
+                self.lookup_entity(&args, store, engine)
+            }
+            Some(Generated::Expand(ty)) => {
+                args["edge_types"] = json!([ty]);
+                self.traverse(&args, store, engine)
+            }
+            None => self.call_meta(name, &args, mode, session, store, engine, &mut changed),
+        };
+        Ok((tool_result(outcome), changed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_meta(
+        &self,
+        name: &str,
+        args: &J,
+        mode: ToolMode,
+        session: &mut Session,
+        store: &GraphStore,
+        engine: &QueryEngine,
+        changed: &mut bool,
+    ) -> ToolResult {
+        match name {
+            LAZY_SEARCH => {
+                let found = self.search_tools(args, mode, store)?;
+                // What a lazy search finds joins the session's list, and stays.
+                for m in found["matches"].as_array().into_iter().flatten() {
+                    let tool = m.get("name").or_else(|| m.get("call")).and_then(J::as_str);
+                    if let Some(t) = tool {
+                        *changed |= session.active.insert(t.to_string());
+                    }
+                }
+                Ok(found)
+            }
+            "graph_discover_schema" => self.discover_schema(args, store, engine),
+            "graph_search_tools" => self.search_tools(args, mode, store),
+            "graph_query_readonly" => self.query_readonly(args, store, engine),
+            "graph_lookup_entity" => self.lookup_entity(args, store, engine),
+            "graph_traverse" => self.traverse(args, store, engine),
+            "graph_hybrid_search" => self.hybrid_search(args, store, engine),
+            "graph_run_algorithm" => self.run_algorithm(args, store, engine),
+            "graph_invoke_catalog_query" if self.config.catalog.is_some() => {
+                self.invoke_catalog_query(args, store)
+            }
+            other => Err(ToolError(format!("unknown tool: {other}"))),
+        }
     }
 
     // ---- the tools ---------------------------------------------------------
@@ -289,16 +581,25 @@ impl McpServer {
         Ok(self.bounded(&batch, store, usize::MAX))
     }
 
-    fn search_tools(&self, args: &J) -> ToolResult {
+    fn search_tools(&self, args: &J, mode: ToolMode, store: &GraphStore) -> ToolResult {
         let query = str_arg(args, "intent_query")?.ok_or("intent_query is required")?;
         let k = int_arg(args, "k")?.unwrap_or(5).clamp(1, 20) as usize;
-        let mut docs: Vec<(J, String)> = self
-            .tool_definitions()
+        let mut tools = self.tool_definitions();
+        if mode == ToolMode::Eager {
+            tools.extend(Self::generated_definitions(store));
+        }
+        let mut docs: Vec<(J, String)> = tools
             .into_iter()
             .filter(|t| t["name"] != "graph_search_tools")
             .map(|t| {
                 let text = format!("{} {} {}", t["name"], t["title"], t["description"]);
-                (json!({"kind": "tool", "name": t["name"], "description": t["description"]}), text)
+                let mut doc = json!({"kind": "tool", "name": t["name"], "description": t["description"]});
+                // A lazy client has not been shown the schema; hand it over
+                // with the match, so the tool can be called straight away.
+                if mode == ToolMode::Lazy {
+                    doc["inputSchema"] = t["inputSchema"].clone();
+                }
+                (doc, text)
             })
             .collect();
         if let Some(catalog) = &self.config.catalog {
@@ -549,6 +850,21 @@ impl McpServer {
     }
 }
 
+/// A tool's outcome as MCP's `CallToolResult`.
+fn tool_result(outcome: ToolResult) -> J {
+    match outcome {
+        Ok(structured) => json!({
+            "content": [{"type": "text", "text": structured.to_string()}],
+            "structuredContent": structured,
+            "isError": false,
+        }),
+        Err(ToolError(message)) => json!({
+            "content": [{"type": "text", "text": message}],
+            "isError": true,
+        }),
+    }
+}
+
 /// How a node in a result is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Nodes {
@@ -735,7 +1051,8 @@ fn rank(query: &str, docs: &[(J, String)], k: usize) -> Vec<J> {
 }
 
 /// Serve MCP over stdio: one JSON-RPC message per line in, one per line out
-/// (the transport MCP calls stdio). Returns when the input ends.
+/// (the transport MCP calls stdio), as one session. A reply is written before
+/// the notifications it caused. Returns when the input ends.
 pub fn serve_stdio(
     server: &McpServer,
     store: &GraphStore,
@@ -743,15 +1060,17 @@ pub fn serve_stdio(
     input: impl BufRead,
     mut output: impl Write,
 ) -> std::io::Result<()> {
+    let mut session = Session::default();
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = server.handle_text(&line, store, engine) {
-            writeln!(output, "{reply}")?;
-            output.flush()?;
+        let outcome = server.handle_text_in(&line, &mut session, store, engine);
+        for message in outcome.reply.iter().chain(&outcome.notifications) {
+            writeln!(output, "{message}")?;
         }
+        output.flush()?;
     }
     Ok(())
 }

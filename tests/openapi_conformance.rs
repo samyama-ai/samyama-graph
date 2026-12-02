@@ -265,6 +265,7 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("an unknown method", "/mcp", r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#),
             json("broken JSON", "/mcp", BROKEN),
         ],
+        ("DELETE", "/mcp") => vec![bare("no session header", "/mcp")],
         ("GET", "/api/vector/indexes") => vec![bare("list", "/api/vector/indexes")],
         ("POST", "/api/vector/indexes") => vec![
             json("no fields", "/api/vector/indexes", r#"{}"#),

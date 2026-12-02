@@ -1130,7 +1130,7 @@ impl HttpServer {
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
             // MCP over Streamable HTTP (#2215): read-only tools, so the
             // default Read role.
-            .route("/mcp", post(super::mcp::mcp_handler))
+            .route("/mcp", post(super::mcp::mcp_handler).delete(super::mcp::mcp_delete_handler))
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))

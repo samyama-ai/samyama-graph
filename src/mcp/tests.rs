@@ -52,6 +52,14 @@ fn call(server: &McpServer, store: &GraphStore, engine: &QueryEngine, tool: &str
     }
 }
 
+fn with_mode(mode: ToolMode) -> McpServer {
+    McpServer::new(McpConfig { tool_mode: Some(mode), ..McpConfig::default() })
+}
+
+fn progressive() -> McpServer {
+    with_mode(ToolMode::Progressive)
+}
+
 fn names(rows: &J) -> Vec<String> {
     let mut out: Vec<String> = rows["rows"]
         .as_array()
@@ -102,7 +110,9 @@ fn notifications_get_no_reply_and_bad_messages_get_json_rpc_errors() {
 #[test]
 fn the_tool_list_is_fixed_read_only_and_small_whatever_the_graph() {
     let (store, engine) = graph();
-    let s = McpServer::default();
+    // Progressive, whatever the graph's size; `auto` would serve this small
+    // graph eager (see the tool-mode tests below).
+    let s = progressive();
     let tools = rpc(&s, &store, &engine, "tools/list", json!({}))["result"]["tools"].clone();
     let tools = tools.as_array().unwrap();
     assert_eq!(tools.len(), 7, "no catalogue, so no graph_invoke_catalog_query");
@@ -321,7 +331,11 @@ fn search_tools_ranks_by_intent_and_finds_catalogued_questions() {
                      "rows": 1, "hash": "x", "work": 100,
                      "params": [{"name": "name", "type": "string", "sample": "alice"}]}]
     })).unwrap();
-    let s = McpServer::new(McpConfig { catalog: Some(catalog), ..McpConfig::default() });
+    let s = McpServer::new(McpConfig {
+        catalog: Some(catalog),
+        tool_mode: Some(ToolMode::Progressive),
+        ..McpConfig::default()
+    });
     assert_eq!(rpc(&s, &store, &engine, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 8);
 
     let (_, out) = call(&s, &store, &engine, "graph_search_tools", json!({"intent_query": "which company does a person work at"}));
@@ -353,4 +367,280 @@ fn stdio_answers_requests_line_by_line_and_notifications_not_at_all() {
     assert_eq!(lines[0]["id"], 1);
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[1]["result"]["structuredContent"]["rows"], json!([{"name": "acme"}]));
+}
+
+// ---- tool modes (#2215 part 2) ---------------------------------------------
+
+/// The graph #2215's budgets are stated for: 30 labels and 50 relationship
+/// types, every one with a node or an edge.
+fn wide_graph() -> (GraphStore, QueryEngine) {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    for i in 0..30 {
+        engine
+            .execute_mut(&format!("CREATE (:Label{i} {{name: 'n{i}'}})"), &mut store, "default")
+            .unwrap();
+    }
+    for t in 0..50 {
+        let (a, b) = (t % 30, (t * 7 + 1) % 30);
+        engine
+            .execute_mut(
+                &format!("MATCH (a:Label{a}), (b:Label{b}) CREATE (a)-[:REL_TYPE_{t}]->(b)"),
+                &mut store,
+                "default",
+            )
+            .unwrap();
+    }
+    assert_eq!(store.all_labels().len(), 30);
+    assert_eq!(store.all_edge_types().len(), 50);
+    (store, engine)
+}
+
+/// A session's `(reply, notifications)` for one request.
+fn rpc_in(server: &McpServer, session: &mut Session, store: &GraphStore, engine: &QueryEngine, method: &str, params: J) -> (J, Vec<J>) {
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let out = server.handle_in(&msg, session, store, engine);
+    (out.reply.expect("a request has a reply"), out.notifications)
+}
+
+fn listed(server: &McpServer, session: &mut Session, store: &GraphStore, engine: &QueryEngine) -> Vec<String> {
+    let (r, n) = rpc_in(server, session, store, engine, "tools/list", json!({}));
+    assert!(n.is_empty(), "listing changes nothing");
+    r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+}
+
+fn list_changed(notifications: &[J]) -> bool {
+    notifications == [json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})]
+}
+
+#[test]
+fn tool_mode_reads_the_four_names_and_refuses_others() {
+    assert_eq!(ToolMode::parse("lazy"), Ok(Some(ToolMode::Lazy)));
+    assert_eq!(ToolMode::parse(" Progressive "), Ok(Some(ToolMode::Progressive)));
+    assert_eq!(ToolMode::parse("EAGER"), Ok(Some(ToolMode::Eager)));
+    assert_eq!(ToolMode::parse("auto"), Ok(None));
+    assert!(ToolMode::parse("lazzy").unwrap_err().contains("lazy, progressive, eager or auto"));
+    for m in [ToolMode::Lazy, ToolMode::Progressive, ToolMode::Eager] {
+        assert_eq!(ToolMode::parse(m.as_str()), Ok(Some(m)));
+    }
+}
+
+#[test]
+fn auto_serves_a_graph_of_up_to_twelve_labels_and_types_eager_and_a_wider_one_progressive() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    // Six labels and six relationship types: twelve, still eager.
+    for i in 0..6 {
+        engine.execute_mut(&format!("CREATE (:A{i})-[:R{i}]->(:A{i})"), &mut store, "default").unwrap();
+    }
+    assert_eq!(store.all_labels().len() + store.all_edge_types().len(), EAGER_UP_TO);
+    assert_eq!(auto_mode(&store), ToolMode::Eager);
+    engine.execute_mut("CREATE (:OneMore)", &mut store, "default").unwrap();
+    assert_eq!(auto_mode(&store), ToolMode::Progressive);
+
+    let (wide, _) = wide_graph();
+    assert_eq!(auto_mode(&wide), ToolMode::Progressive);
+    let (small, _) = graph();
+    assert_eq!(auto_mode(&small), ToolMode::Eager);
+}
+
+#[test]
+fn on_a_30_label_50_type_graph_tools_list_stays_within_the_issues_token_budgets() {
+    let (store, engine) = wide_graph();
+    let tokens = |mode: ToolMode| {
+        let (r, _) = rpc_in(&with_mode(mode), &mut Session::default(), &store, &engine, "tools/list", json!({}));
+        (r["result"]["tools"].as_array().unwrap().len(), estimated_tokens(&r["result"]["tools"]))
+    };
+    let (lazy_n, lazy) = tokens(ToolMode::Lazy);
+    let (prog_n, prog) = tokens(ToolMode::Progressive);
+    let (eager_n, eager) = tokens(ToolMode::Eager);
+    eprintln!("tools/list on 30 labels + 50 types: lazy {lazy_n} tools ~{lazy} tokens, \
+               progressive {prog_n} ~{prog}, eager {eager_n} ~{eager}");
+    assert_eq!(lazy_n, 1);
+    assert!(lazy <= 400, "lazy tools/list is ~{lazy} tokens; #2215 allows 400");
+    assert_eq!(prog_n, 7);
+    assert!(prog <= 2500, "progressive tools/list is ~{prog} tokens; #2215 allows 2,500");
+    // Eager is the shape the budgets exist to avoid on a graph this wide.
+    assert_eq!(eager_n, 7 + 30 + 50);
+    assert!(eager > 2500, "eager on this graph is ~{eager} tokens");
+    // And `auto` does not pick it here.
+    let (r, _) = rpc_in(&McpServer::default(), &mut Session::default(), &store, &engine, "tools/list", json!({}));
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 7);
+}
+
+#[test]
+fn a_lazy_session_starts_with_one_tool_and_keeps_what_it_finds() {
+    let (store, engine) = graph();
+    let s = with_mode(ToolMode::Lazy);
+    let mut session = Session::default();
+
+    let (init, _) = rpc_in(&s, &mut session, &store, &engine, "initialize", json!({"protocolVersion": "2025-06-18"}));
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true, "a lazy list changes, and says so");
+    assert!(init["result"]["instructions"].as_str().unwrap().contains(LAZY_SEARCH));
+    assert_eq!(listed(&s, &mut session, &store, &engine), [LAZY_SEARCH]);
+
+    // A search finds tools, hands over their schemas, and adds them.
+    let (r, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
+        json!({"name": LAZY_SEARCH, "arguments": {"intent_query": "run pagerank algorithm", "k": 1}}));
+    let found = &r["result"]["structuredContent"]["matches"][0];
+    assert_eq!(found["name"], "graph_run_algorithm", "{r}");
+    assert_eq!(found["inputSchema"]["required"], json!(["algorithm"]), "the schema comes with the match");
+    assert!(list_changed(&n), "the client is told: {n:?}");
+    assert_eq!(listed(&s, &mut session, &store, &engine), [LAZY_SEARCH, "graph_run_algorithm"]);
+
+    // Found once, it stays: the same search changes nothing.
+    let (_, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
+        json!({"name": LAZY_SEARCH, "arguments": {"intent_query": "run pagerank algorithm", "k": 1}}));
+    assert!(n.is_empty(), "nothing new, so no notification: {n:?}");
+
+    // Calling a meta-tool by name works, and adds it the first time only.
+    let (r, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
+        json!({"name": "graph_discover_schema", "arguments": {}}));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(list_changed(&n));
+    let (_, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
+        json!({"name": "graph_discover_schema", "arguments": {}}));
+    assert!(n.is_empty());
+    assert_eq!(
+        listed(&s, &mut session, &store, &engine),
+        [LAZY_SEARCH, "graph_discover_schema", "graph_run_algorithm"],
+        "in the server's order, whatever order they were found in"
+    );
+    assert_eq!(session.active_tools().collect::<Vec<_>>(), ["graph_discover_schema", "graph_run_algorithm"]);
+
+    // Another session starts from one tool again.
+    assert_eq!(listed(&s, &mut Session::default(), &store, &engine), [LAZY_SEARCH]);
+
+    // Eager-only tools and names that do not exist are not reachable.
+    for name in ["find_Person", "graph_nonsense"] {
+        let (r, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call", json!({"name": name, "arguments": {}}));
+        assert_eq!(r["error"]["code"], -32602, "{name}: {r}");
+        assert!(n.is_empty());
+    }
+}
+
+#[test]
+fn a_tool_error_in_a_lazy_session_still_adds_the_tool_it_named() {
+    let (store, engine) = graph();
+    let s = with_mode(ToolMode::Lazy);
+    let mut session = Session::default();
+    let (r, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
+        json!({"name": "graph_lookup_entity", "arguments": {"label": "Nobody", "key": "name", "value": "x"}}));
+    assert_eq!(r["result"]["isError"], true);
+    assert!(list_changed(&n), "the call reached the tool, so the model may call it again");
+    assert!(listed(&s, &mut session, &store, &engine).contains(&"graph_lookup_entity".to_string()));
+}
+
+#[test]
+fn progressive_lists_the_meta_tools_and_eager_adds_one_per_label_and_type() {
+    let (store, engine) = graph();
+    // Progressive: no lazy entry point, no generated tools, no list changes.
+    let p = progressive();
+    let mut session = Session::default();
+    let (init, _) = rpc_in(&p, &mut session, &store, &engine, "initialize", json!({}));
+    assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], false);
+    for name in [LAZY_SEARCH, "find_Person", "expand_KNOWS"] {
+        let (r, _) = rpc_in(&p, &mut session, &store, &engine, "tools/call", json!({"name": name, "arguments": {}}));
+        assert_eq!(r["error"]["code"], -32602, "{name} is not a progressive tool: {r}");
+    }
+
+    // Eager: the same meta-tools, then find_/expand_ per label and type.
+    let e = with_mode(ToolMode::Eager);
+    let mut session = Session::default();
+    let names = listed(&e, &mut session, &store, &engine);
+    assert_eq!(&names[..7], &listed(&p, &mut Session::default(), &store, &engine)[..]);
+    assert_eq!(&names[7..], ["expand_KNOWS", "expand_WORKS_AT", "find_Company", "find_Person"]);
+    let (r, n) = rpc_in(&e, &mut session, &store, &engine, "tools/call", json!({"name": LAZY_SEARCH, "arguments": {}}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(n.is_empty());
+
+    // find_<Label> binds the value, as graph_lookup_entity does.
+    let (err, out) = call(&e, &store, &engine, "find_Person", json!({"key": "name", "value": "bob"}));
+    assert!(!err, "{out}");
+    assert_eq!(names_of(&out), ["bob"]);
+    let (err, out) = call(&e, &store, &engine, "find_Person", json!({"key": "name", "value": "bob' OR true //"}));
+    assert!(!err, "{out}");
+    assert_eq!(out["row_count"], 0);
+    // ... and its label is its own, not the caller's.
+    let (err, out) = call(&e, &store, &engine, "find_Company", json!({"label": "Person", "key": "name", "value": "bob"}));
+    assert!(!err, "{out}");
+    assert_eq!(out["row_count"], 0, "find_Company looked for a Company called bob");
+
+    // expand_<TYPE> follows only its own type.
+    let alice = id_of(&store, &engine, "alice");
+    let (_, out) = call(&e, &store, &engine, "expand_KNOWS", json!({"start_id": alice, "max_hops": 2}));
+    assert_eq!(names_of(&out), ["bob", "carol"]);
+    let (_, out) = call(&e, &store, &engine, "expand_WORKS_AT", json!({"start_id": alice, "max_hops": 2, "edge_types": ["KNOWS"]}));
+    assert_eq!(names_of(&out), ["acme"], "the caller cannot widen expand_WORKS_AT");
+}
+
+/// `names` for rows whose one column is a node.
+fn names_of(out: &J) -> Vec<String> {
+    names(out)
+}
+
+#[test]
+fn generated_tool_names_are_valid_and_two_labels_never_share_one() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    for stmt in [
+        "CREATE (:`Has Space` {name: 'a'})",
+        "CREATE (:`Has-Space` {name: 'b'})",
+        "CREATE (:`Ünïcode` {name: 'c'})-[:`LINKS TO`]->(:Plain {name: 'd'})",
+    ] {
+        engine.execute_mut(stmt, &mut store, "default").unwrap();
+    }
+    let e = with_mode(ToolMode::Eager);
+    let names = listed(&e, &mut Session::default(), &store, &engine);
+    let generated = &names[7..];
+    for n in generated {
+        assert!(!n.is_empty() && n.len() <= 128, "{n}");
+        assert!(n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{n} is not a valid tool name");
+    }
+    let unique: BTreeSet<&String> = generated.iter().collect();
+    assert_eq!(unique.len(), generated.len(), "{generated:?}");
+    assert_eq!(generated, ["expand_LINKS_TO", "find_Has_Space", "find_Plain", "find__n_code"]);
+    // `Has Space` sorts first and keeps the name; `Has-Space` is still reached.
+    let (_, out) = call(&e, &store, &engine, "find_Has_Space", json!({"key": "name", "value": "a"}));
+    assert_eq!(out["row_count"], 1);
+    let (_, out) = call(&e, &store, &engine, "graph_lookup_entity", json!({"label": "Has-Space", "key": "name", "value": "b"}));
+    assert_eq!(out["row_count"], 1);
+}
+
+#[test]
+fn a_sessions_mode_is_fixed_at_its_first_message_even_if_the_graph_grows() {
+    let (mut store, engine) = graph();
+    let s = McpServer::default();
+    let mut session = Session::default();
+    assert_eq!(listed(&s, &mut session, &store, &engine).len(), 7 + 4, "small graph: eager");
+    assert_eq!(session.mode(), Some(ToolMode::Eager));
+    for i in 0..20 {
+        engine.execute_mut(&format!("CREATE (:Grown{i})"), &mut store, "default").unwrap();
+    }
+    assert_eq!(auto_mode(&store), ToolMode::Progressive, "a new session would be progressive");
+    assert_eq!(session_mode_of(&s, &mut session, &store), ToolMode::Eager, "this one stays eager");
+    assert_eq!(listed(&s, &mut session, &store, &engine).len(), 7 + 4 + 20, "with the graph's new labels");
+}
+
+fn session_mode_of(s: &McpServer, session: &mut Session, store: &GraphStore) -> ToolMode {
+    s.session_mode(session, store)
+}
+
+#[test]
+fn stdio_is_one_session_and_writes_a_notification_after_the_reply_that_caused_it() {
+    let (store, engine) = graph();
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"samyama_search_tools","arguments":{"intent_query":"graph schema labels","k":1}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    ]
+    .join("\n");
+    let mut out = Vec::new();
+    serve_stdio(&with_mode(ToolMode::Lazy), &store, &engine, input.as_bytes(), &mut out).unwrap();
+    let lines: Vec<J> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[1], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+    assert_eq!(lines[2]["id"], 2);
+    let tools: Vec<&str> = lines[2]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tools, [LAZY_SEARCH, "graph_discover_schema"], "the second line saw what the first found");
 }

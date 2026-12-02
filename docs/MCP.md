@@ -6,7 +6,7 @@ itself (AI-03, AI-16, #2215), with no Python. The same server runs two ways:
 | | Transport | Serves |
 |---|---|---|
 | `samyama mcp --snapshot g.sgsnap` | stdio: one JSON-RPC message per line | the snapshot, loaded into memory, read-only |
-| `POST /mcp` on the HTTP server | Streamable HTTP, JSON responses | the server's live default graph, under its credentials |
+| `POST /mcp` on the HTTP server | Streamable HTTP: JSON responses, or a short event stream when a call changes the tool list | the server's live default graph, under its credentials |
 
 The Python generator in `sdk/python/samyama_mcp` still exists; this server is
 the one that needs nothing but the binary.
@@ -31,6 +31,7 @@ is pointed at the binary:
 |---|---|---|
 | `--snapshot <file>` | required | the `.sgsnap` to serve |
 | `--catalog <file>` | none | a question catalogue (`samyama catalog-build`); adds `graph_invoke_catalog_query` and makes its questions searchable |
+| `--tool-mode M` | `auto` | `lazy`, `progressive`, `eager` or `auto` -- see [Tool modes](#tool-modes) |
 | `--max-rows N` | 20 | rows a tool returns at most |
 | `--inline-budget-bytes N` | 4096 | bytes of JSON a tool's rows may take |
 | `--timeout-ms N` | 30000 | each query's time limit |
@@ -41,15 +42,45 @@ and 65 a snapshot or catalogue that could not be read.
 
 Over HTTP, a client posts each message to `/mcp` with the credential it uses
 for the rest of the API. A notification is answered `202` with no body.
+`initialize` answers with an `Mcp-Session-Id` header; sending it back keeps the
+session's tool mode and, in `lazy` mode, the tools it has found. An id the
+server does not know -- ended, evicted (at most 1,024 sessions are kept, the
+least recently used dropped first) or never issued -- is a `404`, which tells
+the client to initialize again. `DELETE /mcp` with the header ends a session.
+A request with no session id is served on its own. The HTTP server's mode is
+the `SAMYAMA_MCP_TOOL_MODE` environment variable, read once at the first
+request.
+
+## Tool modes
+
+Every tool's schema is sent to the model on every turn, including turns that
+have nothing to do with the graph. The Python generator registers a tool per
+label, relationship type, index and algorithm, so a graph of 30 labels and 50
+relationship types lists over two hundred tools. The tool mode decides how
+much a client is shown:
+
+| Mode | `tools/list` | On 30 labels + 50 types |
+|---|---|---|
+| `lazy` | `samyama_search_tools` only. A search's matches carry their input schemas and join the session's list, as does any meta-tool the client calls by name; the client is sent `notifications/tools/list_changed` each time the list grows, and what was found stays for the session. | 1 tool, ~108 tokens |
+| `progressive` | the seven meta-tools below, the same on any graph | 7 tools, ~912 tokens |
+| `eager` | the meta-tools, plus `find_<Label>(key, value, limit)` and `expand_<TYPE>(start_id, direction, max_hops, limit)` for every label and relationship type | 87 tools, ~10,432 tokens |
+| `auto` (default) | `eager` for a graph of up to 12 labels plus relationship types, where a tool per label is short and clearest; `progressive` above | -- |
+
+The token figures are the JSON's bytes divided by four, an estimate rather
+than a model's tokenizer; #2215 asks for at most 2,500 (`progressive`) and 400
+(`lazy`), and `tests` hold both to it on that graph. A session's mode is fixed
+at its first message, so its list does not change shape if the graph grows
+past 12 while it is open. Only `lazy` declares `listChanged: true`.
+
+Generated tool names keep `[A-Za-z0-9_]` and turn anything else into `_`
+(`Has Space` becomes `find_Has_Space`); if two labels come out the same, the
+first in sorted order keeps the name and the other is still reached through
+`graph_lookup_entity`. A generated tool's label or type is its own: a caller
+cannot pass another.
 
 ## The tools
 
-The tool list is **fixed**, whatever the graph's size. The Python generator
-registers a tool per label, relationship type, index and algorithm, so a graph
-of 30 labels and 50 relationship types lists over two hundred tools, and their
-schemas are sent to the model on every turn. Here the graph's shape is
-something a tool returns, not something the tool list grows with: seven tools,
-3.6 KB of JSON -- about 900 tokens at 4 bytes a token -- on any graph.
+The meta-tools, which every mode reaches (`lazy` once they are found):
 
 | Tool | Does |
 |---|---|
@@ -102,16 +133,23 @@ over stdio; over HTTP, a body that is not one JSON-RPC message to the server
 Revisions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`; a client
 asking for another gets `2025-11-25`. Served: `initialize`, `ping`,
 `tools/list`, `tools/call`. Batches (removed from MCP in 2025-06-18) are
-refused. The server sends no requests or notifications of its own, so the
-HTTP transport opens no event stream.
+refused. The one notification the server sends is
+`notifications/tools/list_changed`, and only in `lazy` mode, right after the
+call that grew the list: over stdio it is the next line after that call's
+reply; over HTTP, when the request's `Accept` includes `text/event-stream`, the
+answer is an event stream of the notification and then the reply, which ends
+it (without that `Accept`, the reply is plain JSON and the client sees the
+change at its next `tools/list`). The server sends no requests, so it keeps no
+stream open and `GET /mcp` is not served.
 
 ## Not here yet
 
-- **Tool modes.** `lazy` and `progressive` modes with
-  `notifications/tools/list_changed`, and a measured token budget on a
-  30-label, 50-relationship graph, are the next part of #2215.
+- **The Python generator** (`sdk/python/samyama_mcp`) still splices escaped
+  values into Cypher and declares no annotations; moving it to `$params` and
+  `ToolAnnotations` is the last part of #2215.
 - **Resources and prompts**, paging a cut result through a `samyama://`
-  resource, and `graph_execute_plan`: #2220.
+  resource, `graph_execute_plan`, and the `samyama_execute_plan` and
+  `samyama_read_resource` entry points #2215 names for `lazy` mode: #2220.
 - **Per-grant capabilities**: the HTTP route is held to the server's
   Read/Write/Admin roles; finer grants are #2216.
 - **Named subgraphs and tenants**: both transports serve the default graph.
