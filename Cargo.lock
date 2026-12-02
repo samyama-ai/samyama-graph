@@ -1486,6 +1486,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
+name = "fail"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5e43d0f78a42ad591453aedb1d7ae631ce7ee445c7643691055a9ed8d3b01c"
+dependencies = [
+ "log",
+ "once_cell",
+ "rand 0.8.8",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3700,6 +3711,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4181,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "samyama"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4197,6 +4218,7 @@ dependencies = [
  "criterion",
  "csv",
  "csv-core",
+ "fail",
  "flate2",
  "futures",
  "gungraun",
@@ -4256,12 +4278,13 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "turmoil",
  "uuid",
 ]
 
 [[package]]
 name = "samyama-cli"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "axum",
  "clap",
@@ -4281,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-convert"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "samyama",
  "serde",
@@ -4291,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-gpu"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "bytemuck",
  "cudarc",
@@ -4302,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-graph-algorithms"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "ndarray",
  "rand 0.8.8",
@@ -4315,12 +4338,12 @@ dependencies = [
 
 [[package]]
 name = "samyama-optimization"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "criterion",
  "ndarray",
  "rand 0.8.8",
- "rand_distr",
+ "rand_distr 0.4.3",
  "rayon",
  "serde",
  "tracing",
@@ -4328,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-sdk"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4367,6 +4390,12 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopeguard"
@@ -5191,6 +5220,21 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "turmoil"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0061c28f1469e94771bb8aa626ce6b29265c2fb5034115046a170b0cba2e33d2"
+dependencies = [
+ "bytes",
+ "indexmap",
+ "rand 0.9.5",
+ "rand_distr 0.5.1",
+ "scoped-tls",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "twox-hash"

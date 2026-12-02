@@ -12,6 +12,7 @@
 pub mod codec;
 pub mod content_hash;
 pub mod encryption;
+pub mod eval_gen;
 pub mod format;
 pub mod keys;
 pub mod persist;
@@ -158,6 +159,9 @@ pub fn write_file_if(
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         let stats = export_tenant_with_compression(store, &mut out, opts.compression_level)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
+        failpoint!(crate::failpoints::SNAPSHOT_FILE_SYNC, |arg: Option<String>| {
+            Err(Box::new(crate::failpoints::io_error(arg.as_deref())) as Box<dyn std::error::Error>)
+        });
         file.sync_all()?;
         Ok(stats)
     })();
@@ -514,6 +518,11 @@ impl<W> CountingWriter<W> {
 
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // The export's destination failing a write: a full disk, a dead
+        // volume (#2208).
+        failpoint!(crate::failpoints::SNAPSHOT_EXPORT_WRITE, |arg: Option<String>| {
+            Err(crate::failpoints::io_error(arg.as_deref()))
+        });
         let n = self.inner.write(buf)?;
         self.count += n as u64;
         Ok(n)
@@ -1193,6 +1202,10 @@ fn import_tenant_inner(
         if line.is_empty() {
             continue;
         }
+        // A read that fails part-way through the body (#2208).
+        failpoint!(crate::failpoints::SNAPSHOT_IMPORT_RECORD, |arg: Option<String>| {
+            Err(Box::new(crate::failpoints::io_error(arg.as_deref())) as Box<dyn std::error::Error>)
+        });
 
         // Peek at the type discriminator
         if line.contains("\"t\":\"n\"") {

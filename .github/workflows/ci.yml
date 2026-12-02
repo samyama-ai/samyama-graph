@@ -95,10 +95,27 @@ jobs:
       # one will do. Neither gates a merge -- see their files.
       catalogs: ${{ steps.filter.outputs.catalogs }}
       sortcost: ${{ steps.filter.outputs.sortcost }}
+      # Does the pull request change Rust that cargo-mutants can mutate? Only a
+      # pull request has a diff to restrict the mutants to, so a push never
+      # runs that job (#2205).
+      mutants: ${{ steps.filter.outputs.mutants }}
+      # Is a SonarCloud token configured? A job-level `if:` cannot read
+      # `secrets`, so the question is asked here and the job conditions on the
+      # answer. Unset -- which includes every pull request from a fork -- the
+      # SonarCloud job is skipped rather than failed (#2205).
+      sonar: ${{ steps.sonar.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Is SonarCloud configured
+        id: sonar
+        env:
+          HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+        run: |
+          echo "SONAR_TOKEN present: $HAS_SONAR_TOKEN"
+          echo "enabled=$HAS_SONAR_TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether the code suites need to run
         id: filter
@@ -112,7 +129,9 @@ jobs:
 
           # Anything that is not a PR -- a push to main, a re-run, a dispatch --
           # runs everything. main's history is what releases are cut from.
+          # Except the mutation run, which needs a pull request's diff.
           if [ "$EVENT" != "pull_request" ]; then
+            echo "mutants=false" >> "$GITHUB_OUTPUT"
             echo "event $EVENT: running the full suite"
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
@@ -125,6 +144,7 @@ jobs:
 
           if [ -z "${BASE:-}" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             echo "::warning::base commit unavailable; running the full suite"
+            echo "mutants=false" >> "$GITHUB_OUTPUT"
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
             echo "docs=true" >> "$GITHUB_OUTPUT"
@@ -264,6 +284,24 @@ jobs:
           fi
           echo "sortcost=$SORTCOST" >> "$GITHUB_OUTPUT"
 
+          # Library Rust that cargo-mutants can mutate: `src/` of the engine or
+          # of a workspace crate. Test files are excluded because cargo-mutants
+          # does not mutate tests, so a test-only change would start a
+          # twenty-minute build that finds nothing to do.
+          MUTANTS=false
+          for f in $CHANGED; do
+            if printf '%s' "$f" | grep -qE '^(src|crates/[^/]+/src)/.*\.rs$' \
+               && ! printf '%s' "$f" | grep -qE '(_cov_tests|_tests|/tests)\.rs$'; then
+              echo "requires the mutation run: $f"
+              MUTANTS=true
+              break
+            fi
+          done
+          if [ "$MUTANTS" = "false" ]; then
+            echo "no library Rust touched; the mutation run will be skipped"
+          fi
+          echo "mutants=$MUTANTS" >> "$GITHUB_OUTPUT"
+
   docs-gate:
     # CH-DOC-EXEC for a PR that changes documentation and no code (#1854).
     #
@@ -327,6 +365,30 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+      # The root workspace `exclude`s `sdk/python`, which resolves its own
+      # Cargo.lock. cargo-deny reads one workspace, so that lockfile was never
+      # audited -- and `excluded-lockfiles` only proves it resolves with
+      # `--locked`, not that what it pins is free of advisories. The two gates
+      # between them reported green while the Python wheel shipped three
+      # advisories that had each been fixed in the root lockfile and never
+      # mirrored here: url 2.5.8 (RUSTSEC-2026-0592, root fixed in #2342),
+      # rustls-webpki 0.103.15 and webpki-root-certs 1.0.9 (RUSTSEC-2026-0382
+      # and -0383, root fixed in #1933). publish-pypi.yml builds the wheel from
+      # this manifest, so an advisory here reaches users.
+      #
+      # `advisories bans sources` and not `check`: this workspace builds pyo3,
+      # whose build dependency `target-lexicon` is `Apache-2.0 WITH
+      # LLVM-exception`. That is not in deny.toml's allow list, and the root
+      # workspace never meets it because nothing there depends on pyo3. Adding
+      # it is a licence-policy decision that would apply to the root check too,
+      # so it is left alone rather than widened as a side effect of closing a
+      # security hole.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: advisories bans sources
+          manifest-path: sdk/python/Cargo.toml
 
       # The release generates an SBOM. Generating one here too means a broken SBOM
       # step is found on a pull request instead of during a release, which is the
@@ -408,10 +470,41 @@ jobs:
       # touches a file, and the big-bang stays available as a deliberate choice
       # rather than a prerequisite (#487).
 
+      # cargo-nextest, pinned: a runner upgrade changes how tests are scheduled
+      # and reported, so it should arrive in a diff, not overnight (#2205).
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151
+
       - name: Tests
+        # cargo-nextest rather than `cargo test` (#2205). Each test runs in its
+        # own process, so process-global state -- the persistence health flag,
+        # the slow-query ring, allocator counters -- cannot leak from one test
+        # into another, and binaries run concurrently instead of one after
+        # another. Same dev profile, same targets (lib, bins, tests and the
+        # `test = true` examples).
+        #
         # --no-fail-fast so one failing crate does not hide the rest; a PR
-        # author should see every failure in one run, not one per push.
-        run: cargo test --workspace --no-fail-fast
+        # author should see every failure in one run, not one per push. The
+        # `ci` profile in .config/nextest.toml has `retries = 0`: a test that
+        # fails once fails the run, on dev and main alike (#2120).
+        run: cargo nextest run --workspace --no-fail-fast --profile ci
+
+      - name: Doctests
+        # nextest does not run doctests, so they are a step of their own. Without
+        # it the ~20 doctests `cargo test` ran would silently stop running.
+        # Runs after a failed nextest step too, so both sets of failures show.
+        if: ${{ !cancelled() }}
+        run: cargo test --doc --workspace --no-fail-fast
+
+      - name: Keep the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+          if-no-files-found: warn
 
       # The image is pinned; CI is not. v1.10.0 shipped with no container
       # because the Dockerfile still said rust:1.85 while the resolved tree had
@@ -438,6 +531,45 @@ jobs:
         # The sweep runs these; here we only prove they still build, which is
         # what actually breaks when a signature changes.
         run: cargo check --workspace --all-targets
+
+  # Fault injection (#2208): failpoints at WAL append and sync, the RocksDB
+  # batch write and `.sgsnap` export and import, and a deterministic network
+  # simulation of the HTTP write path. Both suites need `--features
+  # failpoints`, which `cargo test --workspace` does not build, so they run
+  # here, beside `test` rather than inside it: the `test` job's time is
+  # unchanged. x86 only -- what they check is the engine's error handling,
+  # which does not differ by architecture. A short seed count here; the
+  # nightly runs a thousand. See docs/FAULT-INJECTION.md.
+  fault-injection:
+    name: fault injection
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-fault-injection
+
+      - name: Failpoint and network-simulation suites
+        # One thread: the fail registry and the persistence health flag are
+        # process-wide, so two of these tests at once would arm each other's
+        # faults.
+        env:
+          SAMYAMA_SIM_SEEDS: "12"
+        run: >-
+          cargo test --features failpoints
+          --test failpoint_recovery --test net_fault_simulation
+          -- --test-threads=1
 
   # The conformance gates, lifted out of `test` (#2173).
   #
@@ -886,9 +1018,29 @@ jobs:
           # Separate from ci-test: nothing compiled for Linux is reusable here.
           shared-key: ci-platforms
 
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151
+
+      # The same runner and profile as `test` (#2205), so a failure here and a
+      # failure there mean the same thing.
       - name: Tests
         shell: bash
-        run: cargo test --workspace --no-fail-fast
+        run: cargo nextest run --workspace --no-fail-fast --profile ci
+
+      - name: Doctests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo test --doc --workspace --no-fail-fast
+
+      - name: Keep the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 14
+          if-no-files-found: warn
 
   # CH-OBS (#2219, REL-10): the shipped bpftrace scripts against a live server.
   # bpftrace must list every USDT probe in src/usdt.rs; samyama-tail-latency.bt
@@ -1354,6 +1506,52 @@ jobs:
           SAMYAMA_BIN: ${{ github.workspace }}/target/release/samyama
         run: python -m pytest -v tests/
 
+  # SEC-MAC (#2218, REL-16): the shipped AppArmor profile, enforced on a real
+  # server through writes, an index build, a restart and a snapshot export and
+  # import -- failing on any denial -- then a confined root process must be
+  # refused /etc/shadow and starting a program, with both refusals in the
+  # kernel log. See scripts/apparmor_check.py. The KubeArmor policy is held to
+  # the same paths by tests/mac_profiles_agree.rs.
+  apparmor:
+    name: apparmor (shipped profile under a real workload)
+    needs: [changes, gates]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Discard any cached release executable
+        run: rm -f target/release/samyama
+
+      - name: Take the release binary from the test job
+        id: mac_release_binary
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: samyama-release
+          path: target/release
+
+      - name: Use it if it arrived, otherwise build it
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.mac_release_binary.outcome }}" = "success" ] && [ -f target/release/samyama ]; then
+            # An artifact download does not preserve the executable bit.
+            chmod +x target/release/samyama
+            echo "using the binary built by the test job"
+          else
+            echo "::notice::no release artifact; building the engine"
+            rm -f target/release/samyama
+            cargo build --release --bin samyama --locked
+          fi
+
+      - name: SEC-MAC
+        run: |
+          sudo apt-get install -y --no-install-recommends apparmor apparmor-utils >/dev/null
+          sudo python3 scripts/apparmor_check.py --bin target/release/samyama
+
   # API-09: the SDKs users already have keep working against this build.
   #
   # docs/VERSIONING.md promises that the previous minor's SDKs work against the
@@ -1616,6 +1814,437 @@ jobs:
           git clone --quiet --depth 1 --branch v3.2.5 https://github.com/testssl/testssl.sh "$RUNNER_TEMP/testssl"
           python3 scripts/tls_scan.py --bin target/release/samyama --testssl "$RUNNER_TEMP/testssl/testssl.sh"
 
+  # ---- Public-surface compatibility (#2205) ---------------------------------
+  #
+  # Both jobs below GATE (they are in `ci-ok`'s needs). Each compares this
+  # change's public surface with the base commit's and fails on a breaking
+  # difference, because the alternative is finding out from a user. A break
+  # that is intended is acknowledged by putting the `breaking-change` label on
+  # the pull request and re-running the job: the label is read when the job
+  # runs, so the acknowledgement is visible on the pull request, not hidden in
+  # a diff. docs/VERSIONING.md says which release a break belongs in.
+
+  # The library crates other people link against. `--release-type minor`
+  # because dev accumulates the next minor release: additions pass, removals
+  # and signature changes do not.
+  semver:
+    name: semver (public Rust API of the library crates)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      # Pinned, unlike the other jobs: cargo-semver-checks reads rustdoc's JSON,
+      # whose format changes between Rust releases, and each release of the
+      # tool supports a known range. 0.51.0 supports 1.99.
+      - uses: dtolnay/rust-toolchain@1.99.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-semver
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-semver-checks@0.51.0
+
+      - name: Compare with the base commit
+        id: check
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "::notice::no base commit to compare against; nothing checked"
+            exit 0
+          fi
+          # --default-features: by default the tool enables every feature it
+          # does not think unstable, which includes `cuda`, whose build script
+          # needs nvcc. The `gpu`/`cuda` feature-gated API is therefore not
+          # compared; everything a default build exposes is.
+          set +e
+          cargo semver-checks --baseline-rev "$BASE" --release-type minor --default-features \
+            -p samyama-sdk -p samyama-graph-algorithms -p samyama-optimization -p samyama-gpu
+          status=$?
+          set -e
+          # 1 is "a semver violation was found". Anything else non-zero (101:
+          # a crate's rustdoc did not build) is not a verdict on the API, and
+          # the label must not be able to wave it through.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            echo "::error::cargo-semver-checks exited $status without comparing the APIs"
+            echo "verdict=error" >> "$GITHUB_OUTPUT"
+            exit "$status"
+          fi
+          exit "$status"
+
+      - name: A break is acknowledged or it fails
+        if: steps.check.outcome == 'failure' && steps.check.outputs.verdict != 'error'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: scripts/ci_breaking_change_ack.sh "the public Rust API of a library crate"
+
+      - name: The check could not run
+        if: steps.check.outputs.verdict == 'error'
+        run: exit 1
+
+  # The HTTP API's contract. oasdiff's `breaking` check knows which OpenAPI
+  # differences break a client (a removed path, a newly required parameter, a
+  # narrowed response) and which do not.
+  openapi-breaking:
+    name: openapi-breaking (openapi/openapi.yaml against the base)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      OASDIFF_VERSION: "1.37.0"
+      OASDIFF_SHA256: eac87307d31d08c36800c58a409c247f1c5db37fbb72e2544402f22a87cbca3c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install oasdiff
+        # Pinned by version and checksum; not available from install-action.
+        run: |
+          set -euo pipefail
+          tarball="oasdiff_${OASDIFF_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v${OASDIFF_VERSION}/$tarball"
+          echo "$OASDIFF_SHA256  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/oasdiff"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/oasdiff" oasdiff
+          echo "$RUNNER_TEMP/oasdiff" >> "$GITHUB_PATH"
+
+      - name: Compare with the base commit
+        id: check
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BASE:openapi/openapi.yaml" 2>/dev/null; then
+            echo "::notice::the base commit has no openapi/openapi.yaml; nothing to compare"
+            exit 0
+          fi
+          git show "$BASE:openapi/openapi.yaml" > "$RUNNER_TEMP/base-openapi.yaml"
+          # Parse both first, so that a document oasdiff cannot read fails as
+          # an error rather than as a break the label could acknowledge.
+          if ! oasdiff diff "$RUNNER_TEMP/base-openapi.yaml" openapi/openapi.yaml > /dev/null; then
+            echo "::error::oasdiff could not read one of the documents"
+            echo "verdict=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          oasdiff breaking "$RUNNER_TEMP/base-openapi.yaml" openapi/openapi.yaml --fail-on ERR
+
+      - name: The check could not run
+        if: steps.check.outputs.verdict == 'error'
+        run: exit 1
+
+      - name: A break is acknowledged or it fails
+        if: steps.check.outcome == 'failure' && steps.check.outputs.verdict != 'error'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: scripts/ci_breaking_change_ack.sh "the HTTP API in openapi/openapi.yaml"
+
+  # ---- Report-only quality signals (#2205) ----------------------------------
+  #
+  # The three jobs below REPORT; none of them can block a merge. They are listed
+  # in UNGATED in tests/ci_gate_enumeration.rs, not in `ci-ok`'s needs, and none
+  # of them fails on what it measures -- only on failing to measure it. A gate
+  # that is red on arrival is a gate everybody learns to ignore (#487), so each
+  # starts as a number on the run page and becomes a gate, if it does, by a
+  # decision recorded in a diff.
+
+  # Diff coverage: of the lines this pull request adds or changes, how many does
+  # any test execute? Global coverage rewards assertion-free tests of old code;
+  # the changed lines are the ones a reviewer can do something about.
+  #
+  # `cargo llvm-cov nextest` runs the same suite as `test`, instrumented, in the
+  # dev profile. The lcov report also feeds the SonarCloud job; the Cobertura
+  # one feeds diff-cover, which writes the per-file table into the job summary.
+  coverage:
+    name: coverage (changed lines, report-only)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    # An instrumented build is a third full compilation of the workspace. The
+    # first run measures it; lower this once there is a number.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # diff-cover needs the base commit to diff against.
+          fetch-depth: 0
+
+      - name: Free runner disk
+        # Instrumented test binaries are larger than plain ones, and the plain
+        # ones already fill most of a hosted runner (see nightly.yml).
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Its own key: instrumented artifacts are useless to `test`, and
+          # `test`'s are useless here.
+          shared-key: ci-coverage
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151,cargo-llvm-cov@0.9.1
+
+      - name: Run the suite instrumented
+        # A failing test is `test`'s verdict to give, not this job's; the
+        # coverage of the tests that ran is still worth reporting.
+        continue-on-error: true
+        env:
+          NEXTEST_PROFILE: ci
+        run: cargo llvm-cov nextest --workspace --no-fail-fast --no-report
+
+      - name: Write the lcov and Cobertura reports
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --cobertura --output-path cobertura.xml
+          ls -la lcov.info cobertura.xml
+
+      - name: Diff coverage of the changed lines (report-only)
+        if: ${{ !cancelled() }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE:-}" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "::notice::no base commit to compare against; diff coverage not computed"
+            exit 0
+          fi
+          # Pinned: a new diff-cover can change what it counts as a changed line.
+          python3 -m pip install --quiet --user diff-cover==11.0.1
+          # No --fail-under. Report-only until a threshold is chosen on purpose.
+          diff-cover cobertura.xml --compare-branch="$BASE" \
+            --format markdown:diff-cover.md,json:diff-cover.json
+          {
+            echo "## Diff coverage of the changed lines (report-only, does not gate)"
+            echo
+            cat diff-cover.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the coverage reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            cobertura.xml
+            diff-cover.md
+            diff-cover.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  # Mutation testing of the changed code: does any test FAIL when the new code
+  # is wrong? Coverage says a line ran; a surviving mutant says no assertion
+  # noticed it change. That is the gap `*_cov_tests.rs`-style tests leave.
+  #
+  # Pull requests only, and only the mutants that overlap the diff
+  # (`--in-diff`). Bounded twice so it fits in a pull request:
+  #
+  #   - at most MAX_MUTANTS: a larger set is split into shards and shard 0 is
+  #     run, round-robin so the sample spans every changed file. The summary
+  #     says how many were skipped.
+  #   - each mutant is tested against its crate's UNIT tests (`-- --lib`). Every
+  #     mutant otherwise relinks ~550 integration-test binaries, which is hours
+  #     for a handful of mutants. The cost of this is a false "missed": a mutant
+  #     only an integration test catches. Read the list as "check these", not
+  #     as "these are untested".
+  #
+  # `--in-place` reuses the dev build `test` caches (the `ci-test` key, read
+  # only), and `--baseline skip` because `test` already proves the unmutated
+  # tree passes.
+  mutants:
+    name: mutants (changed code, report-only)
+    needs: changes
+    if: needs.changes.outputs.mutants == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      MAX_MUTANTS: "30"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          # Read only. `test` owns this key, and a mutated tree is not a build
+          # anyone should restore.
+          save-if: false
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-mutants@27.1.0,cargo-nextest@0.9.151
+
+      - name: The pull request's diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git diff "$BASE" "$HEAD" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          echo "$(grep -c '^+++ ' "$RUNNER_TEMP/pr.diff" || true) Rust files changed"
+
+      - name: Mutate the changed code (report-only)
+        run: |
+          set -uo pipefail
+          diff="$RUNNER_TEMP/pr.diff"
+          total=$(cargo mutants --in-diff "$diff" --list | grep -c . || true)
+          if [ "$total" -eq 0 ]; then
+            echo "no mutants overlap the diff"
+            echo "## Mutation testing: no mutants overlap the diff" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          shards=$(( (total + MAX_MUTANTS - 1) / MAX_MUTANTS ))
+          # The step runs under `bash -e`, so a non-zero exit would end it
+          # before the verdict below is read; `|| status=$?` keeps it alive.
+          status=0
+          echo "$total mutants overlap the diff; testing shard 0 of $shards"
+          echo "MUTANTS_TOTAL=$total" >> "$GITHUB_ENV"
+          echo "MUTANTS_SHARDS=$shards" >> "$GITHUB_ENV"
+          cargo mutants --in-place --in-diff "$diff" \
+            --test-tool nextest --baseline skip \
+            --shard "0/$shards" --sharding round-robin \
+            --timeout 300 --build-timeout 1200 \
+            -- --lib || status=$?
+          # 2 (mutants missed) and 3 (timeouts) are findings, and findings do
+          # not fail this job. Anything else means nothing was measured.
+          case "$status" in
+            0|2|3) echo "cargo-mutants exited $status" ;;
+            *) echo "::error::cargo-mutants exited $status, which is not a verdict on any mutant"; exit "$status" ;;
+          esac
+
+      - name: Summarise into the run page
+        if: ${{ !cancelled() }}
+        run: |
+          count() { cat "mutants.out/$1.txt" 2>/dev/null | grep -c . || true; }
+          {
+            echo "## Mutation testing of the changed code (report-only, does not gate)"
+            echo
+            echo "${MUTANTS_TOTAL:-0} mutants overlap the diff; shard 0 of ${MUTANTS_SHARDS:-1} tested against each crate's unit tests."
+            echo
+            for k in caught missed timeout unviable; do
+              echo "- $k: $(count "$k")"
+            done
+            if [ -s mutants.out/missed.txt ]; then
+              echo
+              echo "Missed by the unit tests -- an integration test may still catch these:"
+              echo '```'
+              cat mutants.out/missed.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep mutants.out
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: mutants.out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # SonarCloud New-Code analysis: clippy findings and the coverage above,
+  # judged on new code only, alongside the lint ratchet rather than instead of
+  # it (#487).
+  #
+  # SKIPPED unless a SONAR_TOKEN secret exists (the `changes` job reports
+  # whether it does), which includes every pull request from a fork. Nothing
+  # here waits for the quality gate, so this job cannot block a merge; the gate
+  # appears as SonarCloud's own check on the pull request, and requiring it is a
+  # branch-protection decision. Configuration is in sonar-project.properties.
+  sonarcloud:
+    name: sonarcloud (new-code analysis, report-only)
+    needs: [changes, coverage]
+    if: ${{ !cancelled() && needs.changes.outputs.sonar == 'true' && needs.coverage.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # SonarCloud attributes new code by blame; a shallow clone has none.
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          save-if: false
+
+      - name: Take the coverage reports
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage
+
+      - name: Clippy findings as JSON
+        # SonarCloud imports a report; it does not run clippy itself. The
+        # findings are not a verdict here -- LINT-RATCHET gives that.
+        run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json || true
+
+      - name: SonarCloud scan
+        uses: SonarSource/sonarqube-scan-action@v8.4.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
   # Folded in from `kg-catalogs.yml` and `sort-measurement.yml`, which were the
   # only other workflows a pull request triggered. Called rather than copied, so
   # each still has one definition and keeps its own schedule and dispatch.
@@ -1653,8 +2282,10 @@ jobs:
       - triage-sla-contract
       - supply-chain
       - test
+      - fault-injection
       - gates
       - docs-gate
+      - apparmor
       - sdks
       - snapshot-portability
       - snapshot-portability-read
@@ -1663,6 +2294,8 @@ jobs:
       - excluded-lockfiles
       - platforms
       - tls-scan
+      - semver
+      - openapi-breaking
     runs-on: ubuntu-24.04
     steps:
       - name: Every suite either succeeded or was skipped
