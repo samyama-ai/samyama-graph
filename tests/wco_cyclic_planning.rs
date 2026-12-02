@@ -236,7 +236,7 @@ fn native_count(store: &GraphStore, cypher: &str) -> i64 {
     }
 }
 
-/// #2249: with the graph-native planner (the default since #1729) four of the
+/// #2249: with the graph-native planner (the default from #1729 to v1.18.0) four of the
 /// five phrasings closed the cycle by expand-and-test: its plan puts
 /// relationship-uniqueness Filters between the hops, and the TrieJoin rewrite
 /// cannot merge across them without losing parallel relationships. A cyclic

@@ -4998,7 +4998,8 @@ impl QueryPlanner {
             // which counts parallel relationships correctly. The enumerator's
             // plan closes it with an ExpandInto behind relationship-uniqueness
             // Filters, which its TrieJoin rewrite cannot merge across, so with
-            // the graph-native planner on (the default since #1729) cyclic
+            // the graph-native planner on (the default from #1729 until
+            // v1.18.0, opt-in since) cyclic
             // patterns lost their worst-case-optimal join (#2249, PERF-07).
             // Until the enumerator's TrieJoin binds relationships with their
             // multiplicity, a cycle goes to the planner that plans it right.
