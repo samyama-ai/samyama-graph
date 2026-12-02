@@ -91,8 +91,11 @@ many of them rather than a few, and a centrality ranking comes highest score
 first. On a 31,128-node graph `algo.pageRank` returns the top 20 in about 5 KB.
 
 **Errors the model can act on.** A tool that fails returns `isError: true`
-with the reason as text, which is how MCP reports tool errors. A malformed
-message, an unknown method or an unknown tool is a JSON-RPC error.
+with the reason as text, which is how MCP reports tool errors. An unknown
+method or tool is a JSON-RPC error. A malformed message is a JSON-RPC error
+over stdio; over HTTP, a body that is not one JSON-RPC message to the server
+(not JSON, not an object, `jsonrpc` other than `"2.0"`, no string `method`,
+`params` not an object) is a `400` with `{"error": "..."}`.
 
 ## Protocol
 

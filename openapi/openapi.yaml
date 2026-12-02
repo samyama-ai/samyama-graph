@@ -1357,10 +1357,14 @@ paths:
         (`graph_discover_schema`, `graph_search_tools`, `graph_query_readonly`,
         `graph_lookup_entity`, `graph_traverse`, `graph_hybrid_search`,
         `graph_run_algorithm`), every value is bound as a parameter, and each
-        answer is cut to a bounded number of rows and bytes. A protocol error
-        is a JSON-RPC `error` in a 200 response, as JSON-RPC carries it; a
-        notification is accepted with 202 and no body. The same server runs
-        over stdio as `samyama mcp --snapshot <file>`.
+        answer is cut to a bounded number of rows and bytes. A body that is
+        not one JSON-RPC message to the server (not JSON, not an object,
+        `jsonrpc` other than `"2.0"`, no string `method`, `params` not an
+        object) is refused with 400. A well-formed request that fails (an
+        unknown method or tool, bad arguments) is a JSON-RPC `error` in a 200
+        response, as JSON-RPC carries it; a notification is accepted with 202
+        and no body. The same server runs over stdio as
+        `samyama mcp --snapshot <file>`.
       requestBody:
         required: true
         content:
@@ -1401,6 +1405,16 @@ paths:
                         type: string
         '202':
           description: A notification, accepted; no body
+        '400':
+          description: The body is not one JSON-RPC request or notification to the server
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
         '403':
           description: The credential may not read the default graph
           content:

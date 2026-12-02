@@ -82,3 +82,38 @@ async fn the_route_needs_a_credential_when_the_server_has_them() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.unwrap()["result"], json!({}));
 }
+
+#[tokio::test]
+async fn a_body_that_is_not_a_message_to_the_server_is_a_400_and_a_failing_request_a_200() {
+    let app = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0).router();
+    let raw = |body: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    // Each breaks one constraint of the documented request body; the reason
+    // names it, in the server's {"error": "..."} shape.
+    for (body, reason) in [
+        ("{not json", "not JSON"),
+        (r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, "batches are not served"),
+        (r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#, "jsonrpc must be"),
+        (r#"{"id":1,"method":"ping"}"#, "jsonrpc must be"),
+        (r#"{"jsonrpc":"2.0","id":1}"#, "method must be a string"),
+        (r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, "takes no responses"),
+        (r#"{"jsonrpc":"2.0","id":1,"method":7}"#, "method must be a string"),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":[1]}"#, "params must be an object"),
+        (r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":"x"}"#, "params must be an object"),
+    ] {
+        let (status, out) = send(&app, raw(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error = out.as_ref().and_then(|v| v["error"].as_str()).unwrap_or_default().to_string();
+        assert!(error.contains(reason), "{body}: {error:?}");
+    }
+    // Well formed but failing: a JSON-RPC error in a 200, as before.
+    let (status, out) = send(&app, raw(r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out.unwrap()["error"]["code"], -32601);
+}
