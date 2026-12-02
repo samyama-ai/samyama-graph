@@ -24,6 +24,8 @@
 use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
+use crate::graph::types::NodeId;
+
 use super::monoid::{Fenwick, RollupOp, RollupValue, SegmentTree};
 use super::poset::{HierarchyError, HierarchyResult, Poset};
 
@@ -468,6 +470,192 @@ impl OehIndex {
     /// Chain width, if the chain encoding was selected.
     pub fn width(&self) -> Option<usize> {
         self.width
+    }
+
+    /// Apply a covering-edge insertion when the current embedding can absorb it locally.
+    ///
+    /// This intentionally declines new nodes, cycle-forming edges, and chain edges that
+    /// would invalidate the existing topological order. Callers mark the entry stale on
+    /// `false`, preserving the existing rebuild fallback for unsupported mutations.
+    pub(crate) fn insert_covering_edge(&mut self, child: NodeId, parent: NodeId) -> bool {
+        let (Some(c), Some(p)) = (self.poset.idx(child), self.poset.idx(parent)) else {
+            return false;
+        };
+        if self.poset.parents(c).contains(&p) {
+            return true;
+        }
+        if self.subsumes(p, c) {
+            return false;
+        }
+        if self
+            .poset
+            .topo_rank(c)
+            .zip(self.poset.topo_rank(p))
+            .is_none_or(|(child_rank, parent_rank)| child_rank >= parent_rank)
+        {
+            return false;
+        }
+        if matches!(self.encoding, Encoding::NestedSet | Encoding::NearTree) {
+            let exceptions = match &self.data {
+                EncodingData::NestedSet { .. } => 0,
+                EncodingData::NearTree { exceptions, .. } => exceptions.len(),
+                EncodingData::Chain { .. } => unreachable!(),
+            };
+            if exceptions + 1 > exception_cap_for(self.poset.n()) {
+                return false;
+            }
+        }
+
+        // Keep this set before inserting the edge: it is exactly the nodes whose
+        // descendant fibers can gain reachability through `parent`.
+        let affected = self.ancestors_including(p);
+        self.poset.add_edge(c, p);
+        match self.encoding {
+            Encoding::NestedSet => {
+                let data = std::mem::replace(
+                    &mut self.data,
+                    EncodingData::NestedSet {
+                        tin: Vec::new(),
+                        tout: Vec::new(),
+                        inv: Vec::new(),
+                    },
+                );
+                let EncodingData::NestedSet { tin, tout, inv } = data else {
+                    unreachable!("encoding and representation agree")
+                };
+                let mut exceptions = vec![(c, p)];
+                exceptions.sort_unstable_by_key(|&(child, _)| tin[child as usize]);
+                self.data = EncodingData::NearTree {
+                    tin,
+                    tout,
+                    inv,
+                    exceptions,
+                };
+                self.encoding = Encoding::NearTree;
+                // Nested-set range structures no longer describe descendant sets once
+                // an exception edge is present. Near-tree roll-ups fold the exact
+                // descendant set, so switch every registered monoid to that path too.
+                for rollup in self.rollups.values_mut() {
+                    *rollup = RollupData::FoldSet;
+                }
+            }
+            Encoding::NearTree => {
+                let EncodingData::NearTree { tin, exceptions, .. } = &mut self.data else {
+                    unreachable!("encoding and representation agree")
+                };
+                exceptions.push((c, p));
+                exceptions.sort_unstable_by_key(|&(child, _)| tin[child as usize]);
+            }
+            Encoding::Chain => self.recompute_chain_reach(&affected),
+        }
+        true
+    }
+
+    /// Apply a covering-edge deletion when it is represented as a near-tree exception or
+    /// the index uses chain reachability. Tree-forest edge removal needs a relabel and is
+    /// deliberately left to the rebuild path.
+    pub(crate) fn remove_covering_edge(&mut self, child: NodeId, parent: NodeId) -> bool {
+        let (Some(c), Some(p)) = (self.poset.idx(child), self.poset.idx(parent)) else {
+            return false;
+        };
+        if !self.poset.parents(c).contains(&p) {
+            return true;
+        }
+        let is_exception = match &self.data {
+            EncodingData::NearTree { exceptions, .. } => exceptions.contains(&(c, p)),
+            _ => false,
+        };
+        if let EncodingData::Chain { chain_of, .. } = &self.data {
+            let (child_chain, child_pos) = chain_of[c as usize];
+            let (parent_chain, parent_pos) = chain_of[p as usize];
+            if child_chain == parent_chain && parent_pos + 1 == child_pos {
+                // Removing a path edge can make two nodes in the fixed chain
+                // decomposition incomparable; this embedding cannot be patched locally.
+                return false;
+            }
+        }
+        if self.encoding != Encoding::Chain && !is_exception {
+            return false;
+        }
+        let affected = self.ancestors_including(p);
+        if is_exception {
+            if let EncodingData::NearTree { exceptions, .. } = &mut self.data {
+                exceptions.retain(|&edge| edge != (c, p));
+            }
+        }
+        self.poset.remove_edge(c, p);
+        if self.encoding == Encoding::Chain {
+            self.recompute_chain_reach(&affected);
+        }
+        true
+    }
+
+    fn ancestors_including(&self, start: u32) -> std::collections::HashSet<u32> {
+        let mut found = std::collections::HashSet::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if found.insert(node) {
+                stack.extend_from_slice(self.poset.parents(node));
+            }
+        }
+        found
+    }
+
+    /// Recompute only the upward closure affected by one chain edge. Kahn ordering over
+    /// that induced subgraph keeps the work proportional to affected ancestors and their
+    /// covering edges rather than the whole hierarchy.
+    fn recompute_chain_reach(&mut self, affected: &std::collections::HashSet<u32>) {
+        let EncodingData::Chain {
+            chain_of,
+            reach,
+            ..
+        } = &mut self.data
+        else {
+            return;
+        };
+        let mut pending: HashMap<u32, usize> = affected
+            .iter()
+            .map(|&node| {
+                (
+                    node,
+                    self.poset
+                        .children(node)
+                        .iter()
+                        .filter(|child| affected.contains(child))
+                        .count(),
+                )
+            })
+            .collect();
+        let mut ready: Vec<u32> = pending
+            .iter()
+            .filter_map(|(&node, &count)| (count == 0).then_some(node))
+            .collect();
+        while let Some(node) = ready.pop() {
+            let (own_chain, own_pos) = chain_of[node as usize];
+            let mut merged = HashMap::new();
+            merged.insert(own_chain, own_pos);
+            for &child in self.poset.children(node) {
+                for &(chain, pos) in &reach[child as usize] {
+                    merged
+                        .entry(chain)
+                        .and_modify(|old: &mut u32| *old = (*old).min(pos))
+                        .or_insert(pos);
+                }
+            }
+            let mut row: Vec<_> = merged.into_iter().collect();
+            row.sort_unstable_by_key(|&(chain, _)| chain);
+            reach[node as usize] = row;
+            for &parent in self.poset.parents(node) {
+                if let Some(count) = pending.get_mut(&parent) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.push(parent);
+                    }
+                }
+            }
+            pending.remove(&node);
+        }
+        debug_assert!(pending.is_empty(), "affected closure must remain acyclic");
     }
 
     /// Is every node under `root` reachable from it by exactly one path?
@@ -1152,6 +1340,31 @@ mod tests {
             .collect()
     }
 
+    fn poset_edges(poset: &Poset) -> Vec<(NodeId, NodeId)> {
+        (0..poset.n() as u32)
+            .flat_map(|child| {
+                poset
+                    .parents(child)
+                    .iter()
+                    .map(move |&parent| (poset.node_at(child), poset.node_at(parent)))
+            })
+            .collect()
+    }
+
+    fn assert_same_answers(left: &OehIndex, right: &OehIndex) {
+        for x in 0..left.poset().n() as u32 {
+            let x_id = left.poset().node_at(x);
+            for y in 0..left.poset().n() as u32 {
+                let y_id = left.poset().node_at(y);
+                assert_eq!(left.subsumes_ids(x_id, y_id), right.subsumes_ids(x_id, y_id));
+            }
+            assert_eq!(
+                left.rollup_id(x_id, RollupOp::Sum),
+                right.rollup_id(x_id, RollupOp::Sum)
+            );
+        }
+    }
+
     // ---- probe -------------------------------------------------------------
 
     #[test]
@@ -1628,6 +1841,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chain_topology_insert_and_delete_match_full_rebuild() {
+        let original = layered_dag(3, 12);
+        let mut updated = OehIndex::build(original.clone()).unwrap();
+        assert_eq!(updated.encoding(), Encoding::Chain);
+        updated.set_measure(unit_measure(original.n()), &[RollupOp::Sum]);
+
+        // The bottom-layer node 3 is not reachable from the top-layer node 24 until this
+        // edge is inserted. Its existing topological rank already respects child -> parent.
+        let (child, parent) = (nid(24), nid(3));
+        let mut edges = poset_edges(&original);
+        edges.push((child, parent));
+        let expected_poset = Poset::from_edges(edges.clone(), std::iter::empty()).unwrap();
+        let mut expected = OehIndex::build(expected_poset).unwrap();
+        expected.set_measure(unit_measure(expected.poset().n()), &[RollupOp::Sum]);
+
+        assert!(updated.insert_covering_edge(child, parent));
+        assert_same_answers(&updated, &expected);
+
+        assert!(updated.remove_covering_edge(child, parent));
+        let rebuilt_original = OehIndex::build(original).unwrap();
+        let mut rebuilt_original = rebuilt_original;
+        rebuilt_original.set_measure(unit_measure(rebuilt_original.poset().n()), &[RollupOp::Sum]);
+        assert_same_answers(&updated, &rebuilt_original);
+    }
+
+    #[test]
+    fn tree_topology_insert_converts_nested_set_to_near_tree() {
+        let original = balanced_tree(3, 3);
+        let mut updated = OehIndex::build(original.clone()).unwrap();
+        assert_eq!(updated.encoding(), Encoding::NestedSet);
+        updated.set_measure(ramp_measure(original.n()), &[RollupOp::Sum]);
+        let (child, parent) = (nid(4), nid(2));
+        let mut edges = poset_edges(&original);
+        edges.push((child, parent));
+        let expected_poset = Poset::from_edges(edges, std::iter::empty()).unwrap();
+        let mut expected = OehIndex::build(expected_poset).unwrap();
+        expected.set_measure(ramp_measure(expected.poset().n()), &[RollupOp::Sum]);
+
+        assert!(updated.insert_covering_edge(child, parent));
+        assert_eq!(updated.encoding(), Encoding::NearTree);
+        assert_same_answers(&updated, &expected);
+
+        assert!(updated.remove_covering_edge(child, parent));
+        let mut rebuilt_original = OehIndex::build(original.clone()).unwrap();
+        rebuilt_original.set_measure(ramp_measure(original.n()), &[RollupOp::Sum]);
+        assert_same_answers(&updated, &rebuilt_original);
     }
 
     #[test]

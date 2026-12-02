@@ -120,6 +120,8 @@ pub struct Poset {
     children: Vec<Vec<u32>>,
     /// Topological order with every child before its parents.
     topo_up: Vec<u32>,
+    /// Position of each node in `topo_up`, for local dynamic-order checks.
+    topo_rank: Vec<u32>,
     /// Number of distinct covering edges.
     edge_count: usize,
 }
@@ -208,12 +210,17 @@ impl Poset {
         }
 
         let topo_up = Self::topo_sort_up(&parents, &children, n, &nodes)?;
+        let mut topo_rank = vec![0; n];
+        for (rank, &node) in topo_up.iter().enumerate() {
+            topo_rank[node as usize] = rank as u32;
+        }
         Ok(Poset {
             nodes,
             index_of,
             parents,
             children,
             topo_up,
+            topo_rank,
             edge_count,
         })
     }
@@ -406,6 +413,39 @@ impl Poset {
     /// Topological order, every child before its parents.
     pub fn topo_up(&self) -> &[u32] {
         &self.topo_up
+    }
+
+    /// Topological rank, or `None` if a caller supplied an invalid dense index.
+    pub(crate) fn topo_rank(&self, node: u32) -> Option<u32> {
+        self.topo_rank.get(node as usize).copied()
+    }
+
+    /// Add one already-validated covering edge. Returns false for a duplicate.
+    pub(crate) fn add_edge(&mut self, child: u32, parent: u32) -> bool {
+        if self.parents[child as usize].contains(&parent) {
+            return false;
+        }
+        self.parents[child as usize].push(parent);
+        self.parents[child as usize].sort_unstable();
+        self.children[parent as usize].push(child);
+        self.children[parent as usize].sort_unstable();
+        self.edge_count += 1;
+        true
+    }
+
+    /// Remove one covering edge. Returns false when it was absent.
+    pub(crate) fn remove_edge(&mut self, child: u32, parent: u32) -> bool {
+        let parents = &mut self.parents[child as usize];
+        let Some(at) = parents.iter().position(|&p| p == parent) else {
+            return false;
+        };
+        parents.remove(at);
+        let children = &mut self.children[parent as usize];
+        if let Some(at) = children.iter().position(|&c| c == child) {
+            children.remove(at);
+        }
+        self.edge_count -= 1;
+        true
     }
 
     /// Topological order, every parent before its children.
