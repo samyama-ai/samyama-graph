@@ -2382,3 +2382,42 @@ async fn auto_embed_into_an_index_of_the_wrong_dimension_stores_nothing() {
         0
     );
 }
+
+// ------------------------------------------------------------------
+// Read-only reference data (#2217). tests/reference_read_only.rs covers the
+// whole path; these keep the guard itself under the library tests too.
+// ------------------------------------------------------------------
+
+fn store_with_reference_node() -> (GraphStore, NodeId, NodeId) {
+    let mut store = GraphStore::new();
+    let hub = store.create_node("Drug");
+    let local = store.create_node("Note");
+    store.set_reference_labels(std::iter::once(Label::new("Drug")).collect());
+    (store, hub, local)
+}
+
+#[test]
+fn reference_labels_are_stored_when_they_change() {
+    let (mut store, _, _) = store_with_reference_node();
+    assert_eq!(store.reference_labels(), vec![Label::new("Drug")]);
+
+    store.set_reference_labels(HashSet::new());
+    assert!(store.reference_labels().is_empty());
+}
+
+#[test]
+fn a_reference_node_is_refused_and_a_local_node_is_not() {
+    let (store, hub, local) = store_with_reference_node();
+    let err = store.check_reference_node(hub).unwrap_err();
+    assert!(err.to_string().contains("ReadOnlyReference"), "{err}");
+    assert!(store.check_reference_node(local).is_ok());
+}
+
+#[test]
+fn a_replace_import_may_write_reference_nodes_and_the_lock_returns_after() {
+    let (mut store, hub, _) = store_with_reference_node();
+    assert!(store
+        .with_reference_unlocked(|s| s.check_reference_node(hub))
+        .is_ok());
+    assert!(store.check_reference_node(hub).is_err());
+}
