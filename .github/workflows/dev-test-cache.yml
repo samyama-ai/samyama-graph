@@ -1,0 +1,57 @@
+name: Dev test-build cache
+
+on:
+  push:
+    branches: [dev]
+
+# Keep the cache producer tied to the trusted dev branch. A newer dev push may
+# replace a pending warm-up, but it must not cancel the running one before it
+# can save its cache.
+concurrency:
+  group: dev-test-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  warm:
+    name: warm (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # PRs targeting dev may restore this trusted base-branch cache. GitHub
+      # keeps PR refs isolated, so untrusted PRs cannot write into this cache.
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+        with:
+          shared-key: ci-test
+          # This workflow only runs on trusted pushes to dev. Preserve usable
+          # dependency artifacts if compilation fails; cancelled jobs may not
+          # reach this action's post-job save step.
+          cache-on-failure: true
+
+      # The normal PR job still executes the complete test suite. This trusted
+      # producer only needs to build the test targets so dependency artifacts
+      # are available to PRs; skip work when the matching cache already exists.
+      - name: Compile workspace test targets for the cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo test --workspace --no-run --locked
