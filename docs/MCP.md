@@ -54,9 +54,9 @@ request.
 ## Tool modes
 
 Every tool's schema is sent to the model on every turn, including turns that
-have nothing to do with the graph. The Python generator registers a tool per
-label, relationship type, index and algorithm, so a graph of 30 labels and 50
-relationship types lists over two hundred tools. The tool mode decides how
+have nothing to do with the graph. The Python generator registers tools per
+label, relationship type, index and algorithm, so on a graph of 30 labels and 50
+relationship types it lists 165 tools, about 31,700 tokens. The tool mode decides how
 much a client is shown:
 
 | Mode | `tools/list` | On 30 labels + 50 types |
