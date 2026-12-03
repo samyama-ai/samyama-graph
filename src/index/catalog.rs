@@ -97,6 +97,12 @@ pub enum IndexDefinition {
         edge_types: Vec<String>,
         predicates: Vec<(String, String)>,
     },
+    /// A label whose nodes are reference data a hub sent down (#2217): read-only
+    /// to local writes, changed only by the next replace import. Not an index,
+    /// but a rule that must survive a restart, as a unique constraint does: one
+    /// that did not would let local writes change the hub's data after a
+    /// reboot. Last, for the reasons `VectorParams` is.
+    ReferenceLabel { label: String },
 }
 
 /// Every index declaration a tenant has, as one record.

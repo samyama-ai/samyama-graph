@@ -3180,6 +3180,18 @@ impl<'a> CsvImport<'a> {
             return Ok(());
         }
 
+        // Nodes under a reference label are the hub's (#2217): refused before
+        // the first one, as a quota breach is.
+        if let Err(e) = crate::store_lock::read(&self.state.store)
+            .await
+            .check_reference_labels([&crate::graph::Label::new(self.form.label.as_str())])
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({ "error": e.to_string(), "nodes_created": 0 })),
+            )
+                .into_response());
+        }
         // The quota is asked per batch, with the rows of the batches before
         // this one already counted as used; a breach takes those back out
         // (#1483).
@@ -3546,6 +3558,10 @@ pub async fn import_json_handler(
     const REPORTED_ERRORS: usize = 20;
     let outcome = state
         .mutate(&payload.graph, |store_guard| {
+            // Nodes under a reference label are the hub's (#2217).
+            store_guard
+                .check_reference_labels([&crate::graph::Label::new(payload.label.as_str())])
+                .map_err(|e| e.to_string())?;
             // Checked against the store under the write lock, before the
             // first node, so an index created between the check and the
             // write cannot slip a mismatch past it.

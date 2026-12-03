@@ -1364,6 +1364,19 @@ pub struct GraphStore {
     /// catalog; see [`crate::graph::retention`].
     retention: crate::graph::retention::RetentionRules,
 
+    /// The labels of the reference data a hub sent down (#2217): the labels
+    /// of the last snapshot a replace import applied. A node carrying one is
+    /// read-only to local writes; only the next replace import changes it.
+    /// Persisted through the index catalog. Empty, the usual case, costs a
+    /// write one `is_empty` check.
+    reference_labels: HashSet<Label>,
+
+    /// Above zero while a replace import runs, the one writer allowed to
+    /// change reference data, including when its own rollback puts reference
+    /// data back. No other write can have changed reference data, so no other
+    /// rollback has any to put back.
+    reference_unlocked: u32,
+
     /// Named subgraphs, by name (#337). Persisted through the index catalog;
     /// see [`crate::graph::subgraph`].
     subgraphs: std::collections::BTreeMap<String, Arc<crate::graph::subgraph::SubgraphScope>>,
@@ -1524,6 +1537,8 @@ impl GraphStore {
             graph_projections: Arc::new(crate::graph::projection::GraphProjections::new()),
             features: Arc::new(crate::graph::feature::FeatureRegistry::new()),
             retention: Default::default(),
+            reference_labels: HashSet::new(),
+            reference_unlocked: 0,
             subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
             edge_columns: ColumnStore::new(),
@@ -2607,6 +2622,7 @@ NodeDeleted { id, .. } => {
         key: impl Into<String>,
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
+        self.check_reference_node(node_id)?;
         self.invalidate_statistics_cache();
         let key_str = key.into();
         let val = value.into();
@@ -2786,6 +2802,7 @@ NodeDeleted { id, .. } => {
         key: impl Into<String>,
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
+        self.check_reference_edge(edge_id)?;
         let key_str = key.into();
         let val = value.into();
         if !property_is_storable(&val) {
@@ -2817,6 +2834,7 @@ NodeDeleted { id, .. } => {
         tenant_id: &str,
         id: NodeId
     ) -> GraphResult<Node> {
+        self.check_reference_node(id)?;
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
         let latest_node = self.get_node(id).ok_or(GraphError::NodeNotFound(id))?.clone();
@@ -2961,6 +2979,7 @@ NodeDeleted { id, .. } => {
         node_id: NodeId,
         label: &Label,
     ) -> GraphResult<bool> {
+        self.check_reference_node(node_id)?;
         self.invalidate_statistics_cache();
         let idx = node_id.as_u64() as usize;
 
@@ -3053,6 +3072,11 @@ NodeDeleted { id, .. } => {
         label: Label,
         enforce_unique: bool,
     ) -> GraphResult<()> {
+        // A reference node keeps the hub's labels, and a local node may not
+        // take a reference label: that would make it reference data the hub
+        // never sent.
+        self.check_reference_node(node_id)?;
+        self.check_reference_labels(std::iter::once(&label))?;
         let idx = node_id.as_u64() as usize;
         let (had, last_write) = self
             .get_node(node_id)
@@ -3204,6 +3228,7 @@ NodeDeleted { id, .. } => {
         target: NodeId,
         edge_type: impl Into<EdgeType>,
     ) -> GraphResult<EdgeId> {
+        self.check_reference_endpoints(source, target)?;
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
@@ -3257,6 +3282,7 @@ NodeDeleted { id, .. } => {
         target: NodeId,
         edge_type: impl Into<EdgeType>,
     ) -> GraphResult<EdgeId> {
+        self.check_reference_endpoints(source, target)?;
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
@@ -3363,6 +3389,7 @@ NodeDeleted { id, .. } => {
         edge_type: impl Into<EdgeType>,
         properties: PropertyMap,
     ) -> GraphResult<EdgeId> {
+        self.check_reference_endpoints(source, target)?;
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
@@ -3701,6 +3728,7 @@ NodeDeleted { id, .. } => {
 
     /// Delete an edge
     pub fn delete_edge(&mut self, id: EdgeId) -> GraphResult<Edge> {
+        self.check_reference_edge(id)?;
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
 
@@ -6096,6 +6124,120 @@ NodeDeleted { id, .. } => {
         Ok(txn.version)
     }
 
+    /// The labels whose nodes are read-only reference data (#2217), sorted.
+    pub fn reference_labels(&self) -> Vec<Label> {
+        let mut v: Vec<Label> = self.reference_labels.iter().cloned().collect();
+        v.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        v
+    }
+
+    /// Declare which labels are reference data. Called by a replace import
+    /// with the labels of the snapshot it applied, so the set follows the
+    /// hub: a label the hub stops sending is local data again.
+    pub fn set_reference_labels(&mut self, labels: HashSet<Label>) {
+        if labels != self.reference_labels {
+            self.reference_labels = labels;
+            self.mark_index_catalog_changed();
+        }
+    }
+
+    /// Run `body` with reference data writable: a replace import.
+    pub fn with_reference_unlocked<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        self.reference_unlocked += 1;
+        let out = body(self);
+        self.reference_unlocked -= 1;
+        out
+    }
+
+    fn reference_guarded(&self) -> bool {
+        !self.reference_labels.is_empty() && self.reference_unlocked == 0
+    }
+
+    fn reference_label_of(&self, id: NodeId) -> Option<Label> {
+        let node = self.get_node(id)?;
+        let mut held: Vec<&Label> = node
+            .labels
+            .iter()
+            .filter(|l| self.reference_labels.contains(*l))
+            .collect();
+        held.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        held.first().map(|l| (*l).clone())
+    }
+
+    fn reference_refusal(what: String) -> GraphError {
+        GraphError::ConstraintViolation(format!(
+            "ReadOnlyReference: {what} is reference data sent by the hub, and only \
+             the next replace import (`POST /api/snapshot/import?replace_key=...`) \
+             can change it"
+        ))
+    }
+
+    /// Refuse a local write to a reference node. A node that does not exist
+    /// passes: the write reports that itself.
+    pub fn check_reference_node(&self, id: NodeId) -> GraphResult<()> {
+        if !self.reference_guarded() {
+            return Ok(());
+        }
+        match self.reference_label_of(id) {
+            Some(l) => Err(Self::reference_refusal(format!(
+                "node {} (:{})",
+                id.as_u64(),
+                l.as_str()
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a local write that would put a node under a reference label:
+    /// creating one, or adding the label to a local node.
+    pub fn check_reference_labels<'a>(
+        &self,
+        labels: impl IntoIterator<Item = &'a Label>,
+    ) -> GraphResult<()> {
+        if !self.reference_guarded() {
+            return Ok(());
+        }
+        let mut hit: Vec<&Label> = labels
+            .into_iter()
+            .filter(|l| self.reference_labels.contains(*l))
+            .collect();
+        hit.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        match hit.first() {
+            Some(l) => Err(Self::reference_refusal(format!("a node labelled :{}", l.as_str()))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a local write to a relationship between two reference nodes:
+    /// those are the hub's. A relationship with a local end is local data,
+    /// which is how an incident is linked to the asset it happened on.
+    pub fn check_reference_endpoints(&self, source: NodeId, target: NodeId) -> GraphResult<()> {
+        if !self.reference_guarded() {
+            return Ok(());
+        }
+        match (self.reference_label_of(source), self.reference_label_of(target)) {
+            (Some(a), Some(b)) => Err(Self::reference_refusal(format!(
+                "the relationship between node {} (:{}) and node {} (:{})",
+                source.as_u64(),
+                a.as_str(),
+                target.as_u64(),
+                b.as_str()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// `check_reference_endpoints` for an existing relationship.
+    pub fn check_reference_edge(&self, id: EdgeId) -> GraphResult<()> {
+        if !self.reference_guarded() {
+            return Ok(());
+        }
+        match self.get_edge(id) {
+            Some(e) => self.check_reference_endpoints(e.source, e.target),
+            None => Ok(()),
+        }
+    }
+
     /// Run one write statement so that it lands whole or not at all (#1593).
     ///
     /// The statement runs as a session transaction of its own: on `Err` it is
@@ -6928,6 +7070,9 @@ NodeDeleted { id, .. } => {
             max_age_ms: rule.max_age_ms,
             max_records: rule.max_records,
         }));
+        definitions.extend(self.reference_labels().into_iter().map(|l| {
+            IndexDefinition::ReferenceLabel { label: l.as_str().to_string() }
+        }));
         definitions.extend(self.subgraphs.values().map(|scope| {
             let d = scope.definition();
             IndexDefinition::Subgraph {
@@ -6969,6 +7114,9 @@ NodeDeleted { id, .. } => {
             }
             IndexDefinition::Subgraph { name, .. } => {
                 (8u8, name.clone(), String::new(), String::new())
+            }
+            IndexDefinition::ReferenceLabel { label } => {
+                (9u8, label.clone(), String::new(), String::new())
             }
         });
         IndexCatalog { definitions }
@@ -7191,6 +7339,9 @@ NodeDeleted { id, .. } => {
                             max_records: *max_records,
                         },
                     );
+                }
+                IndexDefinition::ReferenceLabel { label } => {
+                    self.reference_labels.insert(Label::new(label));
                 }
                 IndexDefinition::Subgraph { name, labels, edge_types, predicates } => {
                     let definition = crate::graph::subgraph::SubgraphDefinition {
@@ -8049,6 +8200,8 @@ mod tests {
             ("commit_session_transaction", "drops the rollback journal, keeping every write already applied and already bumped; rollback_session_transaction, which does change rows, bumps (#1200 step 6)"),
             ("add_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
             ("record_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
+            ("set_reference_labels", "declares which labels local writes may not change (#2217); it refuses writes, it does not change a row or what a query returns"),
+            ("with_reference_unlocked", "lets a replace import's body change reference data; the body's writes go through mutators that bump on their own (#2217)"),
         ];
 
         let src = std::fs::read_to_string(concat!(
