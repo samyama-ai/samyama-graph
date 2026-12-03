@@ -1,5 +1,5 @@
 //! User-defined functions and procedures registered from Rust (LANG-10,
-//! #1674; ADR-044).
+//! #1674; ADR-045).
 //!
 //! The registry is the process's and these tests run in parallel, so every
 //! test registers names of its own.

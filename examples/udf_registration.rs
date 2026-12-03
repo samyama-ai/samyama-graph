@@ -1,5 +1,5 @@
 //! LANG-10: register a function and a procedure from Rust, then call them
-//! from Cypher (#1674, ADR-044).
+//! from Cypher (#1674, ADR-045).
 //!
 //! The names are the ones `CH-UDF` probes a server with -- `RETURN myfn(1)`
 //! and `CALL myfn()` -- registered the only way H1 asks for: from a Rust

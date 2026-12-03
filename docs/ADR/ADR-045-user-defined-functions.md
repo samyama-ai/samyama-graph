@@ -1,4 +1,4 @@
-# ADR-044: User-Defined Functions and Procedures, Registered from Rust
+# ADR-045: User-Defined Functions and Procedures, Registered from Rust
 
 ## Status
 **Accepted** -- implemented for LANG-10 (#1674).

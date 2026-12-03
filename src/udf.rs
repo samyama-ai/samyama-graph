@@ -1,6 +1,6 @@
 //! User-defined functions and procedures, registered from Rust (LANG-10,
 //! #1674). The design and what it leaves for later are in
-//! `docs/ADR/ADR-044-user-defined-functions.md`.
+//! `docs/ADR/ADR-045-user-defined-functions.md`.
 //!
 //! ```
 //! use samyama::graph::{GraphStore, PropertyValue};
