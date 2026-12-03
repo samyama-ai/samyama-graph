@@ -45,9 +45,9 @@ for the rest of the API. A notification is answered `202` with no body.
 ## The tools
 
 The tool list is **fixed**, whatever the graph's size. The Python generator
-registers a tool per label, relationship type, index and algorithm, so a graph
-of 30 labels and 50 relationship types lists over two hundred tools, and their
-schemas are sent to the model on every turn. Here the graph's shape is
+registers tools per label, relationship type, index and algorithm, so on a graph
+of 30 labels and 50 relationship types it lists 165 tools, about 31,700 tokens
+measured the same way, and their schemas are sent to the model on every turn. Here the graph's shape is
 something a tool returns, not something the tool list grows with: seven tools,
 3.6 KB of JSON -- about 900 tokens at 4 bytes a token -- on any graph.
 
