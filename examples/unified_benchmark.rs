@@ -25,6 +25,16 @@
 //! snapshot joins the dedup phase after the flagged sources — see #316 for why
 //! that phase runs before the bulk loads.
 //!
+//! `--mapping FILE` (repeatable) applies the *accepted* entries of reviewed
+//! entity-mapping files to the dedup phase (#319): matched nodes get a
+//! canonical id that is merged on like any other dedup key. Later files override
+//! earlier ones entry by entry. The files' digest is printed so a result can be
+//! traced to the mappings behind it. Write and check the files with the
+//! `entity_mapping` example (`prep`, `validate`). A member's `source` is the
+//! import's display name (`FAERS`, `Clinical Trials`, an `--extra-snap` NAME),
+//! compared case-insensitively, or `*` for any. Mappings reach only the dedup
+//! phase: PubMed and OMOP are imported plain and are never rewritten.
+//!
 //! `--queries` takes a directory (every `.csv` in it) or a single `.csv`, and
 //! may be repeated. Every file considered is reported, including the ones that
 //! yielded nothing and why.
@@ -418,6 +428,35 @@ async fn main() -> Result<(), Error> {
     });
     let oracle = load_oracle(&oracle_path);
 
+    // Reviewed entity mappings (#319). Only `accepted` entries are applied.
+    let mapping_paths = match arg_values(&args, "--mapping") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let mapping_index = if mapping_paths.is_empty() {
+        None
+    } else {
+        let set = samyama::snapshot::mapping::MappingSet::from_paths(&mapping_paths)?;
+        let index = set.index()?;
+        eprintln!(
+            "Entity mappings {}: {} accepted clusters, {} label aliases ({} pending, {} rejected not applied); digest {}",
+            set.file_names().join(", "),
+            index.accepted_entities(),
+            index.accepted_label_aliases(),
+            index.pending,
+            index.rejected,
+            set.digest()
+        );
+        Some(index)
+    };
+    let dedup_keys: Vec<&str> = match &mapping_index {
+        Some(index) => index.dedup_keys(&dedup_keys),
+        None => dedup_keys,
+    };
+
     let client = EmbeddedClient::new();
     let total_start = Instant::now();
 
@@ -467,7 +506,21 @@ async fn main() -> Result<(), Error> {
             eprint!("Importing {} snapshot (dedup)... ", name);
         }
         let t0 = Instant::now();
-        let stats = if dedup_keys.is_empty() {
+        let stats = if let Some(index) = &mapping_index {
+            let rewriter = index.rewriter(name);
+            let reader = BufReader::new(fs::File::open(p)?);
+            let stats = samyama::snapshot::import_tenant_with_node_rewrite(
+                &mut *client.store_write().await,
+                reader,
+                &dedup_keys,
+                args.iter().any(|a| a == "--dedup-allow-conflicts"),
+                merge_edges,
+                &|n| rewriter.apply(n),
+            )?;
+            let rw = rewriter.stats();
+            eprint!("[mapping: {} stamped, {} relabelled, {} ambiguous] ", rw.stamped, rw.labels_added, rw.ambiguous);
+            stats
+        } else if dedup_keys.is_empty() {
             client.import_snapshot("default", p).await?
         } else {
             client.import_snapshot_merge_policy("default", p, &dedup_keys, args.iter().any(|a| a == "--dedup-allow-conflicts"), merge_edges).await?
