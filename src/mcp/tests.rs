@@ -46,8 +46,9 @@ fn call(server: &McpServer, store: &GraphStore, engine: &QueryEngine, tool: &str
         (true, result["content"][0]["text"].clone())
     } else {
         // The text block is the same JSON, for clients that ignore structuredContent.
-        let text: J = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(text, result["structuredContent"]);
+        // Compared as text: serde_json's parser can round a float's last digit,
+        // so parsing the text back would report a difference that isn't there.
+        assert_eq!(result["content"][0]["text"].as_str().unwrap(), result["structuredContent"].to_string());
         (false, result["structuredContent"].clone())
     }
 }
@@ -260,6 +261,10 @@ fn algorithms_run_from_the_catalogue_and_writing_ones_are_refused() {
     let top = &out["rows"][0]["node"];
     assert!(top["name"].is_string() && top["_labels"].is_array(), "{top}");
     assert!(top.get("properties").is_none(), "algorithm rows carry compact nodes: {top}");
+    // A null config is no config: the algorithm runs with its defaults.
+    let (err, out) = call(&s, &store, &engine, "graph_run_algorithm", json!({"algorithm": "algo.pageRank", "config": null}));
+    assert!(!err, "{out}");
+    assert_eq!(out["row_count"], 7);
     // Any case, as the executor resolves it.
     let (err, out) = call(&s, &store, &engine, "graph_run_algorithm", json!({"algorithm": "ALGO.WCC"}));
     assert!(!err, "{out}");
@@ -317,8 +322,10 @@ fn hybrid_search_runs_a_full_text_query_and_refuses_an_empty_one() {
     let (err, out) = call(&s, &store, &engine, "graph_hybrid_search", json!({"fulltext_index": "bios", "query_text": "cats", "k": 5}));
     assert!(!err, "{out}");
     assert_eq!(names(&out), ["alice", "frank"]);
-    let (err, _) = call(&s, &store, &engine, "graph_hybrid_search", json!({"query_text": "cats"}));
+    let (err, out) = call(&s, &store, &engine, "graph_hybrid_search", json!({"query_text": "cats"}));
     assert!(err, "a query with no index to run it on");
+    // Refused by the tool itself, before the engine is asked.
+    assert!(out.to_string().contains("give fulltext_index with query_text"), "{out}");
 }
 
 #[test]
