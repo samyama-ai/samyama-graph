@@ -118,12 +118,22 @@ class SamyamaClient:
         ...
 
     def query(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
-    ) -> QueryResult: ...
-    def query_readonly(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: dict[str, Any] | None = None,
     ) -> QueryResult:
-        """Refuses a write rather than performing one."""
+        """`params` are bound as `$name`, never written into the query text."""
+        ...
+    def query_readonly(
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> QueryResult:
+        """Refuses a write rather than performing one. `params` as for `query`."""
         ...
     def query_stream(
         self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
