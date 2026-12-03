@@ -17,7 +17,11 @@ between the stub and the extension is worse than no stub: a caller omitting an
 argument gets one value and is told another.
 """
 
-from typing import Any, Final
+from typing import Any, Dict, Final
+
+# A query's `$name` values. An alias rather than `dict[str, Any]` inline, so a
+# signature's arguments still split on commas (see the module docstring).
+Params = Dict[str, Any]
 
 __all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError"]
 
@@ -122,7 +126,7 @@ class SamyamaClient:
         cypher: str,
         graph: str = "default",
         cancel: CancelToken | None = None,
-        params: dict[str, Any] | None = None,
+        params: Params | None = None,
     ) -> QueryResult:
         """`params` are bound as `$name`, never written into the query text."""
         ...
@@ -131,7 +135,7 @@ class SamyamaClient:
         cypher: str,
         graph: str = "default",
         cancel: CancelToken | None = None,
-        params: dict[str, Any] | None = None,
+        params: Params | None = None,
     ) -> QueryResult:
         """Refuses a write rather than performing one. `params` as for `query`."""
         ...
