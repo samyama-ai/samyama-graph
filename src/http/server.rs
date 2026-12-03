@@ -1180,11 +1180,11 @@ impl HttpServer {
 
         let mut app = main_router
             .merge(super::optimize::router().with_state(optimize_state));
-        // Grant management (#2216). Mounted only behind credentials: without
-        // them there is nobody to be Admin, and the handlers refuse anyway.
-        if !self.credentials.is_empty() {
-            app = app.merge(super::grants::router());
-        }
+        // Grant management (#2216). Always mounted, so the route answers as
+        // `openapi/openapi.yaml` documents it on every server. Without
+        // credentials there is nobody to be Admin, and the handlers answer a
+        // JSON 403 that says so.
+        app = app.merge(super::grants::router());
 
         if let Some(tm) = self.tenants.as_ref() {
             app = app.merge(super::tenants::router(Arc::clone(tm), Arc::clone(&embed_cache)));
