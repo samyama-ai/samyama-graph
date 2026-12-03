@@ -601,6 +601,16 @@ impl HierarchyIndexManager {
             .collect()
     }
 
+    /// Every registered declaration, name-sorted, declined ones included.
+    ///
+    /// What the index catalog persists (#2254). `list` is not enough for that:
+    /// `HierarchyInfo` drops the edge direction and the measure's label, and a
+    /// hierarchy rebuilt without them covers the wrong relation.
+    pub fn specs(&self) -> Vec<HierarchySpec> {
+        let entries = self.entries.read().unwrap();
+        entries.values().map(|e| e.read().unwrap().spec.clone()).collect()
+    }
+
     fn info_for(entry: &HierarchyEntry) -> HierarchyInfo {
         let (encoding, width, bytes, structural_bytes, rollup_bytes, ops) = match &entry.index {
             Some(idx) => (
