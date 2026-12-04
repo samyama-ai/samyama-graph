@@ -41,11 +41,11 @@ jobs:
       attestations: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0   # need full tag history to check what already exists
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
@@ -144,7 +144,7 @@ jobs:
       # CI — and this is the first two; the third has gated every merge since #1287.
       - name: SBOM for the tagged source
         if: steps.check.outputs.new == 'true'
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           path: .
           format: spdx-json
@@ -152,7 +152,7 @@ jobs:
 
       - name: Attest the SBOM
         if: steps.check.outputs.new == 'true'
-        uses: actions/attest-sbom@v2
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
         with:
           subject-path: sbom-source.spdx.json
           sbom-path: sbom-source.spdx.json
@@ -229,7 +229,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: v${{ needs.tag.outputs.version }}
 
@@ -317,7 +317,7 @@ jobs:
       # refs/tags/vX.Y.Z as the image's does (publish-docker.yml runs on the
       # tag). The commit is the same: the tag points at the commit that ran.
       - name: Attest the tarball and the packages
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             samyama-v${{ needs.tag.outputs.version }}-${{ matrix.target }}.tar.gz

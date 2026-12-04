@@ -84,15 +84,17 @@ jobs:
       # fix landed on main in #1845, and the tag could not reach it. Same input
       # and same reason as publish-pypi.yml and publish-docker.yml (#1524).
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The engine crate links 412 test binaries, and this job builds them and
       # then packages seven crates on the same disk. The hosted image ships
@@ -278,7 +280,7 @@ jobs:
 
       - name: Attest every crate
         if: env.DRY_RUN != 'true'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-checksums: crates.sha256
 
@@ -302,7 +304,7 @@ jobs:
       - name: Authenticate with crates.io
         id: auth
         if: env.DRY_RUN != 'true'
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish to crates.io
         if: env.DRY_RUN != 'true'

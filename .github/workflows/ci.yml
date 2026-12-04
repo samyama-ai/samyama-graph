@@ -106,7 +106,7 @@ jobs:
       # #2454).
       sonar: ${{ steps.sonar.outputs.enabled }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -324,13 +324,15 @@ jobs:
     # release build, hence the headroom.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The key the `gates` job uses, so this restores a cache that already
           # holds a release build instead of building the workspace from
@@ -365,8 +367,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
 
@@ -388,7 +390,7 @@ jobs:
       # it is a licence-policy decision that would apply to the root check too,
       # so it is left alone rather than widened as a side effect of closing a
       # security hole.
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           command-arguments: advisories bans sources
@@ -398,7 +400,7 @@ jobs:
       # step is found on a pull request instead of during a release, which is the
       # failure mode of anything that only runs on a tag.
       - name: SBOM generates
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           path: .
           format: spdx-json
@@ -412,6 +414,69 @@ jobs:
           # A well-formed file listing nothing is the shape of failure worth catching:
           # the step would be green and the artifact useless.
           [ "$packages" -ge 50 ]
+
+  workflow-audit:
+    # #2198. Every action is pinned to a full commit SHA, so a moved or
+    # hijacked tag cannot change what a workflow runs -- including the ones that
+    # sign releases, whose attestations only prove "this workflow ran". zizmor
+    # blocks on the two findings that undo that: an unpinned `uses:`, and an
+    # impostor commit (a SHA that exists only in a fork, served under the
+    # upstream's name). Everything else it finds is reported in the run summary,
+    # not failed: the existing findings are tracked in #2482, and
+    # turning them all on at once would block every pull request on a backlog.
+    #
+    # Not path-filtered: a few seconds, and an unpinned action can arrive in a
+    # pull request that touches nothing else.
+    name: workflow-audit (zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Pinned for the same reason as the actions: a new zizmor release adds
+      # audits, and a new audit should arrive in a pull request that says so,
+      # not as a red run on someone else's.
+      - name: Install zizmor
+        run: pipx install zizmor==1.33.1
+
+      - name: Every action is pinned, and no pin is an impostor
+        env:
+          # Online audits (impostor-commit, ref-confusion, known-vulnerable
+          # actions) ask the GitHub API about each pinned SHA.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          # zizmor exits non-zero whenever it finds anything; what fails this
+          # step is decided below from its JSON, not from that exit code.
+          # `|| rc=$?`, not a bare call then `rc=$?`: GitHub runs this as
+          # `bash -e`, which `set -uo pipefail` does not clear, so a bare call
+          # would end the step on zizmor's first finding (see publish-crate.yml).
+          rc=0
+          zizmor --format json .github/workflows > zizmor.json || rc=$?
+          if ! jq -e 'type == "array"' zizmor.json >/dev/null; then
+            echo "::error::zizmor produced no report (exit $rc)"; exit 1
+          fi
+          {
+            echo "### zizmor: $(jq length zizmor.json) findings"
+            echo
+            echo "| count | severity | audit |"
+            echo "|---:|---|---|"
+            jq -r 'group_by([.ident, .determinations.severity])
+                   | map([length, .[0].determinations.severity, .[0].ident])
+                   | sort_by(-.[0]) | .[] | "| \(.[0]) | \(.[1]) | \(.[2]) |"' zizmor.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          blocking=$(jq '[.[] | select(.ident == "unpinned-uses" or .ident == "impostor-commit")]' zizmor.json)
+          n=$(jq length <<<"$blocking")
+          if [ "$n" -gt 0 ]; then
+            jq -r '.[] | "::error file=\(.locations[0].symbolic.key.Local.verbatim_path // "?"),line=\(.locations[0].concrete.location.start_point.row + 1)::\(.ident): \(.desc)"' <<<"$blocking"
+            echo "$n blocking finding(s). Pin with: pinact run (keeps a version comment Dependabot can update)"
+            exit 1
+          fi
+          echo "no unpinned action and no impostor commit"
 
   test:
     name: test (${{ matrix.os }})
@@ -441,7 +506,7 @@ jobs:
         # `gates`.
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install system dependencies
         # libclang is required by zstd-sys and is the single most common
@@ -450,9 +515,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Share the cache across jobs in this workflow; key on Cargo.lock.
           shared-key: ci-test
@@ -476,7 +543,7 @@ jobs:
 
       # cargo-nextest, pinned: a runner upgrade changes how tests are scheduled
       # and reported, so it should arrive in a diff, not overnight (#2205).
-      - uses: taiki-e/install-action@v2.90.6
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.151
 
@@ -503,7 +570,7 @@ jobs:
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: junit-${{ matrix.os }}
           path: target/nextest/ci/junit.xml
@@ -551,16 +618,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-fault-injection
 
@@ -615,7 +684,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install system dependencies
         # libclang is required by zstd-sys and is the single most common
@@ -624,9 +693,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # A separate key from `test`'s `ci-test`, deliberately. Sharing one key
           # would have the two jobs race to save it, and the winner would decide
@@ -925,7 +996,7 @@ jobs:
       - name: Keep the release binary for the conformance job
         if: always() && matrix.os == 'ubuntu-24.04'
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: samyama-release
           path: target/release/samyama
@@ -981,16 +1052,18 @@ jobs:
           done
           df -h /
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Separate from ci-test: nothing compiled for Linux is reusable here.
           shared-key: ci-platforms
 
-      - uses: taiki-e/install-action@v2.90.6
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.151
 
@@ -1007,7 +1080,7 @@ jobs:
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: junit-${{ matrix.os }}
           path: target/nextest/ci/junit.xml
@@ -1026,9 +1099,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Discard any cached release executable
         run: rm -f target/release/samyama
@@ -1036,7 +1111,7 @@ jobs:
       - name: Take the release binary from the test job
         id: bt_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1088,7 +1163,7 @@ jobs:
     # cache on the `cargo check`.
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # ---- TypeScript: 22 tests, none of which ran on a pull request before
       # #1326. `sdk/typescript` is not a cargo crate, so `cargo test --workspace`
@@ -1096,7 +1171,7 @@ jobs:
       # tag. Six of the tests are about request deadlines and retry, which is
       # precisely the behaviour that stays invisible until a server goes quiet in
       # production.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         continue-on-error: true
         with:
           node-version: "20"
@@ -1125,13 +1200,15 @@ jobs:
       #
       # The MCP tools are generated from a discovered schema, so a defect here is
       # a wrong tool handed to a model rather than a test failure anyone notices.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         continue-on-error: true
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
         continue-on-error: true
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         continue-on-error: true
 
       # `cargo check`, not a maturin build. v1.9.0 is what skipping this cost:
@@ -1236,9 +1313,11 @@ jobs:
             reader: ubuntu-24.04
     runs-on: ${{ matrix.writer }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-gates
       - name: Write the snapshot
@@ -1246,7 +1325,7 @@ jobs:
           set -euo pipefail
           cargo run --release --example snapshot_portability -- \
             --write snap.sgsnap --json wrote.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sgsnap-from-${{ matrix.writer }}
           path: |
@@ -1269,12 +1348,14 @@ jobs:
             reader: ubuntu-24.04
     runs-on: ${{ matrix.reader }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-gates
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: sgsnap-from-${{ matrix.writer }}
       - name: Load it and compare what a query sees
@@ -1325,7 +1406,7 @@ jobs:
     # only slow part -- and it is now usually downloaded rather than built.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # `git describe` below needs the tags, and needs enough history to reach
           # them. checkout fetches neither by default: `fetch-tags` is false, and a
@@ -1356,9 +1437,11 @@ jobs:
           echo "SAMYAMA_BUILD=$label" >> "$GITHUB_ENV"
           echo "build label for this run: $label"
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: {python-version: "3.12"}
 
       # The binary `test` already built. `continue-on-error` because a missing
@@ -1368,7 +1451,7 @@ jobs:
       - name: Take the release binary from the test job
         id: fetch_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1398,7 +1481,7 @@ jobs:
 
       - name: Keep the map, whatever the verdict
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: conformance-map
           path: |
@@ -1427,11 +1510,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: {python-version: "3.12"}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The binary `test` already built. A missing artifact is not a failure:
       # the next step builds the engine instead, as the gpml job does.
@@ -1441,7 +1526,7 @@ jobs:
       - name: Take the release binary from the test job
         id: orchestration_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1491,9 +1576,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Discard any cached release executable
         run: rm -f target/release/samyama
@@ -1501,7 +1588,7 @@ jobs:
       - name: Take the release binary from the test job
         id: mac_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1543,7 +1630,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Select the published SDK window
         id: sdk_window
         env:
@@ -1561,12 +1648,14 @@ jobs:
             fi
           fi
           echo "ceiling=$ceiling" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: {python-version: "3.12"}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: {node-version: "20"}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The binary `test` already built; a missing artifact is built here
       # instead, as the gpml job does.
@@ -1576,7 +1665,7 @@ jobs:
       - name: Take the release binary from the test job
         id: sdk_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1637,11 +1726,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with: {python-version: "3.12"}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Discard any cached release executable
         run: rm -f target/release/samyama
@@ -1649,7 +1740,7 @@ jobs:
       - name: Take the release binary from the test job
         id: fuzz_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1684,7 +1775,7 @@ jobs:
       contents: read
       issues: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Offline SLA rules
         run: python3 scripts/test_triage_sla.py
       - name: Check actual workflow-token role classification
@@ -1714,8 +1805,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Every excluded workspace resolves with --locked
         shell: bash
@@ -1751,9 +1844,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Discard any cached release executable
         run: rm -f target/release/samyama
@@ -1761,7 +1856,7 @@ jobs:
       - name: Take the release binary from the test job
         id: tls_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: samyama-release
           path: target/release
@@ -1809,7 +1904,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -1821,13 +1916,15 @@ jobs:
       # Pinned, unlike the other jobs: cargo-semver-checks reads rustdoc's JSON,
       # whose format changes between Rust releases, and each release of the
       # tool supports a known range. 0.51.0 supports 1.99.
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-semver
 
-      - uses: taiki-e/install-action@v2.90.6
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-semver-checks@0.51.0
 
@@ -1889,7 +1986,7 @@ jobs:
       OASDIFF_VERSION: "1.37.0"
       OASDIFF_SHA256: eac87307d31d08c36800c58a409c247f1c5db37fbb72e2544402f22a87cbca3c
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -1963,7 +2060,7 @@ jobs:
     # first run measures it; lower this once there is a number.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # diff-cover needs the base commit to diff against.
           fetch-depth: 0
@@ -1980,17 +2077,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: llvm-tools-preview
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Its own key: instrumented artifacts are useless to `test`, and
           # `test`'s are useless here.
           shared-key: ci-coverage
 
-      - uses: taiki-e/install-action@v2.90.6
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-nextest@0.9.151,cargo-llvm-cov@0.9.1
 
@@ -2033,7 +2131,7 @@ jobs:
 
       - name: Keep the coverage reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage
           path: |
@@ -2072,7 +2170,7 @@ jobs:
     env:
       MAX_MUTANTS: "30"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -2086,16 +2184,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-test
           # Read only. `test` owns this key, and a mutated tree is not a build
           # anyone should restore.
           save-if: false
 
-      - uses: taiki-e/install-action@v2.90.6
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.151
 
@@ -2160,7 +2260,7 @@ jobs:
 
       - name: Keep mutants.out
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mutants-out
           path: mutants.out/
@@ -2195,7 +2295,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # SonarQube attributes code by blame; a shallow clone has none.
           fetch-depth: 0
@@ -2205,17 +2305,18 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-test
           save-if: false
 
       - name: Take the coverage reports
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: coverage
 
@@ -2226,7 +2327,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json || true
 
       - name: SonarQube scan
-        uses: SonarSource/sonarqube-scan-action@v8.4.1
+        uses: SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           # Without this the action targets SonarQube Cloud regardless of the
@@ -2268,6 +2369,7 @@ jobs:
       - bpftrace
       - triage-sla-contract
       - supply-chain
+      - workflow-audit
       - test
       - fault-injection
       - gates
