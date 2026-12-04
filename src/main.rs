@@ -128,6 +128,13 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
 /// JSON-RPC message per line on stdin, one reply per line on stdout,
 /// diagnostics on stderr. Exits when stdin closes.
 fn cmd_mcp(argv: &[String]) -> i32 {
+    // The BSD sysexits codes, as docs/MCP.md documents them.
+    /// The command line is wrong.
+    const EX_USAGE: i32 = 64;
+    /// The snapshot or catalogue could not be read.
+    const EX_DATAERR: i32 = 65;
+    /// stdin or stdout failed while serving.
+    const EX_IOERR: i32 = 74;
     const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
         [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]";
     let mut config = samyama::mcp::McpConfig::default();
@@ -137,13 +144,13 @@ fn cmd_mcp(argv: &[String]) -> i32 {
         let mut value = |name: &str| -> Result<String, i32> {
             it.next().cloned().ok_or_else(|| {
                 eprintln!("{name} needs a value\n{USAGE}");
-                64
+                EX_USAGE
             })
         };
         let number = |name: &str, v: String| -> Result<usize, i32> {
             v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
                 eprintln!("{name} takes a positive integer, not {v:?}");
-                64
+                EX_USAGE
             })
         };
         let step = match a.as_str() {
@@ -155,7 +162,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
                     .map(|c| config.catalog = Some(c))
                     .map_err(|e| {
                         eprintln!("could not read catalogue {path}: {e}");
-                        65
+                        EX_DATAERR
                     })
             }),
             "--max-rows" => value(a).and_then(|v| number(a, v)).map(|n| config.max_rows = n),
@@ -167,7 +174,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
                 .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),
             other => {
                 eprintln!("unknown argument {other}\n{USAGE}");
-                Err(64)
+                Err(EX_USAGE)
             }
         };
         if let Err(code) = step {
@@ -176,7 +183,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
     }
     let Some(path) = snapshot else {
         eprintln!("{USAGE}");
-        return 64;
+        return EX_USAGE;
     };
     let mut store = samyama::GraphStore::new();
     let loaded = std::fs::File::open(&path)
@@ -184,7 +191,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
         .and_then(|f| samyama::snapshot::import_tenant(&mut store, f).map_err(|e| e.to_string()));
     if let Err(e) = loaded {
         eprintln!("could not load {path}: {e}");
-        return 65;
+        return EX_DATAERR;
     }
     eprintln!(
         "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges)",
@@ -198,7 +205,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("samyama mcp: {e}");
-            74
+            EX_IOERR
         }
     }
 }
