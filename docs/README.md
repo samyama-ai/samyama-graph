@@ -53,6 +53,7 @@ eight of eighteen documents (#1450).
 - **[ACID-GUARANTEES.md](./ACID-GUARANTEES.md)** — the transaction model: MVCC, the logical WAL, what durability `SAMYAMA_FSYNC` does and does not buy, and why there is no Raft replication to rely on.
 - **[FAILURE-MODES.md](./FAILURE-MODES.md)** — how the engine behaves when things go wrong.
 - **[FAULT-INJECTION.md](./FAULT-INJECTION.md)** — the fault suites: failpoints at the WAL, RocksDB and snapshot boundaries, corrupted files, a seeded network simulation of the HTTP write path and LazyFS power loss; what runs on a PR and what nightly, and how to replay a seed.
+- **[RESOURCE-PROFILES.md](./RESOURCE-PROFILES.md)** — `--profile server|workstation|edge|micro`: RocksDB write buffer, block cache and background-job budgets per class of host, the override flags, and what a profile does not bound yet.
 - **[QUERY-MEMORY.md](./QUERY-MEMORY.md)** — heap a Cypher query uses while it runs: peak per workload, what is released after success, failure and timeout, behaviour under concurrency, and the CI regression gate.
 - **[SOC2-CONTROL-SET.md](./SOC2-CONTROL-SET.md)** — SOC 2 gap analysis (documented, not certified): access control, audit, change management, backup and incident response, each control with its evidence and its gap.
 - **[BI-CONNECTIVITY.md](./BI-CONNECTIVITY.md)** — connecting BI tools.

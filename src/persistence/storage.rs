@@ -46,8 +46,9 @@
 //! is dropped only when the last reference goes away. This is Rust's safe alternative to
 //! shared pointers in C++.
 
+use super::budget::StorageBudgetConfig;
 use crate::graph::{Edge, EdgeId, Node, NodeId, PropertyMap};
-use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch, WriteOptions, DB};
+use rocksdb::{BlockBasedOptions, Cache, ColumnFamilyDescriptor, Options, WriteBatch, WriteOptions, DB};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -176,6 +177,8 @@ pub struct PersistentStorage {
     /// turning on one and not the other would be a durability level nobody
     /// asked for.
     write_opts: WriteOptions,
+    /// The memory and thread budget the database was opened with (#2374).
+    budget: StorageBudgetConfig,
 }
 
 /// Is an acknowledged write forced to the platter?
@@ -193,35 +196,62 @@ pub fn fsync_enabled() -> bool {
 type RowItem = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
 
 impl PersistentStorage {
-    /// Open or create a new persistent storage
+    /// Open or create a new persistent storage with the `server` budget,
+    /// which is what this function did before budgets existed.
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
+        Self::open_with_budget(path, &StorageBudgetConfig::server())
+    }
+
+    /// Open or create a persistent storage within a memory and thread budget
+    /// (#2374).
+    ///
+    /// The budget is applied to every column family's own `Options`, because
+    /// that is where RocksDB reads a column family's write buffer from. The
+    /// code this replaced set `64 MB x 3` on the database `Options` only, which
+    /// no column family read; see `budget.rs` for what it actually ran with.
+    pub fn open_with_budget(
+        path: impl AsRef<Path>,
+        budget: &StorageBudgetConfig,
+    ) -> StorageResult<Self> {
         let path_str = path.as_ref().to_str().unwrap().to_string();
 
         info!("Opening persistent storage at: {}", path_str);
 
-        // Configure RocksDB options
+        // Database-wide options.
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
-
-        // Performance tuning (from ADR-002)
-        opts.set_write_buffer_size(64 * 1024 * 1024); // 64 MB
-        opts.set_max_write_buffer_number(3);
-        opts.set_min_write_buffer_number_to_merge(1);
-
-        // Compression (LZ4 for lower levels, Zstd for higher)
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        if let Some(jobs) = budget.max_background_jobs {
+            opts.set_max_background_jobs(jobs);
+        }
+        if let Some(n) = budget.bytes_per_sync {
+            opts.set_bytes_per_sync(n);
+            opts.set_wal_bytes_per_sync(n);
+        }
 
         // WAL configuration
         opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::PointInTime);
 
+        // One cache for every column family, so its size is a ceiling for the
+        // store and not a figure multiplied by however many families there are.
+        let cache = budget.block_cache_bytes.map(Cache::new_lru_cache);
+
         // Define column families
-        // The same names as `COLUMN_FAMILIES`.
+        // The same names as `COLUMN_FAMILIES`. `default` keeps the codec it
+        // always had (none set); the others are LZ4.
+        let cf = |compress: bool| {
+            let mut o = Options::default();
+            if compress {
+                o.set_compression_type(rocksdb::DBCompressionType::Lz4);
+            }
+            Self::apply_cf_budget(&mut o, budget, cache.as_ref());
+            o
+        };
         let cf_descriptors = vec![
-            ColumnFamilyDescriptor::new("default", Options::default()),
-            ColumnFamilyDescriptor::new("nodes", Self::node_cf_options()),
-            ColumnFamilyDescriptor::new("edges", Self::edge_cf_options()),
-            ColumnFamilyDescriptor::new("indices", Self::index_cf_options()),
+            ColumnFamilyDescriptor::new("default", cf(false)),
+            ColumnFamilyDescriptor::new("nodes", cf(true)),
+            ColumnFamilyDescriptor::new("edges", cf(true)),
+            ColumnFamilyDescriptor::new("indices", cf(true)),
         ];
 
         // Open database
@@ -235,28 +265,52 @@ impl PersistentStorage {
             db: Arc::new(db),
             path: path_str,
             write_opts,
+            budget: *budget,
         })
     }
 
-    /// Column family options for nodes
-    fn node_cf_options() -> Options {
-        let mut opts = Options::default();
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        opts
+    /// A column family's share of the budget: its memtables, and, when a
+    /// block cache is configured, that cache with index and filter blocks
+    /// charged to it. Without a cache the table factory is left as RocksDB
+    /// builds it, which is what `server` relies on to be unchanged.
+    fn apply_cf_budget(opts: &mut Options, budget: &StorageBudgetConfig, cache: Option<&Cache>) {
+        opts.set_write_buffer_size(budget.write_buffer_bytes);
+        opts.set_max_write_buffer_number(budget.max_write_buffers);
+        if cache.is_none() && budget.bloom_bits_per_key.is_none() {
+            return;
+        }
+        let mut table = BlockBasedOptions::default();
+        if let Some(c) = cache {
+            table.set_block_cache(c);
+            table.set_cache_index_and_filter_blocks(true);
+            table.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        }
+        if let Some(bits) = budget.bloom_bits_per_key {
+            table.set_bloom_filter(f64::from(bits), false);
+        }
+        opts.set_block_based_table_factory(&table);
     }
 
-    /// Column family options for edges
-    fn edge_cf_options() -> Options {
-        let mut opts = Options::default();
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        opts
+    /// The budget this storage was opened with.
+    pub fn budget(&self) -> &StorageBudgetConfig {
+        &self.budget
     }
 
-    /// Column family options for indices
-    fn index_cf_options() -> Options {
-        let mut opts = Options::default();
-        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
-        opts
+    /// `rocksdb.block-cache-capacity` of each column family, as RocksDB
+    /// reports it: what the cache actually is, not what was asked for.
+    pub fn block_cache_capacities(&self) -> Vec<(&'static str, u64)> {
+        COLUMN_FAMILIES
+            .iter()
+            .filter_map(|name| {
+                let cf = self.db.cf_handle(name)?;
+                let v = self
+                    .db
+                    .property_int_value_cf(&cf, rocksdb::properties::BLOCK_CACHE_CAPACITY)
+                    .ok()
+                    .flatten()?;
+                Some((*name, v))
+            })
+            .collect()
     }
 
     /// Store a node
@@ -1281,5 +1335,161 @@ mod tests {
         let err2 = StorageError::ColumnFamily("nodes".to_string());
         let msg2 = format!("{}", err2);
         assert!(msg2.contains("Column family error"));
+    }
+
+    /// The newest `OPTIONS-*` file RocksDB wrote in `dir`, as section -> key -> value.
+    ///
+    /// RocksDB records here the options it actually opened each column family
+    /// with, which is the readback a budget needs: what was set, not what was
+    /// passed.
+    fn options_file(
+        dir: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+        let newest = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let n: u64 = name.strip_prefix("OPTIONS-")?.parse().ok()?;
+                Some((n, e.path()))
+            })
+            .max()
+            .expect("RocksDB writes an OPTIONS file on open")
+            .1;
+        let text = std::fs::read_to_string(newest).unwrap();
+        let mut out = std::collections::BTreeMap::new();
+        let mut section = String::new();
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                section = line.to_string();
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                out.entry(section.clone())
+                    .or_insert_with(std::collections::BTreeMap::new)
+                    .insert(k.to_string(), v.to_string());
+            }
+        }
+        out
+    }
+
+    /// `PersistentStorage::open` exactly as it was before #2374.
+    fn open_as_before_budgets(path: &std::path::Path) -> DB {
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        opts.set_write_buffer_size(64 * 1024 * 1024);
+        opts.set_max_write_buffer_number(3);
+        opts.set_min_write_buffer_number_to_merge(1);
+        opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::PointInTime);
+        let lz4 = || {
+            let mut o = Options::default();
+            o.set_compression_type(rocksdb::DBCompressionType::Lz4);
+            o
+        };
+        let cfs = vec![
+            ColumnFamilyDescriptor::new("default", Options::default()),
+            ColumnFamilyDescriptor::new("nodes", lz4()),
+            ColumnFamilyDescriptor::new("edges", lz4()),
+            ColumnFamilyDescriptor::new("indices", lz4()),
+        ];
+        DB::open_cf_descriptors(&opts, path, cfs).unwrap()
+    }
+
+    /// The default profile must not change what RocksDB runs with. Compared
+    /// on what RocksDB recorded, every option of every column family, rather
+    /// than on the figures the old source named, because the two differ: the
+    /// old `x 3` was set where no column family read it.
+    #[test]
+    fn the_server_budget_opens_rocksdb_exactly_as_before() {
+        let before_dir = TempDir::new().unwrap();
+        let after_dir = TempDir::new().unwrap();
+        drop(open_as_before_budgets(before_dir.path()));
+        drop(PersistentStorage::open(after_dir.path()).unwrap());
+
+        // Drop what names the directory, which differs by construction.
+        let strip = |dir: &std::path::Path| {
+            let d = dir.to_str().unwrap().to_string();
+            let mut m = options_file(dir);
+            for kv in m.values_mut() {
+                kv.retain(|_, v| !v.contains(&d));
+            }
+            m
+        };
+        let before = strip(before_dir.path());
+        let after = strip(after_dir.path());
+        assert!(before.contains_key("[CFOptions \"nodes\"]"), "{before:?}");
+        for (section, kv) in &before {
+            let other = after.get(section).unwrap_or_else(|| panic!("{section} missing"));
+            for (k, v) in kv {
+                assert_eq!(other.get(k), Some(v), "{section} {k}");
+            }
+        }
+        assert_eq!(before, after);
+
+        // And what that is: RocksDB's defaults, not the old source's `x 3`.
+        let nodes = &before["[CFOptions \"nodes\"]"];
+        assert_eq!(nodes["write_buffer_size"], (64 * 1024 * 1024).to_string());
+        assert_eq!(nodes["max_write_buffer_number"], "2");
+    }
+
+    /// Each column family of a `server` store has RocksDB's own 32 MiB cache,
+    /// which the budget documentation says.
+    #[test]
+    fn the_server_block_cache_is_rocksdbs_default() {
+        let dir = TempDir::new().unwrap();
+        let storage = PersistentStorage::open(dir.path()).unwrap();
+        let caps = storage.block_cache_capacities();
+        assert_eq!(caps.len(), COLUMN_FAMILIES.len());
+        for (cf, cap) in caps {
+            assert_eq!(cap, 32 * 1024 * 1024, "{cf}");
+        }
+    }
+
+    /// An `edge` budget reaches every column family and the database options,
+    /// read back from RocksDB rather than from the struct that was passed.
+    #[test]
+    fn an_edge_budget_is_what_rocksdb_opens_with() {
+        use crate::persistence::budget::RuntimeProfile;
+        let dir = TempDir::new().unwrap();
+        let budget = StorageBudgetConfig::for_profile(RuntimeProfile::Edge);
+        let storage = PersistentStorage::open_with_budget(dir.path(), &budget).unwrap();
+        assert_eq!(storage.budget(), &budget);
+
+        let caps = storage.block_cache_capacities();
+        assert_eq!(caps.len(), COLUMN_FAMILIES.len());
+        for (cf, cap) in &caps {
+            assert_eq!(*cap, 32 * 1024 * 1024, "{cf}");
+        }
+
+        let o = options_file(dir.path());
+        assert_eq!(o["[DBOptions]"]["max_background_jobs"], "2");
+        assert_eq!(o["[DBOptions]"]["bytes_per_sync"], "1048576");
+        for cf in COLUMN_FAMILIES {
+            let opts = &o[&format!("[CFOptions \"{cf}\"]")];
+            assert_eq!(opts["write_buffer_size"], (8 * 1024 * 1024).to_string(), "{cf}");
+            assert_eq!(opts["max_write_buffer_number"], "2", "{cf}");
+            let table = &o[&format!("[TableOptions/BlockBasedTable \"{cf}\"]")];
+            assert_eq!(table["cache_index_and_filter_blocks"], "true", "{cf}");
+            assert!(table["filter_policy"].contains("bloom"), "{cf}: {}", table["filter_policy"]);
+        }
+    }
+
+    /// The smallest budget still stores and reads rows.
+    #[test]
+    fn a_micro_store_round_trips_a_node() {
+        use crate::persistence::budget::RuntimeProfile;
+        let dir = TempDir::new().unwrap();
+        let budget = StorageBudgetConfig::for_profile(RuntimeProfile::Micro);
+        let storage = PersistentStorage::open_with_budget(dir.path(), &budget).unwrap();
+        node_for(&storage, "t", 7);
+        assert!(storage.get_node("t", 7).unwrap().is_some());
+        for (cf, cap) in storage.block_cache_capacities() {
+            assert_eq!(cap, 8 * 1024 * 1024, "{cf}");
+        }
     }
 }
