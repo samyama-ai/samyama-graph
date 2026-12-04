@@ -31,13 +31,13 @@ sha2 = "0.10"
 # No default features: a library must not bring the server's allocator (ADR-038).
 # `arrow`: `EmbeddedClient::export` encodes Arrow IPC and Parquet with the
 # engine's own encoders, which the engine compiles only with that feature (#1623).
-samyama = { path = "../..", version = "1.16.0", default-features = false, features = ["arrow"] }
+samyama = { path = "../..", version = "1.17.0", default-features = false, features = ["arrow"] }
 
 # Graph algorithms (for AlgorithmClient)
-samyama-graph-algorithms = { path = "../samyama-graph-algorithms", version = "1.16.0" }
+samyama-graph-algorithms = { path = "../samyama-graph-algorithms", version = "1.17.0" }
 
 # Optimization engine (re-exported for examples)
-samyama-optimization = { path = "../samyama-optimization", version = "1.16.0" }
+samyama-optimization = { path = "../samyama-optimization", version = "1.17.0" }
 
 # Numeric arrays (re-exported for optimization problems)
 ndarray = "0.15"
