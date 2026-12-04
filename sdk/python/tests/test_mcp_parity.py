@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import pathlib
+import selectors
 import subprocess
 
 import pytest
@@ -51,6 +52,10 @@ PEOPLE = [
 ]
 INJECTION = "x' OR 1=1 //"
 
+#: Seconds to wait for one reply from the Rust server before failing, so a
+#: server that hangs fails the test instead of hanging the run.
+REPLY_TIMEOUT_S = 30
+
 
 class RustMCP:
     """`samyama mcp` over stdio: one JSON-RPC message per line."""
@@ -79,11 +84,19 @@ class RustMCP:
         self.next_id += 1
         self._send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         while True:
-            line = self.proc.stdout.readline()
+            line = self._readline()
             assert line, "the server closed stdout"
             msg = json.loads(line)
             if msg.get("id") == self.next_id:
                 return msg
+
+    def _readline(self):
+        with selectors.DefaultSelector() as sel:
+            sel.register(self.proc.stdout, selectors.EVENT_READ)
+            if not sel.select(timeout=REPLY_TIMEOUT_S):
+                self.proc.kill()
+                raise TimeoutError(f"no reply from samyama mcp in {REPLY_TIMEOUT_S}s")
+        return self.proc.stdout.readline()
 
     def tools(self):
         return self.rpc("tools/list", {})["result"]["tools"]
@@ -227,7 +240,9 @@ def test_a_substring_search_finds_the_same_people(servers, q):
     rust_ids = sorted(r["id"] for r in _rust_rows(out))
     py_ids = sorted(r["_id"] for r in py.call("search_person", query=q))
     assert rust_ids == py_ids, q
-    expected = sorted(i + 1 for i, p in enumerate(PEOPLE) if q in p[0])
+    ids = {r["name"]: r["id"] for r in _rust_rows(rust.call("graph_query_readonly", {
+        "cypher": "MATCH (p:Person) RETURN p.name AS name, id(p) AS id"})[1])}
+    expected = sorted(ids[name] for name, _, _ in PEOPLE if q in name)
     assert rust_ids == expected, q
 
 
