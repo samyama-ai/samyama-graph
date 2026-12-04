@@ -357,6 +357,18 @@ impl NLQClient {
     /// the call took. Every call is also counted in `/metrics`
     /// ([`crate::nlq::metrics`]), so agent and enrichment calls through this
     /// client are counted as well as NLQ.
+    /// Whether this client's provider can be asked for schema-constrained
+    /// output at all -- [`supports_response_schema`] for the provider this
+    /// client was built for.
+    ///
+    /// A caller that can read free text is better off asking for it when this
+    /// is `false`: asking for JSON a provider has no way to be held to spends
+    /// the repair budget to arrive at the same text it would have returned
+    /// first time.
+    pub fn supports_response_schema(&self) -> bool {
+        supports_response_schema(&self.config.provider)
+    }
+
     pub async fn complete(&self, prompt: &str) -> NLQResult<Completion> {
         self.complete_structured(prompt, None).await
     }
