@@ -4241,6 +4241,7 @@ dependencies = [
  "rand_distr 0.4.3",
  "rayon",
  "serde",
+ "serde_json",
  "tracing",
 ]
 
