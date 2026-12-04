@@ -1,6 +1,6 @@
 {
   "_comment": [
-    "Substitution parameters for benches/ldbc_benchmark.rs at SF1.",
+    "Substitution parameters for crates/samyama-examples/benches/ldbc_benchmark.rs at SF1.",
     "",
     "PREFER --derive-params. A hand-maintained file like this one is right for",
     "exactly one extract: LDBC ids are assigned per `datagen` run and are not",

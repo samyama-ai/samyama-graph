@@ -4155,7 +4155,6 @@ dependencies = [
  "samyama-gpu",
  "samyama-graph-algorithms",
  "samyama-optimization",
- "samyama-sdk",
  "seccompiler",
  "serde",
  "serde_json",
@@ -4205,6 +4204,26 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "samyama-examples"
+version = "1.17.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "flate2",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "samyama",
+ "samyama-sdk",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

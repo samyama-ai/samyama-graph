@@ -189,5 +189,5 @@ on AWS Open Data, managed by Dattam Labs.
 
 **License:** CC-BY-4.0.
 
-Snapshot built by [`examples/legal_judgments_loader.rs`](../../examples/legal_judgments_loader.rs)
+Snapshot built by [`crates/samyama-examples/examples/legal_judgments_loader.rs`](../../crates/samyama-examples/examples/legal_judgments_loader.rs)
 from the 9 node/edge CSVs, and published as `legal-judgments.sgsnap` on a release.

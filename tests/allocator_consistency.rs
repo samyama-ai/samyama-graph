@@ -26,12 +26,12 @@ fn the_server_installs_the_shipped_allocator() {
 
 #[test]
 fn every_gated_bench_installs_the_shipped_allocator() {
-    for bench in ["benches/ldbc_benchmark.rs", "benches/ldbc_bi_benchmark.rs", "benches/finbench_benchmark.rs"] {
+    for bench in ["crates/samyama-examples/benches/ldbc_benchmark.rs", "crates/samyama-examples/benches/ldbc_bi_benchmark.rs", "crates/samyama-examples/benches/finbench_benchmark.rs"] {
         assert!(read(bench).contains(INSTALL), "{bench} measures a different allocator from the server");
     }
     // The footprint bench counts bytes, so it wraps the shipped allocator
     // rather than installing it directly; it must not fall back to System.
-    let footprint = read("benches/memory_footprint.rs");
+    let footprint = read("crates/samyama-examples/benches/memory_footprint.rs");
     assert!(footprint.contains("samyama::allocator::SHIPPED.alloc(layout)"));
     assert!(!footprint.contains("System.alloc("), "memory_footprint counts through System, not SHIPPED");
 }
@@ -57,7 +57,7 @@ fn every_gated_bench_says_which_allocator_it_ran_under() {
     // directory, an unknown option) can leave a run without it. The first version
     // of this line sat inside an error branch in two of the three benches and
     // never printed on a real run.
-    for bench in ["benches/ldbc_benchmark.rs", "benches/ldbc_bi_benchmark.rs", "benches/finbench_benchmark.rs"] {
+    for bench in ["crates/samyama-examples/benches/ldbc_benchmark.rs", "crates/samyama-examples/benches/ldbc_bi_benchmark.rs", "crates/samyama-examples/benches/finbench_benchmark.rs"] {
         let src = read(bench);
         let main = src.find("fn main()").unwrap_or_else(|| panic!("{bench}: no main"));
         let body = &src[main..];
@@ -89,6 +89,28 @@ fn code_of(path: &str) -> String {
         .join("\n")
 }
 
+/// Every example source, as a path from the repository root: the engine
+/// crate's `examples/` and `crates/samyama-examples/examples/`, which holds
+/// the ones that drive the engine through the SDK (#1757). Both are checked;
+/// moving an example between them must not take it out of the rule.
+const EXAMPLE_DIRS: &[&str] = &["examples", "crates/samyama-examples/examples"];
+
+fn example_files() -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in EXAMPLE_DIRS {
+        let full = format!("{}/{dir}", env!("CARGO_MANIFEST_DIR"));
+        for entry in std::fs::read_dir(&full).unwrap_or_else(|e| panic!("{dir}/: {e}")) {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let name = path.file_name().expect("name").to_string_lossy().to_string();
+                out.push(format!("{dir}/{name}"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// The rule, stated once: **an example is a measurement example if its code reads
 /// a clock across a span of work** — `Instant::now()` paired with `.elapsed()`.
 ///
@@ -109,21 +131,13 @@ fn code_of(path: &str) -> String {
 ///   * domain demos (`*_demo`, `uc*_*`, `banking_demo`) — per-stage latency printed
 ///     beside a narrative, the figures prospects read off a screen.
 fn measurement_examples() -> Vec<String> {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("examples/") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_stem().expect("stem").to_string_lossy().to_string();
-        let code = code_of(&format!("examples/{name}.rs"));
-        if code.contains("Instant::now()") && code.contains(".elapsed()") {
-            found.push(name);
-        }
-    }
-    found.sort();
-    found
+    example_files()
+        .into_iter()
+        .filter(|path| {
+            let code = code_of(path);
+            code.contains("Instant::now()") && code.contains(".elapsed()")
+        })
+        .collect()
 }
 
 /// Examples deliberately exempt from installing `SHIPPED`, each with the reason.
@@ -141,19 +155,20 @@ fn every_example_that_measures_installs_the_shipped_allocator() {
     // is +5 ns/row, a factor of 28, and a 1,534-site semver-major refactor was
     // proposed on the strength of the wrong number (#1818).
     let mut wrong = Vec::new();
-    for name in measurement_examples() {
+    for path in measurement_examples() {
+        let name = path.rsplit('/').next().unwrap_or(&path).trim_end_matches(".rs");
         if EXEMPT.iter().any(|(e, _)| *e == name) {
             continue;
         }
-        let code = code_of(&format!("examples/{name}.rs"));
+        let code = code_of(&path);
         // Either installs SHIPPED directly, or -- for the examples that count
-        // allocations -- wraps it, exactly as `benches/memory_footprint.rs` does.
+        // allocations -- wraps it, exactly as `crates/samyama-examples/benches/memory_footprint.rs` does.
         let installs = code.contains(INSTALL);
         let wraps = code.contains("#[global_allocator]")
             && code.contains("samyama::allocator::SHIPPED.alloc(")
             && !code.contains("System.alloc(");
         if !(installs || wraps) {
-            wrong.push(name);
+            wrong.push(path);
         }
     }
     assert!(
@@ -162,7 +177,7 @@ fn every_example_that_measures_installs_the_shipped_allocator() {
          that ships. Add\n  {INSTALL}\nwith the `#[global_allocator]` attribute above it, or \
          add the example to EXEMPT with a reason:\n{}",
         wrong.len(),
-        wrong.iter().map(|n| format!("  examples/{n}.rs")).collect::<Vec<_>>().join("\n")
+        wrong.iter().map(|p| format!("  {p}")).collect::<Vec<_>>().join("\n")
     );
 }
 
@@ -177,14 +192,9 @@ fn the_measurement_rule_still_selects_most_of_the_examples() {
     // ratio: examples are only ever added here, and `import_tax_probe` -- which
     // landed on main while this check was being written, and which the check
     // caught on CI -- is what the floor is for.
-    let total = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/examples"))
-        .expect("examples/")
-        .filter(|e| {
-            e.as_ref()
-                .map(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rs"))
-                .unwrap_or(false)
-        })
-        .count();
+    // Both example directories (#1757): the SDK-driven examples moved to
+    // `crates/samyama-examples`, and are counted where they now live.
+    let total = example_files().len();
     let measuring = measurement_examples().len();
     assert!(total >= 123, "examples went from 123 to {total}; did the path change?");
     assert!(
@@ -201,18 +211,12 @@ fn no_example_asserts_on_a_timing_threshold() {
     // duration against a constant, so no verdict can flip. This check keeps that
     // true: a timing assertion added later is a test whose result depends on the
     // host, and belongs in a bench with a gate, not in an example.
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
     let mut offenders = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("examples/") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let name = path.file_stem().expect("stem").to_string_lossy().to_string();
-        for line in code_of(&format!("examples/{name}.rs")).lines() {
+    for path in example_files() {
+        for line in code_of(&path).lines() {
             let has_assert = line.contains("assert!") || line.contains("assert_eq!");
             if has_assert && (line.contains("elapsed") || line.contains("_ms") || line.contains("secs_f64")) {
-                offenders.push(format!("  examples/{name}.rs: {}", line.trim()));
+                offenders.push(format!("  {path}: {}", line.trim()));
             }
         }
     }

@@ -83,7 +83,7 @@ Source: [IMDB Non-Commercial Datasets](https://developer.imdb.com/non-commercial
 non-commercial use only. See [IMDB terms](https://developer.imdb.com/non-commercial-datasets/)
 for full conditions.
 
-Snapshot built by [`examples/imdb_loader.rs`](../../examples/imdb_loader.rs)
+Snapshot built by [`crates/samyama-examples/examples/imdb_loader.rs`](../../crates/samyama-examples/examples/imdb_loader.rs)
 with `--min-votes 1000 --min-votes-series 500 --min-year 1950 --akas title.akas.tsv.gz` and published as
 `imdb.sgsnap` on release
 [`kg-snapshots-v8`](https://github.com/samyama-ai/samyama-graph/releases/tag/kg-snapshots-v8)

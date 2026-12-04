@@ -30,7 +30,8 @@ use samyama_sdk::{EmbeddedClient, SamyamaClient};
 #[global_allocator]
 static GLOBAL: samyama::allocator::Shipped = samyama::allocator::SHIPPED;
 
-#[path = "common/bench_setup.rs"]
+// Shared with the engine crate's own benches, so it stays there (#1757).
+#[path = "../../../benches/common/bench_setup.rs"]
 mod bench_setup;
 
 mod ldbc_bi_common;

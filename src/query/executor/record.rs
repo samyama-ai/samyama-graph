@@ -728,7 +728,7 @@ impl RecordBatch {
     /// What a result cache must charge an entry. A row count is not a substitute:
     /// measured on LDBC SF1, a 256-row entry costs 8.3 KB and a 100,000-row entry
     /// 32.1 MB -- a 3,867x spread -- so a cache capped in entries can hold 8 MB or
-    /// 32.8 GB at the same setting (`benches/result_cache_gain.rs`).
+    /// 32.8 GB at the same setting (`crates/samyama-examples/benches/result_cache_gain.rs`).
     pub fn approx_heap_bytes(&self) -> usize {
         self.records.capacity() * std::mem::size_of::<Record>()
             + self.records.iter().map(|r| r.approx_heap_bytes()).sum::<usize>()

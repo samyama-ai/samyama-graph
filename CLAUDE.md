@@ -142,7 +142,8 @@ src/
 ```
 
 Outside `src/`: `crates/` (samyama-graph-algorithms, samyama-optimization,
-samyama-gpu, samyama-sdk, samyama-convert, samyama-cli), `sdk/` (Python, TypeScript), `openapi/`,
+samyama-gpu, samyama-sdk, samyama-convert, samyama-cli, and samyama-examples -- the examples,
+loaders and benches that use the SDK; see docs/CRATES.md), `sdk/` (Python, TypeScript), `openapi/`,
 `case_studies/`, `benches/` (harnesses and their inputs), `examples/`,
 `tests/`, `docs/`, `scripts/`, `ops/` — see CONTRIBUTING.md's Project Layout.
 

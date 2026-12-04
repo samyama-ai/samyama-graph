@@ -1,0 +1,98 @@
+[package]
+name = "samyama-examples"
+version.workspace = true
+rust-version.workspace = true
+edition = "2021"
+authors = ["Samyama Graph Database Team"]
+description = "Examples, dataset loaders, benchmarks and tests that drive the Samyama engine through samyama-sdk"
+license = "Apache-2.0"
+repository = "https://github.com/samyama-ai/samyama-graph"
+# Never published: it exists to hold the engine's SDK-driven programs outside
+# the engine crate, which is what removes the samyama -> samyama-sdk ->
+# samyama dev-dependency cycle (#1757).
+publish = false
+
+# Everything is a dev-dependency: the crate's library is empty, so a plain
+# `cargo build` of the workspace compiles nothing here, and the SDK is built
+# only for the examples, benches and tests that use it.
+[dev-dependencies]
+samyama = { path = "../.." }
+samyama-sdk = { path = "../samyama-sdk" }
+async-trait = "0.1"
+axum = { version = "0.7", features = ["multipart"] }
+flate2 = "1.0"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.13.1", features = ["json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+tempfile = "3.8"
+tokio = { version = "1.35", features = ["full"] }
+tracing-subscriber = { version = "0.3", features = ["json"] }
+
+# These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
+# `test = false`, so without this the tests inside them compile and never run.
+[[example]]
+name = "unified_benchmark"
+test = true
+
+[[example]]
+name = "property_bridge"
+test = true
+
+[[example]]
+name = "ldbc_loader"
+test = true
+
+[[example]]
+name = "aact_biomarker_extractor"
+test = true
+
+[[example]]
+name = "civic_loader"
+test = true
+
+[[example]]
+name = "hgnc_ensembl_loader"
+test = true
+
+[[example]]
+name = "oncokb_loader"
+test = true
+
+# `ic11_probe` includes the engine crate's `benches/common/bench_setup.rs`,
+# whose quiet-host check carries the only tests that cover it. A bench target
+# cannot run them: cargo defaults `test = false` there too, and the benches set
+# `harness = false`.
+[[example]]
+name = "ic11_probe"
+test = true
+
+[[example]]
+name = "supply_chain_demo"
+test = true
+
+[[bench]]
+name = "memory_footprint"
+harness = false
+
+[[bench]]
+name = "plan_share"
+harness = false
+
+[[bench]]
+name = "result_cache_gain"
+harness = false
+
+[[bench]]
+name = "ldbc_benchmark"
+harness = false
+
+[[bench]]
+name = "ldbc_bi_benchmark"
+harness = false
+
+[[bench]]
+name = "finbench_benchmark"
+harness = false
