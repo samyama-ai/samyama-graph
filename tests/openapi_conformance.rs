@@ -285,6 +285,30 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
         ],
+        // #1716. The router these probes run against has no credentials and no
+        // audit log, which is the state each of these routes refuses in: the
+        // two lookup/revert routes want an authenticated Admin (401) and the
+        // proposal route wants `--audit-log` (503). Both are documented, so the
+        // refusal path is what gets probed here; the applied-and-reverted round
+        // trip is covered in `http::server::cov_tests`, which can configure a
+        // log and an Admin.
+        ("GET", "/api/agent/changes/{id}") => {
+            vec![bare("no credential", "/api/agent/changes/nope")]
+        }
+        ("POST", "/api/agent/changes/{id}/revert") => {
+            vec![bare("no credential", "/api/agent/changes/nope/revert")]
+        }
+        ("POST", "/api/agent/schema/proposals") => vec![
+            json(
+                "audit logging disabled",
+                "/api/agent/schema/proposals",
+                r#"{"agent_id": "a", "statement": "CREATE INDEX ON :P(name)", "rationale": "why"}"#,
+            ),
+            json("broken JSON", "/api/agent/schema/proposals", BROKEN),
+        ],
+        ("POST", "/api/agent/schema/proposals/{id}/apply") => {
+            vec![bare("no credential", "/api/agent/schema/proposals/nope/apply")]
+        }
         ("POST", "/api/nlq") => vec![
             json("no fields", "/api/nlq", r#"{}"#),
             json("broken JSON", "/api/nlq", BROKEN),
