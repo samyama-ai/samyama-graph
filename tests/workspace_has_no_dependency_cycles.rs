@@ -156,16 +156,40 @@ fn version(v: &str) -> (u64, u64, u64) {
     )
 }
 
-fn full_metadata() -> serde_json::Value {
+/// `cargo metadata` as JSON. `deps` adds the dependency graph -- for this host
+/// only: without `--filter-platform` cargo wants every package in Cargo.lock,
+/// including ones built only for other platforms, which CI never downloads, so
+/// `--offline` failed there on `android_system_properties`.
+fn metadata(deps: bool) -> serde_json::Value {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let out = std::process::Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline"])
+    let mut args = vec![
+        "metadata".to_string(),
+        "--format-version".into(),
+        "1".into(),
+        "--offline".into(),
+    ];
+    if deps {
+        let version = std::process::Command::new(&cargo)
+            .arg("-vV")
+            .output()
+            .expect("cargo -vV");
+        let host = String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
+            .expect("cargo -vV names the host");
+        args.extend(["--filter-platform".to_string(), host]);
+    } else {
+        args.push("--no-deps".into());
+    }
+    let out = std::process::Command::new(&cargo)
+        .args(&args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run cargo metadata");
     assert!(
         out.status.success(),
-        "cargo metadata: {}",
+        "cargo {}: {}",
+        args.join(" "),
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("metadata JSON")
@@ -176,7 +200,7 @@ fn every_crate_states_the_same_minimum_rust_version() {
     // API-11 asks for a stated MSRV. Stated in `rust-version`, Cargo enforces
     // it: an older compiler is refused with the version it needs, rather than
     // failing somewhere inside a dependency.
-    let meta = full_metadata();
+    let meta = metadata(false);
     let members: BTreeSet<&str> = meta["workspace_members"]
         .as_array()
         .unwrap()
@@ -218,7 +242,7 @@ fn no_dependency_needs_a_newer_rust_than_the_stated_minimum() {
     // dependency update that raises its own `rust-version` past ours makes the
     // statement false without any build failing on the CI toolchain, which is
     // newer; this is where it fails instead.
-    let meta = full_metadata();
+    let meta = metadata(true);
     let members: BTreeSet<&str> = meta["workspace_members"]
         .as_array()
         .unwrap()
