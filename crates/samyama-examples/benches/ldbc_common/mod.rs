@@ -4,7 +4,8 @@
 
 pub mod cli;
 // Also read by the engine crate's tests/ldbc_param_derivation.rs, so it
-// stays in the engine crate (#1757).
+// stays in the engine crate (#1757). Each program uses only part of it.
+#[allow(dead_code)]
 #[path = "../../../../benches/ldbc_common/params.rs"]
 pub mod params;
 

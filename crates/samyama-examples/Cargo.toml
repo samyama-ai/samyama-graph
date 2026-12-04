@@ -12,6 +12,11 @@ repository = "https://github.com/samyama-ai/samyama-graph"
 # samyama dev-dependency cycle (#1757).
 publish = false
 
+[features]
+# The engine's GPU feature, which the shared `benches/common/bench_setup.rs`
+# checks; without it declared here that check is an unknown cfg.
+gpu = ["samyama/gpu"]
+
 # Everything is a dev-dependency: the crate's library is empty, so a plain
 # `cargo build` of the workspace compiles nothing here, and the SDK is built
 # only for the examples, benches and tests that use it.
