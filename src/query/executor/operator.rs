@@ -113,8 +113,16 @@ pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
     QUERY_DEADLINE.with(|d| d.set(deadline));
 }
 
-/// Check if the query deadline has been exceeded; returns Err if so
+/// Check if the query deadline has been exceeded; returns Err if so.
+///
+/// Also stops an algorithm call that was cancelled (`POST
+/// /api/algorithms/running/{id}/cancel`, #1693): every loop that already
+/// checks the deadline then honours a cancel too, with no second check to
+/// forget. Outside an algorithm call nothing is ever cancelled.
 fn check_deadline() -> ExecutionResult<()> {
+    if crate::query::running::cancelled() {
+        return Err(ExecutionError::RuntimeError(CANCELLED.to_string()));
+    }
     QUERY_DEADLINE.with(|d| {
         if let Some(deadline) = d.get() {
             if std::time::Instant::now() > deadline {
@@ -125,27 +133,54 @@ fn check_deadline() -> ExecutionResult<()> {
     })
 }
 
-/// Stops a long algorithm at the query deadline (ALGO-12, #1693).
+/// The message a cancelled algorithm call fails with, ahead of how far it got.
+const CANCELLED: &str = "Query cancelled";
+
+/// Reports a long algorithm's progress and stops it at the query deadline or
+/// on a cancel request (ALGO-12, #1693).
 ///
 /// An algorithm runs inside one call, so without this the deadline was only
 /// looked at once that call returned: `algo.pageRank` on a large graph ran
 /// every iteration however long they took, and the query reported
-/// `Query timed out` only afterwards, if at all. Checked between iterations, on
-/// the executor's thread, which is where the deadline is set.
-struct DeadlineProgress;
+/// `Query timed out` only afterwards, if at all. Checked between steps, on the
+/// executor's thread, which is where the deadline is set and where the call is
+/// registered in `query::running` -- so each step is also what
+/// `GET /api/algorithms/running` shows, and where a cancel takes effect.
+struct QueryProgress(&'static str);
 
-impl crate::algo::Progress for DeadlineProgress {
-    fn step(&self, _done: usize, _total: usize) -> bool {
+/// Reading the store into the algorithm's view; counts nodes.
+const VIEW_PROGRESS: QueryProgress = QueryProgress(crate::query::running::phase::BUILDING_VIEW);
+/// The algorithm's own loop; counts its iterations or sweeps.
+const RUN_PROGRESS: QueryProgress = QueryProgress(crate::query::running::phase::RUNNING);
+
+impl crate::algo::Progress for QueryProgress {
+    fn step(&self, done: usize, total: usize) -> bool {
+        if crate::query::running::report(self.0, done, total) {
+            return false;
+        }
         check_deadline().is_ok()
     }
 }
 
-/// The error for an algorithm the deadline stopped: still `Query timed out`,
-/// the deadline's message everywhere else, and how far it got.
-fn algorithm_timed_out(call: &str, stopped: crate::algo::Stopped) -> ExecutionError {
+/// Why an algorithm stopped early, as its error says: cancelled when a cancel
+/// was requested, otherwise the deadline.
+fn stop_reason() -> &'static str {
+    if crate::query::running::cancelled() {
+        CANCELLED
+    } else {
+        "Query timed out"
+    }
+}
+
+/// The error for an algorithm the deadline or a cancel stopped: `Query timed
+/// out` (the deadline's message everywhere else) or `Query cancelled`, and how
+/// far it got, in the algorithm's own `unit`.
+fn algorithm_stopped(call: &str, unit: &str, stopped: crate::algo::Stopped) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
-        "Query timed out: {call} stopped after {} of {} iterations",
-        stopped.done, stopped.total
+        "{}: {call} stopped after {} of {} {unit}",
+        stop_reason(),
+        stopped.done,
+        stopped.total
     ))
 }
 
@@ -914,7 +949,8 @@ fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<V
         // query text -- an error that names no token can only be pointed at by
         // guessing (LANG-12).
         _ => return Err(ExecutionError::TypeError(format!(
-            "`{}` needs a value on the left, and got a node, relationship or path",
+            "`{}` needs a value on the left, and got a node, relationship or path. Use \
+             one of its properties instead, e.g. `x.name`.",
             op.symbol()
         ))),
     };
@@ -922,7 +958,8 @@ fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<V
         Value::Property(p) => p,
         Value::Null => PropertyValue::Null,
         _ => return Err(ExecutionError::TypeError(format!(
-            "`{}` needs a value on the right, and got a node, relationship or path",
+            "`{}` needs a value on the right, and got a node, relationship or path. Use \
+             one of its properties instead, e.g. `x.name`.",
             op.symbol()
         ))),
     };
@@ -1319,17 +1356,9 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
         // another, and reporting one for the other sends the reader to the
         // wrong operand.
         (Value::Property(p), _) if p.as_list_items().is_some() => {
-            Err(ExecutionError::TypeError(format!(
-                "a list index must be an integer, not {}. Convert it with \
-                 toInteger(), e.g. `list[toInteger(i)]`.",
-                type_name_of(&index)
-            )))
+            Err(list_index_error(&index))
         }
-        (Value::List(_), _) => Err(ExecutionError::TypeError(format!(
-            "a list index must be an integer, not {}. Convert it with \
-             toInteger(), e.g. `list[toInteger(i)]`.",
-            type_name_of(&index)
-        ))),
+        (Value::List(_), _) => Err(list_index_error(&index)),
         (Value::Property(PropertyValue::Map(_)) | Value::Map(_), _) => {
             Err(ExecutionError::TypeError(format!(
                 "a map key must be a string, not {}",
@@ -1344,8 +1373,12 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
         (Value::Property(p), Value::Property(PropertyValue::String(component))) => {
             match crate::query::executor::record::temporal_property(p, component) {
                 Some(v) => Ok(Value::Property(v)),
+                // Names the field, so the span points at `.first` in
+                // `n.name.first` rather than nowhere (DX-06).
                 None => Err(ExecutionError::TypeError(format!(
-                    "cannot index {}: it is not a list or a map",
+                    "cannot index {} with `{component}`: it is not a node, relationship, map \
+                     or temporal value, so it has no fields. Use the value itself instead, \
+                     without `.{component}`.",
                     type_name_of(&collection)
                 ))),
             }
@@ -1355,6 +1388,23 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
             type_name_of(&collection)
         ))),
     }
+}
+
+/// The refusal for a list indexed by something other than an integer. A string
+/// index is quoted the way a query writes it: when it was a literal, the
+/// error's span finds it and points there; when it came from a variable, the
+/// value is still shown and no span is attached, since that text is not in the
+/// query (DX-06).
+fn list_index_error(index: &Value) -> ExecutionError {
+    let shown = match index {
+        Value::Property(PropertyValue::String(s)) if !s.contains('\'') => format!(" (`'{s}'`)"),
+        _ => String::new(),
+    };
+    ExecutionError::TypeError(format!(
+        "a list index must be an integer, not {}{shown}. Use toInteger() to convert \
+         it, e.g. `list[toInteger(i)]`.",
+        type_name_of(index)
+    ))
 }
 
 /// A value's type, for an error message that names the operand rather than
@@ -1380,7 +1430,7 @@ fn operand_error(
 /// (DX-06).
 fn by_zero_error(what: &str, op: &str) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
-        "{what} by zero: `{op}` with a divisor of 0. Guard it, e.g. \
+        "{what} by zero: `{op}` with a divisor of 0. Use a guard instead, e.g. \
          `CASE WHEN d = 0 THEN null ELSE n {op} d END`."
     ))
 }
@@ -1394,7 +1444,7 @@ pub(crate) fn unresolved_parameter(name: &str) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
         "Unresolved parameter: `${name}`. Supply it with the request: as key \
          `{name}` in the `params` object over HTTP, or as `{name} <value>` after the \
-         query in GRAPH.QUERY over RESP."
+         query in GRAPH.QUERY over RESP. Or replace `${name}` with a literal value."
     ))
 }
 
@@ -2748,14 +2798,14 @@ fn temporal_arg_map(v: &Value) -> Option<std::collections::HashMap<String, Prope
 /// `None` for `LocalTime`/`Time`, which genuinely have no date — the caller
 /// turns that into a type error rather than substituting the epoch, because a
 /// substituted 1970-01-01 reads as a real answer (#689).
-fn date_part_of(v: &PropertyValue) -> Option<i32> {
+fn date_part_of(v: &PropertyValue) -> Option<i64> {
     match v {
         PropertyValue::Date(d) => Some(*d),
-        PropertyValue::LocalDateTime { secs, .. } => Some(secs.div_euclid(86_400) as i32),
+        PropertyValue::LocalDateTime { secs, .. } => Some(secs.div_euclid(86_400)),
         PropertyValue::ZonedDateTime { secs, offset_seconds, .. } => {
-            Some((secs + *offset_seconds as i64).div_euclid(86_400) as i32)
+            Some((secs + *offset_seconds as i64).div_euclid(86_400))
         }
-        PropertyValue::DateTime(ms) => Some(ms.div_euclid(86_400_000) as i32),
+        PropertyValue::DateTime(ms) => Some(ms.div_euclid(86_400_000)),
         _ => None,
     }
 }
@@ -2770,8 +2820,8 @@ fn date_part_of(v: &PropertyValue) -> Option<i32> {
 /// Seconds are the wider unit and cover ±292 *billion* years, so the days go
 /// through seconds and only the sub-day remainder is ever counted in
 /// nanoseconds (#814).
-fn day_and_nanos_to_secs(days: i32, nanos_of_day: i64) -> (i64, u32) {
-    let secs = days as i64 * 86_400 + nanos_of_day.div_euclid(1_000_000_000);
+fn day_and_nanos_to_secs(days: i64, nanos_of_day: i64) -> (i64, u32) {
+    let secs = days * 86_400 + nanos_of_day.div_euclid(1_000_000_000);
     (secs, nanos_of_day.rem_euclid(1_000_000_000) as u32)
 }
 
@@ -2784,25 +2834,25 @@ fn day_and_nanos_to_secs(days: i32, nanos_of_day: i64) -> (i64, u32) {
 /// means the calendar fields are not consulted — which is why this dispatches
 /// on which keys are present rather than defaulting each field.
 fn apply_date_overrides(
-    base: i32,
+    base: i64,
     map: &std::collections::HashMap<String, PropertyValue>,
-) -> Result<i32, ExecutionError> {
-    use chrono::Datelike;
+) -> Result<i64, ExecutionError> {
+    use crate::graph::civil;
     const KEYS: &[&str] = &[
         "year", "month", "day", "ordinalDay", "week", "dayOfWeek", "quarter", "dayOfQuarter",
     ];
     if !KEYS.iter().any(|k| map.contains_key(*k)) {
         return Ok(base);
     }
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-    let cur = epoch
-        .checked_add_signed(chrono::Duration::days(base as i64))
-        .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
+    let (cur_year, cur_month, cur_day) = civil::civil_from_days(base);
     let g = |k: &str| map.get(k).and_then(|v| v.as_integer());
-    let year = g("year").unwrap_or(cur.year() as i64) as i32;
+    // A component outside u32 is no valid month, week or day; 0 makes the
+    // validated constructors refuse it rather than wrap it.
+    let small = |v: i64| u32::try_from(v).unwrap_or(0);
+    let year = g("year").unwrap_or(cur_year);
 
     let out = if let Some(ord) = g("ordinalDay") {
-        chrono::NaiveDate::from_yo_opt(year, ord as u32)
+        civil::from_yo(year, small(ord))
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid ordinalDay {ord}")))?
     } else if map.contains_key("week") || map.contains_key("dayOfWeek") {
         // In a week date the year is the **ISO week year**, which is not the
@@ -2813,38 +2863,38 @@ fn apply_date_overrides(
         //
         // An explicit `year` still wins, and is likewise read as the week year:
         // `{date: date('1816-12-31'), year: 1817, week: 2}` is 1817-W02.
-        let week_year = g("year").unwrap_or(cur.iso_week().year() as i64) as i32;
-        let week = g("week").unwrap_or(cur.iso_week().week() as i64) as u32;
-        let dow = g("dayOfWeek").unwrap_or(cur.weekday().number_from_monday() as i64) as u32;
-        chrono::NaiveDate::from_isoywd_opt(week_year, week, weekday_from_iso_num(dow))
+        let (cur_week_year, cur_week) = civil::iso_week(base);
+        let week_year = g("year").unwrap_or(cur_week_year);
+        let week = g("week").unwrap_or(cur_week as i64);
+        let dow = g("dayOfWeek").unwrap_or(civil::weekday(base) as i64);
+        civil::from_isoywd(week_year, small(week), small(dow))
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid week date {week_year}-W{week}-{dow}")))?
     } else if map.contains_key("quarter") || map.contains_key("dayOfQuarter") {
-        let q = g("quarter").unwrap_or(((cur.month() - 1) / 3 + 1) as i64);
+        let q = g("quarter").unwrap_or(((cur_month - 1) / 3 + 1) as i64);
         // The day within the quarter defaults to the **current** one, exactly
         // as `week`/`dayOfWeek` above default from `cur`. Defaulting to 1 made
         // `{date: <1984-11-11>, quarter: 3}` answer 1984-07-01 instead of
         // 1984-08-11: an override that names one component silently reset two
         // others, and the result is a perfectly ordinary date (#838).
-        let cur_quarter_start = chrono::NaiveDate::from_ymd_opt(
-            cur.year(),
-            ((cur.month() - 1) / 3) * 3 + 1,
-            1,
-        )
-        .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
-        let cur_day_of_quarter = cur.signed_duration_since(cur_quarter_start).num_days() + 1;
+        let cur_quarter_start =
+            civil::days_from_civil(cur_year, ((cur_month - 1) / 3) * 3 + 1, 1);
+        let cur_day_of_quarter = base - cur_quarter_start + 1;
         let d = g("dayOfQuarter").unwrap_or(cur_day_of_quarter);
-        let start = chrono::NaiveDate::from_ymd_opt(year, ((q - 1) * 3 + 1) as u32, 1)
+        let start = (1..=4)
+            .contains(&q)
+            .then(|| civil::from_ymd(year, ((q - 1) * 3 + 1) as u32, 1))
+            .flatten()
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid quarter {q}")))?;
         start
-            .checked_add_signed(chrono::Duration::days(d - 1))
+            .checked_add(d - 1)
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid dayOfQuarter {d}")))?
     } else {
-        let month = g("month").unwrap_or(cur.month() as i64) as u32;
-        let day = g("day").unwrap_or(cur.day() as i64) as u32;
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
+        let month = g("month").unwrap_or(cur_month as i64);
+        let day = g("day").unwrap_or(cur_day as i64);
+        civil::from_ymd(year, small(month), small(day))
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid date {year}-{month}-{day}")))?
     };
-    Ok(out.signed_duration_since(epoch).num_days() as i32)
+    Ok(out)
 }
 
 /// Apply a map's clock components on top of an already-selected time.
@@ -2875,11 +2925,6 @@ fn apply_time_overrides(
 }
 
 
-fn weekday_from_iso_num(dow: u32) -> chrono::Weekday {
-    use chrono::Weekday::*;
-    match dow { 1 => Mon, 2 => Tue, 3 => Wed, 4 => Thu, 5 => Fri, 6 => Sat, _ => Sun }
-}
-
 
 /// Nanoseconds-since-midnight of any temporal value that has a time part.
 fn time_part_of(v: &PropertyValue) -> Option<i64> {
@@ -2906,9 +2951,8 @@ fn time_part_of(v: &PropertyValue) -> Option<i64> {
 /// takes the date from `d` and the clock from the components.
 fn compose_date_and_time(
     map: &std::collections::HashMap<String, PropertyValue>,
-) -> Result<(i32, i64), ExecutionError> {
+) -> Result<(i64, i64), ExecutionError> {
     use crate::query::executor::temporal as tmp;
-    use chrono::Datelike;
 
     // A selected value is the *base*; individual components then override
     // parts of it. `{date: d, time: t, second: 42}` keeps 12:31 from `t` and
@@ -2988,16 +3032,14 @@ fn parse_naive_date_time(s: &str) -> Result<(i64, u32), ExecutionError> {
         Some((d, ti)) => (d, Some(ti)),
         None => (t, None),
     };
-    let days = tmp::parse_iso_date(date_part)? as i64;
+    let days = tmp::parse_iso_date(date_part)?;
     let nanos = match time_part {
         Some(ti) if !ti.is_empty() => tmp::parse_iso_time(ti)?,
         _ => 0,
     };
-    let total = days * 86_400 * 1_000_000_000 + nanos;
-    Ok((
-        total.div_euclid(1_000_000_000),
-        total.rem_euclid(1_000_000_000) as u32,
-    ))
+    // Through seconds, never nanoseconds: days in nanoseconds overflow i64
+    // ±292 years from 1970, and a date here may be ±999,999,999 years (#1009).
+    Ok(day_and_nanos_to_secs(days, nanos))
 }
 
 /// The `PropertyValue` inside a `Value`, when there is one.
@@ -3365,7 +3407,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
     if let Some(min) = min_arity(name) {
         if args.len() < min {
             return Err(ExecutionError::bad_argument(format!(
-                "`{name}()` takes at least {min} argument{}; got {}. Call it as `{name}({})`.",
+                "`{name}()` takes at least {min} argument{}; got {}. Use it as `{name}({})`.",
                 if min == 1 { "" } else { "s" },
                 args.len(),
                 ARGUMENT_PLACEHOLDERS[..min.min(ARGUMENT_PLACEHOLDERS.len())].join(", ")
@@ -4076,7 +4118,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
         "date" => {
             use crate::query::executor::temporal as tmp;
             if args.is_empty() {
-                let days = (statement_clock::now().timestamp() / 86_400) as i32;
+                let days = statement_clock::now().timestamp().div_euclid(86_400);
                 return Ok(Value::Property(PropertyValue::Date(days)));
             }
             match &args[0] {
@@ -5587,12 +5629,12 @@ fn zone_aligned_instants(a: &PropertyValue, b: &PropertyValue) -> Option<(i128, 
     let (day_a, day_b) = (da.or(db).unwrap_or(0), db.or(da).unwrap_or(0));
     // A clock-less value is midnight, which is what a bare `date` means.
     let (ta, tb) = (time_part_of(a).unwrap_or(0), time_part_of(b).unwrap_or(0));
-    let instant = |own: &Option<_>, other: &Option<_>, day: i32, nanos_of_day: i64| {
+    let instant = |own: &Option<_>, other: &Option<_>, day: i64, nanos_of_day: i64| {
         // Own zone first; the other's only when there is none of one's own.
         let spec: Option<crate::query::executor::temporal::TzSpec> =
             own.clone().or_else(|| other.clone());
         let offset = match &spec {
-            Some(s) => resolve_offset(s, day as i64, nanos_of_day).ok()?,
+            Some(s) => resolve_offset(s, day, nanos_of_day).ok()?,
             None => 0,
         };
         // Seconds carry the day, so a far-off year cannot overflow the way a
@@ -5697,7 +5739,6 @@ fn shift_temporal(
     seconds: i64,
     nanos: i64,
 ) -> Result<PropertyValue, ExecutionError> {
-    use chrono::Datelike;
     // A `Date` has no clock, so a duration's **sub-day part is dropped** rather
     // than applied — and dropped *before* the components are combined.
     //
@@ -5747,7 +5788,7 @@ fn shift_temporal(
         0i128
     } else {
         let day0 = match v {
-            PropertyValue::Date(d) => *d as i64,
+            PropertyValue::Date(d) => *d,
             PropertyValue::LocalDateTime { secs, .. } => secs.div_euclid(86_400),
             PropertyValue::ZonedDateTime { secs, offset_seconds, .. } => {
                 (secs + *offset_seconds as i64).div_euclid(86_400)
@@ -5757,17 +5798,11 @@ fn shift_temporal(
                 "cannot add months to a value with no date part".to_string(),
             )),
         };
-        let base = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-            .and_then(|e| e.checked_add_signed(chrono::Duration::days(day0)))
-            .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
-        let total = base.year() as i64 * 12 + (base.month0() as i64) + months;
-        let (y, m0) = (total.div_euclid(12), total.rem_euclid(12));
         // Clamp the day into the target month, which is what a calendar month
         // shift means: 31 Jan + 1 month is 28/29 Feb.
-        let last = days_in_month(y as i32, m0 as u32 + 1);
-        let shifted = chrono::NaiveDate::from_ymd_opt(y as i32, m0 as u32 + 1, base.day().min(last))
+        let shifted = crate::graph::civil::shift_months_clamped(day0, months)
             .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
-        (shifted.signed_duration_since(base).num_days() as i128) * 86_400 * 1_000_000_000
+        ((shifted - day0) as i128) * 86_400 * 1_000_000_000
     };
 
     // A date-time in a **named** zone has no single offset, so the shift
@@ -5822,22 +5857,12 @@ fn shift_temporal(
     Ok(rebuild_temporal_like(v, total))
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1);
-    let next = chrono::NaiveDate::from_ymd_opt(ny, nm, 1);
-    match (first, next) {
-        (Some(a), Some(b)) => b.signed_duration_since(a).num_days() as u32,
-        _ => 31,
-    }
-}
-
 /// Put an epoch-nanosecond total back into the same type it came from, so a
 /// `Date` plus a duration is still a `Date`.
 fn rebuild_temporal_like(like: &PropertyValue, total_nanos: i128) -> PropertyValue {
     const DAY: i128 = 86_400 * 1_000_000_000;
     match like {
-        PropertyValue::Date(_) => PropertyValue::Date(total_nanos.div_euclid(DAY) as i32),
+        PropertyValue::Date(_) => PropertyValue::Date(total_nanos.div_euclid(DAY) as i64),
         PropertyValue::LocalTime(_) => {
             PropertyValue::LocalTime(total_nanos.rem_euclid(DAY) as i64)
         }
@@ -5880,7 +5905,7 @@ fn temporal_difference_calendar(
     a: &PropertyValue,
     b: &PropertyValue,
 ) -> Result<PropertyValue, ExecutionError> {
-    use chrono::Datelike;
+    use crate::graph::civil;
 
     // Only the components the two values **share** are compared. A date has no
     // time and a time has no date, so `duration.between(date(...),
@@ -5924,32 +5949,12 @@ fn temporal_difference_calendar(
     //
     // The threshold is a differing (year, month), not a day count: 31 Jan to
     // 1 Feb is one day apart and *does* cross a month.
-    {
-        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-        let same_month = |x: i32, y: i32| {
-            match (
-                epoch.checked_add_signed(chrono::Duration::days(x as i64)),
-                epoch.checked_add_signed(chrono::Duration::days(y as i64)),
-            ) {
-                (Some(p), Some(q)) => {
-                    use chrono::Datelike;
-                    p.year() == q.year() && p.month() == q.month()
-                }
-                _ => false,
-            }
-        };
-        if same_month(da, db) {
-            return temporal_difference(a, b);
-        }
+    let (start, end) = (db, da);
+    let (start_y, start_m, _) = civil::civil_from_days(start);
+    let (end_y, end_m, _) = civil::civil_from_days(end);
+    if (start_y, start_m) == (end_y, end_m) {
+        return temporal_difference(a, b);
     }
-
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-    let to_date = |d: i32| {
-        epoch
-            .checked_add_signed(chrono::Duration::days(d as i64))
-            .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))
-    };
-    let (start, end) = (to_date(db)?, to_date(da)?);
     // The clock parts must be compared as **instants** when both sides carry an
     // offset, exactly as in the time-only path (#807). `time_part_of` returns
     // the local wall clock, which is right for rendering and wrong here:
@@ -5974,8 +5979,7 @@ fn temporal_difference_calendar(
     // Whole months, then leftover days, then the clock. Borrowing works as it
     // does on paper: if the clock difference is negative, one day is not yet
     // complete; if the day count then goes negative, one month is not either.
-    let mut months = (end.year() as i64 - start.year() as i64) * 12
-        + (end.month() as i64 - start.month() as i64);
+    let mut months = (end_y - start_y) * 12 + (end_m as i64 - start_m as i64);
     // The clock difference keeps its own sign; it is only borrowed into days
     // when the *whole* result is positive. Borrowing unconditionally produced
     // `P-28DT2H19M27.858S` where `P-27DT-21H-40M-32.142S` was expected — the
@@ -5992,10 +5996,7 @@ fn temporal_difference_calendar(
     };
     let _ = &mut nanos;
     let _ = &mut day_adjust;
-    let mut days = end
-        .signed_duration_since(shift_months_clamped(start, months)?)
-        .num_days()
-        + day_adjust;
+    let mut days = end - shift_months_clamped(start, months)? + day_adjust;
     // Borrow toward zero, not toward negative infinity. Going **backwards**, a
     // partial month stays as days rather than becoming a whole negative month
     // plus positive days: 2015-07-21 back to 2015-06-24 is `P-27D`, not
@@ -6003,16 +6004,10 @@ fn temporal_difference_calendar(
     // Cypher writes.
     if months > 0 && days < 0 {
         months -= 1;
-        days = end
-            .signed_duration_since(shift_months_clamped(start, months)?)
-            .num_days()
-            + day_adjust;
+        days = end - shift_months_clamped(start, months)? + day_adjust;
     } else if months < 0 && days > 0 {
         months += 1;
-        days = end
-            .signed_duration_since(shift_months_clamped(start, months)?)
-            .num_days()
-            + day_adjust;
+        days = end - shift_months_clamped(start, months)? + day_adjust;
     }
 
     Ok(PropertyValue::Duration {
@@ -6088,14 +6083,10 @@ fn named_zone_calendar_difference(
 
     // start + months + days on the local calendar, then its offset.
     let out_of_range = || ExecutionError::RuntimeError("date out of range".into());
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-    let start_date = epoch
-        .checked_add_signed(chrono::Duration::days(local_b.div_euclid(DAY) as i64))
+    let start_date = i64::try_from(local_b.div_euclid(DAY)).map_err(|_| out_of_range())?;
+    let mid_day = shift_months_clamped(start_date, months)?
+        .checked_add(days)
         .ok_or_else(out_of_range)?;
-    let mid_date = shift_months_clamped(start_date, months)?
-        .checked_add_signed(chrono::Duration::days(days))
-        .ok_or_else(out_of_range)?;
-    let mid_day = mid_date.signed_duration_since(epoch).num_days();
     let mid_time = local_b.rem_euclid(DAY);
     let mid_offset = match resolve_offset(&TzSpec::Named(tz), mid_day, mid_time as i64) {
         Ok(o) => o as i128,
@@ -6118,15 +6109,8 @@ fn named_zone_calendar_difference(
 
 /// Move a date by whole months, clamping the day into the target month —
 /// 31 January plus one month is 28 February.
-fn shift_months_clamped(
-    d: chrono::NaiveDate,
-    months: i64,
-) -> Result<chrono::NaiveDate, ExecutionError> {
-    use chrono::Datelike;
-    let total = d.year() as i64 * 12 + d.month0() as i64 + months;
-    let (y, m0) = (total.div_euclid(12), total.rem_euclid(12));
-    let last = days_in_month(y as i32, m0 as u32 + 1);
-    chrono::NaiveDate::from_ymd_opt(y as i32, m0 as u32 + 1, d.day().min(last))
+fn shift_months_clamped(days: i64, months: i64) -> Result<i64, ExecutionError> {
+    crate::graph::civil::shift_months_clamped(days, months)
         .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))
 }
 
@@ -10422,7 +10406,7 @@ impl VarLengthExpandOperator {
         edge_properties: &std::collections::HashMap<String, PropertyValue>,
         subgraph: Option<&SubgraphScopeRef>,
         store: &GraphStore,
-        visit: &mut impl FnMut(NodeId),
+        visit: &mut impl FnMut(NodeId, crate::graph::EdgeId),
     ) {
         // The reachability BFS has to honour the same constraint as the
         // forward walk, or a pinned target is reported reachable by a path the
@@ -10437,7 +10421,7 @@ impl VarLengthExpandOperator {
                     .iter()
                     .all(|(k, v)| store.edge_property(e, k).as_ref() == Some(v))
             {
-                visit(nb)
+                visit(nb, e)
             }
         };
         let mut side = |outgoing: bool, index: Option<&crate::graph::TypeAdjacency>| match index {
@@ -10482,6 +10466,38 @@ impl VarLengthExpandOperator {
                 self.walk_side(node, type_ids, false, store, &mut visit);
             }
         }
+    }
+
+    /// The per-type indexes one parallel BFS level reads, resolved here
+    /// because `type_index` keeps its cache in a `RefCell` and cannot be
+    /// reached from a rayon worker (#479).
+    ///
+    /// The serial level asks `type_index` once per frontier node and
+    /// direction, and that count is what decides when the operator builds an
+    /// index for itself. The level is charged the same count, so going
+    /// parallel does not change when the index gets built -- only that it is
+    /// asked for at the start of the level rather than part-way through.
+    #[allow(clippy::type_complexity)]
+    fn level_indexes(
+        &self,
+        type_ids: Option<&[u16]>,
+        walks: usize,
+        store: &GraphStore,
+    ) -> (
+        Option<std::sync::Arc<crate::graph::TypeAdjacency>>,
+        Option<std::sync::Arc<crate::graph::TypeAdjacency>>,
+    ) {
+        let (out, inc) = match self.direction {
+            Direction::Outgoing => (true, false),
+            Direction::Incoming => (false, true),
+            Direction::Both => (true, true),
+        };
+        let sides = usize::from(out) + usize::from(inc);
+        self.type_walks
+            .set(self.type_walks.get() + walks.saturating_sub(1) * sides);
+        let out_index = if out { self.type_index(type_ids, true, store) } else { None };
+        let in_index = if inc { self.type_index(type_ids, false, store) } else { None };
+        (out_index, in_index)
     }
 
     /// Walks before this operator builds a type index for itself. One
@@ -10693,18 +10709,40 @@ impl VarLengthExpandOperator {
             }
             let mut frontier = vec![target];
             let mut depth = 0usize;
+            let (edge_properties, subgraph) = (&self.edge_properties, self.subgraph.as_ref());
+            let walk = |cur: NodeId, visit: &mut dyn FnMut(NodeId, crate::graph::EdgeId)| {
+                Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), edge_properties, subgraph, store, &mut |nb, eid| visit(nb, eid));
+            };
             while !frontier.is_empty() && depth < self.max_hops {
                 depth += 1;
                 let mut next = Vec::new();
-                for &cur in &frontier {
-                    Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), &self.edge_properties, self.subgraph.as_ref(), store, &mut |nb| {
-                        if visited.insert(nb) {
-                            next.push(nb);
-                            if depth >= self.min_hops {
-                                reach.insert(nb);
+                // Same discoveries in the same order either way (#479): see
+                // `gather_level`. The set is only membership, but `next` is the
+                // next level's frontier and its order is kept regardless.
+                if varlen_level_is_parallel(frontier.len()) {
+                    for window in frontier.chunks(VARLEN_GATHER_WINDOW) {
+                        for part in gather_level(window, &visited, &walk) {
+                            for (_, nb, _) in part {
+                                if visited.insert(nb) {
+                                    next.push(nb);
+                                    if depth >= self.min_hops {
+                                        reach.insert(nb);
+                                    }
+                                }
                             }
                         }
-                    });
+                    }
+                } else {
+                    for &cur in &frontier {
+                        walk(cur, &mut |nb, _| {
+                            if visited.insert(nb) {
+                                next.push(nb);
+                                if depth >= self.min_hops {
+                                    reach.insert(nb);
+                                }
+                            }
+                        });
+                    }
                 }
                 frontier = next;
             }
@@ -11151,22 +11189,53 @@ impl VarLengthExpandOperator {
         while !frontier.is_empty() && depth < self.max_hops {
             depth += 1;
             let mut next = Vec::new();
-            for &cur in &frontier {
-                // The closure borrows the BFS state; buffering an output
-                // record needs `&mut self`, so discovery and emission are
-                // separated. The emission order is unchanged: `next` is filled
-                // in exactly the order the old code emitted in.
-                self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
-                    // An edge an earlier segment of this clause already walked
-                    // is not available to this one (#710).
-                    if inherited.contains(&eid) {
-                        return;
+            // A wide level reads its neighbours across the rayon pool and
+            // records them here, on this thread, in frontier order (#479). The
+            // first discoverer of a node is therefore the same node it is on
+            // the serial path, so `parent`, `next` and every emitted row are
+            // identical; only the adjacency reads moved.
+            if varlen_level_is_parallel(frontier.len()) {
+                let (out_index, in_index) = self.level_indexes(type_filter, frontier.len(), store);
+                let (direction, edge_properties, subgraph) =
+                    (&self.direction, &self.edge_properties, self.subgraph.as_ref());
+                let inherited = &inherited;
+                let walk = |cur: NodeId, visit: &mut dyn FnMut(NodeId, crate::graph::EdgeId)| {
+                    Self::neighbors_in(cur, type_filter, direction, out_index.as_deref(), in_index.as_deref(), edge_properties, subgraph, store, &mut |nb, eid| {
+                        // As on the serial path: an edge an earlier segment of
+                        // this clause walked is not available (#710).
+                        if !inherited.contains(&eid) {
+                            visit(nb, eid);
+                        }
+                    });
+                };
+                for window in frontier.chunks(VARLEN_GATHER_WINDOW) {
+                    for part in gather_level(window, &visited, &walk) {
+                        for (cur, nb, eid) in part {
+                            if visited.insert(nb) {
+                                parent.insert(nb, (cur, eid));
+                                next.push(nb);
+                            }
+                        }
                     }
-                    if visited.insert(nb) {
-                        parent.insert(nb, (cur, eid));
-                        next.push(nb);
-                    }
-                });
+                }
+            } else {
+                for &cur in &frontier {
+                    // The closure borrows the BFS state; buffering an output
+                    // record needs `&mut self`, so discovery and emission are
+                    // separated. The emission order is unchanged: `next` is filled
+                    // in exactly the order the old code emitted in.
+                    self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
+                        // An edge an earlier segment of this clause already walked
+                        // is not available to this one (#710).
+                        if inherited.contains(&eid) {
+                            return;
+                        }
+                        if visited.insert(nb) {
+                            parent.insert(nb, (cur, eid));
+                            next.push(nb);
+                        }
+                    });
+                }
             }
             if depth >= self.min_hops {
                 for &nb in &next {
@@ -11425,6 +11494,134 @@ fn walk_to(
     nodes.reverse();
     edges.reverse();
     (nodes, edges)
+}
+
+/// Frontier size from which a variable-length BFS level reads its
+/// neighbours across the rayon pool (#479, PERF-06).
+///
+/// **Not measured.** It is chosen so a point read never pays for dispatch:
+/// one anchor's `KNOWS*1..2` on LDBC reaches a few hundred nodes and stays
+/// serial, while a level the size of IC1's third hop goes parallel. Whether
+/// that level is actually faster in parallel depends on what the walk costs
+/// per edge -- a single-type walk served from the type index is a slice read,
+/// which leaves little to win against the serial merge -- and has to be
+/// settled with `benches/traversal_parallelism.rs` before the default is
+/// trusted. `SAMYAMA_VARLEN_PARALLEL_FRONTIER` moves it.
+pub const VARLEN_PARALLEL_FRONTIER: usize = 1024;
+
+/// Frontier nodes gathered per round of one parallel level. Bounds the
+/// gathered `(from, to, edge)` buffer whatever the size of the level, so the
+/// parallel path holds no more than a window of the level's edges at once on
+/// top of the frontier the serial path already holds (PERF-05's hazard).
+const VARLEN_GATHER_WINDOW: usize = 64 * 1024;
+
+thread_local! {
+    /// A per-thread override of the threshold. See
+    /// [`with_varlen_parallel_frontier`].
+    static VARLEN_PARALLEL_OVERRIDE: std::cell::Cell<Option<Option<usize>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The frontier threshold in force on this thread: `None` means a level
+/// never goes parallel.
+///
+/// `SAMYAMA_VARLEN_PARALLEL_FRONTIER` sets it for the process, read once:
+/// a number is the threshold (`0` makes every level parallel), `off` turns
+/// the parallel path off. Unset, it is [`VARLEN_PARALLEL_FRONTIER`].
+pub fn varlen_parallel_frontier() -> Option<usize> {
+    if let Some(local) = VARLEN_PARALLEL_OVERRIDE.with(|c| c.get()) {
+        return local;
+    }
+    static FROM_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| match std::env::var("SAMYAMA_VARLEN_PARALLEL_FRONTIER") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+        Ok(v) => Some(v.trim().parse().unwrap_or(VARLEN_PARALLEL_FRONTIER)),
+        Err(_) => Some(VARLEN_PARALLEL_FRONTIER),
+    })
+}
+
+/// Run `f` with the variable-length frontier threshold overridden on the
+/// calling thread: `Some(n)` is a threshold, `None` forces the serial path.
+///
+/// Per thread rather than per process so tests running side by side cannot
+/// change each other's path, and so a bench can run both sides interleaved in
+/// one process (#529). The decision is taken on the thread that drives the
+/// operator, so the override must be set on that thread -- inside
+/// `ThreadPool::install` when the query runs there.
+pub fn with_varlen_parallel_frontier<R>(threshold: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Option<usize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VARLEN_PARALLEL_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(VARLEN_PARALLEL_OVERRIDE.with(|c| c.replace(Some(threshold))));
+    f()
+}
+
+thread_local! {
+    static VARLEN_PARALLEL_LEVELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// BFS levels this thread has run on the parallel path so far.
+///
+/// For tests: a suite that compares the serial and parallel paths proves
+/// nothing if the parallel one never ran, so it checks this moved.
+#[doc(hidden)]
+pub fn varlen_parallel_levels() -> u64 {
+    VARLEN_PARALLEL_LEVELS.with(|c| c.get())
+}
+
+fn varlen_level_is_parallel(frontier: usize) -> bool {
+    let parallel = varlen_parallel_frontier().is_some_and(|t| frontier >= t);
+    if parallel {
+        VARLEN_PARALLEL_LEVELS.with(|c| c.set(c.get() + 1));
+    }
+    parallel
+}
+
+/// One BFS level's candidate discoveries, `(from, to, edge)`, read across the
+/// rayon pool and returned in exactly the order the serial loop visits them:
+/// frontier order, then each node's neighbour order (#479).
+///
+/// Only the reads are parallel. The caller still applies `seen.insert` to the
+/// result on its own thread, in this order, so whichever node first discovers
+/// a neighbour is the same one it is serially -- which is what makes the
+/// parent map, the next frontier and every emitted row identical, not merely
+/// the same set. `par_chunks(..).collect()` is indexed and keeps chunk order;
+/// nodes inside a chunk are walked in sequence.
+///
+/// `seen` is read, never written, while the pool runs. A neighbour already in
+/// it would fail the caller's `insert` anyway, so dropping it here changes
+/// nothing but the size of what comes back -- and on a dense graph past the
+/// first hop or two, most neighbours are already seen.
+///
+/// One buffer per chunk, not per frontier node: a per-node `Vec` on a
+/// degree-one walk is an allocation per edge, the mistake #520 removed.
+#[allow(clippy::type_complexity)]
+fn gather_level<W>(
+    window: &[NodeId],
+    seen: &std::collections::HashSet<NodeId>,
+    walk: &W,
+) -> Vec<Vec<(NodeId, NodeId, crate::graph::EdgeId)>>
+where
+    W: Fn(NodeId, &mut dyn FnMut(NodeId, crate::graph::EdgeId)) + Sync,
+{
+    let chunk = window.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+    window
+        .par_chunks(chunk)
+        .map(|nodes| {
+            let mut part = Vec::new();
+            for &cur in nodes {
+                walk(cur, &mut |nb, eid| {
+                    if !seen.contains(&nb) {
+                        part.push((cur, nb, eid));
+                    }
+                });
+            }
+            part
+        })
+        .collect()
 }
 
 /// Reconstruct the BFS path source→target from a parent map.
@@ -17077,7 +17274,7 @@ impl PhysicalOperator for DropIndexOperator {
         // that only cleared memory came back on the next restart (#1477).
         if !store.drop_property_index(&self.label, &self.property) {
             return Err(ExecutionError::RuntimeError(format!(
-                "Index on `:{}({})` does not exist. SHOW INDEXES lists the ones that do.",
+                "Index on `:{}({})` does not exist. Use SHOW INDEXES to see the ones that do.",
                 self.label.as_str(),
                 self.property
             )));
@@ -19144,12 +19341,16 @@ impl AlgorithmOperator {
     fn incremental_failed(&self, e: crate::algo::incremental::IncrementalError) -> ExecutionError {
         use crate::algo::incremental::IncrementalError as E;
         match e {
+            // `Query cancelled` or `Query timed out`, as every other
+            // algorithm stop is worded (ALGO-12, #1693).
             E::ViewStopped(s) => ExecutionError::RuntimeError(format!(
-                "Query timed out: {} stopped building its graph view after {} of {} nodes",
+                "{}: {} stopped building its graph view after {} of {} nodes",
+                stop_reason(),
                 self.name, s.done, s.total
             )),
             E::RunStopped(s) => ExecutionError::RuntimeError(format!(
-                "Query timed out: {} stopped after {} of {} sweeps",
+                "{}: {} stopped after {} of {} sweeps",
+                stop_reason(),
                 self.name, s.done, s.total
             )),
             E::Damping(d) => ExecutionError::bad_argument(format!(
@@ -19177,6 +19378,9 @@ impl AlgorithmOperator {
         ("sample.stratified", "it groups nodes by their labels, which a projection does not keep"),
         ("stratifiedsample", "it groups nodes by their labels, which a projection does not keep"),
         ("stratifiedsampling", "it groups nodes by their labels, which a projection does not keep"),
+        ("contamination", "it compares node text properties, which a projection does not keep"),
+        ("ngramoverlap", "it compares node text properties, which a projection does not keep"),
+        ("contaminationcheck", "it compares node text properties, which a projection does not keep"),
         ("or.constrainedshortestpath", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
         ("or.shortestpathwithconstraints", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
     ];
@@ -19260,10 +19464,10 @@ impl AlgorithmOperator {
         weight_property: Option<&str>,
     ) -> ExecutionResult<AlgoView> {
         let Some(projection) = self.requested_projection(store)? else {
-            let view = crate::algo::build_view_with(store, label, edge_type, weight_property, &DeadlineProgress)
+            let view = crate::algo::build_view_with(store, label, edge_type, weight_property, &VIEW_PROGRESS)
                 .map_err(|stopped| ExecutionError::RuntimeError(format!(
-                    "Query timed out: {} stopped building its graph view after {} of {} nodes",
-                    self.name, stopped.done, stopped.total
+                    "{}: {} stopped building its graph view after {} of {} nodes",
+                    stop_reason(), self.name, stopped.done, stopped.total
                 )))?;
             return Ok(AlgoView::Built(view));
         };
@@ -19605,8 +19809,8 @@ impl AlgorithmOperator {
                 label.as_deref(),
                 edge_type.as_deref(),
                 config.damping_factor,
-                &DeadlineProgress,
-                &DeadlineProgress,
+                &VIEW_PROGRESS,
+                &RUN_PROGRESS,
             )
             .map_err(|e| self.incremental_failed(e))?;
             return self.push_pagerank_rows(store, scores);
@@ -19614,8 +19818,8 @@ impl AlgorithmOperator {
 
         // Build view and run
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
-        let scores = crate::algo::page_rank_with(&view, config, &DeadlineProgress)
-            .map_err(|stopped| algorithm_timed_out("algo.pageRank", stopped))?;
+        let scores = crate::algo::page_rank_with(&view, config, &RUN_PROGRESS)
+            .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?;
         self.push_pagerank_rows(store, scores)
     }
 
@@ -19738,7 +19942,7 @@ impl AlgorithmOperator {
 
         if self.incremental_requested()? {
             let (components, _) =
-                crate::algo::incremental::wcc(store, label.as_deref(), edge_type.as_deref(), &DeadlineProgress)
+                crate::algo::incremental::wcc(store, label.as_deref(), edge_type.as_deref(), &VIEW_PROGRESS)
                     .map_err(|e| self.incremental_failed(e))?;
             return self.push_component_rows(store, components);
         }
@@ -20081,7 +20285,7 @@ impl AlgorithmOperator {
             // `undirected` is accepted and, as in the plain call, changes
             // nothing: degree is in plus out either way.
             let (mut scores, _) =
-                crate::algo::incremental::degree(store, label.as_deref(), edge_type.as_deref(), &DeadlineProgress)
+                crate::algo::incremental::degree(store, label.as_deref(), edge_type.as_deref(), &VIEW_PROGRESS)
                     .map_err(|e| self.incremental_failed(e))?;
             // `ranked`'s order: score descending, then node id.
             scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
@@ -20711,6 +20915,115 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// `algo.contamination({corpusLabel, benchmarkLabel, ...})` -- which corpus
+    /// texts contain a benchmark item, by word n-gram overlap (ML-12, #1762).
+    ///
+    /// The benchmark is whatever the caller loaded under `benchmarkLabel`: no
+    /// benchmark ships with the engine. One row per (corpus text, benchmark
+    /// item) pair whose overlap is at least `minOverlap`: `corpus`,
+    /// `benchmark`, `shared` (benchmark n-grams found in the corpus text),
+    /// `ngrams` (the benchmark item's n-grams) and `overlap` (their ratio).
+    /// See `samyama_graph_algorithms::contamination` for normalisation, short
+    /// items and the ordering.
+    ///
+    /// Refused rather than guessed: a label that matches no node (a typo would
+    /// otherwise report a clean corpus), and a node of either label whose text
+    /// property is missing or not a string.
+    fn execute_contamination(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        const CALL: &str = "algo.contamination";
+        Self::reject_unknown_config_keys(
+            &self.args,
+            CALL,
+            &["benchmarkLabel", "benchmarkProperty", "corpusLabel", "minOverlap", "n", "property"],
+        )?;
+        let cfg = self.config_map();
+        let required = |key: &str, what: &str| -> ExecutionResult<String> {
+            Self::config_string(&cfg, CALL, key)?.ok_or_else(|| {
+                ExecutionError::bad_argument(format!("{CALL}: `{key}` is required: {what}"))
+            })
+        };
+        let n = match cfg.get("n") {
+            None => crate::algo::DEFAULT_NGRAM,
+            Some(PropertyValue::Integer(n)) if *n >= 1 => *n as usize,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `n` must be an integer of at least 1, got {other:?}"
+                )))
+            }
+        };
+        let min_overlap = match cfg.get("minOverlap") {
+            None => 0.5,
+            Some(PropertyValue::Float(f)) if *f > 0.0 && *f <= 1.0 => *f,
+            Some(PropertyValue::Integer(1)) => 1.0,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `minOverlap` must be above 0 and at most 1, got {other:?}"
+                )))
+            }
+        };
+        let corpus_label = required("corpusLabel", "the label of the texts to check (training data)")?;
+        let benchmark_label = required("benchmarkLabel", "the label of the benchmark items to look for")?;
+        let property = Self::config_string(&cfg, CALL, "property")?.unwrap_or_else(|| "text".to_string());
+        let benchmark_property = Self::config_string(&cfg, CALL, "benchmarkProperty")?
+            .unwrap_or_else(|| property.clone());
+
+        let texts = |label: &str, property: &str, side: &str| -> ExecutionResult<Vec<(u64, String)>> {
+            let mut ids: Vec<u64> = store
+                .get_nodes_by_label(&Label::new(label))
+                .into_iter()
+                .map(|n| n.id.as_u64())
+                .collect();
+            if ids.is_empty() {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: no node has the {side} label `{label}`; a misspelt label would \
+                     otherwise report a clean corpus"
+                )));
+            }
+            ids.sort_unstable();
+            let mut out = Vec::with_capacity(ids.len());
+            let mut missing = Vec::new();
+            for id in ids {
+                match store.node_property(NodeId::new(id), property) {
+                    Some(PropertyValue::String(s)) => out.push((id, s)),
+                    None | Some(PropertyValue::Null) => missing.push(id),
+                    Some(other) => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{CALL}: `{property}` on {side} node {id} is {other:?}, not a string"
+                        )))
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: {} of {} :{label} node(s) have no `{property}` (first: {:?}); set it, \
+                     or narrow the label, so no {side} text is left out without anyone noticing",
+                    missing.len(),
+                    missing.len() + out.len(),
+                    &missing[..missing.len().min(5)]
+                )));
+            }
+            Ok(out)
+        };
+        let corpus = texts(&corpus_label, &property, "corpus")?;
+        let benchmark = texts(&benchmark_label, &benchmark_property, "benchmark")?;
+        fn as_refs(v: &[(u64, String)]) -> Vec<(u64, &str)> {
+            v.iter().map(|(id, s)| (*id, s.as_str())).collect()
+        }
+
+        let rows =
+            crate::algo::ngram_contamination(&as_refs(&corpus), &as_refs(&benchmark), n, min_overlap);
+        for c in rows {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "corpus", c.corpus);
+            self.bind_node(store, &mut rec, "benchmark", c.benchmark);
+            rec.bind("shared".to_string(), Value::Property(PropertyValue::Integer(c.shared as i64)));
+            rec.bind("ngrams".to_string(), Value::Property(PropertyValue::Integer(c.ngrams as i64)));
+            rec.bind("overlap".to_string(), Value::Property(PropertyValue::Float(c.overlap)));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
     /// The label/edgeType projection every structural algorithm shares.
     fn structural_view(&self, store: &GraphStore) -> ExecutionResult<AlgoView> {
         let (mut label, mut edge_type) = (None, None);
@@ -20908,7 +21221,8 @@ impl AlgorithmOperator {
     /// `algo.louvain()` -- community per node, ids renumbered from zero.
     fn execute_louvain(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         let view = self.structural_view(store)?;
-        let comms = crate::algo::louvain(&view, 20);
+        let comms = crate::algo::louvain_with(&view, 20, &RUN_PROGRESS)
+            .map_err(|stopped| algorithm_stopped("algo.louvain", "sweeps", stopped))?;
         // Modularity of the partition just found, on every row. A community
         // id alone tells a caller nothing about whether the partition is any
         // good, and the score is what says so.
@@ -23003,6 +23317,27 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// One node's cost for `or.solve`'s objective, read from `cost_property`
+    /// (OPT-07, #2264).
+    ///
+    /// A whole number is that number. The cost used to be read with
+    /// `as_float`, which is `None` for an `Integer`, so `{cost: 3}` was
+    /// solved as a cost of `1.0` and the call reported success on an
+    /// objective the caller never wrote -- the same misreading #2266 fixed
+    /// for `budget`. A node without the property costs `1.0`, as documented;
+    /// any other value is refused by node and property rather than replaced.
+    fn or_solve_cost(store: &GraphStore, node: NodeId, cost_property: &str) -> ExecutionResult<f64> {
+        match store.node_property(node, cost_property) {
+            None | Some(PropertyValue::Null) => Ok(1.0),
+            Some(PropertyValue::Float(f)) => Ok(f),
+            Some(PropertyValue::Integer(i)) => Ok(i as f64),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "or.solve: cost property `{cost_property}` on node {} must be a number, got {other:?}",
+                node.as_u64()
+            ))),
+        }
+    }
+
     /// `bestKnown` (or `best_known`) from an `or.solve` config: the objective
     /// value the caller knows to be the best, which `gap` is measured against
     /// (OPT-09, #1776).
@@ -23304,11 +23639,9 @@ impl AlgorithmOperator {
                 if cost_props.is_empty() {
                     single_costs.push(1.0);
                 } else {
-                    let first = store.node_property(node.id, &cost_props[0]).and_then(|v| v.as_float()).unwrap_or(1.0);
-                    single_costs.push(first);
+                    single_costs.push(Self::or_solve_cost(store, node.id, &cost_props[0])?);
                     for (i, cp) in cost_props.iter().enumerate() {
-                        let cost = store.node_property(node.id, cp).and_then(|v| v.as_float()).unwrap_or(1.0);
-                        multi_costs[i].push(cost);
+                        multi_costs[i].push(Self::or_solve_cost(store, node.id, cp)?);
                     }
                 }
             }
@@ -23814,6 +24147,9 @@ impl AlgorithmOperator {
 impl PhysicalOperator for AlgorithmOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if !self.executed {
+            // Listed by `GET /api/algorithms/running`, and cancellable, until
+            // the call returns (#1693).
+            let _running = crate::query::running::enter(&self.name);
             // A mutating procedure cannot run here. Reaching this point means the
             // router sent it to the read executor, which is the bug #1468 fixed in
             // `Query::is_write()`; the message stays for a caller who builds a read
@@ -23925,6 +24261,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "reciprocity" => self.execute_reciprocity(store)?,
                 "split" | "traintestsplit" => self.execute_split(store)?,
                 "splitleakage" | "leakagecheck" => self.execute_split_leakage(store)?,
+                "contamination" | "ngramoverlap" | "contaminationcheck" => self.execute_contamination(store)?,
                 // An embedding reaches here only with `write: false` (#1736):
                 // without it the refusal above has already fired.
                 "fastrp" | "node2vec" => self.execute_embedding_stream(store)?,
@@ -23949,6 +24286,7 @@ impl PhysicalOperator for AlgorithmOperator {
 
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
          if !self.executed {
+            let _running = crate::query::running::enter(&self.name);
             // Refused before the algorithm runs, so a request that cannot be
             // honoured costs nothing.
             let write_back = self.write_back_plan()?;
@@ -24055,6 +24393,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "reciprocity" => self.execute_reciprocity(store)?,
                 "split" | "traintestsplit" => self.execute_split(store)?,
                 "splitleakage" | "leakagecheck" => self.execute_split_leakage(store)?,
+                "contamination" | "ngramoverlap" | "contaminationcheck" => self.execute_contamination(store)?,
                 _ => return Err(Self::unknown_algorithm(&self.name)),
             }
             // Before the write-back, so a call refused here writes nothing.
@@ -30370,7 +30709,7 @@ mod filter_sort_single_read {
                 3 => Some(PropertyValue::Float(k as f64 / 7.0 - 20.0)),
                 4 => Some(PropertyValue::String(format!("s{:03}", k % 40))),
                 5 => Some(PropertyValue::Boolean(k % 2 == 0)),
-                6 => Some(PropertyValue::Date(k as i32 % 30)),
+                6 => Some(PropertyValue::Date(k as i64 % 30)),
                 7 => Some(PropertyValue::Array(vec![PropertyValue::Integer(k as i64 % 4)])),
                 _ => Some(if k % 4 == 0 { PropertyValue::Float(f64::NAN) } else { PropertyValue::Integer(3) }),
             };
@@ -30530,3 +30869,43 @@ mod cov_tests_a;
 #[cfg(test)]
 #[path = "operator_cov_tests_b.rs"]
 mod cov_tests_b;
+
+/// The progress hook an algorithm calls between steps (#1693): it continues
+/// only while there is no cancel and the deadline has not passed, and the
+/// error says which of the two stopped it.
+#[cfg(test)]
+mod progress_tests {
+    use super::{set_query_deadline, stop_reason, CANCELLED, RUN_PROGRESS, VIEW_PROGRESS};
+    use crate::algo::Progress;
+    use crate::query::running;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_step_continues_with_no_deadline_and_no_cancel() {
+        set_query_deadline(None);
+        let _call = running::enter("algo.test");
+        assert!(VIEW_PROGRESS.step(1, 10));
+        assert!(RUN_PROGRESS.step(2, 10));
+        assert_eq!(stop_reason(), "Query timed out");
+    }
+
+    #[test]
+    fn a_step_stops_once_the_deadline_has_passed() {
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        set_query_deadline(Some(past));
+        let stopped = !RUN_PROGRESS.step(3, 10);
+        set_query_deadline(None);
+        assert!(stopped, "a step past the deadline continued");
+        assert_eq!(stop_reason(), "Query timed out", "no cancel was requested");
+    }
+
+    #[test]
+    fn a_step_stops_on_a_cancel_and_says_so() {
+        set_query_deadline(None);
+        let call = running::enter("algo.test");
+        assert!(RUN_PROGRESS.step(1, 10));
+        assert!(running::cancel(call.id()));
+        assert!(!RUN_PROGRESS.step(2, 10), "a cancelled call continued");
+        assert_eq!(stop_reason(), CANCELLED);
+    }
+}
