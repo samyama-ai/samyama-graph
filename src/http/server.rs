@@ -636,6 +636,85 @@ pub async fn request_context(
     res
 }
 
+/// The largest `/api/query` body read-only serving reads to classify the
+/// statement: axum's default body limit, which that route has.
+const READ_ONLY_QUERY_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Refuse what would change a server that serves read-only (#1679).
+///
+/// Three kinds of request are refused, with 403 and `WRITE_IN_READ`:
+///
+/// - a route that changes state: any method but GET, HEAD and OPTIONS on a
+///   route [`required_role`] puts above Read. That table is the one the
+///   credential check uses, and `every_mutating_route_needs_more_than_read`
+///   fails until a new mutating route is added to it, so this cannot fall
+///   behind it. GETs it puts above Read (`/api/tenants`, `/api/slowlog`) are
+///   reads and still need their credential, not this;
+/// - a transaction (`/api/tx/...`), which exists to write;
+/// - `POST /api/query` whose statement writes, as the engine's own parser
+///   classifies it, or that names a transaction.
+///
+/// Everything else runs as it would anywhere: a read is served, including the
+/// Read-role POSTs that only compute (`/api/vector-search`, `/api/sample`).
+async fn refuse_writes(
+    what: Arc<str>,
+    engine: Arc<QueryEngine>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    let refuse = |action: &str| {
+        (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": format!(
+                    "this server serves {what} read-only (--serve-snapshot): {action} would \
+                     change it, so it was not run"
+                ),
+                "code": crate::query::error_code::WRITE_IN_READ,
+            })),
+        )
+            .into_response()
+    };
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let reads = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if path.starts_with("/api/tx/")
+        || (!reads && required_role(&method, &path) != crate::auth::Role::Read)
+    {
+        return refuse(&format!("{method} {path}"));
+    }
+    if method == Method::POST && path == "/api/query" {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, READ_ONLY_QUERY_BODY_LIMIT).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    axum::Json(serde_json::json!({ "error": "request body too large" })),
+                )
+                    .into_response()
+            }
+        };
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if v.get("tx").is_some_and(|t| !t.is_null()) {
+                return refuse("a statement inside a transaction");
+            }
+            // A statement that does not parse is passed on, and fails there
+            // with its parse error, as it would on any server.
+            if let Some(q) = v.get("query").and_then(|q| q.as_str()) {
+                if engine.statement_is_write(q).unwrap_or(false) {
+                    return refuse("this statement");
+                }
+            }
+        }
+        return next
+            .run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
+            .await;
+    }
+    next.run(req).await
+}
+
 fn cors_layer(origins: &[String]) -> CorsLayer {
     if origins.is_empty() {
         return CorsLayer::new();
@@ -877,6 +956,10 @@ pub struct HttpServer {
     snapshot_key: Option<Arc<[u8; crate::snapshot::encryption::KEY_BYTES]>>,
     /// Largest request body the CSV, JSON and Parquet import routes accept.
     import_body_limit: usize,
+    /// What this server serves read-only, when it does (`--serve-snapshot`,
+    /// HW-04, #1679): every request that would change the graph or the
+    /// server's state is refused. `None` serves reads and writes as before.
+    read_only: Option<Arc<str>>,
 }
 
 /// The import routes' body limit unless the operator sets one (#336).
@@ -919,7 +1002,16 @@ impl HttpServer {
             audit: None,
             snapshot_key: None,
             import_body_limit: DEFAULT_IMPORT_BODY_LIMIT,
+            read_only: None,
         }
+    }
+
+    /// Serve read-only (HW-04, #1679): refuse every request that would change
+    /// the graph or the server's state, naming `what` in the refusal. See
+    /// [`refuse_writes`] for what counts.
+    pub fn with_read_only(mut self, what: impl Into<String>) -> Self {
+        self.read_only = Some(Arc::from(what.into()));
+        self
     }
 
     /// Address to listen on. Anything other than a loopback address publishes
@@ -1162,6 +1254,19 @@ impl HttpServer {
         // declares (API-01, #1723). Innermost of the cross-cutting layers, so
         // it sees every route's answer, the merged routers' included.
         app = app.layer(axum::middleware::map_response(json_error_body));
+
+        // Read-only serving (#1679). Added after the error-body layer and
+        // before authentication, so it is inside authentication: a caller with
+        // no credential is told so (401) before being told the server is
+        // read-only.
+        if let Some(what) = self.read_only.clone() {
+            let engine = Arc::new(QueryEngine::new());
+            app = app.layer(axum::middleware::from_fn(move |req, next| {
+                let what = Arc::clone(&what);
+                let engine = Arc::clone(&engine);
+                async move { refuse_writes(what, engine, req, next).await }
+            }));
+        }
 
         // Authentication goes on *before* CORS, which makes it the inner layer:
         // layers apply outermost-last, so the last `.layer()` call runs first.

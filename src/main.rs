@@ -102,8 +102,13 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     println!("==========================================");
     println!();
 
-    demo_property_graph();
-    demo_cypher_queries();
+    // Not when serving a snapshot (#1679): each demo builds a graph of its
+    // own, and on a 512 MB device the memory a run measures should be what
+    // serving costs.
+    if !argv.iter().any(|a| a == "--serve-snapshot") {
+        demo_property_graph();
+        demo_cypher_queries();
+    }
 
     println!("\n=== Starting RESP Server ===");
     println!("Connect with: redis-cli");
@@ -2413,6 +2418,35 @@ async fn start_server() {
         config.data_path = Some(path);
     }
 
+    // `--serve-snapshot <file.sgsnap>` (HW-04, #1679): load the snapshot into
+    // memory and serve it read-only. Nothing is written anywhere -- no data
+    // directory, no WAL, no RocksDB -- and every request that would change the
+    // graph is refused, over HTTP and RESP. What a Micro-tier device (one core,
+    // 512 MB) runs: docs/HARDWARE-TIERS.md.
+    let serve_snapshot: Option<String> = if std::env::args().any(|a| a == "--serve-snapshot") {
+        let path = std::env::args()
+            .position(|a| a == "--serve-snapshot")
+            .and_then(|pos| std::env::args().nth(pos + 1))
+            .filter(|p| !p.starts_with("--"));
+        let Some(path) = path else {
+            eprintln!("FATAL: --serve-snapshot needs a .sgsnap file");
+            std::process::exit(2);
+        };
+        for clash in ["--data-path", "--demo"] {
+            if std::env::args().any(|a| a == clash) {
+                eprintln!(
+                    "FATAL: --serve-snapshot serves {path} read-only from memory, so {clash} \
+                     has nothing to do; leave one of them out"
+                );
+                std::process::exit(2);
+            }
+        }
+        config.data_path = None;
+        Some(path)
+    } else {
+        None
+    };
+
     // Parse --import-dir <dir>: the directory `LOAD CSV` and `LOAD PARQUET` may read
     // under (LANG-09).
     //
@@ -2569,6 +2603,29 @@ async fn start_server() {
                 ),
                 Ok(None) => {}
                 Err(e) => eprintln!("[snapshot-persist] Restore error: {}", e),
+            }
+        }
+    }
+
+    if let Some(path) = &serve_snapshot {
+        let loaded = std::fs::File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                samyama::snapshot::import_tenant_maybe_encrypted(
+                    &mut graph,
+                    std::io::BufReader::new(f),
+                    snapshot_key.as_deref(),
+                )
+                .map_err(|e| e.to_string())
+            });
+        match loaded {
+            Ok(stats) => println!(
+                "Serving {path} read-only: {} nodes, {} edges",
+                stats.node_count, stats.edge_count
+            ),
+            Err(e) => {
+                eprintln!("FATAL: cannot load {path}: {e}");
+                std::process::exit(2);
             }
         }
     }
@@ -2752,6 +2809,7 @@ async fn start_server() {
     let http_tls = tls_pem.clone();
     let http_audit = audit_log.clone();
     let http_snapshot_key = snapshot_key.clone();
+    let http_read_only = serve_snapshot.clone();
     tokio::spawn(async move {
         let mut http_server = HttpServer::new(http_store, http_port)
             .with_data_path(http_data_path)
@@ -2768,6 +2826,9 @@ async fn start_server() {
         }
         if let Some(log) = http_audit {
             http_server = http_server.with_audit_log(log);
+        }
+        if let Some(what) = http_read_only {
+            http_server = http_server.with_read_only(what);
         }
         if let Some(k) = http_snapshot_key {
             http_server = http_server.with_snapshot_key(k);
@@ -2793,6 +2854,9 @@ async fn start_server() {
     }
     if let Some(log) = audit_log {
         server = server.with_audit_log(log);
+    }
+    if let Some(what) = serve_snapshot {
+        server = server.with_read_only(what);
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");
