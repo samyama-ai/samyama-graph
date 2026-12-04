@@ -215,3 +215,108 @@ class TestToolCount:
         # Algorithms: pagerank, shortest_path, communities = 3
         # Total should be reasonable
         assert len(tools) >= 10
+
+
+class TestCustomToolBinding:
+    """#2215: a custom tool's parameters are bound, never formatted in."""
+
+    def _server(self, template, parameters):
+        from samyama_mcp.server import SamyamaMCPServer
+
+        client = _make_mock_client()
+        ct = CustomTool(name="t", description="d", cypher_template=template, parameters=parameters)
+        server = SamyamaMCPServer(client, config=ToolConfig(custom_tools=[ct]))
+        calls = []
+
+        def query_readonly(cypher, graph="default", params=None):
+            calls.append((cypher, params))
+            return FakeResult(["name"], [["Alice"]])
+
+        client.query_readonly = query_readonly
+        import asyncio
+
+        async def call(**kw):
+            return await server.mcp.call_tool("t", kw)
+
+        return server, calls, lambda **kw: asyncio.run(call(**kw))
+
+    def test_a_format_template_is_rewritten_to_params(self):
+        server, calls, call = self._server(
+            "MATCH (p:Person {name: '{name}'}) RETURN p.name LIMIT {limit}",
+            [{"name": "name", "type": "str", "default": "x"}, {"name": "limit", "type": "int", "default": 10}],
+        )
+        call(name="o'brien\"}) DETACH DELETE p //", limit=3)
+        cypher, params = calls[-1]
+        assert cypher == "MATCH (p:Person {name: $name}) RETURN p.name LIMIT $limit"
+        assert params == {"name": "o'brien\"}) DETACH DELETE p //", "limit": 3}
+
+    def test_a_dollar_template_is_used_as_written(self):
+        server, calls, call = self._server(
+            "MATCH (p {name: $name}) RETURN {a: {b: p.name}}",
+            [{"name": "name", "type": "str", "default": "x"}],
+        )
+        call(name="Ann")
+        assert calls[-1] == ("MATCH (p {name: $name}) RETURN {a: {b: p.name}}", {"name": "Ann"})
+
+    def test_a_placeholder_inside_a_longer_string_is_refused_not_spliced(self):
+        server, calls, call = self._server(
+            "MATCH (p) WHERE p.title = 'Dr. {name}' RETURN p",
+            [{"name": "name", "type": "str", "default": "x"}],
+        )
+        out = call(name="Ann")
+        assert not calls
+        assert "inside a longer string" in str(out)
+
+    def test_a_write_template_is_refused_when_called(self):
+        server, calls, call = self._server(
+            "CREATE (n:Person {{name: '{name}'}})",
+            [{"name": "name", "type": "str", "default": "x"}],
+        )
+        assert "Write operations are not allowed" in str(call(name="Ann"))
+        assert not calls
+
+    def test_custom_tools_are_declared_read_only(self):
+        import asyncio
+
+        server, _, _ = self._server("MATCH (p) RETURN p", [])
+        (tool,) = [t for t in asyncio.run(server.mcp.list_tools()) if t.name == "t"]
+        from samyama_mcp.generators.base import READ_ONLY
+
+        wire = tool.annotations.model_dump(by_alias=True, exclude_none=True)
+        assert {k: wire[k] for k in READ_ONLY} == READ_ONLY
+
+
+@pytest.mark.parametrize("template,names,expected", [
+    ("MATCH (p:Person {{name: '{name}'}}) RETURN p", ["name"], "MATCH (p:Person {name: $name}) RETURN p"),
+    ('MATCH (p) WHERE p.x = "a{{b}}" AND p.y = "{y}" RETURN p', ["y"], 'MATCH (p) WHERE p.x = "a{b}" AND p.y = $y RETURN p'),
+    ("RETURN {limit}, '{other}'", ["limit"], "RETURN $limit, '{other}'"),
+    ("MATCH (p {id: $id}) RETURN {a: {b: 1}}", ["id"], "MATCH (p {id: $id}) RETURN {a: {b: 1}}"),
+    # No parameters at all, written for str.format: its doubled braces still collapse.
+    ("MATCH (n {{active: true}}) RETURN n", [], "MATCH (n {active: true}) RETURN n"),
+    # '{{name}}' is the literal text {name} under str.format, not a placeholder.
+    ("MATCH (p) WHERE p.t = '{{name}}' AND p.n = {name} RETURN p", ["name"],
+     "MATCH (p) WHERE p.t = '{name}' AND p.n = $name RETURN p"),
+    # An apostrophe in a comment does not open a string.
+    ("// don't splice\nMATCH (p {name: '{name}'}) RETURN p", ["name"],
+     "// don't splice\nMATCH (p {name: $name}) RETURN p"),
+    ("/* it's {name} */ MATCH (p {name: {name}}) RETURN p", ["name"],
+     "/* it's {name} */ MATCH (p {name: $name}) RETURN p"),
+    # A backticked name with no placeholder in it is left as it is.
+    ("MATCH (p:`My Label` {name: {name}}) RETURN p", ["name"], "MATCH (p:`My Label` {name: $name}) RETURN p"),
+])
+def test_bind_template(template, names, expected):
+    from samyama_mcp.server import bind_template
+
+    assert bind_template(template, names) == expected
+
+
+@pytest.mark.parametrize("template,says", [
+    ("MATCH (n:`{label}`) RETURN n", "where a label or property name goes"),
+    ("MATCH (n) RETURN n.`{prop}`", "where a label or property name goes"),
+    ("MATCH (n) WHERE n.t = 'Dr. {label}' RETURN n", "inside a longer string"),
+])
+def test_bind_template_refuses_a_parameter_that_is_not_a_whole_value(template, says):
+    from samyama_mcp.server import bind_template
+
+    with pytest.raises(ValueError, match=says):
+        bind_template(template, ["label", "prop"], tool="t")

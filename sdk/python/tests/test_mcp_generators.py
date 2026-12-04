@@ -32,10 +32,12 @@ class FakeMCP:
 
     def __init__(self):
         self.tools: dict[str, callable] = {}
+        self.annotations: dict[str, dict] = {}
 
-    def tool(self):
+    def tool(self, annotations=None):
         def decorator(fn):
             self.tools[fn.__name__] = fn
+            self.annotations[fn.__name__] = annotations
             return fn
         return decorator
 
@@ -162,16 +164,18 @@ class TestNodeTools:
         mcp.tools["search_person"]("Alice")
         cypher_arg = client.query_readonly.call_args[0][0]
         assert "Person" in cypher_arg
-        assert "CONTAINS" in cypher_arg
-        assert "Alice" in cypher_arg
+        assert "CONTAINS $query" in cypher_arg
+        assert client.query_readonly.call_args.kwargs["params"] == {"query": "Alice"}
 
-    def test_search_escapes_input(self, client, schema, mcp):
+    def test_search_binds_input_instead_of_writing_it_into_the_query(self, client, schema, mcp):
         gen = NodeToolGenerator(client, "default", schema)
         gen.register(mcp)
-        mcp.tools["search_person"]('test"injection')
+        evil = 'x"}) MATCH (m) DETACH DELETE m //'
+        mcp.tools["search_person"](evil)
         cypher_arg = client.query_readonly.call_args[0][0]
-        # The double-quote must be escaped with backslash
-        assert 'test\\"injection' in cypher_arg
+        # The value is not in the text at all; it travels as a parameter.
+        assert "DETACH" not in cypher_arg and "x\"" not in cypher_arg
+        assert client.query_readonly.call_args.kwargs["params"] == {"query": evil}
 
     def test_get_by_returns_single(self, client, schema, mcp):
         gen = NodeToolGenerator(client, "default", schema)
@@ -202,8 +206,14 @@ class TestNodeTools:
         gen.register(mcp)
         result = mcp.tools["count_person"]("age", "30")
         cypher_arg = client.query_readonly.call_args[0][0]
-        assert "age" in cypher_arg
-        assert "30" in cypher_arg
+        assert "n.age = $value" in cypher_arg
+        assert "30" not in cypher_arg
+        # age is an Integer property, so "30" is counted as 30, not "30".
+        assert client.query_readonly.call_args.kwargs["params"] == {"value": 30}
+        mcp.tools["count_person"]("name", "30")
+        assert client.query_readonly.call_args.kwargs["params"] == {"value": "30"}
+        mcp.tools["count_person"]("age", "thirty")
+        assert client.query_readonly.call_args.kwargs["params"] == {"value": "thirty"}
 
     def test_count_rejects_bad_property(self, client, schema, mcp):
         gen = NodeToolGenerator(client, "default", schema)
@@ -473,3 +483,136 @@ class TestRetrieveEvidence:
     def test_no_tool_for_a_name_that_is_not_an_identifier(self, client, mcp):
         names = VectorToolGenerator(client, "default", _rag_schema(prop="e') RETURN 1 //")).register(mcp)
         assert not any(n.startswith("retrieve_evidence") for n in names)
+
+
+# ── #2215: bound values and ToolAnnotations ────────────────────────
+
+
+def _all_generators(client, schema):
+    return [
+        GenericToolGenerator(client, "default", schema),
+        NodeToolGenerator(client, "default", schema),
+        EdgeToolGenerator(client, "default", schema),
+        AlgorithmToolGenerator(client, "default", schema),
+        VectorToolGenerator(client, "default", schema),
+    ]
+
+
+class TestToolAnnotations:
+    def test_every_generated_tool_is_declared_read_only(self, mcp):
+        from samyama_mcp.generators.base import READ_ONLY
+
+        client = _make_client()
+        client.page_rank = MagicMock()
+        client.vector_search = MagicMock()
+        schema = _make_schema()
+        schema.vector_indexes = [VectorIndex(label="Doc", property="embedding")]
+        names = []
+        for gen in _all_generators(client, schema):
+            names += gen.register(mcp)
+        assert len(names) == len(mcp.tools) > 15
+        for name in names:
+            assert mcp.annotations[name] == READ_ONLY, name
+        assert READ_ONLY == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+
+    def test_fastmcp_lists_the_annotations(self):
+        """The real FastMCP carries them into tools/list, not just our fake."""
+        import asyncio
+        from fastmcp import FastMCP
+        from samyama_mcp.generators.base import READ_ONLY
+
+        real = FastMCP("t")
+        NodeToolGenerator(_make_client(), "default", _make_schema()).register(real)
+        tools = asyncio.run(real.list_tools())
+        assert tools
+        for t in tools:
+            # As the client receives them: the camelCase names on the wire.
+            wire = t.annotations.model_dump(by_alias=True, exclude_none=True)
+            assert {k: wire[k] for k in READ_ONLY} == READ_ONLY, t.name
+
+
+class TestBoundValues:
+    def test_no_generator_writes_a_value_with_escape_string(self):
+        import pathlib
+        import samyama_mcp.generators as g
+
+        for f in pathlib.Path(g.__file__).parent.glob("*.py"):
+            assert "escape_string" not in f.read_text(), f.name
+
+    def test_get_by_declares_and_sends_the_propertys_type(self, client, mcp):
+        schema = _make_schema()
+        schema.node_types[0].properties.append(
+            PropertyInfo(name="pid", type="Integer", indexed=True, samples=[42])
+        )
+        NodeToolGenerator(client, "default", schema).register(mcp)
+        fn = mcp.tools["get_person_by_pid"]
+        assert fn.__annotations__["value"] is int
+        assert mcp.tools["get_person_by_name"].__annotations__["value"] in (str, "str")
+        fn(42)
+        cypher, graph = client.query_readonly.call_args[0]
+        assert "{pid: $value}" in cypher and "42" not in cypher
+        assert client.query_readonly.call_args.kwargs["params"] == {"value": 42}
+
+    @pytest.mark.parametrize("tool,args", [
+        ("find_knows_connections", ("Person", "age", "30", "outgoing")),
+        ("find_knows_connections", ("Person", "age", "30", "incoming")),
+        ("find_knows_connections", ("Person", "age", "30", "both")),
+        ("traverse_knows", ("Person", "age", "30")),
+    ])
+    def test_edge_tools_bind_the_start_value_as_its_type(self, client, schema, mcp, tool, args):
+        EdgeToolGenerator(client, "default", schema).register(mcp)
+        mcp.tools[tool](*args)
+        cypher = client.query_readonly.call_args[0][0]
+        assert "{age: $value}" in cypher and '"30"' not in cypher
+        assert client.query_readonly.call_args.kwargs["params"] == {"value": 30}
+        # A string property keeps the text.
+        mcp.tools[tool]("Person", "name", "it's \"x\"", *args[3:])
+        assert client.query_readonly.call_args.kwargs["params"] == {"value": "it's \"x\""}
+
+    def test_cypher_query_passes_params_through(self, client, schema, mcp):
+        GenericToolGenerator(client, "default", schema).register(mcp)
+        mcp.tools["cypher_query"]("MATCH (n {id: $id}) RETURN n", {"id": 7})
+        assert client.query_readonly.call_args.kwargs["params"] == {"id": 7}
+        mcp.tools["cypher_query"]("MATCH (n) RETURN n")
+        assert client.query_readonly.call_args.kwargs["params"] == {}
+
+
+
+class TestSchemaTypeAndLimits:
+    @pytest.mark.parametrize("text,schema_type,expected", [
+        ("42", "Integer", 42),
+        ("-7", "Integer", -7),
+        ("4_2", "Integer", "4_2"),
+        ("4.2", "Integer", "4.2"),
+        ("4.5", "Float", 4.5),
+        ("1e3", "Float", 1000.0),
+        ("nan", "Float", "nan"),
+        ("inf", "Float", "inf"),
+        ("1e999", "Float", "1e999"),  # reads as a number, but overflows to infinity
+        ("x", "Float", "x"),
+        ("TRUE", "Boolean", True),
+        ("false", "Boolean", False),
+        ("yes", "Boolean", "yes"),
+        ("42", "String", "42"),
+        ("42", None, "42"),
+        (42, "Integer", 42),
+    ])
+    def test_as_schema_type(self, text, schema_type, expected):
+        from samyama_mcp.generators.base import as_schema_type
+
+        got = as_schema_type(text, schema_type)
+        assert got == expected and type(got) is type(expected)
+
+    @pytest.mark.parametrize("value,expected", [
+        (10, 10), (0, 1), (-1, 1), (1000, 100), ("7", 7), ("ten", 25), (None, 25),
+    ])
+    def test_bounded(self, value, expected):
+        from samyama_mcp.generators.base import DEFAULT_LIMIT, MAX_LIMIT, bounded
+
+        assert (DEFAULT_LIMIT, MAX_LIMIT) == (25, 100)
+        assert bounded(value, DEFAULT_LIMIT, MAX_LIMIT) == expected

@@ -74,6 +74,20 @@ print(len(result))      # 1
 `graph` argument, which defaults to `"default"`; this build serves a single
 graph and rejects any other name.
 
+Pass values as `params` and refer to them as `$name`; a value is bound, never
+written into the query text, so a quote in it is just a character:
+
+```python
+client.query_readonly(
+    "MATCH (p:Person) WHERE p.name = $name RETURN p.name",
+    params={"name": "O'Brien"},
+)
+```
+
+A value may be `None`, a `bool`, an `int` (64-bit), a finite `float`, a `str`,
+or a `list`, `tuple` or `dict` (with `str` keys) of these, nested up to 64
+deep. `AsyncSamyamaClient` takes the same `params`.
+
 A `QueryResult` exposes `columns`, `records`, `nodes`, `edges`, and `len()`.
 
 Other methods on the client: `status()` (returns a `ServerStatus` with
