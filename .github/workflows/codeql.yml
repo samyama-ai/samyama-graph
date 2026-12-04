@@ -1,0 +1,88 @@
+name: CodeQL (SDKs)
+
+# SEC-CODEQL (#2209, REL-12): GitHub's CodeQL over the Python and TypeScript
+# SDKs, the code users run in their own processes. The engine is Rust and is
+# covered by SEC-SEMGREP and cargo-deny in ci.yml.
+#
+# Results go to the repository's code-scanning alerts, and the job fails when
+# the scan reports anything, so "scans SDK changes cleanly" is a check and not
+# a page nobody opens. Both languages are scanned from source (build-mode none):
+# nothing has to compile for the scan to see the code.
+
+on:
+  pull_request:
+    paths:
+      - 'sdk/python/**'
+      - 'sdk/typescript/**'
+      - '.github/workflows/codeql.yml'
+  push:
+    branches: [main, dev]
+    paths:
+      - 'sdk/python/**'
+      - 'sdk/typescript/**'
+      - '.github/workflows/codeql.yml'
+  schedule:
+    # Weekly, because new CodeQL queries find old bugs in unchanged code.
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: python
+            path: sdk/python
+          - language: javascript-typescript
+            path: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config: |
+            paths:
+              - ${{ matrix.path }}
+
+      - id: analyze
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: sdk-${{ matrix.language }}
+          output: sarif
+
+      - name: The scan found nothing
+        env:
+          SARIF_DIR: sarif
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          files = list(pathlib.Path(os.environ["SARIF_DIR"]).glob("*.sarif"))
+          if not files:
+              sys.exit("FAIL: no SARIF output; the scan may not have run")
+          results = [
+              (r.get("ruleId"), loc["physicalLocation"]["artifactLocation"]["uri"],
+               loc["physicalLocation"].get("region", {}).get("startLine"))
+              for f in files
+              for run in json.loads(f.read_text())["runs"]
+              for r in run.get("results", [])
+              for loc in r.get("locations", [])[:1]
+          ]
+          for rule, uri, line in results:
+              print(f"  {uri}:{line}  {rule}")
+          if results:
+              sys.exit(f"FAIL: CodeQL reported {len(results)} finding(s)")
+          print(f"no findings in {len(files)} SARIF file(s)")
+          PY
