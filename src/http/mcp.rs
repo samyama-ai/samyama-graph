@@ -14,10 +14,14 @@
 //! has found. An id the server does not know (ended, evicted, or never
 //! issued) is answered 404, which tells the client to initialize again, as
 //! the specification says. A request with no id is served on its own, which
-//! is enough for every mode but `lazy`. `DELETE /mcp` ends a session. At most
-//! [`MAX_SESSIONS`] are kept; past that the least recently used is dropped.
+//! is enough for every mode but `lazy`. `DELETE /mcp` ends a session. A
+//! session belongs to the credential that started it: another credential's
+//! request naming it is answered 404, as for an id never issued. One unused
+//! for [`SESSION_IDLE_TTL`] is dropped; at most [`MAX_SESSIONS`] are kept, and
+//! past that the least recently used is dropped. Two messages on one session
+//! at once both keep what they found.
 //!
-//! The tool mode is the `SAMYAMA_MCP_TOOL_MODE` environment variable
+//! The tool mode is the [`TOOL_MODE_ENV`] (`SAMYAMA_MCP_TOOL_MODE`) environment variable
 //! (`lazy`, `progressive`, `eager` or `auto`, the default), read once.
 //!
 //! A body that is not one JSON-RPC message to the server -- not JSON, not an
@@ -41,7 +45,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Extension, State},
@@ -58,26 +62,77 @@ pub const SESSION_HEADER: &str = "mcp-session-id";
 /// Sessions kept at once.
 pub const MAX_SESSIONS: usize = 1024;
 
+/// A session unused for this long is dropped, so sessions clients never end
+/// do not fill the table.
+pub const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// The environment variable that sets the HTTP server's tool mode.
+pub const TOOL_MODE_ENV: &str = "SAMYAMA_MCP_TOOL_MODE";
+
+/// The graph MCP serves over HTTP.
+const GRAPH: &str = "default";
+
+/// One live session: what it has been shown, when it was last used, and the
+/// credential that started it (`None` when the server has no credentials).
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub session: Session,
+    pub last_used: Instant,
+    pub owner: Option<String>,
+}
+
+/// The tool mode `value` (the environment variable's, if set) names; `auto`
+/// when it is unset or names no mode, which is logged.
+pub fn tool_mode_from(value: Option<&str>) -> Option<ToolMode> {
+    let v = value?;
+    ToolMode::parse(v).unwrap_or_else(|e| {
+        tracing::warn!("{TOOL_MODE_ENV}: {e}; using auto");
+        None
+    })
+}
+
 fn server() -> &'static McpServer {
     static SERVER: OnceLock<McpServer> = OnceLock::new();
     SERVER.get_or_init(|| {
-        let tool_mode = match std::env::var("SAMYAMA_MCP_TOOL_MODE") {
-            Ok(v) => ToolMode::parse(&v).unwrap_or_else(|e| {
-                tracing::warn!("SAMYAMA_MCP_TOOL_MODE: {e}; using auto");
-                None
-            }),
-            Err(_) => None,
-        };
+        let tool_mode = tool_mode_from(std::env::var(TOOL_MODE_ENV).ok().as_deref());
         McpServer::new(McpConfig { tool_mode, ..McpConfig::default() })
     })
 }
 
-fn sessions() -> &'static Mutex<HashMap<String, (Session, Instant)>> {
-    static SESSIONS: OnceLock<Mutex<HashMap<String, (Session, Instant)>>> = OnceLock::new();
+/// Make room for one more session at `now`: drop the ones idle past
+/// [`SESSION_IDLE_TTL`], then, if the table is still full, the least
+/// recently used.
+pub fn make_room(map: &mut HashMap<String, Entry>, now: Instant) {
+    map.retain(|_, e| now.saturating_duration_since(e.last_used) <= SESSION_IDLE_TTL);
+    if map.len() >= MAX_SESSIONS {
+        if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+}
+
+/// The session `id` names, if it is live at `now` and `owner` started it.
+/// Another credential's session, and one idle past the limit, are reported
+/// as unknown: a client cannot tell them from an id never issued.
+pub fn live_session(map: &mut HashMap<String, Entry>, id: &str, owner: &Option<String>, now: Instant) -> Option<Session> {
+    let expired = map.get(id).is_some_and(|e| now.saturating_duration_since(e.last_used) > SESSION_IDLE_TTL);
+    if expired {
+        map.remove(id);
+        return None;
+    }
+    map.get(id).filter(|e| &e.owner == owner).map(|e| e.session.clone())
+}
+
+fn sessions() -> &'static Mutex<HashMap<String, Entry>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, Entry>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lock_sessions() -> std::sync::MutexGuard<'static, HashMap<String, (Session, Instant)>> {
+fn owner_of(subject: &Option<Extension<Subject>>) -> Option<String> {
+    subject.as_ref().map(|Extension(Subject(user))| user.name.clone())
+}
+
+fn lock_sessions() -> std::sync::MutexGuard<'static, HashMap<String, Entry>> {
     // A panic while holding the map leaves it usable: the map holds no
     // invariant a half-done update could break.
     sessions().lock().unwrap_or_else(|p| p.into_inner())
@@ -154,7 +209,7 @@ fn accepts_event_stream(headers: &HeaderMap) -> bool {
 
 fn forbidden(subject: &Option<Extension<Subject>>) -> Option<Response> {
     let Extension(Subject(user)) = subject.as_ref()?;
-    user.authorize_statement("default", Ok::<bool, ()>(false))
+    user.authorize_statement(GRAPH, Ok::<bool, ()>(false))
         .err()
         .map(|e| json_response(StatusCode::FORBIDDEN, serde_json::json!({ "error": e }).to_string()))
 }
@@ -200,9 +255,10 @@ pub async fn mcp_handler(
 
     // Which session this message belongs to: the one it names, a new one for
     // `initialize`, or none.
+    let owner = owner_of(&subject);
     let (mut session, id) = match session_id(&headers) {
-        Some(id) => match lock_sessions().get(&id) {
-            Some((s, _)) => (s.clone(), Some(id)),
+        Some(id) => match live_session(&mut lock_sessions(), &id, &owner, Instant::now()) {
+            Some(s) => (s, Some(id)),
             None => {
                 return http_error(StatusCode::NOT_FOUND, "unknown or ended MCP session; initialize again")
             }
@@ -212,7 +268,7 @@ pub async fn mcp_handler(
     };
 
     let mut server = server().clone();
-    server.config.time_limit = state.query_time_limit("default").or(server.config.time_limit);
+    server.config.time_limit = state.query_time_limit(GRAPH).or(server.config.time_limit);
     let outcome = {
         let store = crate::store_lock::read(&state.store).await;
         server.handle_text_in(&body, &mut session, &store, &state.engine)
@@ -220,15 +276,21 @@ pub async fn mcp_handler(
 
     if let Some(id) = &id {
         let mut map = lock_sessions();
-        // A session ended while this message ran stays ended, unless this
-        // message is the one starting it.
-        if is_initialize || map.contains_key(id) {
-            if !map.contains_key(id) && map.len() >= MAX_SESSIONS {
-                if let Some(oldest) = map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
-                    map.remove(&oldest);
-                }
+        let now = Instant::now();
+        match map.get_mut(id) {
+            // Another message may have run on this session meanwhile: keep
+            // what both found rather than whichever finished last.
+            Some(entry) => {
+                entry.session.absorb(&session);
+                entry.last_used = now;
             }
-            map.insert(id.clone(), (session, Instant::now()));
+            // A session ended while this message ran stays ended, unless this
+            // message is the one starting it.
+            None if is_initialize => {
+                make_room(&mut map, now);
+                map.insert(id.clone(), Entry { session, last_used: now, owner });
+            }
+            None => {}
         }
     }
 
@@ -262,8 +324,65 @@ pub async fn mcp_delete_handler(subject: Option<Extension<Subject>>, headers: He
     let Some(id) = session_id(&headers) else {
         return http_error(StatusCode::BAD_REQUEST, "DELETE /mcp needs an Mcp-Session-Id header");
     };
-    match lock_sessions().remove(&id) {
-        Some(_) => StatusCode::NO_CONTENT.into_response(),
+    let mut map = lock_sessions();
+    // Only the credential that started a session may end it.
+    match live_session(&mut map, &id, &owner_of(&subject), Instant::now()) {
+        Some(_) => {
+            map.remove(&id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         None => http_error(StatusCode::NOT_FOUND, "unknown or ended MCP session"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(owner: Option<&str>, at: Instant) -> Entry {
+        Entry { session: Session::default(), last_used: at, owner: owner.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_session_is_only_found_by_the_credential_that_started_it() {
+        let t0 = Instant::now();
+        let mut map = HashMap::from([("s".to_string(), entry(Some("ann"), t0))]);
+        assert!(live_session(&mut map, "s", &Some("ann".into()), t0).is_some());
+        assert!(live_session(&mut map, "s", &Some("bob".into()), t0).is_none());
+        assert!(live_session(&mut map, "s", &None, t0).is_none());
+        assert!(live_session(&mut map, "nope", &Some("ann".into()), t0).is_none());
+        assert!(map.contains_key("s"), "another credential's look does not end it");
+    }
+
+    #[test]
+    fn a_session_idle_past_the_limit_is_gone() {
+        let t0 = Instant::now();
+        let mut map = HashMap::from([("s".to_string(), entry(None, t0))]);
+        assert!(live_session(&mut map, "s", &None, t0 + SESSION_IDLE_TTL).is_some(), "exactly the limit is still live");
+        let later = t0 + SESSION_IDLE_TTL + Duration::from_secs(1);
+        assert!(live_session(&mut map, "s", &None, later).is_none());
+        assert!(map.is_empty(), "and it is dropped");
+    }
+
+    #[test]
+    fn making_room_drops_idle_sessions_then_the_least_recently_used() {
+        let t0 = Instant::now();
+        let mut map: HashMap<String, Entry> = (0..MAX_SESSIONS)
+            .map(|i| (format!("s{i}"), entry(None, t0 + Duration::from_secs(i as u64))))
+            .collect();
+        make_room(&mut map, t0 + Duration::from_secs(MAX_SESSIONS as u64));
+        assert_eq!(map.len(), MAX_SESSIONS - 1);
+        assert!(!map.contains_key("s0"), "the least recently used goes");
+        // Far later, every one is idle: all go, and nothing else is needed.
+        make_room(&mut map, t0 + SESSION_IDLE_TTL + Duration::from_secs(10 * MAX_SESSIONS as u64));
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn the_tool_mode_variable_falls_back_to_auto() {
+        assert_eq!(tool_mode_from(None), None);
+        assert_eq!(tool_mode_from(Some("lazy")), Some(ToolMode::Lazy));
+        assert_eq!(tool_mode_from(Some("auto")), None);
+        assert_eq!(tool_mode_from(Some("sideways")), None, "an unknown mode is auto, not a failure");
     }
 }

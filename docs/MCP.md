@@ -37,16 +37,23 @@ is pointed at the binary:
 | `--timeout-ms N` | 30000 | each query's time limit |
 
 stdout carries only protocol messages; what was loaded, and any error, goes to
-stderr. The server exits when stdin closes. Exit status 64 is a usage error
-and 65 a snapshot or catalogue that could not be read.
+stderr. The server exits when stdin closes, with status 0. Exit status 64 is a
+usage error, 65 a snapshot or catalogue that could not be read, and 74 stdin
+or stdout failing while it serves.
 
 Over HTTP, a client posts each message to `/mcp` with the credential it uses
-for the rest of the API. A notification is answered `202` with no body.
+for the rest of the API. A notification is answered `202` with no body. The
+HTTP route serves no catalogue, so `graph_invoke_catalog_query` is never listed
+there, and its row and byte limits are the defaults above.
 `initialize` answers with an `Mcp-Session-Id` header; sending it back keeps the
 session's tool mode and, in `lazy` mode, the tools it has found. An id the
-server does not know -- ended, evicted (at most 1,024 sessions are kept, the
-least recently used dropped first) or never issued -- is a `404`, which tells
-the client to initialize again. `DELETE /mcp` with the header ends a session.
+server does not know -- ended, idle for 30 minutes, evicted (at most 1,024
+sessions are kept, the least recently used dropped first), started by another
+credential, or never issued -- is a `404`, which tells the client to
+initialize again. `DELETE /mcp` with the header ends a session; only the
+credential that started it can. Two messages sent on one session at once both
+keep the tools they found. A browser client on an allowed CORS origin can read
+the `Mcp-Session-Id` header.
 A request with no session id is served on its own. The HTTP server's mode is
 the `SAMYAMA_MCP_TOOL_MODE` environment variable, read once at the first
 request.
@@ -82,16 +89,16 @@ cannot pass another.
 
 The meta-tools, which every mode reaches (`lazy` once they are found):
 
-| Tool | Does |
-|---|---|
-| `graph_discover_schema(token_budget)` | `db.schema.forLLM`: labels with counts, property types and samples, relationship triples, an example query. Call first. |
-| `graph_search_tools(intent_query, k)` | ranks the tools and the catalogue's questions against an intent (BM25 over their names and text) |
-| `graph_query_readonly(cypher, params)` | one read-only Cypher statement, values passed as `params` |
-| `graph_lookup_entity(label, key, value, limit)` | nodes with a label whose property equals a value |
-| `graph_traverse(start_id, edge_types, direction, max_hops, limit)` | distinct nodes within `max_hops` (at most 5) of a node |
-| `graph_hybrid_search(fulltext_index, query_text, vector_index, query_vector, k)` | `db.hybrid.search`: full-text and vector search fused. The engine embeds nothing; pass the vector. |
-| `graph_run_algorithm(algorithm, config \| args)` | a read-only algorithm from the engine's catalogue (`GET /api/algorithms/catalog`), e.g. `algo.pageRank` with `{iterations: 20}` |
-| `graph_invoke_catalog_query(entry_id, params)` | a catalogued question by id; only listed when `--catalog` is given |
+| Tool | Does | Defaults and limits |
+|---|---|---|
+| `graph_discover_schema(token_budget)` | `db.schema.forLLM`: labels with counts, property types and samples, relationship triples, an example query. Call first. | `token_budget` 2000, 100 to 20,000 |
+| `graph_search_tools(intent_query, k)` | ranks the tools and the catalogue's questions against an intent (BM25 over their names and text) | `k` 5, at most 20; `intent_query` at most 1,000 characters |
+| `graph_query_readonly(cypher, params)` | one read-only Cypher statement, values passed as `params` | rows cut to `max_rows` |
+| `graph_lookup_entity(label, key, value, limit)` | nodes with a label whose property equals a value | `limit` `max_rows` |
+| `graph_traverse(start_id, edge_types, direction, max_hops, limit)` | distinct nodes within `max_hops` of a node | `edge_types` any, `direction` out, `max_hops` 1, at most 5, `limit` `max_rows` |
+| `graph_hybrid_search(fulltext_index, query_text, vector_index, query_vector, label_filter, hierarchy_root, k)` | `db.hybrid.search`: full-text and vector search fused. The engine embeds nothing; pass the vector. `label_filter` keeps nodes with that label; `hierarchy_root` keeps nodes under that node id in a `CREATE HIERARCHY INDEX` hierarchy. With either, four times `k` candidates are fused and filtered, so a filter still finds `k` when there are `k` to find. | `k` 10, at most 100 |
+| `graph_run_algorithm(algorithm, config \| args)` | a read-only algorithm from the engine's catalogue (`GET /api/algorithms/catalog`), e.g. `algo.pageRank` with `{iterations: 20}`; `config` or `args`, not both | the catalogue's defaults |
+| `graph_invoke_catalog_query(entry_id, params)` | a catalogued question by id; only listed when `--catalog` is given | |
 
 Every tool declares MCP's annotations as read-only, not destructive,
 idempotent and closed-world.
@@ -107,7 +114,9 @@ integers it parsed itself. Anything else is refused with the list of what does
 exist, so the model can correct its call.
 
 **Read-only.** Every tool runs on the engine's read path, which cannot change
-the graph. `graph_query_readonly` also refuses a statement that writes, with
+the graph. Read-only is about the graph: `LOAD CSV` is a reading clause, so
+`graph_query_readonly` runs it, but it is off unless the server has an import
+root, and then reads only files under that root -- the same as `/api/query`. `graph_query_readonly` also refuses a statement that writes, with
 an error that says so, and `graph_run_algorithm` refuses algorithms the
 catalogue marks as writing (`algo.node2vec`, `algo.fastRP`, ...).
 

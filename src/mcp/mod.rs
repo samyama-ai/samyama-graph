@@ -2,8 +2,8 @@
 //!
 //! MCP used to exist only in the Python SDK (`sdk/python/samyama_mcp`), which
 //! registers one tool per label, relationship type, vector index and algorithm.
-//! On a graph of 30 labels and 50 relationship types that is over two hundred
-//! tools, and every one of their schemas is sent to the model on every turn,
+//! On a graph of 30 labels and 50 relationship types that is 165 tools
+//! (about 31,700 tokens), and every one of their schemas is sent to the model on every turn,
 //! including turns that have nothing to do with the graph. It also means a
 //! binary, a minimal container or an edge node cannot serve MCP without Python.
 //!
@@ -76,12 +76,50 @@ pub struct McpConfig {
     pub tool_mode: Option<ToolMode>,
 }
 
+/// Rows a tool returns at most, unless configured (`--max-rows`).
+pub const DEFAULT_MAX_ROWS: usize = 20;
+
+/// Bytes of JSON a tool's rows may take, unless configured
+/// (`--inline-budget-bytes`).
+pub const DEFAULT_INLINE_BUDGET_BYTES: usize = 4096;
+
+/// Each query's time limit, unless configured (`--timeout-ms`).
+pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// `graph_discover_schema`'s token budget when the caller gives none.
+pub const DEFAULT_SCHEMA_TOKENS: i64 = 2000;
+
+/// The least and most tokens `graph_discover_schema` will spend.
+pub const SCHEMA_TOKENS_RANGE: (i64, i64) = (100, 20_000);
+
+/// Results `graph_search_tools` returns when the caller gives no `k`.
+pub const DEFAULT_SEARCH_K: i64 = 5;
+
+/// The most results `graph_search_tools` returns.
+pub const MAX_SEARCH_K: i64 = 20;
+
+/// The longest `intent_query`, in characters. An intent is a sentence; a
+/// longer one is refused rather than ranked, since ranking costs time in
+/// proportion to its words.
+pub const MAX_INTENT_CHARS: usize = 1000;
+
+/// Names an error lists when it says which ones exist.
+const MAX_NAMES_SHOWN: usize = 30;
+
+/// BM25's term-frequency saturation (`k1`) and length normalisation (`b`),
+/// the usual values.
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+
+/// Search scores are rounded to three decimal places.
+const SCORE_SCALE: f64 = 1000.0;
+
 impl Default for McpConfig {
     fn default() -> Self {
         McpConfig {
-            max_rows: 20,
-            inline_budget_bytes: 4096,
-            time_limit: Some(Duration::from_secs(30)),
+            max_rows: DEFAULT_MAX_ROWS,
+            inline_budget_bytes: DEFAULT_INLINE_BUDGET_BYTES,
+            time_limit: Some(DEFAULT_TIME_LIMIT),
             catalog: None,
             tool_mode: None,
         }
@@ -156,6 +194,14 @@ impl Session {
     pub fn active_tools(&self) -> impl Iterator<Item = &str> {
         self.active.iter().map(String::as_str)
     }
+
+    /// Take in what `other`, a copy of this session that served another
+    /// message at the same time, found. Tools are only ever added, so the
+    /// union loses neither copy's; the mode, once fixed, stays.
+    pub fn absorb(&mut self, other: &Session) {
+        self.mode = self.mode.or(other.mode);
+        self.active.extend(other.active.iter().cloned());
+    }
 }
 
 /// A message's answer: the reply (none for a notification) and any
@@ -173,14 +219,17 @@ enum Generated {
     Expand(String),
 }
 
+/// The longest tool name MCP clients accept.
+pub const MAX_TOOL_NAME_CHARS: usize = 128;
+
 /// `name` made into an MCP tool name: anything outside `[A-Za-z0-9_]` becomes
-/// `_`, and the result is cut to 128 characters with its prefix.
+/// `_`, and the result is cut to [`MAX_TOOL_NAME_CHARS`] with its prefix.
 fn tool_name(prefix: &str, name: &str) -> String {
     let body: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
-    format!("{prefix}{body}").chars().take(128).collect()
+    format!("{prefix}{body}").chars().take(MAX_TOOL_NAME_CHARS).collect()
 }
 
 /// The `eager` tools for this graph, by tool name. Two labels that sanitise
@@ -207,6 +256,17 @@ pub fn estimated_tokens(value: &J) -> usize {
 
 /// Deepest traversal `graph_traverse` will run.
 pub const MAX_HOPS: u32 = 5;
+
+/// Results `graph_hybrid_search` returns when the caller gives no `k`.
+pub const DEFAULT_HYBRID_K: i64 = 10;
+
+/// The most results `graph_hybrid_search` returns.
+pub const MAX_HYBRID_K: i64 = 100;
+
+/// With `label_filter` or `hierarchy_root`, `graph_hybrid_search` asks the
+/// procedure for this many times `k` candidates and filters those, so a filter
+/// that drops some still leaves `k` when there are `k` to find.
+pub const HYBRID_FILTER_OVERSAMPLE: i64 = 4;
 
 /// The server: a configuration and the protocol on top of it. It holds no
 /// graph; each message is answered against the store the caller passes, so
@@ -299,6 +359,10 @@ impl McpServer {
             return Some(rpc_error(J::Null, INVALID_REQUEST, "expected one JSON-RPC object"));
         };
         if obj.get("jsonrpc").and_then(J::as_str) != Some("2.0") {
+            // A notification gets no reply, even a malformed one (JSON-RPC 2.0, section 4.1).
+            if !obj.contains_key("id") {
+                return None;
+            }
             return Some(rpc_error(
                 obj.get("id").cloned().unwrap_or(J::Null),
                 INVALID_REQUEST,
@@ -371,53 +435,56 @@ impl McpServer {
             tool("graph_discover_schema", "Graph schema",
                 "Labels with counts, property types and sample values, relationship triples, and an example query, cut to a token budget. Call first.",
                 json!({"type": "object", "properties": {
-                    "token_budget": {"type": "integer", "minimum": 100, "maximum": 20000, "description": "Approximate tokens to spend; default 2000."}}})),
+                    "token_budget": {"type": "integer", "minimum": SCHEMA_TOKENS_RANGE.0, "maximum": SCHEMA_TOKENS_RANGE.1,
+                        "description": format!("Approximate tokens to spend; default {DEFAULT_SCHEMA_TOKENS}.")}}})),
             tool("graph_search_tools", "Find a tool or question",
                 "Rank this server's tools and catalogued questions by how well they match an intent, e.g. \"which drugs interact with warfarin\".",
                 json!({"type": "object", "required": ["intent_query"], "properties": {
-                    "intent_query": {"type": "string"},
-                    "k": {"type": "integer", "minimum": 1, "maximum": 20}}})),
+                    "intent_query": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": "what you want to find out, in words"},
+                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_K, "description": format!("how many results; default {DEFAULT_SEARCH_K}")}}})),
             tool("graph_query_readonly", "Read-only Cypher",
                 "Run one read-only Cypher statement. Pass values as params and refer to them as $name; never put them in the text.",
                 json!({"type": "object", "required": ["cypher"], "properties": {
-                    "cypher": {"type": "string"},
-                    "params": {"type": "object"}}})),
+                    "cypher": {"type": "string", "description": "one read-only Cypher statement"},
+                    "params": {"type": "object", "description": "values for the statement's $names"}}})),
             tool("graph_lookup_entity", "Look up nodes",
                 "Nodes with a label whose property equals a value.",
                 json!({"type": "object", "required": ["label", "key", "value"], "properties": {
-                    "label": {"type": "string"},
+                    "label": {"type": "string", "description": "a label in the graph"},
                     "key": {"type": "string", "description": "Property name."},
                     "value": {"description": "String, number or boolean."},
-                    "limit": {"type": "integer", "minimum": 1}}})),
+                    "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}})),
             tool("graph_traverse", "Traverse",
                 "Distinct nodes reachable from a node id within max_hops, optionally over given relationship types and in one direction.",
                 json!({"type": "object", "required": ["start_id"], "properties": {
-                    "start_id": {"type": "integer", "minimum": 0},
-                    "edge_types": {"type": "array", "items": {"type": "string"}},
-                    "direction": {"type": "string", "enum": ["out", "in", "both"]},
-                    "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS},
-                    "limit": {"type": "integer", "minimum": 1}}})),
+                    "start_id": {"type": "integer", "minimum": 0, "description": "the node to start from (an _id from another tool)"},
+                    "edge_types": {"type": "array", "items": {"type": "string"}, "description": "relationship types to follow; default any"},
+                    "direction": {"type": "string", "enum": ["out", "in", "both"], "description": "default out"},
+                    "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS, "description": "default 1"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}})),
             tool("graph_hybrid_search", "Hybrid search",
-                "Full-text and/or vector search fused into one ranking (db.hybrid.search). Give a full-text index with query_text, a vector index with query_vector, or both. The engine embeds nothing: pass the vector.",
+                "Full-text and/or vector search fused into one ranking (db.hybrid.search). Give a full-text index with query_text, a vector index with query_vector, or both. The engine embeds nothing: pass the vector. label_filter keeps nodes with that label; hierarchy_root keeps nodes under that node in a declared hierarchy index.",
                 json!({"type": "object", "properties": {
-                    "fulltext_index": {"type": "string"},
-                    "query_text": {"type": "string"},
-                    "vector_index": {"type": "string"},
-                    "query_vector": {"type": "array", "items": {"type": "number"}},
-                    "k": {"type": "integer", "minimum": 1, "maximum": 100}}})),
+                    "fulltext_index": {"type": "string", "description": "a full-text index's name"},
+                    "query_text": {"type": "string", "description": "the words to search for"},
+                    "vector_index": {"type": "string", "description": "a vector index's name"},
+                    "query_vector": {"type": "array", "items": {"type": "number"}, "description": "the embedded query, as long as the index's vectors"},
+                    "label_filter": {"type": "string", "description": "keep only nodes with this label"},
+                    "hierarchy_root": {"type": "integer", "minimum": 0, "description": "keep only nodes under the node with this id, by a CREATE HIERARCHY INDEX"},
+                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_HYBRID_K, "description": "how many results"}}})),
             tool("graph_run_algorithm", "Run an algorithm",
                 "Run a read-only graph algorithm from the engine's catalogue, e.g. algo.pageRank with config {iterations: 20}. Pass config for algorithms that take a map, args for positional ones.",
                 json!({"type": "object", "required": ["algorithm"], "properties": {
                     "algorithm": {"type": "string", "description": "e.g. algo.pageRank, algo.wcc, algo.louvain"},
-                    "config": {"type": "object"},
-                    "args": {"type": "array"}}})),
+                    "config": {"type": "object", "description": "the algorithm's settings, for one that takes a map"},
+                    "args": {"type": "array", "description": "positional arguments, for one that takes them; not with config"}}})),
         ];
         if self.config.catalog.is_some() {
             tools.push(tool("graph_invoke_catalog_query", "Catalogued question",
                 "Run a question from the graph's catalogue by id, with its parameters. graph_search_tools finds the id.",
                 json!({"type": "object", "required": ["entry_id"], "properties": {
-                    "entry_id": {"type": "string"},
-                    "params": {"type": "object"}}})));
+                    "entry_id": {"type": "string", "description": "an entry_id graph_search_tools returned"},
+                    "params": {"type": "object", "description": "the entry's parameters by name"}}})));
         }
         tools
     }
@@ -427,7 +494,8 @@ impl McpServer {
         json!({"name": LAZY_SEARCH, "title": "Find graph tools",
             "description": "Find this graph's tools and catalogued questions for a task, e.g. \"graph schema\" or \"who knows alice\". Found tools join your tool list.",
             "inputSchema": {"type": "object", "required": ["intent_query"], "properties": {
-                "intent_query": {"type": "string"}, "k": {"type": "integer", "minimum": 1, "maximum": 20}}},
+                "intent_query": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": "what you want to do, in words"},
+                "k": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_K, "description": format!("how many results; default {DEFAULT_SEARCH_K}")}}},
             "annotations": {"readOnlyHint": true, "openWorldHint": false}})
     }
 
@@ -571,7 +639,9 @@ impl McpServer {
     // ---- the tools ---------------------------------------------------------
 
     fn discover_schema(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
-        let budget = int_arg(args, "token_budget")?.unwrap_or(2000).clamp(100, 20_000);
+        let budget = int_arg(args, "token_budget")?
+            .unwrap_or(DEFAULT_SCHEMA_TOKENS)
+            .clamp(SCHEMA_TOKENS_RANGE.0, SCHEMA_TOKENS_RANGE.1);
         // An integer this function parsed and clamped; not caller text.
         let cypher = format!(
             "CALL db.schema.forLLM({budget}) YIELD schema, estimated_tokens, complete \
@@ -583,7 +653,11 @@ impl McpServer {
 
     fn search_tools(&self, args: &J, mode: ToolMode, store: &GraphStore) -> ToolResult {
         let query = str_arg(args, "intent_query")?.ok_or("intent_query is required")?;
-        let k = int_arg(args, "k")?.unwrap_or(5).clamp(1, 20) as usize;
+        let chars = query.chars().count();
+        if chars > MAX_INTENT_CHARS {
+            return Err(format!("intent_query is {chars} characters; at most {MAX_INTENT_CHARS}").into());
+        }
+        let k = int_arg(args, "k")?.unwrap_or(DEFAULT_SEARCH_K).clamp(1, MAX_SEARCH_K) as usize;
         let mut tools = self.tool_definitions();
         if mode == ToolMode::Eager {
             tools.extend(Self::generated_definitions(store));
@@ -694,7 +768,17 @@ impl McpServer {
     }
 
     fn hybrid_search(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
-        let k = int_arg(args, "k")?.unwrap_or(10).clamp(1, 100);
+        let k = int_arg(args, "k")?.unwrap_or(DEFAULT_HYBRID_K).clamp(1, MAX_HYBRID_K);
+        let label = match str_arg(args, "label_filter")? {
+            Some(l) => Some(known(&l, store.all_labels().iter().map(|l| l.as_str()), "label")?),
+            None => None,
+        };
+        let root = int_arg(args, "hierarchy_root")?;
+        if let Some(r) = root {
+            if r < 0 || store.get_node(crate::graph::NodeId::new(r as u64)).is_none() {
+                return Err(format!("hierarchy_root: no node with id {r}").into());
+            }
+        }
         let mut params = BoundParams::new();
         let mut bind = |name: &str, v: Option<&J>| -> Result<bool, ToolError> {
             let value = match v {
@@ -714,9 +798,19 @@ impl McpServer {
                 "give fulltext_index with query_text, vector_index with query_vector, or both".into(),
             );
         }
-        let cypher = format!(
-            "CALL db.hybrid.search($ft, $qt, $vi, $qv, {{k: {k}}}) YIELD node, score RETURN node, score"
-        );
+        // Integers this function parsed and clamped, and a label checked
+        // against the graph; every caller value is a parameter.
+        let filtered = label.is_some() || root.is_some();
+        let fetch = if filtered { k * HYBRID_FILTER_OVERSAMPLE } else { k };
+        let mut cypher = format!("CALL db.hybrid.search($ft, $qt, $vi, $qv, {{k: {fetch}}}) YIELD node, score");
+        if let Some(r) = root {
+            params.insert("root".into(), PropertyValue::Integer(r));
+            cypher.push_str(" MATCH (root) WHERE id(root) = $root AND subsumes(node, root)");
+        }
+        if let Some(l) = &label {
+            cypher.push_str(&format!(" WITH node, score WHERE node:`{l}`"));
+        }
+        cypher.push_str(&format!(" RETURN node, score ORDER BY score DESC LIMIT {k}"));
         let batch = self.read(engine, store, &cypher, &params)?;
         Ok(self.bounded(&batch, store, self.config.max_rows))
     }
@@ -731,6 +825,10 @@ impl McpServer {
             return Err(format!("{} writes to the graph, and this server is read-only", entry.name).into());
         }
         let mut params = BoundParams::new();
+        let given = |name: &str| args.get(name).is_some_and(|v| !v.is_null());
+        if given("config") && given("args") {
+            return Err("give config or args, not both".into());
+        }
         let call_args = match (args.get("config"), args.get("args")) {
             (Some(c), _) if !c.is_null() => {
                 if !c.is_object() {
@@ -971,7 +1069,7 @@ fn object_params(v: Option<&J>) -> Result<BoundParams, ToolError> {
 fn known<'a>(name: &str, existing: impl Iterator<Item = &'a str>, what: &str) -> Result<String, ToolError> {
     let all: BTreeSet<&str> = existing.collect();
     if name.contains('`') || !all.contains(name) {
-        let shown: Vec<&str> = all.iter().take(30).copied().collect();
+        let shown: Vec<&str> = all.iter().take(MAX_NAMES_SHOWN).copied().collect();
         return Err(ToolError(format!(
             "no {what} {name:?} in this graph; it has: {}",
             shown.join(", ")
@@ -1008,7 +1106,8 @@ pub(crate) fn find_algorithm(name: &str) -> Option<&'static AlgorithmEntry> {
 
 fn words(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 1)
+        // Characters, not bytes: a one-character word in any script is noise.
+        .filter(|w| w.chars().count() > 1)
         .map(|w| w.to_lowercase())
         .collect()
 }
@@ -1019,19 +1118,25 @@ fn rank(query: &str, docs: &[(J, String)], k: usize) -> Vec<J> {
     let n = tokenised.len().max(1) as f64;
     let avg = tokenised.iter().map(Vec::len).sum::<usize>() as f64 / n;
     let terms: BTreeSet<String> = words(query).into_iter().collect();
+    // Each term's inverse document frequency, once, not once per document.
+    let idf: Vec<(&String, f64)> = terms
+        .iter()
+        .map(|t| {
+            let df = tokenised.iter().filter(|d| d.contains(t)).count() as f64;
+            (t, ((n - df + 0.5) / (df + 0.5) + 1.0).ln())
+        })
+        .collect();
+    let (k1, b) = (BM25_K1, BM25_B);
     let mut scored: Vec<(f64, usize)> = tokenised
         .iter()
         .enumerate()
         .map(|(i, doc)| {
             let mut score = 0.0;
-            for t in &terms {
-                let df = tokenised.iter().filter(|d| d.contains(t)).count() as f64;
-                let tf = doc.iter().filter(|w| *w == t).count() as f64;
+            for (t, idf) in &idf {
+                let tf = doc.iter().filter(|w| w == t).count() as f64;
                 if tf == 0.0 {
                     continue;
                 }
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                let (k1, b) = (1.2, 0.75);
                 score += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * doc.len() as f64 / avg.max(1.0)));
             }
             (score, i)
@@ -1044,7 +1149,7 @@ fn rank(query: &str, docs: &[(J, String)], k: usize) -> Vec<J> {
         .take(k)
         .map(|(score, i)| {
             let mut d = docs[i].0.clone();
-            d["score"] = json!((score * 1000.0).round() / 1000.0);
+            d["score"] = json!((score * SCORE_SCALE).round() / SCORE_SCALE);
             d
         })
         .collect()
