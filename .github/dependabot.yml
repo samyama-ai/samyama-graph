@@ -1,0 +1,25 @@
+# Keeps the commit-SHA pins in .github/workflows current (#2198). Each pin
+# carries its version as a comment (`@<sha> # v4.4.0`), which is what Dependabot
+# reads and rewrites. Without this the pins would only ever age.
+#
+# dtolnay/rust-toolchain is pinned to a commit of its `master` branch (the
+# Rust version is its `toolchain:` input), so it has no version for Dependabot
+# to follow and stays where it is until someone moves it on purpose.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    # A release that is days old has not yet had time to be found compromised;
+    # waiting a week is most of the protection pinning buys against a hijacked
+    # upstream.
+    cooldown:
+      default-days: 7
+    # One pull request a week rather than one per action.
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
