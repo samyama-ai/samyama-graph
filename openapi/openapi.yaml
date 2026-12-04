@@ -1402,8 +1402,20 @@ paths:
                   type: object
       responses:
         '200':
-          description: The JSON-RPC response (a `result` or an `error`)
+          description: >-
+            The JSON-RPC response (a `result` or an `error`). When the call
+            added tools and the request accepts `text/event-stream`, an event
+            stream instead: `notifications/tools/list_changed`, then the
+            response, each as an `event: message` whose `data` is the JSON.
+          headers:
+            Mcp-Session-Id:
+              description: The new session's id; sent only in answer to `initialize`.
+              schema:
+                type: string
           content:
+            text/event-stream:
+              schema:
+                type: string
             application/json:
               schema:
                 type: object

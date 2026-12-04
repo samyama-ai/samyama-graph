@@ -106,6 +106,67 @@ fn notifications_get_no_reply_and_bad_messages_get_json_rpc_errors() {
     assert_eq!(code(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}"#), INVALID_PARAMS);
     let pong: J = serde_json::from_str(&s.handle_text(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#, &store, &engine).unwrap()).unwrap();
     assert_eq!(pong, json!({"jsonrpc": "2.0", "id": "p", "result": {}}));
+    // A malformed notification still gets no reply: it has no id to answer.
+    assert_eq!(s.handle_text(r#"{"jsonrpc":"1.0","method":"notifications/initialized"}"#, &store, &engine), None);
+    // tools/call with no tool name, or arguments that are not an object.
+    assert_eq!(code(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}"#), INVALID_PARAMS);
+    assert_eq!(
+        code(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"graph_traverse","arguments":[1]}}"#),
+        INVALID_PARAMS
+    );
+}
+
+#[test]
+fn traverse_refuses_each_bad_argument_with_a_reason() {
+    let (store, engine) = graph();
+    let s = McpServer::default();
+    let alice = id_of(&store, &engine, "alice");
+    for (args, says) in [
+        (json!({"start_id": -1}), "start_id must not be negative"),
+        (json!({}), "start_id is required"),
+        (json!({"start_id": alice, "max_hops": 0}), "max_hops must be 1 to"),
+        (json!({"start_id": alice, "max_hops": MAX_HOPS + 1}), "max_hops must be 1 to"),
+        (json!({"start_id": alice, "edge_types": "KNOWS"}), "edge_types"),
+        (json!({"start_id": alice, "edge_types": [7]}), "edge_types"),
+        (json!({"start_id": alice, "edge_types": ["NOPE"]}), "KNOWS"),
+        (json!({"start_id": alice, "direction": "sideways"}), "direction"),
+        (json!({"start_id": alice, "limit": 0}), "limit"),
+    ] {
+        let (err, msg) = call(&s, &store, &engine, "graph_traverse", args.clone());
+        assert!(err, "{args}: {msg}");
+        assert!(msg.as_str().unwrap().contains(says), "{args}: {msg}");
+    }
+}
+
+#[test]
+fn an_algorithm_is_found_by_any_of_its_names_and_bad_arguments_are_refused() {
+    let (store, engine) = graph();
+    let s = McpServer::default();
+    for name in ["algo.wcc", "wcc", "ALGO.WCC"] {
+        let (err, out) = call(&s, &store, &engine, "graph_run_algorithm", json!({"algorithm": name}));
+        assert!(!err, "{name}: {out}");
+    }
+    for (args, says) in [
+        (json!({"algorithm": "algo.pageRank", "config": [1]}), "config must be an object"),
+        (json!({"algorithm": "algo.pageRank", "args": "x"}), "args must be an array"),
+        (json!({"algorithm": "algo.pageRank", "config": {}, "args": []}), "config or args, not both"),
+        (json!({}), "algorithm is required"),
+    ] {
+        let (err, msg) = call(&s, &store, &engine, "graph_run_algorithm", args.clone());
+        assert!(err && msg.as_str().unwrap().contains(says), "{args}: {msg}");
+    }
+}
+
+#[test]
+fn a_very_long_intent_is_refused_not_ranked() {
+    let (store, engine) = graph();
+    let s = McpServer::default();
+    let long = "graph ".repeat(MAX_INTENT_CHARS);
+    let (err, msg) = call(&s, &store, &engine, "graph_search_tools", json!({"intent_query": long}));
+    assert!(err && msg.as_str().unwrap().contains(&format!("at most {MAX_INTENT_CHARS}")), "{msg}");
+    let just = "g".repeat(MAX_INTENT_CHARS);
+    let (err, msg) = call(&s, &store, &engine, "graph_search_tools", json!({"intent_query": just}));
+    assert!(!err, "exactly the limit is allowed: {msg}");
 }
 
 #[test]
@@ -293,6 +354,8 @@ fn an_algorithm_takes_positional_args_as_bound_values() {
 #[test]
 fn tool_search_ignores_one_letter_words() {
     assert_eq!(words("a B cd, E fg"), ["cd", "fg"]);
+    // Characters, not bytes: one CJK character is one letter, two are a word.
+    assert_eq!(words("图 图谱 é"), ["图谱"]);
     let docs = vec![(json!({"name": "t"}), "find a node by a value".to_string())];
     assert!(rank("a", &docs, 5).is_empty(), "a one-letter query matches nothing");
 }
@@ -313,6 +376,119 @@ fn tool_search_scores_are_bm25() {
         .map(|d| (d["name"].as_str().unwrap().to_string(), d["score"].as_f64().unwrap()))
         .collect();
     assert_eq!(got, [("d0".to_string(), 0.598), ("d1".to_string(), 0.499)], "a document without the word is left out");
+}
+
+/// Terms under `root`: `mammal` and its child `lynx` (also `:Rare`), and
+/// `fish`; every text mentions cats, so a search for cats finds all four.
+fn taxonomy() -> (GraphStore, QueryEngine) {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    for stmt in [
+        "CREATE (r:Term {name: 'root', text: 'cats'}), \
+                (m:Term {name: 'mammal', text: 'cats and dogs'}), \
+                (l:Term:Rare {name: 'lynx', text: 'wild cats'}), \
+                (f:Term {name: 'fish', text: 'cats eat fish'}), \
+                (m)-[:IS_A]->(r), (l)-[:IS_A]->(m), (f)-[:IS_A]->(r)",
+        "CREATE FULLTEXT INDEX texts FOR (n:Term) ON (n.text)",
+        "CREATE HIERARCHY INDEX h ON ()-[:IS_A]->()",
+    ] {
+        engine.execute_mut(stmt, &mut store, "default").unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    (store, engine)
+}
+
+fn codes(out: &J) -> Vec<String> {
+    let mut c: Vec<String> = out["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["node"]["properties"]["name"].as_str().unwrap().to_string())
+        .collect();
+    c.sort();
+    c
+}
+
+#[test]
+fn hybrid_search_keeps_only_a_label_or_a_subtree_when_asked() {
+    let (store, engine) = taxonomy();
+    let s = McpServer::default();
+    let search = |extra: J| {
+        let mut args = json!({"fulltext_index": "texts", "query_text": "cats"});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        call(&s, &store, &engine, "graph_hybrid_search", args)
+    };
+    let (err, out) = search(json!({}));
+    assert!(!err, "{out}");
+    assert_eq!(codes(&out), ["fish", "lynx", "mammal", "root"]);
+
+    let (err, out) = search(json!({"label_filter": "Rare"}));
+    assert!(!err, "{out}");
+    assert_eq!(codes(&out), ["lynx"]);
+    // k = 1: the best match overall is not Rare, so the filter needs more
+    // candidates than k to find the one that is.
+    let (err, out) = search(json!({"label_filter": "Rare", "k": 1}));
+    assert!(!err, "{out}");
+    assert_eq!(codes(&out), ["lynx"], "a filter still finds k when there are k to find");
+
+    let mammal = id_of(&store, &engine, "mammal");
+    let (err, out) = search(json!({"hierarchy_root": mammal}));
+    assert!(!err, "{out}");
+    let under = codes(&out);
+    assert!(under.contains(&"lynx".to_string()), "{under:?}");
+    assert!(!under.contains(&"fish".to_string()) && !under.contains(&"root".to_string()), "{under:?}");
+
+    let (err, out) = search(json!({"hierarchy_root": mammal, "label_filter": "Rare"}));
+    assert!(!err, "{out}");
+    assert_eq!(codes(&out), ["lynx"]);
+
+    // k still bounds a filtered answer, and the best-scoring rows come first.
+    let root = id_of(&store, &engine, "root");
+    let (err, out) = search(json!({"hierarchy_root": root, "k": 1}));
+    assert!(!err, "{out}");
+    assert_eq!(out["row_count"], 1);
+}
+
+#[test]
+fn hybrid_search_refuses_a_filter_that_names_nothing() {
+    let (store, engine) = taxonomy();
+    let s = McpServer::default();
+    let base = |extra: J| {
+        let mut args = json!({"fulltext_index": "texts", "query_text": "cats"});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        call(&s, &store, &engine, "graph_hybrid_search", args)
+    };
+    let (err, msg) = base(json!({"label_filter": "Nope"}));
+    assert!(err && msg.as_str().unwrap().contains("Rare"), "lists the labels there are: {msg}");
+    let (err, msg) = base(json!({"label_filter": "Term`) DETACH DELETE n //"}));
+    assert!(err, "a label is looked up, never spliced: {msg}");
+    let (err, msg) = base(json!({"hierarchy_root": 9_999}));
+    assert!(err && msg.as_str().unwrap().contains("no node with id 9999"), "{msg}");
+    let (err, msg) = base(json!({"hierarchy_root": -1}));
+    assert!(err && msg.as_str().unwrap().contains("no node with id -1"), "{msg}");
+}
+
+#[test]
+fn hybrid_search_runs_a_vector_query_alone_and_with_a_label_filter() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    for stmt in [
+        "CREATE (:Doc {name: 'near', emb: [1.0, 0.0, 0.0]}), (:Doc:Old {name: 'mid', emb: [0.7, 0.3, 0.0]}), \
+                (:Doc {name: 'far', emb: [0.0, 0.0, 1.0]})",
+        "CREATE VECTOR INDEX doc_emb FOR (d:Doc) ON (d.emb) OPTIONS {dimensions: 3, similarity: 'cosine'}",
+    ] {
+        engine.execute_mut(stmt, &mut store, "default").unwrap_or_else(|e| panic!("{stmt}: {e}"));
+    }
+    let s = McpServer::default();
+    let (err, out) = call(&s, &store, &engine, "graph_hybrid_search",
+        json!({"vector_index": "doc_emb", "query_vector": [1.0, 0.0, 0.0], "k": 2}));
+    assert!(!err, "{out}");
+    assert_eq!(out["rows"][0]["node"]["properties"]["name"], "near", "nearest first: {out}");
+    assert_eq!(out["row_count"], 2);
+    let (err, out) = call(&s, &store, &engine, "graph_hybrid_search",
+        json!({"vector_index": "doc_emb", "query_vector": [1.0, 0.0, 0.0], "label_filter": "Old"}));
+    assert!(!err, "{out}");
+    assert_eq!(out["rows"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["rows"][0]["node"]["properties"]["name"], "mid");
 }
 
 #[test]
@@ -355,6 +531,10 @@ fn search_tools_ranks_by_intent_and_finds_catalogued_questions() {
     assert_eq!(out["rows"], json!([{"company": "acme"}]));
     let (err, _) = call(&s, &store, &engine, "graph_invoke_catalog_query", json!({"entry_id": "colleagues", "params": {"other": 1}}));
     assert!(err, "a parameter the entry does not declare");
+    let (err, msg) = call(&s, &store, &engine, "graph_invoke_catalog_query", json!({"entry_id": "nope"}));
+    assert!(err && msg.as_str().unwrap().contains("no catalogued question nope"), "{msg}");
+    let (err, msg) = call(&s, &store, &engine, "graph_invoke_catalog_query", json!({"entry_id": "colleagues", "params": [1]}));
+    assert!(err && msg.as_str().unwrap().contains("params must be an object"), "{msg}");
 }
 
 #[test]
@@ -650,4 +830,24 @@ fn stdio_is_one_session_and_writes_a_notification_after_the_reply_that_caused_it
     assert_eq!(lines[2]["id"], 2);
     let tools: Vec<&str> = lines[2]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tools, [LAZY_SEARCH, "graph_discover_schema"], "the second line saw what the first found");
+}
+
+#[test]
+fn absorbing_a_concurrent_copy_keeps_the_tools_both_found() {
+    let mut a = Session { mode: Some(ToolMode::Lazy), active: ["graph_traverse".to_string()].into() };
+    let b = Session { mode: None, active: ["graph_query_readonly".to_string()].into() };
+    a.absorb(&b);
+    assert_eq!(a.mode(), Some(ToolMode::Lazy), "a fixed mode stays");
+    assert_eq!(a.active_tools().collect::<Vec<_>>(), ["graph_query_readonly", "graph_traverse"]);
+    let mut fresh = Session::default();
+    fresh.absorb(&a);
+    assert_eq!(fresh.mode(), Some(ToolMode::Lazy), "an unfixed mode takes the other's");
+}
+
+#[test]
+fn a_generated_tool_is_not_served_outside_eager_mode() {
+    let (store, engine) = graph();
+    let s = with_mode(ToolMode::Progressive);
+    let r = rpc(&s, &store, &engine, "tools/call", json!({"name": "find_Person", "arguments": {"key": "name", "value": "alice"}}));
+    assert!(r["error"].is_object() || r["result"]["isError"] == true, "{r}");
 }

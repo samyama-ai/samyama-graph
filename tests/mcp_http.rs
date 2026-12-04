@@ -172,3 +172,55 @@ async fn a_page_from_another_origin_is_refused_and_a_local_one_is_not() {
     let (status, _) = send(&app, end).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn a_browser_on_an_allowed_origin_can_read_the_session_id() {
+    let app = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0)
+        .with_allowed_origins(vec!["https://console.example.com".into()])
+        .router();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    let mut req = post(&init, None);
+    req.headers_mut().insert("origin", "https://console.example.com".parse().unwrap());
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let exposed = res.headers().get("access-control-expose-headers").map(|v| v.to_str().unwrap().to_lowercase());
+    assert!(exposed.as_deref().unwrap_or_default().contains("mcp-session-id"), "{exposed:?}");
+}
+
+#[tokio::test]
+async fn a_session_is_only_served_to_the_credential_that_started_it() {
+    use sha2::{Digest, Sha256};
+    let digest = |t: &str| -> String { Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("creds.txt");
+    std::fs::write(&file, format!("ann:{}\nbob:{}\n", digest("ann-token"), digest("bob-token"))).unwrap();
+    let app = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0)
+        .with_credentials(read_credentials(&file).unwrap())
+        .router();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    let res = app.clone().oneshot(post(&init, Some("ann-token"))).await.unwrap();
+    let id = res.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+    let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+    let in_session = |token: &str| {
+        let mut req = post(&ping, Some(token));
+        req.headers_mut().insert("mcp-session-id", id.parse().unwrap());
+        req
+    };
+    let (status, _) = send(&app, in_session("bob-token")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "bob cannot use ann's session");
+    let end = |token: &str| {
+        Request::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("mcp-session-id", id.as_str())
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _) = send(&app, end("bob-token")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nor end it");
+    let (status, _) = send(&app, in_session("ann-token")).await;
+    assert_eq!(status, StatusCode::OK, "ann still can");
+    let (status, _) = send(&app, end("ann-token")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
