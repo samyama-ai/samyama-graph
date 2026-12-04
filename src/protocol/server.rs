@@ -120,6 +120,13 @@ impl RespServer {
     }
 
     /// Record this server's writes in `log`, the one the HTTP server writes to.
+    /// Serve read-only (HW-04, #1679): refuse every command that would change
+    /// the graph or the server's state, naming `what` in the refusal.
+    pub fn with_read_only(self, what: impl Into<String>) -> Self {
+        self.handler.set_read_only(what);
+        self
+    }
+
     pub fn with_audit_log(self, log: Arc<crate::http::server::AuditLog>) -> Self {
         self.handler.set_audit_log(log);
         self
@@ -264,6 +271,13 @@ async fn respond_unaudited(
         && !matches!(name.as_deref(), Some("AUTH") | Some("PING"))
     {
         return RespValue::Error("NOAUTH Authentication required.".to_string());
+    }
+
+    // Read-only serving (#1679): after authentication, so an unauthenticated
+    // connection is told that first, and before anything runs -- inside a
+    // transaction or not.
+    if let Some(refusal) = handler.read_only_refusal(value) {
+        return refusal;
     }
 
     match (name.as_deref(), txn.open.as_mut()) {
