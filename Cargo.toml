@@ -96,6 +96,9 @@ sha2 = "0.10"
 # token there is nothing to guess. The two live in one file and are told apart
 # by the hash format.
 argon2 = "0.5"
+# Ed25519 for agent capability grants (#2216). Already in the lockfile through
+# rcgen (a dev-dependency), so this vets no new crate: only the edge is new.
+ring = "0.17"
 
 # Arrow + Parquet export (INT-05 / ML-01, #1097). Version 53 matches what
 # samyama-graph-enterprise already vets and ships, so this adds no new licence
