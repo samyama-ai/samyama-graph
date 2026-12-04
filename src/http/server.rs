@@ -582,7 +582,7 @@ async fn audit(
 ///
 /// Used for the warning on start-up, so it errs towards warning: anything that
 /// does not parse as a loopback IP is treated as routable.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
         || host.eq_ignore_ascii_case("localhost")
 }
@@ -1130,7 +1130,17 @@ impl HttpServer {
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
             // MCP over Streamable HTTP (#2215): read-only tools, so the
             // default Read role.
-            .route("/mcp", post(super::mcp::mcp_handler))
+            .route("/mcp", {
+                // DNS rebinding: a page from another origin must not reach the
+                // tools through the user's own browser (Streamable HTTP's MUST).
+                let origins = Arc::new(self.allowed_origins.clone());
+                post(super::mcp::mcp_handler).route_layer(axum::middleware::from_fn(
+                    move |req, next| {
+                        let origins = Arc::clone(&origins);
+                        async move { super::mcp::require_allowed_origin(origins, req, next).await }
+                    },
+                ))
+            })
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))

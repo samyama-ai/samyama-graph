@@ -117,3 +117,48 @@ async fn a_body_that_is_not_a_message_to_the_server_is_a_400_and_a_failing_reque
     assert_eq!(status, StatusCode::OK);
     assert_eq!(out.unwrap()["error"]["code"], -32601);
 }
+
+#[tokio::test]
+async fn a_page_from_another_origin_is_refused_and_a_local_one_is_not() {
+    // DNS rebinding (Streamable HTTP, "Security Warning"): a browser on a page
+    // whose name now resolves to 127.0.0.1 sends that page's Origin.
+    let app = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0)
+        .with_allowed_origins(vec!["https://console.example.com".into()])
+        .router();
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let from = |origin: &str, host: &str| {
+        let mut req = post(&ping, None);
+        req.headers_mut().insert("origin", origin.parse().unwrap());
+        req.headers_mut().insert("host", host.parse().unwrap());
+        req
+    };
+    for (origin, host) in [
+        ("http://evil.example", "evil.example"),
+        ("http://evil.example", "localhost:8080"),
+        ("http://localhost.evil.example", "localhost:8080"),
+        ("http://127.0.0.1.evil.example:8080", "127.0.0.1:8080"),
+        ("http://[::1].evil.example", "localhost"),
+        ("null", "localhost:8080"),
+        ("https://console.example.com.evil", "localhost"),
+    ] {
+        let (status, body) = send(&app, from(origin, host)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        let error = body.as_ref().and_then(|b| b["error"].as_str()).unwrap_or_default();
+        assert!(error.contains(origin), "the refusal names the origin: {error:?}");
+    }
+    for origin in [
+        "http://localhost",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "https://127.0.0.1",
+        "http://[::1]:8080",
+        "https://console.example.com",
+    ] {
+        let (status, body) = send(&app, from(origin, "localhost:8080")).await;
+        assert_eq!(status, StatusCode::OK, "{origin}");
+        assert_eq!(body.unwrap()["result"], json!({}), "{origin}");
+    }
+    // No Origin: a client that is not a browser, as every test above uses.
+    let (status, _) = send(&app, post(&ping, None)).await;
+    assert_eq!(status, StatusCode::OK);
+}

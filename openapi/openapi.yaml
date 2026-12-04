@@ -1364,7 +1364,10 @@ paths:
         unknown method or tool, bad arguments) is a JSON-RPC `error` in a 200
         response, as JSON-RPC carries it; a notification is accepted with 202
         and no body. The same server runs over stdio as
-        `samyama mcp --snapshot <file>`.
+        `samyama mcp --snapshot <file>`. A request from a browser whose
+        `Origin` is neither a loopback origin nor one of the server's CORS
+        origins is refused with 403, so a page cannot reach the tools
+        through DNS rebinding.
       requestBody:
         required: true
         content:
@@ -1416,7 +1419,7 @@ paths:
                   error:
                     type: string
         '403':
-          description: The credential may not read the default graph
+          description: The credential may not read the default graph, or the request's Origin is not allowed
           content:
             application/json:
               schema:
