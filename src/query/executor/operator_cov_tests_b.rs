@@ -6810,6 +6810,7 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
             node(3),
             lmap(&[("resourceProperty", pstr("w")), ("maxResource", PropertyValue::Float(10.0))]),
         ],
+        "or.remediationcut" => vec![node(0), node(3), lmap(&[("edgeCost", pstr("w"))])],
         // A path has no cycle and pairs it cannot reach; a triangle has both.
         "wienerindex" | "cycledetection" => return (triangle().0, vec![]),
         // The smallest graph with a non-empty 3-truss.
