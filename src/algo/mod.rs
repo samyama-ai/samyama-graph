@@ -36,7 +36,7 @@ pub use samyama_graph_algorithms::{
     negative_samples, NegativeStrategy,
     articulation_points, bridges, find_cycle, topological_sort, TopoResult,
     average_neighbour_degree, degree_assortativity, diameter, eccentricity, radius, ranked_opt,
-    louvain, modularity, with_ids,
+    louvain, louvain_with, modularity, with_ids,
     hits, index_of, katz_centrality, personalised_page_rank, ranked_scores, vote_rank,
     all_pairs_hops, bellman_ford, dag_longest_path, transitive_closure, wiener_index,
     biconnected_components, bipartite_sets, dominating_set, global_efficiency,
@@ -47,6 +47,7 @@ pub use samyama_graph_algorithms::{
     a_star, all_shortest_paths, article_rank, random_walk, yens_k_shortest,
     fastrp, node2vec, FastRpConfig, Node2VecConfig,
     assign_groups, entity_leaks, group_leaks, split_names, time_leaks, time_split, GroupLeak,
+    ngram_contamination, Contamination, DEFAULT_NGRAM,
 };
 
 /// Build a GraphView from the store for algorithm execution
@@ -277,7 +278,7 @@ fn edge_time(edge: &crate::graph::Edge, property: Option<&str>) -> i64 {
             Some(PropertyValue::DateTime(ms)) => return *ms,
             Some(PropertyValue::LocalDateTime { secs, .. }) => return *secs,
             Some(PropertyValue::ZonedDateTime { secs, .. }) => return *secs,
-            Some(PropertyValue::Date(days)) => return *days as i64 * 86_400,
+            Some(PropertyValue::Date(days)) => return days.saturating_mul(86_400),
             Some(PropertyValue::Float(f)) => return *f as i64,
             // A property that is present but not a time is not silently
             // treated as zero -- zero is a real instant, and using it would

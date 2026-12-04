@@ -137,20 +137,25 @@ the point: a removal should take a decision, not slip through.
 | the server and the OpenAPI document agree | `CH-API` (API-01) | `test` job |
 | N-1 SDKs still work | `sdk/compat/run.py` | `sdk-compat` job |
 | deprecations follow the steps above | `deprecations_follow_the_policy` | `cargo test` |
+| the Rust library crates' public API does not break by accident | `cargo-semver-checks` against the base commit, as a minor release; an intended break needs the `breaking-change` label (#2205) | `semver` job |
+| the OpenAPI document does not break a client by accident | `oasdiff breaking` against the base commit's `openapi/openapi.yaml`; same label (#2205) | `openapi-breaking` job |
 
 ## Not checked yet
 
 Said here so that nobody reads the table above as covering more than it does:
 
-- **Which kind of release a change belongs in.** CI fails a change to the HTTP
-  contract, but it does not decide whether that change is an addition, a fix or
-  a break; the person re-recording the corpus does, and the review checks it.
+- **Which kind of release a change belongs in, for the recorded corpus.** CI
+  fails a change to the recorded HTTP responses, but it does not decide whether
+  that change is an addition, a fix or a break; the person re-recording the
+  corpus does, and the review checks it. (The OpenAPI document and the Rust
+  crates' APIs are now classified by `openapi-breaking` and `semver`.)
 - **The RESP surface has no recorded corpus.** `CH-API-STABILITY` replays HTTP
   only; a change to a RESP reply shape is caught only by the tests that happen to
   read it.
-- **The current SDKs' own signatures are not compared with the previous
-  release's.** The N-1 job runs the old SDKs against the new server; it does not
-  notice a method removed from the new SDK. That is caught in review.
+- **The Python and TypeScript SDKs' own signatures are not compared with the
+  previous release's.** The N-1 job runs the old SDKs against the new server; it
+  does not notice a method removed from the new SDK. The Rust SDK's is compared,
+  by `semver`, but with the base commit rather than the last release.
 - **The guarantee runs one way.** Old SDK against new server is checked; new SDK
   against old server is not promised.
 - **A deprecated call does not say so at runtime.** There is no `Deprecation`
