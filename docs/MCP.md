@@ -150,11 +150,61 @@ it (without that `Accept`, the reply is plain JSON and the client sees the
 change at its next `tools/list`). The server sends no requests, so it keeps no
 stream open and `GET /mcp` is not served.
 
+## Same answers as the Python server
+
+`sdk/python/samyama_mcp` builds its tools in Python (one per label and
+relationship type); this server has meta-tools instead. They are named
+differently, but on the same graph they must answer alike.
+`sdk/python/tests/test_mcp_parity.py` asks both the same questions -- read
+queries, bound parameters, lookups and searches by values with quotes,
+backslashes and an injection attempt, writes, PageRank -- through the tool
+each one offers, and compares the answers: the same rows, the same node ids,
+the same scores, the same writes refused, and every tool on both declared
+read-only. It needs the Python extension and a `samyama` binary, and is
+skipped without them:
+
+```bash
+cargo build --bin samyama
+cd sdk/python && maturin develop
+SAMYAMA_BIN=../../target/debug/samyama pytest tests/test_mcp_parity.py
+```
+
+## Check it yourself
+
+Over stdio, with any snapshot -- one message per line in, one per line out:
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"me","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"graph_query_readonly","arguments":{"cypher":"MATCH (n) RETURN count(n) AS n"}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"graph_query_readonly","arguments":{"cypher":"CREATE (n)"}}}' \
+  | samyama mcp --snapshot g.sgsnap
+```
+
+The third answer counts the nodes; the fourth is `isError: true`, because the
+server is read-only. Over HTTP, with the server running (`cargo run`):
+
+```bash
+curl -s localhost:8080/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+# A page from another site is refused (DNS rebinding):
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/mcp -H 'origin: http://evil.example' \
+  -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}'   # 403
+```
+
+The [MCP Inspector](https://github.com/modelcontextprotocol/inspector)
+(`npx @modelcontextprotocol/inspector samyama mcp --snapshot g.sgsnap`) shows
+the same in a browser, and the official conformance suite runs against the
+HTTP route with
+`npx @modelcontextprotocol/conformance server --url http://localhost:8080/mcp`.
+Of its server scenarios, `server-initialize`, `ping`, `tools-list` and
+`dns-rebinding-protection` apply to a tools-only server; the rest need the
+suite's own test tools, or resources and prompts (#2220).
+
 ## Not here yet
 
-- **The Python generator** (`sdk/python/samyama_mcp`) still splices escaped
-  values into Cypher and declares no annotations; moving it to `$params` and
-  `ToolAnnotations` is the last part of #2215.
 - **Resources and prompts**, paging a cut result through a `samyama://`
   resource, `graph_execute_plan`, and the `samyama_execute_plan` and
   `samyama_read_resource` entry points #2215 names for `lazy` mode: #2220.
