@@ -61,6 +61,24 @@ per million input and output tokens:
 provider that reports no token counts, gives `cost_usd: null`, never a guess.
 `claudecode` reads its counts from the CLI's `--output-format json` output.
 
+**How the answer was held to shape** (EVAL-09, #1743). `/api/nlq` also
+returns `decoding`, which says how the model produced its answer:
+
+| `decoding` | What happened |
+|---|---|
+| `json_schema` | The provider was sent a JSON Schema and the model answered in it: constrained while it wrote. `openai`, `ollama` and `gemini` are asked this way. |
+| `schema_ignored` | A schema was sent, but the endpoint answered with text anyway (LocalAI, llama.cpp and gateways that strip the field do this). The text was read as Cypher. |
+| `unconstrained` | The provider takes no schema (`claudecode`, `mock`), so it was asked for text. |
+| `cached` | No model was called; the answer came from the translation cache. |
+
+In all four cases the Cypher has been through the engine's own parser and is
+one read-only statement; anything else is refused, never returned. The schema
+constrains the answer's envelope (one object holding a `cypher` string), not
+the Cypher grammar inside it: none of these providers takes a grammar for the
+text of a field. So the grammar is enforced after decoding, with up to two
+repair attempts in which the model is told what failed. A benchmark that wants
+"constrained at decode time" counts `json_schema` and nothing else.
+
 **There is no default.** An unset or unrecognised provider is refused with the
 list of accepted names: the NLQ request fails, and a server started with
 `EMBED_ENABLED=true` and an unusable `EMBED_PROVIDER` exits rather than
