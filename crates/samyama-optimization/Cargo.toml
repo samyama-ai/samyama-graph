@@ -20,3 +20,5 @@ rand_distr = "0.4"
 
 [dev-dependencies]
 criterion = "0.5"
+# The reference-parity runner's output (examples/opt_parity.rs).
+serde_json = "1.0"
