@@ -2,7 +2,7 @@
 //!
 //! Uses the samyama-sdk RemoteClient to connect to a running server.
 
-use crate::snapshot_keys::run_snapshot_keys;
+use crate::snapshot_keys::{run_snapshot_keys, run_snapshot_provenance};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use comfy_table::{Table, ContentArrangement};
@@ -160,6 +160,27 @@ enum SnapshotCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Measure how much of a snapshot traces to a source record (#1703, #1765)
+    ///
+    /// Counts the nodes and edges whose source file, version and retrieval
+    /// date are known, on the row (`__source_uri`, `__source_version`,
+    /// `__retrieved_at`) or through the `:Source` record its `source` names,
+    /// and separately those whose transformation step is known too. With
+    /// `--min-ratio`, exits 1 when a snapshot's traceable share of nodes or
+    /// edges is below it (TRUST-04 asks for 0.99).
+    Provenance {
+        /// Snapshot files to measure
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<std::path::PathBuf>,
+
+        /// Fail when a snapshot's traceable ratio is below this (0.0 to 1.0)
+        #[arg(long)]
+        min_ratio: Option<f64>,
+
+        /// Emit a machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -170,6 +191,7 @@ async fn main() {
             &cli.command,
             Commands::Snapshot {
                 command: SnapshotCommands::Keys { json: true, .. }
+                    | SnapshotCommands::Provenance { json: true, .. }
             }
         );
     let client = RemoteClient::new(&cli.url);
@@ -237,6 +259,11 @@ async fn main() {
                     json || matches!(&cli.format, OutputFormat::Json),
                 )
             }
+            SnapshotCommands::Provenance { files, min_ratio, json } => run_snapshot_provenance(
+                &files,
+                min_ratio,
+                json || matches!(&cli.format, OutputFormat::Json),
+            ),
         },
     };
 

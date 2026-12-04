@@ -81,3 +81,60 @@ pub fn run_snapshot_keys(
     );
     Ok(())
 }
+
+/// `snapshot provenance`: the share of rows traced to a source (#1703, #1765).
+pub fn run_snapshot_provenance(files: &[PathBuf], min_ratio: Option<f64>, json: bool) -> Result<(), Box<dyn Error>> {
+    if let Some(r) = min_ratio {
+        if !(0.0..=1.0).contains(&r) {
+            return Err(format!("--min-ratio must be between 0 and 1, got {r}").into());
+        }
+    }
+    let reports = samyama::snapshot::provenance_coverage::provenance_coverage_all(files)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        let pct = |x: f64| format!("{:.1}%", x * 100.0);
+        let mut table = Table::new();
+        table.set_content_arrangement(ContentArrangement::Dynamic);
+        table.set_header([
+            "snapshot", "nodes", "traceable", "+ transformation", "edges", "traceable", "+ transformation",
+            "source records", "sources with no record",
+        ]);
+        for r in &reports {
+            let unrecorded: Vec<String> = r
+                .sources
+                .iter()
+                .filter(|s| !s.has_record)
+                .map(|s| format!("{} ({})", s.name, s.nodes + s.edges))
+                .collect();
+            table.add_row([
+                r.file.rsplit('/').next().unwrap_or(&r.file).to_string(),
+                r.nodes.total.to_string(),
+                pct(r.nodes.traceable_ratio),
+                pct(r.nodes.fully_traceable_ratio),
+                r.edges.total.to_string(),
+                pct(r.edges.traceable_ratio),
+                pct(r.edges.fully_traceable_ratio),
+                r.source_records.to_string(),
+                if unrecorded.is_empty() { "-".to_string() } else { unrecorded.join(", ") },
+            ]);
+        }
+        println!("{table}");
+    }
+    if let Some(min) = min_ratio {
+        let short: Vec<String> = reports
+            .iter()
+            .filter(|r| r.nodes.traceable_ratio < min || r.edges.traceable_ratio < min)
+            .map(|r| {
+                format!(
+                    "{} (nodes {:.4}, edges {:.4})",
+                    r.file, r.nodes.traceable_ratio, r.edges.traceable_ratio
+                )
+            })
+            .collect();
+        if !short.is_empty() {
+            return Err(format!("traceable below {min}: {}", short.join("; ")).into());
+        }
+    }
+    Ok(())
+}

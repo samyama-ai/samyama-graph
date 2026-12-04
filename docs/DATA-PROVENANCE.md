@@ -172,6 +172,51 @@ reports.
 
 ---
 
+## How much of a published graph is traced (TRUST-04, KG-04)
+
+```bash
+samyama-cli snapshot provenance graph.sgsnap               # a table per snapshot
+samyama-cli snapshot provenance *.sgsnap --min-ratio 0.99  # exit 1 below 99%
+```
+
+This reads a snapshot and reports, separately for nodes and edges, the share
+traced to a source. A row can be traced in two ways:
+
+- **On the row.** It carries the reserved keys above: `__source_uri`,
+  `__source_version` and `__retrieved_at`.
+- **By reference.** It carries `source` (or `__source`) naming the `id` of a
+  `:Source` node, and that node, the source record, holds `uri`, `version`
+  and `retrieved_at`. The details are then stored once per source rather than
+  once per row. This is how cybersec-kg records them: ten source records, and
+  a `source` on every node and edge.
+
+A row is **traceable** when its source file, version and retrieval date are
+known. That is TRUST-04's ratio. It is **fully traceable** when its
+transformation step is known too, as `__transform` on the row or `transform`
+on the record; that is KG-04's ratio. Each fact is also counted on its own.
+
+The report also lists every source name rows use, and what its record lacks.
+A name with no record at all is listed too. The row then says where it came
+from, but nothing says what that source is.
+
+Measured over twelve published snapshots on 2026-12-03:
+
+| Snapshot | Nodes traced | Edges traced |
+|---|---|---|
+| cybersec-kg | 99.6% | 99.1% |
+| the other eleven | 0% | 0% |
+
+- **cybersec-kg:** the gap is one source, the synthetic OpenSecOps twin. Its
+  record has no `uri` and no `retrieved_at`, because it is generated, not
+  downloaded. Recording the generator and its run date as those facts would
+  close it.
+- **drug-interactions:** its edges carry `source` values (ChEMBL, PharmGKB
+  and others) that name no record.
+- **Transformation step:** no KG records one yet, so every KG's fully-traced
+  share is 0%.
+
+---
+
 ## What this does not do yet
 
 - **Nothing enforces the keys.** `__license: 42` is accepted, as any property
