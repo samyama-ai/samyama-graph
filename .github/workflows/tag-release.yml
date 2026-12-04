@@ -214,6 +214,11 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+      # Sigstore keyless signing of the build provenance below (#2198). The same
+      # pair the Docker image has had since #1297; without it the tarball and
+      # the packages were the one release asset nobody could verify.
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -298,6 +303,26 @@ jobs:
             ops/packaging/smoke-in-container.sh "$image" dist/*.deb
           done
           ops/packaging/smoke-in-container.sh almalinux:9 dist/*.rpm
+
+      # SLSA build provenance for every file a user installs (#2198):
+      # `gh attestation verify <file> --repo samyama-ai/samyama-graph`.
+      # Before the upload, so a release never carries an asset that has no
+      # attestation: if signing fails, nothing is attached and the run is red.
+      #
+      # The .sha256 files are not subjects. They are digests of these same
+      # files, and the attestation already binds each file's digest.
+      #
+      # This job runs on the push to main that cut the tag, so the provenance
+      # names refs/heads/main and tag-release.yml as its source and signer, not
+      # refs/tags/vX.Y.Z as the image's does (publish-docker.yml runs on the
+      # tag). The commit is the same: the tag points at the commit that ran.
+      - name: Attest the tarball and the packages
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            samyama-v${{ needs.tag.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/*.deb
+            dist/*.rpm
 
       - name: Attach to the release
         env:
