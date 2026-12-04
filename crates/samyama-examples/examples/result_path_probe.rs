@@ -31,7 +31,10 @@ use samyama::query::executor::QueryExecutor;
 use samyama::query::parser::parse_query;
 use samyama_sdk::{EmbeddedClient, SamyamaClient};
 
-#[path = "../benches/common/bench_setup.rs"]
+// Shared with the engine crate's own benches, so it stays there (#1757).
+// Each program uses only part of it; the rest is not dead, just not used here.
+#[allow(dead_code)]
+#[path = "../../../benches/common/bench_setup.rs"]
 mod bench_setup;
 
 #[path = "../benches/ldbc_common/mod.rs"]

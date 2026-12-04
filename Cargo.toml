@@ -6,7 +6,14 @@ members = [
     "crates/samyama-convert",
     "crates/samyama-gpu",
     "crates/samyama-cli",
+    "crates/samyama-examples",
 ]
+# The examples, benches and tests that drive the engine through the SDK live
+# in `crates/samyama-examples` (#1757), so that the engine has no dependency,
+# dev or otherwise, on a crate that depends on it. Listing that crate here
+# keeps `cargo run --example <name>` and `cargo bench --bench <name>` working
+# from the repository root for every example and bench, wherever it lives.
+default-members = [".", "crates/samyama-examples"]
 exclude = ["sdk/python"]
 
 # Single source of truth for the release version. Every workspace crate
@@ -16,10 +23,17 @@ exclude = ["sdk/python"]
 # lockstep by hand — the same guard covers it.
 [workspace.package]
 version = "1.17.0"
+# The minimum supported Rust version (API-11, #1757): the oldest compiler the
+# whole workspace builds with. 1.88 is where the dependencies put it (arrow 60
+# declares 1.88), and `cargo +1.88.0 check --workspace --lib --bins` passes.
+# Raising it is a deliberate change; `tests/workspace_has_no_dependency_cycles.rs`
+# fails when a dependency needs more than this says.
+rust-version = "1.88"
 
 [package]
 name = "samyama"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "High-performance distributed graph database with OpenCypher support"
@@ -211,7 +225,6 @@ version = "0.1"
 optional = true
 default-features = false
 
-
 # `samyama --sandbox` (#2218): Landlock and seccomp are Linux kernel features,
 # so the crates are built for Linux only; elsewhere the flag is refused.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -222,14 +235,6 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3.8"
 criterion = "0.5"
-# Path only, deliberately no `version` (#1056). samyama-sdk depends on this
-# crate, so a versioned edge here is a cycle that no publish order satisfies:
-# publishing `samyama` would need `samyama-sdk` on crates.io first, and the SDK
-# needs `samyama`. `cargo publish` strips a path-only dev-dependency from the
-# packaged manifest, which breaks the loop for publication while local test,
-# bench and example builds keep using the SDK. The edge itself remains in the
-# workspace graph; moving these tests out of this crate is the full fix.
-samyama-sdk = { path = "crates/samyama-sdk" }
 http-body-util = "0.1"
 # Reads the GraphML we write back, so the tests check the file against an XML
 # parser rather than against the writer that produced it.
@@ -258,47 +263,9 @@ required-features = ["failpoints"]
 # These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
 # `test = false`, so without this the tests inside them compile and never run —
 # `cargo test --workspace` reported them as passing by never executing them.
-[[example]]
-name = "unified_benchmark"
-test = true
 
 [[example]]
 name = "tck_runner"
-test = true
-
-[[example]]
-name = "property_bridge"
-test = true
-
-[[example]]
-name = "ldbc_loader"
-test = true
-
-[[example]]
-name = "aact_biomarker_extractor"
-test = true
-
-[[example]]
-name = "civic_loader"
-test = true
-
-[[example]]
-name = "hgnc_ensembl_loader"
-test = true
-
-[[example]]
-name = "oncokb_loader"
-test = true
-
-# `ic11_probe` includes `benches/common/bench_setup.rs`, whose quiet-host check
-# carries the only tests that cover it. A bench target cannot run them: cargo
-# defaults `test = false` there too, and these benches set `harness = false`.
-[[example]]
-name = "ic11_probe"
-test = true
-
-[[example]]
-name = "supply_chain_demo"
 test = true
 
 [[bench]]
@@ -319,10 +286,6 @@ harness = false
 
 [[bench]]
 name = "cardinality_accuracy"
-harness = false
-
-[[bench]]
-name = "memory_footprint"
 harness = false
 
 [[bench]]
@@ -385,10 +348,6 @@ name = "graphalytics_benchmark"
 harness = false
 
 [[bench]]
-name = "plan_share"
-harness = false
-
-[[bench]]
 name = "restore_curve"
 harness = false
 
@@ -401,27 +360,11 @@ name = "rocksdb_write_stalls"
 harness = false
 
 [[bench]]
-name = "result_cache_gain"
-harness = false
-
-[[bench]]
 name = "cold_start_share"
 harness = false
 
 [[bench]]
 name = "traversal_parallelism"
-harness = false
-
-[[bench]]
-name = "ldbc_benchmark"
-harness = false
-
-[[bench]]
-name = "ldbc_bi_benchmark"
-harness = false
-
-[[bench]]
-name = "finbench_benchmark"
 harness = false
 
 [[bench]]

@@ -143,7 +143,9 @@ if ! step examples; then
   echo "==> examples"
   cargo build --release --examples -j "$JOBS" >"${LOGS}/build-examples.log" 2>&1
   echo "build=$?" > "${RESULTS}/examples.txt"
-  for ex in $(find examples -maxdepth 1 -name '*.rs' -exec basename {} .rs \; | sort); do
+  # Both crates' examples (#1757): the SDK-driven ones live in
+  # crates/samyama-examples, and every binary lands in target/release/examples.
+  for ex in $(find examples crates/samyama-examples/examples -maxdepth 1 -name '*.rs' -exec basename {} .rs \; | sort); do
     case "$ex" in
       # Long-running servers, interactive clients, and loaders that require a
       # multi-gigabyte corpus. Skipped by name so the list is auditable.
@@ -173,13 +175,14 @@ fi
 if ! step benches; then
   echo "==> benches"
   echo "=== benches ===" > "${RESULTS}/benches.txt"
-  for b in $(find benches -maxdepth 1 -name '*.rs' -exec basename {} .rs \; | sort); do
+  for src in $(find benches crates/samyama-examples/benches -maxdepth 1 -name '*.rs' | sort); do
+    b=$(basename "$src" .rs)
     start=$(date +%s)
     # The short settings are criterion flags. A bench with its own harness
     # (`harness = false` and no `criterion_main!`) refuses flags it does not
     # know -- deliberately, so an ignored setting cannot produce a number
     # nobody chose -- and ldbc_benchmark exited 64 here on every run.
-    if grep -q "criterion_main!" "benches/${b}.rs"; then
+    if grep -q "criterion_main!" "$src"; then
       flags=(--warm-up-time 1 --measurement-time 3 --sample-size 10)
     else
       flags=()

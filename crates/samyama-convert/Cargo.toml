@@ -1,6 +1,7 @@
 [package]
 name = "samyama-convert"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "Convert graph file formats to and from Samyama's .sgsnap, offline, with a loss report"

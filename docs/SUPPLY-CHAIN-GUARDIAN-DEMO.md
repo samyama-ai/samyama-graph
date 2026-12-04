@@ -1,6 +1,6 @@
 # Supply chain demo (`supply_chain_demo`)
 
-A walkthrough of `examples/supply_chain_demo.rs`: a pharmaceutical supply chain
+A walkthrough of `crates/samyama-examples/examples/supply_chain_demo.rs`: a pharmaceutical supply chain
 built in memory, two disruptions, and the engine features used to reason about
 them.
 

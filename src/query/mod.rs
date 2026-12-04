@@ -112,7 +112,7 @@ const DEFAULT_CACHE_CAPACITY: usize = 1024;
 /// Bytes the result cache may hold before it evicts, regardless of entry count.
 ///
 /// An entry count cannot bound this cache. Measured on LDBC SF1
-/// (`benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
+/// (`crates/samyama-examples/benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
 /// 100,000-row entry 32.1 MB -- a **3,867x spread** -- so the same 1024-entry
 /// setting holds 8 MB of one workload or 32.8 GB of another. PERF-10 is a
 /// bytes/edge budget; a cache capped in entries cannot be budgeted against it.
