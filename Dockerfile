@@ -11,6 +11,13 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
+# cargo-auditable embeds the binary's crate list in a .dep-v0 section (#2198),
+# so a scanner pointed at the image finds every crate in the engine, not only
+# Debian's packages. Same version as ops/packaging/build-portable.sh; change
+# both together. Its own layer, so it is cached across source changes.
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+RUN cargo install cargo-auditable --locked --version "${CARGO_AUDITABLE_VERSION}"
+
 # Copy all workspace source files
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -23,7 +30,8 @@ COPY examples ./examples
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/app/target \
-    cargo build --release && \
+    cargo auditable build --release && \
+    objdump -h target/release/samyama | grep -q '\.dep-v0' && \
     cp target/release/samyama /samyama-bin
 
 # Runtime stage
