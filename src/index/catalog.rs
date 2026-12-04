@@ -97,6 +97,29 @@ pub enum IndexDefinition {
         edge_types: Vec<String>,
         predicates: Vec<(String, String)>,
     },
+    /// `CREATE HIERARCHY INDEX name ON ()-[:T]->() [MEASURE p] [AGGREGATE ops]`
+    /// (ADR-035, #2254). The declaration `HierarchySpec` holds, in plain
+    /// strings so the record does not depend on how the index encodes itself.
+    /// Rebuilt from the rows and edges on restore, so it comes back fresh even
+    /// if it was stale when the process stopped. A declaration the probe
+    /// declined is kept too: the decline is a property of the data, and the
+    /// data may have changed by the next boot.
+    ///
+    /// Not written into a snapshot's catalog line: `.sgsnap` carries
+    /// hierarchies in their own `"t":"h"` lines, which older importers read.
+    /// Appended after `Subgraph` for the reasons `VectorParams` is, and it
+    /// keeps that position: `Projection` and `Structure` below were added
+    /// later and go after it, never before. bincode writes a variant as its
+    /// index in this list, so moving this one would make every catalog already
+    /// on disk decode its hierarchies as something else (#2254, #1716).
+    Hierarchy {
+        name: String,
+        edge_types: Vec<String>,
+        reverse: bool,
+        measure_label: Option<String>,
+        measure_property: Option<String>,
+        ops: Vec<String>,
+    },
     /// A named in-memory graph projection. The view is rebuilt from the graph
     /// on restore; the declaration is the reversible schema state.
     Projection {
@@ -104,16 +127,6 @@ pub enum IndexDefinition {
         node_label: Option<String>,
         edge_type: Option<String>,
         weight_property: Option<String>,
-    },
-    /// Declarative hierarchy index; the order embedding is rebuilt from graph
-    /// relationships when the catalog is restored.
-    Hierarchy {
-        name: String,
-        edge_types: Vec<String>,
-        reverse: bool,
-        measure_label: Option<String>,
-        measure_property: Option<String>,
-        aggregates: Vec<String>,
     },
     /// Declarative structural convention used to rebuild its spatial index.
     Structure {
@@ -154,6 +167,8 @@ pub struct RestoredIndexes {
     pub fulltext: usize,
     pub vector: usize,
     pub point: usize,
+    /// Hierarchy (OEH) indexes rebuilt (#2254), declined ones included.
+    pub hierarchy: usize,
     /// Definitions that could not be rebuilt — a vector index whose registry
     /// refused the declaration, for instance. Counted so a partial restore is
     /// visible instead of being read as a smaller catalog.
@@ -162,7 +177,7 @@ pub struct RestoredIndexes {
 
 impl RestoredIndexes {
     pub fn total(&self) -> usize {
-        self.property + self.unique + self.fulltext + self.vector + self.point
+        self.property + self.unique + self.fulltext + self.vector + self.point + self.hierarchy
     }
 }
 
@@ -191,8 +206,9 @@ mod tests {
             fulltext: 3,
             vector: 4,
             point: 0,
+            hierarchy: 6,
             failed: 5,
         };
-        assert_eq!(r.total(), 10);
+        assert_eq!(r.total(), 16);
     }
 }

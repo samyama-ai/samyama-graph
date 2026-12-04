@@ -4184,8 +4184,8 @@ fn sorted_index_catalog(mut catalog: crate::index::catalog::IndexCatalog) -> cra
         IndexDefinition::VectorKind { label, property, .. } => (6u8, label.clone(), property.clone(), String::new()),
         IndexDefinition::Retention { label, .. } => (7u8, label.clone(), String::new(), String::new()),
         IndexDefinition::Subgraph { name, .. } => (8u8, name.clone(), String::new(), String::new()),
-        IndexDefinition::Projection { name, .. } => (9u8, name.clone(), String::new(), String::new()),
-        IndexDefinition::Hierarchy { name, .. } => (10u8, name.clone(), String::new(), String::new()),
+        IndexDefinition::Hierarchy { name, .. } => (9u8, name.clone(), String::new(), String::new()),
+        IndexDefinition::Projection { name, .. } => (10u8, name.clone(), String::new(), String::new()),
         IndexDefinition::Structure { convention } => (11u8, convention.name.clone(), String::new(), String::new()),
     });
     catalog
@@ -4410,7 +4410,9 @@ fn agent_schema_target(
             reverse: clause.reverse,
             measure_label: clause.measure_label.map(|label| label.as_str().to_string()),
             measure_property: clause.measure_property,
-            aggregates,
+            // The catalog field is `ops` (#2254); the local keeps the AST's
+            // name, which is `clause.aggregates`.
+            ops: aggregates,
         });
     } else if let Some(name) = query.drop_hierarchy_index {
         target.definitions.retain(|definition| !matches!(definition,

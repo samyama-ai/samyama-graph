@@ -327,3 +327,78 @@ fn a_point_index_still_plans_and_answers_after_a_restart() {
     );
     assert!(s.rows(nearest)[0].starts_with("Some(Property(Integer(3)))"), "{:?}", s.rows(nearest));
 }
+
+/// A small ATC-shaped tree, written through Cypher so it is persisted: `ROOT`
+/// over `C0` and `C1`, with drugs of 1 and 2 units under `C0` and 4 under `C1`.
+fn hierarchy_seeded() -> Server {
+    let mut s = Server::new();
+    s.write(
+        "CREATE (root:Class {code: 'ROOT'}) \
+         CREATE (c0:Class {code: 'C0'})-[:IS_A]->(root) \
+         CREATE (c1:Class {code: 'C1'})-[:IS_A]->(root) \
+         CREATE (:Drug {units: 1})-[:IS_A]->(c0) \
+         CREATE (:Drug {units: 2})-[:IS_A]->(c0) \
+         CREATE (:Drug {units: 4})-[:IS_A]->(c1)",
+    );
+    s.write("CREATE HIERARCHY INDEX atc ON ()-[:IS_A]->() MEASURE units AGGREGATE sum, count");
+    s
+}
+
+const ROLLUP: &str = "MATCH (d)-[:IS_A*0..]->(r:Class {code: 'C0'}) RETURN sum(d.units) AS total";
+
+#[test]
+fn a_hierarchy_index_still_plans_and_answers_after_a_restart() {
+    // The fourth structure the index contract names (#2254). Until the catalog
+    // carried it, a restart kept the edges and forgot the declaration, so the
+    // roll-up silently went back to a variable-length expansion.
+    let mut s = hierarchy_seeded();
+    assert!(
+        s.plan(ROLLUP).contains("HierarchyRollup"),
+        "the index is not being used before the restart, so this test proves nothing"
+    );
+    let before = s.rows(ROLLUP);
+
+    s.restart();
+
+    let shown = s.rows("SHOW HIERARCHY INDEXES").join("\n");
+    assert!(shown.contains("atc"), "SHOW HIERARCHY INDEXES lost it: {shown}");
+    let plan = s.plan(ROLLUP);
+    assert!(plan.contains("HierarchyRollup"), "the hierarchy index did not come back:\n{plan}");
+    assert_eq!(s.rows(ROLLUP), before, "the restored index answers differently");
+    assert_eq!(before, vec!["Some(Property(Integer(3)))".to_string()]);
+}
+
+#[test]
+fn a_dropped_hierarchy_index_does_not_come_back() {
+    let mut s = hierarchy_seeded();
+    s.write("DROP HIERARCHY INDEX atc");
+
+    s.restart();
+
+    let shown = s.rows("SHOW HIERARCHY INDEXES").join("\n");
+    assert!(!shown.contains("atc"), "the dropped hierarchy index came back: {shown}");
+    let plan = s.plan(ROLLUP);
+    assert!(!plan.contains("HierarchyRollup"), "a dropped index is still planned:\n{plan}");
+    assert_eq!(s.rows(ROLLUP), vec!["Some(Property(Integer(3)))".to_string()]);
+}
+
+#[test]
+fn a_reversed_hierarchy_comes_back_in_the_direction_it_was_declared() {
+    // `()<-[:HAS_CHILD]-()` stores parent -> child. A restore that lost the
+    // direction would build the inverted order, in which the root is a leaf and
+    // its roll-up is only its own measure.
+    let mut s = Server::new();
+    s.write(
+        "CREATE (root:Class {code: 'ROOT', units: 0}) \
+         CREATE (root)-[:HAS_CHILD]->(:Class {code: 'A', units: 4}) \
+         CREATE (root)-[:HAS_CHILD]->(:Class {code: 'B', units: 5})",
+    );
+    s.write("CREATE HIERARCHY INDEX h ON ()<-[:HAS_CHILD]-() MEASURE Class.units AGGREGATE sum");
+    let q = "MATCH (r:Class {code: 'ROOT'}) RETURN hierarchy_rollup(r, 'sum', 'h') AS t";
+    let before = s.rows(q);
+    assert_eq!(before, vec!["Some(Property(Integer(9)))".to_string()], "setup");
+
+    s.restart();
+
+    assert_eq!(s.rows(q), before, "the hierarchy came back inverted or empty");
+}

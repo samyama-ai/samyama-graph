@@ -284,13 +284,6 @@ impl HierarchyIndexManager {
         Ok(info)
     }
 
-    /// Declarations in name order, for durable catalog snapshots.
-    pub fn specs(&self) -> Vec<HierarchySpec> {
-        self.entries.read().unwrap().values()
-            .map(|entry| entry.read().unwrap().spec.clone())
-            .collect()
-    }
-
     /// Fetch an entry by name, stale or not.
     pub fn get(&self, name: &str) -> Option<Arc<RwLock<HierarchyEntry>>> {
         self.entries.read().unwrap().get(name).cloned()
@@ -483,6 +476,16 @@ impl HierarchyIndexManager {
             .values()
             .map(|e| Self::info_for(&e.read().unwrap()))
             .collect()
+    }
+
+    /// Every registered declaration, name-sorted, declined ones included.
+    ///
+    /// What the index catalog persists (#2254). `list` is not enough for that:
+    /// `HierarchyInfo` drops the edge direction and the measure's label, and a
+    /// hierarchy rebuilt without them covers the wrong relation.
+    pub fn specs(&self) -> Vec<HierarchySpec> {
+        let entries = self.entries.read().unwrap();
+        entries.values().map(|e| e.read().unwrap().spec.clone()).collect()
     }
 
     fn info_for(entry: &HierarchyEntry) -> HierarchyInfo {

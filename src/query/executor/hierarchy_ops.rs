@@ -160,6 +160,7 @@ impl PhysicalOperator for CreateHierarchyIndexOperator {
         let info = mgr
             .create(store, self.spec.clone())
             .map_err(|e| ExecutionError::RuntimeError(e.to_string()))?;
+        // The declaration is part of the persisted index catalog (#2254).
         store.mark_index_catalog_changed();
         Ok(Some(info_record(&info)))
     }
@@ -222,6 +223,7 @@ impl PhysicalOperator for DropHierarchyIndexOperator {
             .hierarchy_index
             .drop_index(&self.name)
             .map_err(|e| ExecutionError::RuntimeError(e.to_string()))?;
+        // Or the dropped index comes back on the next restart (#2254).
         store.mark_index_catalog_changed();
         Ok(None)
     }
