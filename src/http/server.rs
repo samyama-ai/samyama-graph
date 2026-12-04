@@ -582,7 +582,7 @@ async fn audit(
 ///
 /// Used for the warning on start-up, so it errs towards warning: anything that
 /// does not parse as a loopback IP is treated as routable.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
         || host.eq_ignore_ascii_case("localhost")
 }
@@ -656,9 +656,12 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
         .allow_headers(tower_http::cors::Any)
         // A browser hides response headers from script unless they are
         // exposed; the request id is for the caller to read (#2076).
-        .expose_headers([axum::http::HeaderName::from_static(
-            crate::logging::REQUEST_ID_HEADER,
-        )])
+        // ...and an MCP client in a browser must read the session id
+        // `initialize` answers with, to send it back (#2215).
+        .expose_headers([
+            axum::http::HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+            axum::http::HeaderName::from_static(super::mcp::SESSION_HEADER),
+        ])
 }
 
 /// The largest plain-text error body `json_error_body` reads. A framework
@@ -1128,6 +1131,19 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            // MCP over Streamable HTTP (#2215): read-only tools, so the
+            // default Read role.
+            .route("/mcp", {
+                // DNS rebinding: a page from another origin must not reach the
+                // tools through the user's own browser (Streamable HTTP's MUST).
+                let origins = Arc::new(self.allowed_origins.clone());
+                post(super::mcp::mcp_handler)
+                    .delete(super::mcp::mcp_delete_handler)
+                    .route_layer(axum::middleware::from_fn(move |req, next| {
+                        let origins = Arc::clone(&origins);
+                        async move { super::mcp::require_allowed_origin(origins, req, next).await }
+                    }))
+            })
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))
