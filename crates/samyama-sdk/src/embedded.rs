@@ -573,10 +573,30 @@ fn reject_foreign_graph(graph: &str) -> SamyamaResult<()> {
     )))
 }
 
+/// JSON parameters as the engine binds them: the same conversion the HTTP
+/// server applies to a request's `params`, so both clients accept the same values.
+fn bind(params: &HashMap<String, serde_json::Value>) -> SamyamaResult<samyama::query::BoundParams> {
+    samyama::query::bind::properties_from_json(params).map_err(SamyamaError::QueryError)
+}
+
 #[async_trait]
 impl SamyamaClient for EmbeddedClient {
     async fn query(&self, graph: &str, cypher: &str) -> SamyamaResult<QueryResult> {
+        self.query_with_params(graph, cypher, &HashMap::new()).await
+    }
+
+    async fn query_readonly(&self, graph: &str, cypher: &str) -> SamyamaResult<QueryResult> {
+        self.query_readonly_with_params(graph, cypher, &HashMap::new()).await
+    }
+
+    async fn query_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> SamyamaResult<QueryResult> {
         reject_foreign_graph(graph)?;
+        let params = bind(params)?;
         // The AST decides, not the text. Matching strings disagreed with the
         // servers and was whitespace-sensitive: `" MERGE "` does not occur in
         // `MATCH (a:X)\nMERGE (b:X)`, so a write was routed to the read path
@@ -591,23 +611,29 @@ impl SamyamaClient for EmbeddedClient {
             .map_err(|e| SamyamaError::QueryError(e.to_string()))?;
         if is_write {
             let mut store_guard = self.store.write().await;
-            let batch = self.engine.execute_mut(cypher, &mut *store_guard, graph)
+            let batch = self.engine.execute_mut_with_params(cypher, &mut store_guard, graph, &params)
                 .map_err(|e| SamyamaError::QueryError(e.to_string()))?;
-            Ok(record_batch_to_query_result(&batch, &*store_guard))
+            Ok(record_batch_to_query_result(&batch, &store_guard))
         } else {
             let store_guard = self.store.read().await;
-            let batch = self.engine.execute(cypher, &*store_guard)
+            let batch = self.engine.execute_with_params(cypher, &store_guard, &params)
                 .map_err(|e| SamyamaError::QueryError(e.to_string()))?;
-            Ok(record_batch_to_query_result(&batch, &*store_guard))
+            Ok(record_batch_to_query_result(&batch, &store_guard))
         }
     }
 
-    async fn query_readonly(&self, graph: &str, cypher: &str) -> SamyamaResult<QueryResult> {
+    async fn query_readonly_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> SamyamaResult<QueryResult> {
         reject_foreign_graph(graph)?;
+        let params = bind(params)?;
         let store_guard = self.store.read().await;
-        let batch = self.engine.execute(cypher, &*store_guard)
+        let batch = self.engine.execute_with_params(cypher, &store_guard, &params)
             .map_err(|e| SamyamaError::QueryError(e.to_string()))?;
-        Ok(record_batch_to_query_result(&batch, &*store_guard))
+        Ok(record_batch_to_query_result(&batch, &store_guard))
     }
 
     async fn delete_graph(&self, graph: &str) -> SamyamaResult<()> {
