@@ -383,3 +383,24 @@ jobs:
       - name: Dry run summary
         if: env.DRY_RUN == 'true'
         run: echo "DRY_RUN set — every crate tested, packaged and verified; nothing uploaded"
+
+  # Every crate crates.io has at this version carries provenance that
+  # satisfies the release policy (#2198). Also after a failed publish, which
+  # may have uploaded some crates before it stopped (v1.18.0: 3 of 7); never
+  # for a dry run, which uploads nothing.
+  verify:
+    name: Verify the crates' attestations
+    needs: publish
+    if: >-
+      ${{ !cancelled()
+          && needs.publish.result != 'skipped'
+          && (github.event_name == 'release' || (inputs.dry_run == false
+              && (startsWith(inputs.ref, 'v') || github.ref_type == 'tag'))) }}
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    uses: ./.github/workflows/verify-release.yml
+    with:
+      version: ${{ github.event.release.tag_name || inputs.ref || github.ref_name }}
+      only: crates

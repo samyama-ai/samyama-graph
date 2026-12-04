@@ -833,6 +833,15 @@ jobs:
         # nobody can rely on at the moment it matters.
         run: python3 scripts/test_check_release_gate.py
 
+      - name: The release verifier fails for every way a release can be unverifiable
+        if: matrix.os == 'ubuntu-24.04'
+        # verify-release.yml runs these scripts only after a release, against
+        # the registries. A broken policy or diff would first show up on a
+        # release, when it is too late to be the check it is meant to be (#2198).
+        run: |
+          python3 scripts/test_verify_release.py
+          python3 scripts/test_sbom_diff.py
+
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
         run: python3 -m unittest discover -s scripts -p test_falkordb_corpus_run.py

@@ -347,3 +347,20 @@ jobs:
       - name: Dump container logs on failure
         if: failure()
         run: docker logs samyama
+
+  # The image that was pushed carries provenance and an SBOM that satisfy the
+  # release policy (#2198). Only for a tag: a dispatch that builds a branch
+  # with a stated version produces an image whose provenance names that
+  # branch's commit, not the tag's, and the policy would rightly refuse it.
+  verify:
+    name: Verify the image's attestations
+    needs: build-and-push
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    uses: ./.github/workflows/verify-release.yml
+    with:
+      version: ${{ needs.build-and-push.outputs.version }}
+      only: image

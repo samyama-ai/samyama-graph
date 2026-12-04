@@ -331,3 +331,21 @@ jobs:
         run: |
           NAME="samyama-v${VERSION}-${{ matrix.target }}"
           gh release upload "v$VERSION" "$NAME.tar.gz" "$NAME.tar.gz.sha256" dist/* --clobber
+
+  # The tarballs, .deb, .rpm and source SBOM this run attached carry
+  # attestations that satisfy the release policy, and what changed in the
+  # dependencies since the previous release (#2198). After every leg of
+  # `binaries`, including a failed one: what did reach the Release must still
+  # verify.
+  verify:
+    name: Verify the release's attestations
+    needs: [tag, binaries]
+    if: ${{ !cancelled() && needs.tag.outputs.new == 'true' }}
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    uses: ./.github/workflows/verify-release.yml
+    with:
+      version: ${{ needs.tag.outputs.version }}
+      only: release
