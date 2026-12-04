@@ -3,7 +3,6 @@ target/
 .gitignore
 *.md
 docs/
-tests/
 .claude/
 *_data/
 vectors/
