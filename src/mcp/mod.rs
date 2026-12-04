@@ -513,15 +513,15 @@ impl McpServer {
                     "inputSchema": {"type": "object", "required": ["key", "value"], "properties": {
                         "key": {"type": "string", "description": "Property name."},
                         "value": {"description": "String, number or boolean."},
-                        "limit": {"type": "integer", "minimum": 1}}},
+                        "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}},
                     "annotations": read_only}),
                 Generated::Expand(ty) => json!({"name": name, "title": format!("Expand {ty}"),
                     "description": format!("Nodes reached from a node id over {ty} relationships."),
                     "inputSchema": {"type": "object", "required": ["start_id"], "properties": {
-                        "start_id": {"type": "integer", "minimum": 0},
-                        "direction": {"type": "string", "enum": ["out", "in", "both"]},
-                        "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS},
-                        "limit": {"type": "integer", "minimum": 1}}},
+                        "start_id": {"type": "integer", "minimum": 0, "description": "the node to start from (an _id from another tool)"},
+                        "direction": {"type": "string", "enum": ["out", "in", "both"], "description": "default out"},
+                        "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS, "description": "default 1"},
+                        "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}},
                     "annotations": read_only}),
             })
             .collect()
