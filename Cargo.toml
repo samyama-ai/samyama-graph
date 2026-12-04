@@ -15,7 +15,7 @@ exclude = ["sdk/python"]
 # check. sdk/python is its own workspace (excluded above) and is kept in
 # lockstep by hand — the same guard covers it.
 [workspace.package]
-version = "1.16.0"
+version = "1.17.0"
 
 [package]
 name = "samyama"
@@ -171,17 +171,21 @@ chacha20poly1305 = "0.10"
 rayon = "1.10"
 
 # Optimization Engine (Phase 7)
-samyama-optimization = { path = "crates/samyama-optimization", version = "1.16.0" }
+samyama-optimization = { path = "crates/samyama-optimization", version = "1.17.0" }
 uuid = { version = "1.8", features = ["v4"] }
 tokio-stream = "0.1"
 futures = "0.3"
-samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.16.0" }
+samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.17.0" }
 ndarray = "0.15"
 reqwest = { version = "0.13.1", features = ["json"] }
 
 # GPU acceleration (optional; pulls the wgpu/cudarc dep tree only under --features gpu)
-samyama-gpu = { path = "crates/samyama-gpu", version = "1.16.0", optional = true }
+samyama-gpu = { path = "crates/samyama-gpu", version = "1.17.0", optional = true }
 probe = "0.5.2"
+# Fault injection (#2208). Optional and off by default: without the
+# `failpoints` feature this crate is not compiled and every `failpoint!` in the
+# engine expands to nothing, so a release build carries no trace of it.
+fail = { version = "0.5", optional = true }
 
 [features]
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
@@ -197,11 +201,23 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 gpu = ["dep:samyama-gpu", "samyama-graph-algorithms/gpu"]
 # NVIDIA CUDA fast path (implies gpu). Requires a CUDA toolkit at build time.
 cuda = ["gpu", "samyama-gpu/cuda"]
+# Named fault-injection points at WAL append and sync, the RocksDB batch write,
+# and `.sgsnap` export and import (#2208). For the fault suites only; see
+# docs/FAULT-INJECTION.md. Never in a release build.
+failpoints = ["dep:fail", "fail/failpoints"]
 
 [dependencies.mimalloc]
 version = "0.1"
 optional = true
 default-features = false
+
+
+# `samyama --sandbox` (#2218): Landlock and seccomp are Linux kernel features,
+# so the crates are built for Linux only; elsewhere the flag is refused.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.7"
+seccompiler = "0.5.0"
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.8"
@@ -222,6 +238,22 @@ quick-xml = "0.37"
 # than telling the client to skip verification. A test that disabled
 # verification would pass against a server offering no TLS at all.
 rcgen = "0.14"
+# Deterministic network simulation of the HTTP client-server path (#2208):
+# partitions, held links and server crashes on a schedule fixed by one seed.
+turmoil = "0.7.2"
+# The simulated client speaks HTTP/1 over turmoil's TCP, which reqwest cannot.
+hyper = { version = "1", features = ["client", "server", "http1"] }
+
+# The fault suites (#2208). They need the `failpoints` feature, so a plain
+# `cargo test --workspace` does not build them; CI's `fault-injection` job and
+# the nightly run them with `--features failpoints`.
+[[test]]
+name = "failpoint_recovery"
+required-features = ["failpoints"]
+
+[[test]]
+name = "net_fault_simulation"
+required-features = ["failpoints"]
 
 # These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
 # `test = false`, so without this the tests inside them compile and never run —
@@ -336,6 +368,14 @@ harness = false
 name = "vector_churn_benchmark"
 harness = false
 
+# Modern-embedding scale benchmark (#1984): VectorDBBench's Cohere/OpenAI
+# cases, load/build time, recall@100/@10, p99, max QPS, $ per million queries
+# and the NDS-05 line. Its arithmetic is in benches/vector_scale_common,
+# tested by tests/vector_scale.rs.
+[[bench]]
+name = "vector_scale_benchmark"
+harness = false
+
 [[bench]]
 name = "vector_distance"
 harness = false
@@ -354,6 +394,10 @@ harness = false
 
 [[bench]]
 name = "persist_row_cost"
+harness = false
+
+[[bench]]
+name = "rocksdb_write_stalls"
 harness = false
 
 [[bench]]
