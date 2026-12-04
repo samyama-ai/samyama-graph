@@ -1461,6 +1461,73 @@ paths:
         '200':
           description: The snapshot was imported
 
+  /api/snapshot/unmerge:
+    post:
+      operationId: unmergeSnapshotNode
+      summary: Undo the most recent dedup merge into a node
+      description: >
+        An import with `dedup_key` folds an incoming node into an existing one and
+        appends a merge record to that node's `_merged_from` property (unless the
+        import passed `merge_provenance=false`). This reverses the newest record:
+        the absorbed node comes back as a node of its own with its labels,
+        properties and edges, and the survivor loses what the merge added. Merges
+        come off newest first. Name the node by `node_id`, or by properties it
+        carries; only nodes with a merge record are candidates (KG-10).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: >
+                `node_id`, or one or more properties the merged node carries.
+              minProperties: 1
+              properties:
+                node_id:
+                  type: integer
+                  minimum: 0
+                  maximum: 9223372036854775807
+              additionalProperties: true
+            examples:
+              byName:
+                summary: The merged node with this name
+                value:
+                  name: "Pregabalin"
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: No such node, or the node has no merge to undo
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >
+            More than one merged node matches (their ids are listed under
+            `node_ids`), or the store refused a write, such as a unique constraint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: The node's last merge record does not parse
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '200':
+          description: The merge was undone; `unmerged` reports what moved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  unmerged:
+                    type: object
+
   /api/enrich/policy:
     post:
       operationId: setEnrichPolicy

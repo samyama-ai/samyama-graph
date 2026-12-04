@@ -172,6 +172,71 @@ reports.
 
 ---
 
+## What a merge folded together (`_merged_from`)
+
+A snapshot import with `dedup_key` folds an incoming node into an existing one
+that shares the key. Until #1796 the result was a single flat node: both sides'
+properties in one map, with nothing to say which came from where, which node
+was absorbed, or that a merge had happened at all. A wrong merge (two drugs that
+share a name) could not be taken back.
+
+Now each merge appends one record to the surviving node's `_merged_from`
+property, oldest first:
+
+```cypher
+MATCH (n) WHERE n._merged_from IS NOT NULL
+RETURN n.name, size(n._merged_from) AS merges
+```
+
+Each entry is a JSON object, stored as a string, because a property holds
+scalars or lists of scalars and a list of maps is refused.
+
+| field | meaning |
+|---|---|
+| `source`, `snapshot_created_at` | the snapshot's tenant and when it was written (its header) |
+| `imported_at` | when the merging import ran |
+| `absorbed_id` | the absorbed node's id inside the snapshot |
+| `key` | the dedup key that matched |
+| `labels`, `labels_added` | the absorbed node's labels, and the ones the survivor gained from it |
+| `properties_added` | properties the survivor did not have and took from it |
+| `properties_shared` | properties both held with exactly the same value |
+| `properties_discarded` | properties where the survivor's value was kept: the absorbed node's value |
+| `edges` | edges the import attached through the absorbed node: id, which end, type |
+| `edges_collapsed` | incoming edges dropped as parallel to an existing one (`merge_edges`) |
+
+`POST /api/snapshot/unmerge` reverses the newest record. The body names the node
+by `{"node_id": 7}` or by properties it carries, `{"name": "Pregabalin"}`. Only
+nodes with a record are candidates, and two candidates are refused with their
+ids rather than guessed between. The absorbed node comes back as a node of its
+own, with its labels, its properties (including the values the merge had
+overruled) and its edges. The survivor loses exactly what the merge added.
+From Rust: `samyama::snapshot::unmerge::unmerge(&mut store, node)`.
+
+Rules:
+
+- **Newest first.** A later merge can rest on an earlier one: a property the
+  first merge added is already there for the second, which records it as
+  shared. Undoing the first while the second stays would pull it from under
+  the second.
+- **Moved, not copied back.** A property the merge added goes back to the
+  restored node with its value *now*, so an edit made after the merge goes
+  with it.
+- **On by default.** `?merge_provenance=false` on the import (or
+  `import_tenant_with_merge_options(.., false)`) merges as before, one way.
+- **Journalled.** The record and the un-merge are ordinary writes. With a
+  persistence layer both survive a restart.
+
+Limits:
+
+- Edge ids are this store's. The record travels with the node in an export,
+  but in another store its edge ids name nothing useful. An edge whose type or
+  ends no longer match is skipped and counted in `edges_missing`, never moved.
+- The restored node gets a new id, and moved edges get new ids.
+- There is no Cypher procedure for it yet. The record can be read from Cypher;
+  undoing a merge goes through HTTP or Rust.
+
+---
+
 ## What this does not do yet
 
 - **Nothing enforces the keys.** `__license: 42` is accepted, as any property
