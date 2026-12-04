@@ -1742,6 +1742,24 @@ paths:
                   model:
                     type: string
                     description: The model the call was priced for.
+                  cached:
+                    type: boolean
+                    description: >
+                      True when the translation came from the translation cache
+                      (AI-13): no model was called and no tokens were spent.
+                  decoding:
+                    type: string
+                    enum: [json_schema, schema_ignored, unconstrained, cached]
+                    description: >
+                      How the model was held to its answer (EVAL-09).
+                      `json_schema`: the provider was sent a JSON Schema and the
+                      model answered in it. `schema_ignored`: a schema was sent
+                      and the model answered with text anyway. `unconstrained`:
+                      the provider takes no schema (the Claude Code CLI, the
+                      mock). `cached`: no model was called. In every case the
+                      Cypher has been through the engine's parser and is one
+                      read-only statement; the schema constrains the answer's
+                      envelope, not the Cypher grammar.
         '400':
           description: NLQ disabled or generation error
           content:
