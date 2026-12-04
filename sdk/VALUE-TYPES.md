@@ -24,6 +24,18 @@ cargo test -p samyama-sdk --test value_types_round_trip
 (cd sdk/python && maturin develop && pytest tests/test_value_types.py)
 ```
 
+Or all three in one command, which starts its own throwaway server and counts
+a skipped suite as a failure (#2268). The nightly `sdk-round-trip` job runs it:
+
+```bash
+cargo build --release --bin samyama
+python3 scripts/sdk_round_trip.py --python sdk/python/.venv/bin/python --json sdk_round_trip.json
+```
+
+Without a server, the TypeScript and Python suites skip their engine halves
+and still report success. That is how the remote round trip went unrun in CI
+until this script: read its `cases_sent_to_server`, not only its pass count.
+
 ## The mapping
 
 | Engine value | JSON | Python | TypeScript | Rust (`serde_json::Value`) |
