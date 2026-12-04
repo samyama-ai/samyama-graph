@@ -1,5 +1,7 @@
 """Tests for the Samyama Python SDK (embedded mode)."""
 
+import pytest
+
 import samyama
 
 
@@ -132,3 +134,24 @@ def test_the_mcp_server_binds_values_on_the_real_engine():
 
     asyncio.run(run())
     assert client.query_readonly("MATCH (n) RETURN count(n)").records == [[2]]
+
+
+
+def test_a_parameter_nested_too_deep_is_refused_not_a_crash():
+    client = samyama.SamyamaClient.embedded()
+    deep = []
+    inner = deep
+    for _ in range(100):
+        inner.append([])
+        inner = inner[0]
+    with pytest.raises(Exception, match="nested more than"):
+        client.query("RETURN $v AS v", params={"v": deep})
+    loop = []
+    loop.append(loop)
+    with pytest.raises(Exception, match="nested more than"):
+        client.query("RETURN $v AS v", params={"v": loop})
+    # 64 deep is still a value.
+    ok = 0
+    for _ in range(60):
+        ok = [ok]
+    assert client.query("RETURN $v AS v", params={"v": ok}).records

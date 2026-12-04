@@ -199,32 +199,65 @@ class SamyamaMCPServer:
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def _masked(text: str) -> str:
+    """*text* with ``{{`` and ``}}`` blanked, so an escaped brace is no placeholder."""
+    return text.replace("{{", "\0\0").replace("}}", "\0\0")
+
+
+def _comment_end(text: str, i: int) -> int:
+    """Where the comment starting at *i* ends, or 0 when none starts there."""
+    if text.startswith("//", i):
+        end = text.find("\n", i)
+        return len(text) if end < 0 else end
+    if text.startswith("/*", i):
+        end = text.find("*/", i + 2)
+        return len(text) if end < 0 else end + 2
+    return 0
+
+
 def bind_template(template: str, names: list[str], tool: str = "") -> str:
     """A custom tool's Cypher template with its parameters as ``$name`` (#2215).
 
     A template written as ``$name`` is used as it is. One written for
     ``str.format`` -- ``{name}``, ``"{name}"`` or ``'{name}'`` -- is rewritten
     once, at registration, so the value is bound rather than spliced in; its
-    doubled braces become single ones. A placeholder inside a longer string,
-    such as ``"Dr. {name}"``, cannot be bound as a whole value and is refused
-    rather than turned into the literal text ``$name``.
+    doubled braces become single ones, as ``str.format`` made them, and a
+    template with no parameters at all keeps that meaning. Only a value can be
+    a parameter, so a placeholder is refused rather than turned into the
+    literal text ``$name`` when it is inside a longer string, such as
+    ``"Dr. {name}"``, or in backticks, where it would name a label or a
+    property. Comments (``//`` to the end of the line, ``/* */``) are copied as
+    they are, so an apostrophe in one does not start a string.
     """
     declared = set(names)
-    if not any(m.group(1) in declared for m in _PLACEHOLDER.finditer(template)):
-        return template
+    uses = any(m.group(1) in declared for m in _PLACEHOLDER.finditer(_masked(template)))
+    if not uses and "$" in template:
+        return template  # written for $params: nothing to rewrite
     out = []
     i, n = 0, len(template)
     while i < n:
         c = template[i]
-        if c in "\"'":
+        comment_end = _comment_end(template, i)
+        if comment_end:
+            out.append(template[i:comment_end])
+            i = comment_end
+            continue
+        if c in "\"'`":
             j = i + 1
             while j < n and template[j] != c:
-                j += 2 if template[j] == "\\" else 1
+                j += 2 if template[j] == "\\" and c != "`" else 1
             body = template[i + 1 : j]
-            whole = _PLACEHOLDER.fullmatch(body)
-            if whole and whole.group(1) in declared:
+            masked = _masked(body)
+            whole = _PLACEHOLDER.fullmatch(masked)
+            inside = [m.group(1) for m in _PLACEHOLDER.finditer(masked) if m.group(1) in declared]
+            if c != "`" and whole and whole.group(1) in declared:
                 out.append("$" + whole.group(1))
-            elif any(m.group(1) in declared for m in _PLACEHOLDER.finditer(body)):
+            elif inside and c == "`":
+                raise ValueError(
+                    f"custom tool {tool!r}: `{body}` puts parameter {inside[0]!r} where a "
+                    f"label or property name goes; only a value can be a parameter"
+                )
+            elif inside:
                 raise ValueError(
                     f"custom tool {tool!r}: {body!r} puts a parameter inside a longer "
                     f"string, which cannot be bound; build the string in Cypher "

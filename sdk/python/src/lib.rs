@@ -338,8 +338,19 @@ fn params_from_py(params: Option<&Bound<'_, PyDict>>) -> PyResult<HashMap<String
     Ok(out)
 }
 
+/// How deeply lists and dicts may nest in a parameter. Deeper is refused,
+/// which also stops a list that contains itself before it exhausts the stack.
+const MAX_PARAM_DEPTH: usize = 64;
+
 fn py_to_json(v: &Bound<'_, PyAny>) -> Result<serde_json::Value, String> {
+    py_to_json_at(v, 0)
+}
+
+fn py_to_json_at(v: &Bound<'_, PyAny>, depth: usize) -> Result<serde_json::Value, String> {
     use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
+    if depth > MAX_PARAM_DEPTH {
+        return Err(format!("a value nested more than {MAX_PARAM_DEPTH} deep cannot be bound"));
+    }
     if v.is_none() {
         return Ok(serde_json::Value::Null);
     }
@@ -366,7 +377,7 @@ fn py_to_json(v: &Bound<'_, PyAny>) -> Result<serde_json::Value, String> {
         let items = v
             .try_iter()
             .map_err(|e| e.to_string())?
-            .map(|item| item.map_err(|e| e.to_string()).and_then(|i| py_to_json(&i)))
+            .map(|item| item.map_err(|e| e.to_string()).and_then(|i| py_to_json_at(&i, depth + 1)))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(serde_json::Value::Array(items));
     }
@@ -374,7 +385,7 @@ fn py_to_json(v: &Bound<'_, PyAny>) -> Result<serde_json::Value, String> {
         let mut map = serde_json::Map::new();
         for (k, item) in d.iter() {
             let key: String = k.extract().map_err(|_| "map keys must be str".to_string())?;
-            map.insert(key, py_to_json(&item)?);
+            map.insert(key, py_to_json_at(&item, depth + 1)?);
         }
         return Ok(serde_json::Value::Object(map));
     }
