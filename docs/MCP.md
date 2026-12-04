@@ -121,6 +121,14 @@ catalogue marks as writing (`algo.node2vec`, `algo.fastRP`, ...).
 many of them rather than a few, and a centrality ranking comes highest score
 first. On a 31,128-node graph `algo.pageRank` returns the top 20 in about 5 KB.
 
+**Browsers from other sites are refused.** Over HTTP, a request whose
+`Origin` header is neither a loopback origin (`localhost`, `127.0.0.1`,
+`[::1]`, any port) nor one of the server's configured CORS origins is a `403`
+before the message is read. Without this a web page whose DNS name is rebound
+to `127.0.0.1` could call the tools through the user's own browser; Streamable
+HTTP says a server must prevent that. Clients that are not browsers send no
+`Origin` and are not affected.
+
 **Errors the model can act on.** A tool that fails returns `isError: true`
 with the reason as text, which is how MCP reports tool errors. An unknown
 method or tool is a JSON-RPC error. A malformed message is a JSON-RPC error

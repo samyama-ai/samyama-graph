@@ -27,6 +27,14 @@
 //! well-formed request that fails (an unknown method or tool, bad arguments)
 //! is a JSON-RPC `error` in a 200, as JSON-RPC carries it.
 //!
+//! **Origin.** A browser sends `Origin` with every POST. One that is neither
+//! a loopback origin (`http://localhost:*`, `127.0.0.1`, `[::1]`) nor one of
+//! the server's configured CORS origins is refused with 403 before the
+//! message is read: without that, a page whose DNS name is rebound to
+//! 127.0.0.1 could call the tools through the user's browser, which
+//! Streamable HTTP says a server MUST prevent. Clients that are not browsers
+//! send no `Origin` and are not affected.
+//!
 //! The route sits behind the server's credentials like every other; the tools
 //! are read-only, so the caller needs read access to the default graph. Each
 //! message is answered under one read lock, against the graph as it is then.
@@ -73,6 +81,47 @@ fn lock_sessions() -> std::sync::MutexGuard<'static, HashMap<String, (Session, I
     // A panic while holding the map leaves it usable: the map holds no
     // invariant a half-done update could break.
     sessions().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Refuses a request whose `Origin` is not allowed; see the module docs.
+pub async fn require_allowed_origin(
+    allowed: std::sync::Arc<Vec<String>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        if !origin_allowed(origin, &allowed) {
+            let shown = origin.to_str().unwrap_or("(not text)");
+            return json_response(
+                StatusCode::FORBIDDEN,
+                serde_json::json!({ "error": format!("origin {shown} may not call /mcp") }).to_string(),
+            );
+        }
+    }
+    next.run(req).await
+}
+
+/// A loopback origin, or one of `allowed` exactly. `null`, and anything that
+/// is not `http(s)://host[:port]`, is not allowed.
+pub fn origin_allowed(origin: &axum::http::HeaderValue, allowed: &[String]) -> bool {
+    let Ok(origin) = origin.to_str() else { return false };
+    if allowed.iter().any(|a| a == origin) {
+        return true;
+    }
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((host, port)) if port.is_empty() || port.starts_with(':') => host,
+            _ => return false,
+        },
+        None => match rest.split_once(':') {
+            Some((host, _)) => host,
+            None => rest,
+        },
+    };
+    crate::http::server::is_loopback(host)
 }
 
 fn json_response(status: StatusCode, body: String) -> Response {
