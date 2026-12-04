@@ -1,0 +1,103 @@
+name: Adoption report
+
+# DX-14 (#1788): "a monthly report of stars, downloads (crates/PyPI/npm/Docker)
+# and issue volume, so DX work is judged by movement rather than by feel".
+# `scripts/adoption_report.py` reads the numbers; this runs it once a month and
+# keeps what it read, so next month has something to move from.
+#
+# Each run:
+#   1. tests the script offline, so a broken parser cannot publish a wrong month;
+#   2. fetches last month's report, the `adoption-report` artifact of the latest
+#      successful run of this workflow, and passes it as `--previous`, so
+#      stars, forks and all-time downloads carry a change column. The first
+#      run has none, and says so;
+#   3. reads the numbers once, as JSON, and renders that same file as the table
+#      on the run's summary page (`--render`), so the table and the kept JSON
+#      cannot disagree;
+#   4. keeps the JSON and the table as the run's `adoption-report` artifact.
+#
+# Monthly, not per-PR: the numbers depend on GitHub and the package registries,
+# not on the code in a pull request. Exit 2 from the script means the GitHub
+# numbers, the core of the report, could not be read. The run fails rather than
+# keeping a month of "unavailable", which would become the next run's baseline.
+#
+# Scheduled workflows run from the default branch only, so this starts once it
+# reaches main. Run it by hand with "Run workflow" on the Actions tab.
+
+on:
+  schedule:
+    - cron: "30 3 1 * *"   # 09:00 Asia/Kolkata on the 1st of every month
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # To find and download last month's artifact.
+  actions: read
+
+concurrency:
+  group: adoption-report
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: stars, forks, issues and downloads this month
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rules of the report
+        run: python3 scripts/test_adoption_report.py
+
+      - name: Last month's report
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The newest earlier successful run that kept a report. Not this
+          # run, and not a failed one: a failed run kept nothing.
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow adoption-report.yml \
+                     --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -z "$run_id" ]; then
+            echo "::notice::no earlier report; this month has no change column"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/previous"
+          if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name adoption-report \
+               --dir "$RUNNER_TEMP/previous"; then
+            echo "file=$RUNNER_TEMP/previous/adoption-report.json" >> "$GITHUB_OUTPUT"
+            echo "compared with run $run_id"
+          else
+            # Expired or deleted by hand. Artifacts are kept for up to 400 days,
+            # or the repository's retention limit if that is lower; either is
+            # longer than a month.
+            echo "::warning::run $run_id kept no report; this month has no change column"
+          fi
+
+      - name: Read this month's numbers
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.previous.outputs.file }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 scripts/adoption_report.py --json --out out/adoption-report.json \
+            ${PREVIOUS:+--previous "$PREVIOUS"}
+          python3 scripts/adoption_report.py --render out/adoption-report.json \
+            --out out/adoption-report.txt
+          {
+            echo '```'
+            cat out/adoption-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat out/adoption-report.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adoption-report
+          path: |
+            out/adoption-report.json
+            out/adoption-report.txt
+          retention-days: 400
+          if-no-files-found: error
