@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
 from fastmcp import FastMCP
 
 from samyama_mcp.config import ToolConfig
-from samyama_mcp.escape import escape_string, is_readonly_cypher
+from samyama_mcp.escape import is_readonly_cypher
+from samyama_mcp.generators.base import READ_ONLY
 from samyama_mcp.schema import CypherSchemaDiscovery
 
 if TYPE_CHECKING:
@@ -121,22 +123,23 @@ class SamyamaMCPServer:
     def _register_custom_tool(self, ct) -> None:
         client = self.client
         graph = self.graph
-        template = ct.cypher_template
         params = {p["name"]: p.get("default") for p in ct.parameters}
-        param_types = {p["name"]: p.get("type", "str") for p in ct.parameters}
+        # Refusals are the call's answer rather than an exception here, so one
+        # bad entry in a config does not stop the server from starting.
+        try:
+            cypher = bind_template(ct.cypher_template, list(params), ct.name)
+            refusal = None if is_readonly_cypher(cypher) else "Write operations are not allowed."
+        except ValueError as exc:
+            cypher, refusal = "", str(exc)
 
         def custom_tool(**kwargs) -> str:
+            if refusal:
+                return json.dumps({"error": refusal})
             merged = {**params, **kwargs}
-            for key, val in merged.items():
-                if isinstance(val, str):
-                    merged[key] = escape_string(val)
-            cypher = template.format(**merged)
-            if not is_readonly_cypher(cypher):
-                return json.dumps({"error": "Write operations are not allowed."})
             try:
                 from samyama_mcp.generators.base import to_dicts
 
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params=merged)
                 return json.dumps(to_dicts(result), default=str)
             except Exception as exc:
                 return json.dumps({"error": str(exc)})
@@ -177,7 +180,7 @@ class SamyamaMCPServer:
             )
         custom_tool.__signature__ = inspect.Signature(sig_params)
 
-        self.mcp.tool()(custom_tool)
+        self.mcp.tool(annotations=READ_ONLY)(custom_tool)
         self.tool_names.append(ct.name)
 
     # ------------------------------------------------------------------
@@ -191,3 +194,55 @@ class SamyamaMCPServer:
     def run(self) -> None:
         """Start the MCP server (stdio transport)."""
         self.mcp.run()
+
+
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def bind_template(template: str, names: list[str], tool: str = "") -> str:
+    """A custom tool's Cypher template with its parameters as ``$name`` (#2215).
+
+    A template written as ``$name`` is used as it is. One written for
+    ``str.format`` -- ``{name}``, ``"{name}"`` or ``'{name}'`` -- is rewritten
+    once, at registration, so the value is bound rather than spliced in; its
+    doubled braces become single ones. A placeholder inside a longer string,
+    such as ``"Dr. {name}"``, cannot be bound as a whole value and is refused
+    rather than turned into the literal text ``$name``.
+    """
+    declared = set(names)
+    if not any(m.group(1) in declared for m in _PLACEHOLDER.finditer(template)):
+        return template
+    out = []
+    i, n = 0, len(template)
+    while i < n:
+        c = template[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and template[j] != c:
+                j += 2 if template[j] == "\\" else 1
+            body = template[i + 1 : j]
+            whole = _PLACEHOLDER.fullmatch(body)
+            if whole and whole.group(1) in declared:
+                out.append("$" + whole.group(1))
+            elif any(m.group(1) in declared for m in _PLACEHOLDER.finditer(body)):
+                raise ValueError(
+                    f"custom tool {tool!r}: {body!r} puts a parameter inside a longer "
+                    f"string, which cannot be bound; build the string in Cypher "
+                    f"(e.g. 'Dr. ' + $name) instead"
+                )
+            else:
+                out.append(c + body.replace("{{", "{").replace("}}", "}") + c)
+            i = j + 1
+            continue
+        if template.startswith("{{", i) or template.startswith("}}", i):
+            out.append(c)
+            i += 2
+            continue
+        m = _PLACEHOLDER.match(template, i)
+        if m and m.group(1) in declared:
+            out.append("$" + m.group(1))
+            i = m.end()
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)

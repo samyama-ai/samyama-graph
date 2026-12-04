@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from samyama_mcp.generators.base import ToolGenerator, to_dicts
+from samyama_mcp.generators.base import ToolGenerator, register_tool, to_dicts
 
 
 class AlgorithmToolGenerator(ToolGenerator):
@@ -20,15 +20,15 @@ class AlgorithmToolGenerator(ToolGenerator):
         names: list[str] = []
 
         fn = self._make_pagerank()
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         fn = self._make_shortest_path()
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         fn = self._make_communities()
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         return names

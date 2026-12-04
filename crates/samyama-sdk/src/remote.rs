@@ -507,6 +507,27 @@ impl SamyamaClient for RemoteClient {
             .await
     }
 
+    async fn query_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> SamyamaResult<QueryResult> {
+        self.post_query_with(graph, cypher, serde_json::json!(params), false)
+            .await
+    }
+
+    /// Refused by the server, before it runs, if the statement writes (#1628).
+    async fn query_readonly_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> SamyamaResult<QueryResult> {
+        self.post_query_with(graph, cypher, serde_json::json!(params), true)
+            .await
+    }
+
     async fn delete_graph(&self, graph: &str) -> SamyamaResult<()> {
         // The HTTP API doesn't expose GRAPH.DELETE directly.
         // We can execute a Cypher that deletes all nodes/edges.

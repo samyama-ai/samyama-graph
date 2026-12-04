@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from samyama_mcp.escape import escape_string, validate_identifier
-from samyama_mcp.generators.base import ToolGenerator, to_dicts
+from samyama_mcp.escape import validate_identifier
+from samyama_mcp.generators.base import ToolGenerator, as_schema_type, register_tool, to_dicts
 
 
 class EdgeToolGenerator(ToolGenerator):
@@ -22,11 +22,11 @@ class EdgeToolGenerator(ToolGenerator):
         etype_lower = etype.lower()
 
         fn = self._make_find_connections(etype, etype_lower, et)
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         fn = self._make_traverse(etype, etype_lower, et)
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         return names
@@ -52,23 +52,22 @@ class EdgeToolGenerator(ToolGenerator):
             except ValueError as exc:
                 return self._json({"error": str(exc)})
 
-            safe_v = escape_string(node_value)
             safe_limit = min(int(limit), 100)
             d = direction.lower()
 
             if d == "outgoing":
                 pattern = (
-                    f'MATCH (a:{node_label} {{{node_property}: "{safe_v}"}})'
+                    f"MATCH (a:{node_label} {{{node_property}: $value}})"
                     f"-[r:{etype}]->(b)"
                 )
             elif d == "incoming":
                 pattern = (
                     f"MATCH (b)-[r:{etype}]->"
-                    f'(a:{node_label} {{{node_property}: "{safe_v}"}})'
+                    f"(a:{node_label} {{{node_property}: $value}})"
                 )
             else:
                 pattern = (
-                    f'MATCH (a:{node_label} {{{node_property}: "{safe_v}"}})'
+                    f"MATCH (a:{node_label} {{{node_property}: $value}})"
                     f"-[r:{etype}]-(b)"
                 )
 
@@ -80,7 +79,7 @@ class EdgeToolGenerator(ToolGenerator):
                 f"LIMIT {safe_limit}"
             )
             try:
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params={"value": as_schema_type(node_value, self._prop_type(node_label, node_property))})
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
@@ -115,18 +114,17 @@ class EdgeToolGenerator(ToolGenerator):
             except ValueError as exc:
                 return self._json({"error": str(exc)})
 
-            safe_v = escape_string(start_value)
             safe_hops = min(int(max_hops), 5)
             safe_limit = min(int(limit), 100)
 
             cypher = (
-                f'MATCH (s:{start_label} {{{start_property}: "{safe_v}"}})'
+                f"MATCH (s:{start_label} {{{start_property}: $value}})"
                 f"-[:{etype}*1..{safe_hops}]->(t) "
                 f"RETURN DISTINCT id(t) AS node_id, labels(t) AS labels "
                 f"LIMIT {safe_limit}"
             )
             try:
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params={"value": as_schema_type(start_value, self._prop_type(start_label, start_property))})
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
