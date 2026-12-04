@@ -1,0 +1,247 @@
+name: Fuzz and soundness
+
+# The lanes too slow, or too nightly-toolchain-bound, for ci.yml (#2206).
+# docs/FUZZING.md says how to run each one locally and reproduce a failure.
+#
+#   fuzz      every cargo-fuzz target in fuzz/, for a bounded time each;
+#             crashes are uploaded as an artifact and fail the job
+#   oracles   the Cypher TLP/NoREC oracles and the property tests with large
+#             case counts, in --release (CI's debug run uses small ones)
+#   miri      the engine's self-contained `unsafe` (soundness/miri), plain and
+#             with AVX2/FMA enabled so the SIMD kernels are the ones checked
+#   asan      AddressSanitizer over the RocksDB-backed suites and the decoder
+#             property tests; the C++ side is not instrumented
+#   tsan      ThreadSanitizer over Rust-only concurrent suites (no RocksDB:
+#             uninstrumented C++ threads would report false races)
+#
+# Not part of the ci.yml gate: nothing here blocks a merge. A pull request
+# touching the harnesses themselves runs everything at the short budget, so a
+# broken harness is found before the first night it would have run.
+
+on:
+  schedule:
+    # 03:40 UTC daily: after nightly.yml (02:30) has had its runners.
+    - cron: "40 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds per fuzz target"
+        default: "900"
+      oracle_cases:
+        description: "TLP/NoREC graphs (each ~4 predicates)"
+        default: "2500"
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "soundness/**"
+      - "tests/fuzz_properties.rs"
+      - "tests/cypher_tlp_norec.rs"
+      - ".github/workflows/fuzz-soundness.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  # As in nightly.yml: pass/fail only, so link time matters more than LTO.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Short on a pull request, long on the schedule.
+  FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || inputs.fuzz_seconds || '900' }}
+  ORACLE_CASES: ${{ github.event_name == 'pull_request' && '300' || inputs.oracle_cases || '2500' }}
+  PROPTEST_CASES: ${{ github.event_name == 'pull_request' && '512' || '4096' }}
+
+concurrency:
+  group: fuzz-soundness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Build every target
+        run: cargo fuzz build -O
+
+      - name: Run every target for ${{ env.FUZZ_SECONDS }}s
+        # One target crashing must not stop the others; the job fails at the
+        # end if any did. The saved inputs seed each run, so the fuzzer starts
+        # from known-good queries and frames rather than from nothing.
+        run: |
+          failed=""
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            mkdir -p "fuzz/corpus/$target"
+            if ! cargo fuzz run -O "$target" "fuzz/corpus/$target" "fuzz/regressions/$target" -- \
+                 -max_total_time="$FUZZ_SECONDS" -max_len=4096 -rss_limit_mb=2048 -timeout=10 \
+                 -print_final_stats=1; then
+              failed="$failed $target"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::fuzz targets failed:$failed (inputs in the fuzz-crashes artifact; see docs/FUZZING.md)"
+            exit 1
+          fi
+
+      - name: Upload crashes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  oracles:
+    name: oracles (release, large case counts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz-oracles
+
+      - name: TLP / NoREC and the property tests
+        # A different seed each night, printed in any failure, so the nights
+        # together cover more than one stream. SAMYAMA_ORACLE_SEED and
+        # SAMYAMA_ORACLE_CASE reproduce one case locally.
+        run: |
+          export SAMYAMA_ORACLE_SEED="${{ github.run_id }}"
+          export SAMYAMA_ORACLE_CASES="$ORACLE_CASES"
+          echo "SAMYAMA_ORACLE_SEED=$SAMYAMA_ORACLE_SEED SAMYAMA_ORACLE_CASES=$SAMYAMA_ORACLE_CASES PROPTEST_CASES=$PROPTEST_CASES"
+          cargo test --release --test cypher_tlp_norec --test fuzz_properties -- --nocapture
+
+  miri:
+    name: miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: soundness/miri
+    env:
+      # The encryption tests read the OS random source and a temp dir.
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Miri setup
+        run: cargo miri setup
+
+      - name: Distance kernels and snapshot encryption
+        # The portable ChaCha20/Poly1305 backends: what is under test here is
+        # this crate's `unsafe`, not the cipher's SIMD.
+        env:
+          RUSTFLAGS: --cfg chacha20_force_soft --cfg poly1305_force_soft
+        # KNOWN FAILURE (#2206, M1): the engine's own round-trip test, compiled
+        # in through `#[path]`, seals an empty input. `finish` then leaks the
+        # frame buffer, and Miri's leak check fails the whole binary. It is
+        # the only leaking test. Its reproduction is `known_m1_*`. Remove this
+        # skip when M1 is fixed.
+        run: cargo miri test -- --skip encryption::tests::a_round_trip_returns_the_bytes_that_went_in
+
+      - name: Distance kernels with AVX2 and FMA enabled
+        # Under Miri, feature detection reports what the target enables, so
+        # without this the dispatcher picks the scalar kernels and the AVX2
+        # ones are never interpreted.
+        env:
+          RUSTFLAGS: -Ctarget-feature=+avx2,+fma
+        run: cargo miri test --test distance
+
+  asan:
+    name: asan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: -Zsanitizer=address
+      RUSTDOCFLAGS: -Zsanitizer=address
+      # Memory errors only. Leak reports here would be dominated by
+      # process-lifetime caches, and leaks are Miri's job above.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: RocksDB-backed suites and the decoder property tests
+        # --target keeps the sanitizer off build scripts and proc macros, and
+        # -Zbuild-std instruments std itself.
+        run: |
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --test write_durability \
+            --test recovery_reads_rocksdb_alone \
+            --test index_definitions_survive_restart \
+            --test snapshot_import_survives_restart \
+            --test mvcc_test \
+            --test fuzz_properties
+
+  tsan:
+    name: tsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      RUSTDOCFLAGS: -Zsanitizer=thread
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Concurrent suites without RocksDB
+        run: |
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            --test merge_sees_its_own_writes \
+            --test slowlog_concurrent \
+            --test query_deadline \
+            --test algo_integration_test \
+            --test profile_vector_work
