@@ -851,3 +851,33 @@ fn a_generated_tool_is_not_served_outside_eager_mode() {
     let r = rpc(&s, &store, &engine, "tools/call", json!({"name": "find_Person", "arguments": {"key": "name", "value": "alice"}}));
     assert!(r["error"].is_object() || r["result"]["isError"] == true, "{r}");
 }
+
+#[test]
+fn every_argument_of_every_tool_in_every_mode_is_described() {
+    // A model chooses arguments from these descriptions; one left bare is a
+    // guess. Eager adds generated tools; lazy, once searched, lists the rest.
+    let (store, engine) = graph();
+    let catalog: QueryCatalog = serde_json::from_value(json!({
+        "format": "samyama.queries/1", "generated_by": "test", "provenance": "authored",
+        "entries": [{"id": "q", "question": "q", "cypher": "MATCH (n) RETURN n", "rows": 1, "hash": "x", "work": 1, "params": []}]
+    }))
+    .unwrap();
+    for mode in [ToolMode::Lazy, ToolMode::Progressive, ToolMode::Eager] {
+        let s = McpServer::new(McpConfig { tool_mode: Some(mode), catalog: Some(catalog.clone()), ..McpConfig::default() });
+        let mut tools = s.listed_tools(mode, &Session::default(), &store);
+        tools.extend(s.tool_definitions());
+        tools.extend(McpServer::generated_definitions(&store));
+        assert!(tools.iter().any(|t| t["name"] == "find_Person"), "the generated tools are checked too");
+        for t in &tools {
+            assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()), "{} has no description", t["name"]);
+            for (arg, schema) in t["inputSchema"]["properties"].as_object().unwrap() {
+                assert!(
+                    schema["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "{mode:?}: {}.{arg} has no description",
+                    t["name"]
+                );
+            }
+        }
+    }
+    let _ = engine;
+}
