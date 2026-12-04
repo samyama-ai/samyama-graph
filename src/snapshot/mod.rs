@@ -720,6 +720,149 @@ impl<R: BufRead> Iterator for BoundedLines<R> {
     }
 }
 
+/// Lines parsed together by [`ParsedRecords`]: enough that each core gets a
+/// few hundred, few enough that a batch of ordinary records stays a few MB.
+const IMPORT_BATCH_LINES: usize = 8192;
+
+/// Bytes of line text after which a batch is cut short, whatever its line
+/// count, so a file of large records (embeddings) does not hold 8,192 of them
+/// at once. A single line may exceed it; that line is then a batch alone.
+const IMPORT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fewer lines than this are parsed on the calling thread: below it, handing
+/// work to the pool costs more than the parse.
+const IMPORT_PARALLEL_MIN_LINES: usize = 64;
+
+/// One body line of a snapshot, parsed and classified.
+enum ParsedRecord {
+    /// A blank line, skipped before anything else looks at it.
+    Empty,
+    Node(SnapshotNode),
+    Hierarchy(SnapshotHierarchyIndex),
+    Edge(SnapshotEdge),
+    Catalog(SnapshotIndexCatalog),
+    /// A record type this build does not know. Skipped, as it always was.
+    Unknown,
+    /// A line that claimed a known type and did not parse as it. Reported
+    /// where it stands in the file, not when the parse happened.
+    Malformed(serde_json::Error),
+}
+
+/// Classify a line and parse it. The order of the checks is the order the
+/// import always used: `"t":"i"` last, so that a property spelled that way
+/// cannot divert a node or an edge.
+fn parse_record(line: &str) -> ParsedRecord {
+    fn parse<T: serde::de::DeserializeOwned>(line: &str, wrap: fn(T) -> ParsedRecord) -> ParsedRecord {
+        match serde_json::from_str(line) {
+            Ok(v) => wrap(v),
+            Err(e) => ParsedRecord::Malformed(e),
+        }
+    }
+    if line.is_empty() {
+        ParsedRecord::Empty
+    } else if line.contains("\"t\":\"n\"") {
+        parse(line, ParsedRecord::Node)
+    } else if line.contains("\"t\":\"h\"") {
+        parse(line, ParsedRecord::Hierarchy)
+    } else if line.contains("\"t\":\"e\"") {
+        parse(line, ParsedRecord::Edge)
+    } else if line.contains("\"t\":\"i\"") {
+        parse(line, ParsedRecord::Catalog)
+    } else {
+        ParsedRecord::Unknown
+    }
+}
+
+/// A snapshot body as parsed records, in file order, with the JSON parsing
+/// spread over the rayon pool (#329).
+///
+/// Parsing was more than half of import time on one profiled file (#329's
+/// first comment: 54% JSON, 33% store, 14% gzip), and it ran on one core
+/// however many the host had (#503). Lines are independent, so a batch of
+/// them is parsed in parallel. Applying the records is not: id remapping and
+/// entity dedup depend on every record before, so the caller still applies
+/// them one at a time, in order. Only the parse moved.
+///
+/// Nothing observable about a failure changes. A line that does not parse,
+/// or a read that fails, comes out at its own position, after every record
+/// before it, exactly as the line-at-a-time loop produced it. A parse error
+/// later in the same batch costs some wasted parsing, nothing else.
+struct ParsedRecords<I> {
+    lines: I,
+    ready: std::vec::IntoIter<ParsedRecord>,
+    /// A read error met while filling a batch, held until the lines read
+    /// before it have been handed out.
+    failed: Option<std::io::Error>,
+    finished: bool,
+    batch_lines: usize,
+    batch_bytes: usize,
+}
+
+impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
+    fn new(lines: I) -> Self {
+        Self::with_batch(lines, IMPORT_BATCH_LINES, IMPORT_BATCH_BYTES)
+    }
+
+    fn with_batch(lines: I, batch_lines: usize, batch_bytes: usize) -> Self {
+        Self {
+            lines,
+            ready: Vec::new().into_iter(),
+            failed: None,
+            finished: false,
+            batch_lines: batch_lines.max(1),
+            batch_bytes,
+        }
+    }
+
+    fn fill(&mut self) {
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        while batch.len() < self.batch_lines && bytes < self.batch_bytes {
+            match self.lines.next() {
+                Some(Ok(line)) => {
+                    bytes += line.len();
+                    batch.push(line);
+                }
+                Some(Err(e)) => {
+                    self.failed = Some(e);
+                    self.finished = true;
+                    break;
+                }
+                None => {
+                    self.finished = true;
+                    break;
+                }
+            }
+        }
+        let parsed: Vec<ParsedRecord> = if batch.len() >= IMPORT_PARALLEL_MIN_LINES {
+            use rayon::prelude::*;
+            batch.par_iter().map(|line| parse_record(line)).collect()
+        } else {
+            batch.iter().map(|line| parse_record(line)).collect()
+        };
+        self.ready = parsed.into_iter();
+    }
+}
+
+impl<I: Iterator<Item = std::io::Result<String>>> Iterator for ParsedRecords<I> {
+    type Item = std::io::Result<ParsedRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(record) = self.ready.next() {
+                return Some(Ok(record));
+            }
+            if let Some(e) = self.failed.take() {
+                return Some(Err(e));
+            }
+            if self.finished {
+                return None;
+            }
+            self.fill();
+        }
+    }
+}
+
 /// Read only line 0 of a snapshot and return its header.
 ///
 /// The header declares `node_count` and `edge_count`, so a caller can refuse a
@@ -1212,9 +1355,11 @@ fn import_tenant_inner(
         }
     } // end if !dedup_keys.is_empty()
 
-    for line_result in lines {
-        let line = line_result?;
-        if line.is_empty() {
+    // Parsed on the rayon pool a batch at a time, applied here one record at
+    // a time in file order (#329).
+    for record in ParsedRecords::new(lines) {
+        let record = record?;
+        if matches!(record, ParsedRecord::Empty) {
             continue;
         }
         // A read that fails part-way through the body (#2208).
@@ -1222,19 +1367,17 @@ fn import_tenant_inner(
             Err(Box::new(crate::failpoints::io_error(arg.as_deref())) as Box<dyn std::error::Error>)
         });
 
-        // Peek at the type discriminator
-        if line.contains("\"t\":\"n\"") {
-            // Parse as node
-            let snap_node: SnapshotNode = serde_json::from_str(&line)?;
-
+        if let ParsedRecord::Malformed(e) = record {
+            return Err(e.into());
+        } else if let ParsedRecord::Node(snap_node) = record {
             // A node with no labels is legal -- Neo4j allows it, `CREATE (n)`
             // makes one, and `create_node_with_labels` takes an empty
             // iterator. Defaulting to `""` and creating the node *with* that
             // label is how a snapshot round trip turned an unlabelled node
             // into one labelled with the empty string: before the trip
             // `MATCH (n) WHERE size(labels(n)) = 0` counted it, and after the
-            // trip it did not.
-            let first_label = snap_node.labels.first().cloned();
+            // trip it did not. (A clone of the first label, made here and
+            // never read, went too: one allocation per node (#329).)
 
             // --- Entity dedup: check if this node already exists (only if dedup requested) ---
             // Try every label the incoming node carries, for the same reason the index
@@ -1242,11 +1385,11 @@ fn import_tenant_inner(
             // An unlabelled node has no label to match on. The empty string
             // is not a label it carries, and using it as one would let two
             // unrelated unlabelled nodes dedup against each other.
-            let snap_labels: Vec<String> = snap_node.labels.clone();
+            let snap_labels: &[String] = &snap_node.labels;
             if !dedup_keys.is_empty() {
                 // A label the header did not list: index its existing nodes now, before
                 // this node can match against (or be registered under) it.
-                for label in &snap_labels {
+                for label in snap_labels {
                     prepop.ensure_label_indexed(store, label, dedup_keys, &mut dedup_index);
                 }
             }
@@ -1256,7 +1399,7 @@ fn import_tenant_inner(
             // shield a free-text key listed after it (#1808).
             let mut matched_key: Option<&str> = None;
             for &key in dedup_keys.iter() {
-                let carried = dedup_properties(key, &snap_labels).iter().any(|p| {
+                let carried = dedup_properties(key, snap_labels).iter().any(|p| {
                     matches!(
                         snap_node.props.get(*p),
                         Some(serde_json::Value::String(_) | serde_json::Value::Number(_))
@@ -1267,14 +1410,14 @@ fn import_tenant_inner(
                 }
             }
             'dedup: for &key in dedup_keys.iter() {
-                for property in dedup_properties(key, &snap_labels) {
+                for property in dedup_properties(key, snap_labels) {
                     let Some(json_val) = snap_node.props.get(property) else { continue };
                     let val_str = match json_val {
                         serde_json::Value::String(s) => normalize_dedup(s),
                         serde_json::Value::Number(n) => n.to_string(),
                         _ => continue,
                     };
-                    for label in &snap_labels {
+                    for label in snap_labels {
                         let lookup = (label.clone(), key.to_string(), val_str.clone());
                         if let Some(&eid) = dedup_index.get(&lookup) {
                             existing_id = Some(eid);
@@ -1292,7 +1435,7 @@ fn import_tenant_inner(
                         // Each side's value under the first of the rule's
                         // names it carries: with aliases the two sides may
                         // spell the key differently (#1948).
-                        let properties = dedup_properties(key, &snap_labels);
+                        let properties = dedup_properties(key, snap_labels);
                         let Some(incoming) = properties
                             .iter()
                             .find_map(|p| snap_node.props.get(*p).filter(|v| !v.is_null()))
@@ -1471,36 +1614,45 @@ fn import_tenant_inner(
                 // column and falls back to the row. That fallback is exactly the
                 // copy #545 proposes to delete, so this had to be true before
                 // that becomes safe.
-                for (key, json_val) in &snap_node.props {
-                    let pv = json_to_property(json_val);
-                    store.set_column_property(new_id, &key, pv.clone());
-                    // The row copy is still written for the non-scalars, as
-                    // before: MVCC and the persistence encoder read it, and
-                    // narrowing that is #545's decision, not this fix's.
-                    if !matches!(
-                        pv,
-                        PropertyValue::String(_) | PropertyValue::Integer(_)
-                            | PropertyValue::Float(_) | PropertyValue::Boolean(_)
-                    ) {
-                        if let Some(node) = store.get_node_mut(new_id) {
-                            node.set_property(key.clone(), pv);
-                        }
-                    }
-                }
-                // Register in dedup index
+                // Register in dedup index.
                 for &key in dedup_keys {
-                    for property in dedup_properties(key, &snap_labels) {
+                    for property in dedup_properties(key, snap_labels) {
                         let Some(json_val) = snap_node.props.get(property) else { continue };
                         let val_str = match json_val {
                             serde_json::Value::String(s) => normalize_dedup(s),
                             serde_json::Value::Number(n) => n.to_string(),
                             _ => continue,
                         };
-                        for label in &snap_labels {
+                        for label in snap_labels {
                             dedup_index.insert(
                                 (label.clone(), key.to_string(), val_str.clone()),
                                 new_id,
                             );
+                        }
+                    }
+                }
+                // Registered before the properties below take the values
+                // by move.
+                //
+                // By value: the record is dropped after this, so decoding
+                // from a borrow copied every string only to free the original
+                // (#329). A scalar moves straight into its column; only the
+                // non-scalars, which keep a row copy, are cloned.
+                for (key, json_val) in snap_node.props {
+                    let pv = codec::json_into_property(json_val);
+                    // The row copy is still written for the non-scalars, as
+                    // before: MVCC and the persistence encoder read it, and
+                    // narrowing that is #545's decision, not this fix's.
+                    if matches!(
+                        pv,
+                        PropertyValue::String(_) | PropertyValue::Integer(_)
+                            | PropertyValue::Float(_) | PropertyValue::Boolean(_)
+                    ) {
+                        store.set_column_property(new_id, &key, pv);
+                    } else {
+                        store.set_column_property(new_id, &key, pv.clone());
+                        if let Some(node) = store.get_node_mut(new_id) {
+                            node.set_property(key, pv);
                         }
                     }
                 }
@@ -1519,7 +1671,7 @@ fn import_tenant_inner(
                 }
                 // Register in dedup index
                 for &key in dedup_keys {
-                    for property in dedup_properties(key, &snap_labels) {
+                    for property in dedup_properties(key, snap_labels) {
                         let Some(pv) = store.get_node(new_id).and_then(|n| n.get_property(property)) else {
                             continue;
                         };
@@ -1528,7 +1680,7 @@ fn import_tenant_inner(
                             PropertyValue::Integer(i) => i.to_string(),
                             _ => continue,
                         };
-                        for label in &snap_labels {
+                        for label in snap_labels {
                             dedup_index.insert(
                                 (label.clone(), key.to_string(), val_str.clone()),
                                 new_id,
@@ -1539,22 +1691,23 @@ fn import_tenant_inner(
                 id_remap.insert(snap_node.id, new_id);
             }
 
-            // Track labels
+            // Track labels. Looked up before inserting: a load has a handful
+            // of labels and millions of nodes, and `insert` takes an owned
+            // key, so inserting unconditionally copied the label on every
+            // node to find it already there (#329).
             for label in &snap_node.labels {
-                imported_labels.insert(label.clone());
+                if !imported_labels.contains(label) {
+                    imported_labels.insert(label.clone());
+                }
             }
 
             imported_node_count += 1;
-        } else if line.contains("\"t\":\"h\"") {
+        } else if let ParsedRecord::Hierarchy(decl) = record {
             // Hierarchy index declaration (ADR-035). Deferred until nodes and edges are
             // in, because building the poset reads the covering relation we are still
             // importing.
-            let decl: SnapshotHierarchyIndex = serde_json::from_str(&line)?;
             hierarchy_decls.push(decl);
-        } else if line.contains("\"t\":\"e\"") {
-            // Parse as edge
-            let snap_edge: SnapshotEdge = serde_json::from_str(&line)?;
-
+        } else if let ParsedRecord::Edge(mut snap_edge) = record {
             let new_src = id_remap.get(&snap_edge.src).ok_or_else(|| {
                 format!(
                     "edge references unknown source node ID {}",
@@ -1594,14 +1747,16 @@ fn import_tenant_inner(
                 }
             }
 
-            if use_stubs && snap_edge.props.is_empty() {
+            let unpropertied = snap_edge.props.is_empty();
+            if use_stubs && unpropertied {
                 // v2: use lightweight stub (adjacency-only, no Edge object)
                 store.create_edge_stub(*new_src, *new_tgt, snap_edge.edge_type.as_str())?;
             } else {
-                // v1 or edge with properties: use full create_edge
+                // v1 or edge with properties: use full create_edge. The
+                // properties by value, as for nodes (#329).
                 let mut props = crate::graph::property::PropertyMap::new();
-                for (key, json_val) in &snap_edge.props {
-                    props.insert(key.clone(), json_to_property(json_val));
+                for (key, json_val) in std::mem::take(&mut snap_edge.props) {
+                    props.insert(key, codec::json_into_property(json_val));
                 }
 
                 if props.is_empty() {
@@ -1616,19 +1771,22 @@ fn import_tenant_inner(
                 }
             }
 
-            imported_edge_types.insert(snap_edge.edge_type.clone());
+            // Looked up before inserting, for the reason given for labels.
+            if !imported_edge_types.contains(&snap_edge.edge_type) {
+                imported_edge_types.insert(snap_edge.edge_type.clone());
+            }
             if indexed_edge_sources.contains(new_src) && merged_targets.contains(new_tgt) {
                 merge_edge_index.entry((*new_src, *new_tgt, snap_edge.edge_type.clone()))
-                    .and_modify(|empty| *empty |= snap_edge.props.is_empty())
-                    .or_insert(snap_edge.props.is_empty());
+                    .and_modify(|empty| *empty |= unpropertied)
+                    .or_insert(unpropertied);
             }
             imported_edge_count += 1;
-        } else if line.contains("\"t\":\"i\"") {
+        } else if let ParsedRecord::Catalog(catalog) = record {
             // Index catalog (#1506). Deferred like the hierarchy declarations:
             // every definition is built from the rows, so it has to wait for
-            // them. Checked after nodes and edges so a property that happens to
-            // be spelled `"t":"i"` cannot divert one of those.
-            let catalog: SnapshotIndexCatalog = serde_json::from_str(&line)?;
+            // them. `parse_record` checks for it after nodes and edges so a
+            // property that happens to be spelled `"t":"i"` cannot divert one
+            // of those.
             index_catalog
                 .get_or_insert_with(|| SnapshotIndexCatalog {
                     t: "i".to_string(),
@@ -2092,6 +2250,237 @@ mod tests {
         let mut store = GraphStore::new();
         let err = import_tenant(&mut store, data.as_slice()).unwrap_err();
         assert!(err.to_string().contains("longer than"), "{err}");
+    }
+
+    /// A body of every line kind `parse_record` tells apart, long enough
+    /// that a batch of 64 or more is parsed on the pool (#329).
+    fn mixed_body() -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(r#"{"t":"i","definitions":[]}"#.to_string());
+        for i in 0..200u64 {
+            lines.push(format!(r#"{{"t":"n","id":{i},"labels":["L"],"props":{{"k":" v{i} "}}}}"#));
+            if i % 50 == 0 {
+                lines.push(String::new());
+                lines.push(r#"{"t":"zz","future":"record"}"#.to_string());
+            }
+        }
+        for i in 0..199u64 {
+            lines.push(format!(r#"{{"t":"e","id":{i},"src":{i},"tgt":{},"type":"NEXT","props":{{}}}}"#, i + 1));
+        }
+        lines
+    }
+
+    /// What a record is, and the id it carries, so two parses can be compared.
+    fn shape(record: &ParsedRecord) -> String {
+        match record {
+            ParsedRecord::Empty => "empty".into(),
+            ParsedRecord::Unknown => "unknown".into(),
+            ParsedRecord::Catalog(_) => "catalog".into(),
+            ParsedRecord::Hierarchy(h) => format!("h:{}", h.name),
+            ParsedRecord::Node(n) => format!("n:{}", n.id),
+            ParsedRecord::Edge(e) => format!("e:{}:{}->{}", e.id, e.src, e.tgt),
+            ParsedRecord::Malformed(_) => "malformed".into(),
+        }
+    }
+
+    fn shapes(lines: &[String], batch: usize) -> Vec<String> {
+        let source = lines.iter().cloned().map(Ok);
+        ParsedRecords::with_batch(source, batch, usize::MAX)
+            .map(|r| shape(&r.unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn parsed_records_come_out_in_file_order_whatever_the_batch() {
+        let lines = mixed_body();
+        // One line at a time is the old loop's order.
+        let serial = shapes(&lines, 1);
+        assert_eq!(serial.len(), lines.len());
+        assert_eq!(serial[0], "catalog");
+        assert_eq!(serial.iter().filter(|s| *s == "empty").count(), 4);
+        assert_eq!(serial.iter().filter(|s| *s == "unknown").count(), 4);
+        for batch in [2, 7, 63, 64, 65, 128, IMPORT_BATCH_LINES] {
+            assert_eq!(shapes(&lines, batch), serial, "batch of {batch}");
+        }
+    }
+
+    #[test]
+    fn a_batch_is_cut_at_its_byte_budget() {
+        let lines = mixed_body();
+        let source = lines.iter().cloned().map(Ok);
+        // A budget smaller than any line: every batch holds one line, and
+        // nothing is lost or reordered by cutting there.
+        let got: Vec<String> = ParsedRecords::with_batch(source, IMPORT_BATCH_LINES, 1)
+            .map(|r| shape(&r.unwrap()))
+            .collect();
+        assert_eq!(got, shapes(&lines, 1));
+    }
+
+    #[test]
+    fn a_malformed_line_is_reported_at_its_own_position() {
+        let mut lines = mixed_body();
+        // Claims to be a node, is not one. Deep enough into a parallel batch
+        // that later lines of the same batch parse before it is reported.
+        lines.insert(100, r#"{"t":"n","id":"not a number"}"#.to_string());
+        let mut without = lines.clone();
+        without.remove(100);
+        let want = shapes(&without, 1);
+        // 128: inside the first batch. 64: inside the second, after a whole
+        // batch has been parsed and handed out. 1: the old line-at-a-time loop.
+        for batch in [1, 64, 128] {
+            let source = lines.iter().cloned().map(Ok);
+            let got: Vec<String> = ParsedRecords::with_batch(source, batch, usize::MAX)
+                .map(|r| shape(&r.unwrap()))
+                .collect();
+            assert_eq!(got[100], "malformed", "batch of {batch}");
+            assert_eq!(got[..100], want[..100], "batch of {batch}");
+            assert_eq!(got[101..], want[100..], "batch of {batch}");
+        }
+    }
+
+    #[test]
+    fn a_read_error_follows_every_line_read_before_it() {
+        let lines = mixed_body();
+        let mut source: Vec<std::io::Result<String>> = lines[..70].iter().cloned().map(Ok).collect();
+        source.push(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "torn")));
+        // Lines after the failure must not be read at all.
+        source.extend(lines[70..].iter().cloned().map(Ok));
+        let mut records = ParsedRecords::with_batch(source.into_iter(), 128, usize::MAX);
+        let want = shapes(&lines[..70], 1);
+        for (i, expected) in want.iter().enumerate() {
+            let got = records.next().unwrap().unwrap_or_else(|e| panic!("line {i}: {e}"));
+            assert_eq!(&shape(&got), expected, "line {i}");
+        }
+        match records.next() {
+            Some(Err(err)) => assert_eq!(err.to_string(), "torn"),
+            Some(Ok(r)) => panic!("expected the read error, got {}", shape(&r)),
+            None => panic!("expected the read error, got the end"),
+        }
+        assert!(records.next().is_none());
+    }
+
+    /// A malformed node line in the second parse batch fails the import with
+    /// the error that parsing that one line gives, as the serial loop did;
+    /// the same file without it loads every node (#329).
+    #[test]
+    fn a_malformed_body_line_in_a_later_batch_fails_the_import() {
+        let n = IMPORT_BATCH_LINES + 200;
+        let header = format!(
+            r#"{{"format":"sgsnap","version":2,"tenant":"default","node_count":{n},"edge_count":0,"labels":["L"],"edge_types":[],"created_at":"","samyama_version":""}}"#
+        );
+        let mut lines = vec![header];
+        for i in 0..n as u64 {
+            lines.push(format!(r#"{{"t":"n","id":{i},"labels":["L"],"props":{{}}}}"#));
+        }
+        let gz = |lines: &[String]| {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            gz.write_all(lines.join("\n").as_bytes()).unwrap();
+            gz.finish().unwrap()
+        };
+
+        // Body line IMPORT_BATCH_LINES + 100 opens no batch and ends none.
+        let bad = r#"{"t":"n","id":"bad"}"#;
+        let want = serde_json::from_str::<SnapshotNode>(bad).unwrap_err().to_string();
+        let mut broken = lines.clone();
+        broken.insert(1 + IMPORT_BATCH_LINES + 100, bad.to_string());
+        let mut store = GraphStore::new();
+        let err = import_tenant(&mut store, gz(&broken).as_slice())
+            .expect_err("a malformed node line must fail the import");
+        assert!(err.to_string().contains(&want), "got {err}, want {want}");
+
+        let mut store = GraphStore::new();
+        let stats = import_tenant(&mut store, gz(&lines).as_slice()).unwrap();
+        assert_eq!(stats.node_count, n as u64);
+        assert_eq!(store.node_count(), n);
+    }
+
+    /// A graph larger than one parse batch round-trips record for record:
+    /// ids remapped across batch boundaries, edges wired to the right nodes,
+    /// and properties -- now decoded by value -- exactly as before (#329).
+    #[test]
+    fn a_snapshot_larger_than_one_batch_round_trips() {
+        let n = IMPORT_BATCH_LINES + 500;
+        let mut store = GraphStore::new();
+        let mut ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = store.create_node("Item");
+            store.set_node_property("default", id, "i", PropertyValue::Integer(i as i64)).unwrap();
+            store
+                .set_node_property("default", id, "name", PropertyValue::String(format!("item-{i}")))
+                .unwrap();
+            if i % 1000 == 0 {
+                store
+                    .set_node_property(
+                        "default",
+                        id,
+                        "tags",
+                        PropertyValue::Array(vec![PropertyValue::String(format!("t{i}"))]),
+                    )
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        for w in ids.windows(2) {
+            store.create_edge(w[0], w[1], "NEXT").unwrap();
+        }
+        let mut props = crate::graph::property::PropertyMap::new();
+        props.insert("w".to_string(), PropertyValue::String("heavy".to_string()));
+        store.create_edge_with_properties(ids[n - 1], ids[0], "BACK", props).unwrap();
+
+        let mut buf = Vec::new();
+        export_tenant(&store, &mut buf).unwrap();
+        let mut back = GraphStore::new();
+        let stats = import_tenant(&mut back, Cursor::new(&buf)).unwrap();
+        assert_eq!(stats.node_count, n as u64);
+        assert_eq!(stats.edge_count, n as u64);
+        assert_eq!(back.node_count(), n);
+        assert_eq!(back.edge_count(), n);
+
+        // Every node's `i` names it; each NEXT edge must go from i to i + 1.
+        let by_i: HashMap<i64, NodeId> = back
+            .all_nodes()
+            .iter()
+            .map(|node| match back.node_property(node.id, "i") {
+                Some(PropertyValue::Integer(i)) => (i, node.id),
+                other => panic!("node {:?} has i = {other:?}", node.id),
+            })
+            .collect();
+        assert_eq!(by_i.len(), n);
+        for i in 0..n as i64 {
+            let id = by_i[&i];
+            assert_eq!(
+                back.node_property(id, "name"),
+                Some(PropertyValue::String(format!("item-{i}")))
+            );
+            let next: Vec<NodeId> = back
+                .get_outgoing_edges(id)
+                .iter()
+                .filter(|e| e.edge_type.as_str() == "NEXT")
+                .map(|e| e.target)
+                .collect();
+            if i + 1 < n as i64 {
+                assert_eq!(next, vec![by_i[&(i + 1)]], "NEXT from {i}");
+            } else {
+                assert!(next.is_empty());
+            }
+            if i % 1000 == 0 {
+                assert_eq!(
+                    back.node_property(id, "tags"),
+                    Some(PropertyValue::Array(vec![PropertyValue::String(format!("t{i}"))]))
+                );
+            }
+        }
+        let backs: Vec<_> = back
+            .get_outgoing_edges(by_i[&(n as i64 - 1)])
+            .into_iter()
+            .filter(|e| e.edge_type.as_str() == "BACK")
+            .collect();
+        assert_eq!(backs.len(), 1);
+        assert_eq!(backs[0].target, by_i[&0]);
+        assert_eq!(
+            back.edge_properties_merged(backs[0].id).get("w"),
+            Some(&PropertyValue::String("heavy".to_string()))
+        );
     }
 
     use super::*;
