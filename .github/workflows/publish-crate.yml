@@ -70,7 +70,9 @@ jobs:
       # real upload; only a dispatch can ask for a dry run.
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
     permissions:
-      id-token: write   # crates-io-auth-action exchanges this for a 30-minute crates.io token
+      id-token: write   # crates-io-auth-action exchanges this for a 30-minute crates.io token,
+                        # and Sigstore signs the crates' build provenance with it (#2198)
+      attestations: write
       contents: read
 
     steps:
@@ -242,6 +244,44 @@ jobs:
           for crate in $CRATES; do ARGS+=(-p "$crate"); done
           cargo package "${ARGS[@]}"
 
+      # SLSA build provenance for every crate (#2198). crates.io stores no
+      # attestation, so it lives in GitHub's attestation store, keyed by the
+      # .crate's digest: `gh attestation verify <name>-<ver>.crate --repo
+      # samyama-ai/samyama-graph` on the file cargo downloads into
+      # ~/.cargo/registry/cache.
+      #
+      # This attests the files the step above packaged, and `cargo publish`
+      # below packages again rather than uploading them. That holds because
+      # cargo's packaging is reproducible: `cargo package` of v1.18.0 on
+      # another machine, with a newer cargo, gives samyama-gpu and
+      # samyama-graph-algorithms byte for byte what crates.io serves. "crates.io
+      # serves the attested bytes" below checks it on every release instead of
+      # trusting it.
+      #
+      # An explicit list, not a target/package/*.crate glob: rust-cache restores
+      # target/, and a glob would attest whatever an earlier version left there.
+      # Before authenticating, so it does not spend the crates.io token's clock.
+      - name: Digest every packaged crate
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=$(cargo metadata --no-deps --format-version 1 \
+                | jq -r '.packages[] | select(.name == "samyama") | .version')
+          : > crates.sha256
+          for crate in $CRATES; do
+            f="$crate-$V.crate"
+            test -f "target/package/$f" || { echo "::error::target/package/$f was not packaged"; exit 1; }
+            (cd target/package && sha256sum "$f") >> crates.sha256
+          done
+          cat crates.sha256
+
+      - name: Attest every crate
+        if: env.DRY_RUN != 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-checksums: crates.sha256
+
       # Exchanges this job's GitHub OIDC identity for a 30-minute crates.io
       # token, scoped to the crates whose trusted-publisher settings name this
       # repo + workflow file + `crates` environment. Nothing is written to
@@ -307,6 +347,36 @@ jobs:
           done
 
           echo "all crates published"
+
+      # The attestation above names the digests this job packaged. If crates.io
+      # holds different bytes -- cargo's packaging stopped being reproducible,
+      # or a re-run skipped a crate someone uploaded by hand -- then what users
+      # download has no attestation, and the release should say so in red
+      # rather than look covered.
+      - name: crates.io serves the attested bytes
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=0
+          while read -r want file; do
+            crate=${file%-*}
+            got=""
+            # The index confirms an upload before the CDN serves the file.
+            # pipefail makes a failed curl fail the substitution, so a 404
+            # retries instead of hashing an empty body.
+            for _ in 1 2 3 4 5 6; do
+              got=$(curl -sfL "https://static.crates.io/crates/$crate/$file" | sha256sum | cut -d' ' -f1) && break
+              got=""; sleep 10
+            done
+            if [ "$got" = "$want" ]; then
+              echo "ok  $file  $want"
+            else
+              echo "::error::$file: attested $want, crates.io serves ${got:-nothing}"
+              bad=1
+            fi
+          done < crates.sha256
+          exit "$bad"
 
       - name: Dry run summary
         if: env.DRY_RUN == 'true'
