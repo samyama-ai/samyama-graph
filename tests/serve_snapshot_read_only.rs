@@ -60,7 +60,12 @@ fn people() -> GraphStore {
 
 fn router(read_only: bool, store: Arc<RwLock<GraphStore>>) -> axum::Router {
     let server = HttpServer::new(store, 0);
-    if read_only { server.with_read_only("people.sgsnap") } else { server }.router()
+    if read_only {
+        server.with_read_only("people.sgsnap")
+    } else {
+        server
+    }
+    .router()
 }
 
 async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
@@ -73,7 +78,10 @@ async fn call(app: &axum::Router, method: &str, path: &str, body: Value) -> (Sta
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn refused(status: StatusCode, body: &Value) -> bool {
@@ -84,7 +92,13 @@ fn refused(status: StatusCode, body: &Value) -> bool {
 async fn reads_are_served_and_write_statements_are_refused() {
     let store = Arc::new(RwLock::new(people()));
     let app = router(true, Arc::clone(&store));
-    let (s, b) = call(&app, "POST", "/api/query", json!({"query": "MATCH (p:Person) RETURN count(p) AS n"})).await;
+    let (s, b) = call(
+        &app,
+        "POST",
+        "/api/query",
+        json!({"query": "MATCH (p:Person) RETURN count(p) AS n"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["records"], json!([[3]]));
 
@@ -98,9 +112,18 @@ async fn reads_are_served_and_write_statements_are_refused() {
     ] {
         let (s, b) = call(&app, "POST", "/api/query", json!({"query": stmt})).await;
         assert!(refused(s, &b), "{stmt}: {s} {b}");
-        assert!(b["error"].as_str().unwrap().contains("people.sgsnap"), "names what it serves: {b}");
+        assert!(
+            b["error"].as_str().unwrap().contains("people.sgsnap"),
+            "names what it serves: {b}"
+        );
     }
-    let (s, b) = call(&app, "POST", "/api/query", json!({"query": "MATCH (n) RETURN n", "tx": "abc"})).await;
+    let (s, b) = call(
+        &app,
+        "POST",
+        "/api/query",
+        json!({"query": "MATCH (n) RETURN n", "tx": "abc"}),
+    )
+    .await;
     assert!(refused(s, &b), "a statement in a transaction: {s} {b}");
     assert_eq!(store.read().await.node_count(), 3, "nothing was written");
 }
@@ -109,7 +132,13 @@ async fn reads_are_served_and_write_statements_are_refused() {
 async fn the_refusals_come_from_the_mode_not_from_the_server() {
     // The same write on a server that is not read-only runs.
     let store = Arc::new(RwLock::new(people()));
-    let (s, b) = call(&router(false, Arc::clone(&store)), "POST", "/api/query", json!({"query": "CREATE (:Person {name: 'Dee'})"})).await;
+    let (s, b) = call(
+        &router(false, Arc::clone(&store)),
+        "POST",
+        "/api/query",
+        json!({"query": "CREATE (:Person {name: 'Dee'})"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(store.read().await.node_count(), 4);
 }
@@ -117,7 +146,8 @@ async fn the_refusals_come_from_the_mode_not_from_the_server() {
 #[tokio::test]
 async fn every_non_get_operation_in_the_api_is_refused_or_known_to_only_read() {
     let doc: serde_yaml::Value = serde_yaml::from_str(
-        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi/openapi.yaml")).unwrap(),
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi/openapi.yaml"))
+            .unwrap(),
     )
     .unwrap();
     let app = router(true, Arc::new(RwLock::new(people())));
@@ -132,7 +162,10 @@ async fn every_non_get_operation_in_the_api_is_refused_or_known_to_only_read() {
             }
             checked += 1;
             let name = format!("{method} {path}");
-            let concrete = path.replace("{name}", "x").replace("{id}", "x").replace("{tenant}", "x");
+            let concrete = path
+                .replace("{name}", "x")
+                .replace("{id}", "x")
+                .replace("{tenant}", "x");
             let (s, b) = call(&app, &method, &concrete, json!({})).await;
             let is_refused = refused(s, &b);
             let may_read = READ_POSTS.contains(&name.as_str());
@@ -144,7 +177,10 @@ async fn every_non_get_operation_in_the_api_is_refused_or_known_to_only_read() {
             }
         }
     }
-    assert!(checked >= 30, "only {checked} operations found; is the document where it was?");
+    assert!(
+        checked >= 30,
+        "only {checked} operations found; is the document where it was?"
+    );
     assert!(
         open.is_empty(),
         "these change state and a read-only server served them; refuse them (required_role) \
@@ -164,7 +200,10 @@ async fn admin_reads_are_still_reads_and_authentication_comes_first() {
     // With credentials configured, a caller without one gets 401, not the
     // read-only refusal: it is told what it can fix first.
     use sha2::{Digest, Sha256};
-    let digest: String = Sha256::digest(b"tok").iter().map(|b| format!("{b:02x}")).collect();
+    let digest: String = Sha256::digest(b"tok")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("creds.txt");
     std::fs::write(&file, format!("ops:{digest}\n")).unwrap();
@@ -179,7 +218,11 @@ async fn admin_reads_are_still_reads_and_authentication_comes_first() {
 // ---- the binary ------------------------------------------------------------
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 struct Server {
@@ -203,7 +246,9 @@ fn snapshot(dir: &std::path::Path) -> std::path::PathBuf {
 
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_samyama"));
-    c.env_remove("SAMYAMA_AUTH_FILE").env_remove("OTEL_EXPORTER_OTLP_ENDPOINT").stdin(Stdio::null());
+    c.env_remove("SAMYAMA_AUTH_FILE")
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .stdin(Stdio::null());
     c
 }
 
@@ -211,7 +256,12 @@ fn serve(snapshot: &std::path::Path) -> Server {
     let (http, resp) = (free_port(), free_port());
     let child = bin()
         .args(["--serve-snapshot", snapshot.to_str().unwrap()])
-        .args(["--port", &resp.to_string(), "--http-port", &http.to_string()])
+        .args([
+            "--port",
+            &resp.to_string(),
+            "--http-port",
+            &http.to_string(),
+        ])
         .current_dir(snapshot.parent().unwrap())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -221,7 +271,10 @@ fn serve(snapshot: &std::path::Path) -> Server {
     let deadline = Instant::now() + Duration::from_secs(60);
     for port in [http, resp] {
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "the server did not open port {port}");
+            assert!(
+                Instant::now() < deadline,
+                "the server did not open port {port}"
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -276,14 +329,25 @@ fn the_binary_serves_a_snapshot_and_refuses_writes_on_both_protocols() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["records"], json!([[3]]), "the snapshot was loaded");
 
-    let (status, body) = post(s.http, "/api/query", &json!({"query": "CREATE (:Person {name: 'Dee'})"}));
+    let (status, body) = post(
+        s.http,
+        "/api/query",
+        &json!({"query": "CREATE (:Person {name: 'Dee'})"}),
+    );
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["code"], WRITE_IN_READ);
     let (status, _) = post(s.http, "/api/snapshot/import", &json!({}));
     assert_eq!(status, 403, "a snapshot import");
 
     // RESP: reads answer, writes and transactions are refused.
-    let read = resp(s.resp, &["GRAPH.RO_QUERY", "default", "MATCH (p:Person) RETURN count(p)"]);
+    let read = resp(
+        s.resp,
+        &[
+            "GRAPH.RO_QUERY",
+            "default",
+            "MATCH (p:Person) RETURN count(p)",
+        ],
+    );
     assert!(!read.starts_with('-'), "a read over RESP: {read}");
     for cmd in [
         vec!["GRAPH.QUERY", "default", "CREATE (:Person {name: 'Dee'})"],
@@ -292,25 +356,46 @@ fn the_binary_serves_a_snapshot_and_refuses_writes_on_both_protocols() {
         vec!["GRAPH.BEGIN"],
     ] {
         let reply = resp(s.resp, &cmd);
-        assert!(reply.starts_with("-ERR this server serves") && reply.contains("read-only"), "{cmd:?}: {reply}");
+        assert!(
+            reply.starts_with("-ERR this server serves") && reply.contains("read-only"),
+            "{cmd:?}: {reply}"
+        );
     }
-    let read = resp(s.resp, &["GRAPH.QUERY", "default", "MATCH (p:Person) RETURN p.name"]);
-    assert!(!read.starts_with('-'), "a read through GRAPH.QUERY is still a read: {read}");
+    let read = resp(
+        s.resp,
+        &["GRAPH.QUERY", "default", "MATCH (p:Person) RETURN p.name"],
+    );
+    assert!(
+        !read.starts_with('-'),
+        "a read through GRAPH.QUERY is still a read: {read}"
+    );
 
     let (_, body) = post(s.http, "/api/query", &count);
-    assert_eq!(body["records"], json!([[3]]), "after every attempt, the graph is the snapshot's");
+    assert_eq!(
+        body["records"],
+        json!([[3]]),
+        "after every attempt, the graph is the snapshot's"
+    );
 }
 
 #[test]
 fn a_missing_file_or_a_data_directory_is_refused_at_start() {
-    let out = bin().args(["--serve-snapshot", "/nonexistent/g.sgsnap"]).output().unwrap();
+    let out = bin()
+        .args(["--serve-snapshot", "/nonexistent/g.sgsnap"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot load /nonexistent/g.sgsnap"));
 
     let dir = tempfile::tempdir().unwrap();
     let snap = snapshot(dir.path());
     let out = bin()
-        .args(["--serve-snapshot", snap.to_str().unwrap(), "--data-path", dir.path().to_str().unwrap()])
+        .args([
+            "--serve-snapshot",
+            snap.to_str().unwrap(),
+            "--data-path",
+            dir.path().to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));

@@ -15,6 +15,9 @@
 //! - `KNOWS {since}` Person->Person 75,000, `LIVES_IN` Person->City 20,000
 //!   (one each), `VISITED` Person->City 5,000 -- 100,000 edges.
 //!
+//! With property indexes on `:Person(id)` and `:City(id)`, carried in the
+//! snapshot's index catalog, unless `--no-indexes`.
+//!
 //! `scripts/micro_tier_floor.py` serves it with `--serve-snapshot` in a
 //! container held to 512 MB and one core, and reports the floor.
 
@@ -58,8 +61,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let id = store.create_node("Person");
         store.set_node_property(t, id, "id", PropertyValue::Integer(i as i64))?;
         store.set_node_property(t, id, "name", PropertyValue::String(format!("person-{i}")))?;
-        store.set_node_property(t, id, "age", PropertyValue::Integer(18 + rng.below(70) as i64))?;
-        store.set_node_property(t, id, "score", PropertyValue::Float(rng.below(10_000) as f64 / 100.0))?;
+        store.set_node_property(
+            t,
+            id,
+            "age",
+            PropertyValue::Integer(18 + rng.below(70) as i64),
+        )?;
+        store.set_node_property(
+            t,
+            id,
+            "score",
+            PropertyValue::Float(rng.below(10_000) as f64 / 100.0),
+        )?;
         person.push(id);
     }
     let mut city: Vec<NodeId> = Vec::with_capacity(cities);
@@ -72,21 +85,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..knows {
         let (a, b) = (rng.below(people), rng.below(people));
         let e = store.create_edge(person[a], person[b], "KNOWS")?;
-        store.set_edge_property(e, "since", PropertyValue::Integer(1990 + rng.below(35) as i64))?;
+        store.set_edge_property(
+            e,
+            "since",
+            PropertyValue::Integer(1990 + rng.below(35) as i64),
+        )?;
     }
     for &p in &person {
         store.create_edge(p, city[rng.below(cities)], "LIVES_IN")?;
     }
     for _ in 0..visited {
-        store.create_edge(person[rng.below(people)], city[rng.below(cities)], "VISITED")?;
+        store.create_edge(
+            person[rng.below(people)],
+            city[rng.below(cities)],
+            "VISITED",
+        )?;
+    }
+
+    // Property indexes on both ids, unless `--no-indexes`. A read-only server
+    // cannot create an index -- that is a write -- so the ones it serves with
+    // come inside the snapshot's index catalog (#1506). Without them every
+    // `{id: $id}` lookup scans the label.
+    let indexed = !args.iter().any(|a| a == "--no-indexes");
+    if indexed {
+        store.create_property_index(&"Person".into(), "id");
+        store.create_property_index(&"City".into(), "id");
     }
 
     let stats = samyama::snapshot::export_tenant(&store, std::fs::File::create(&out)?)?;
     println!(
-        "{out}: {} nodes, {} edges, {} bytes",
+        "{out}: {} nodes, {} edges, {} bytes, {}",
         stats.node_count,
         stats.edge_count,
-        std::fs::metadata(&out)?.len()
+        std::fs::metadata(&out)?.len(),
+        if indexed {
+            "indexed on :Person(id) and :City(id)"
+        } else {
+            "no indexes"
+        }
     );
     Ok(())
 }
