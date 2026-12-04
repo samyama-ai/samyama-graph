@@ -580,3 +580,39 @@ class TestBoundValues:
         assert client.query_readonly.call_args.kwargs["params"] == {"id": 7}
         mcp.tools["cypher_query"]("MATCH (n) RETURN n")
         assert client.query_readonly.call_args.kwargs["params"] == {}
+
+
+
+class TestSchemaTypeAndLimits:
+    @pytest.mark.parametrize("text,schema_type,expected", [
+        ("42", "Integer", 42),
+        ("-7", "Integer", -7),
+        ("4_2", "Integer", "4_2"),
+        ("4.2", "Integer", "4.2"),
+        ("4.5", "Float", 4.5),
+        ("1e3", "Float", 1000.0),
+        ("nan", "Float", "nan"),
+        ("inf", "Float", "inf"),
+        ("1e999", "Float", "1e999"),  # reads as a number, but overflows to infinity
+        ("x", "Float", "x"),
+        ("TRUE", "Boolean", True),
+        ("false", "Boolean", False),
+        ("yes", "Boolean", "yes"),
+        ("42", "String", "42"),
+        ("42", None, "42"),
+        (42, "Integer", 42),
+    ])
+    def test_as_schema_type(self, text, schema_type, expected):
+        from samyama_mcp.generators.base import as_schema_type
+
+        got = as_schema_type(text, schema_type)
+        assert got == expected and type(got) is type(expected)
+
+    @pytest.mark.parametrize("value,expected", [
+        (10, 10), (0, 1), (-1, 1), (1000, 100), ("7", 7), ("ten", 25), (None, 25),
+    ])
+    def test_bounded(self, value, expected):
+        from samyama_mcp.generators.base import DEFAULT_LIMIT, MAX_LIMIT, bounded
+
+        assert (DEFAULT_LIMIT, MAX_LIMIT) == (25, 100)
+        assert bounded(value, DEFAULT_LIMIT, MAX_LIMIT) == expected

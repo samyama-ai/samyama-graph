@@ -165,6 +165,8 @@ class AsyncSamyamaClient:
     async def query_readonly(
         self, cypher: str, graph: str = "default", params: Optional[Dict[str, Any]] = None
     ) -> Any:
+        """A read-only query; ``params`` are bound as ``$name``. See
+        ``SamyamaClient.query_readonly``."""
         return await _cancellable(self._client.query_readonly, cypher, graph, params=params)
 
     async def query_arrow(self, cypher: str, graph: str = "default") -> Any:

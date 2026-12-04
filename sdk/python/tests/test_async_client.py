@@ -182,3 +182,14 @@ def test_cancelling_an_await_returns_control_to_the_loop():
         )
 
     asyncio.run(case())
+
+
+
+def test_params_reach_the_engine_through_the_async_client():
+    async def run():
+        client = await AsyncSamyamaClient.embedded()
+        await client.query("CREATE (:P {name: $n})", params={"n": "O'Brien"})
+        r = await client.query_readonly("MATCH (p:P {name: $n}) RETURN p.name AS name", params={"n": "O'Brien"})
+        return r.records
+
+    assert asyncio.run(run()) == [["O'Brien"]]

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from samyama_mcp.escape import validate_identifier
 from samyama_mcp.generators.base import (
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
     PY_TYPES,
     ToolGenerator,
     as_schema_type,
+    bounded,
     register_tool,
     to_dicts,
 )
@@ -57,11 +60,11 @@ class NodeToolGenerator(ToolGenerator):
         client = self.client
         graph = self.graph
 
-        def search(query: str, limit: int = 25) -> str:
+        def search(query: str, limit: int = DEFAULT_LIMIT) -> str:
             where = " OR ".join(f"n.{p} CONTAINS $query" for p in string_props)
             cypher = (
                 f"MATCH (n:{label}) WHERE {where} "
-                f"RETURN {return_clause} LIMIT {min(int(limit), 100)}"
+                f"RETURN {return_clause} LIMIT {bounded(limit, DEFAULT_LIMIT, MAX_LIMIT)}"
             )
             try:
                 result = client.query_readonly(cypher, graph, params={"query": query})
@@ -75,7 +78,7 @@ class NodeToolGenerator(ToolGenerator):
             f"{', '.join(string_props)}.\n\n"
             f"Args:\n"
             f"    query: Text to search for (case-sensitive CONTAINS).\n"
-            f"    limit: Maximum results to return (default 25, max 100)."
+            f"    limit: Maximum results to return (default {DEFAULT_LIMIT}, max {MAX_LIMIT})."
         )
         return search
 
@@ -156,4 +159,3 @@ class NodeToolGenerator(ToolGenerator):
         for p in nt.properties:
             parts.append(f"n.{p.name} AS {p.name}")
         return ", ".join(parts)
-

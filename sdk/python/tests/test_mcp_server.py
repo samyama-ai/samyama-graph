@@ -291,8 +291,32 @@ class TestCustomToolBinding:
     ('MATCH (p) WHERE p.x = "a{{b}}" AND p.y = "{y}" RETURN p', ["y"], 'MATCH (p) WHERE p.x = "a{b}" AND p.y = $y RETURN p'),
     ("RETURN {limit}, '{other}'", ["limit"], "RETURN $limit, '{other}'"),
     ("MATCH (p {id: $id}) RETURN {a: {b: 1}}", ["id"], "MATCH (p {id: $id}) RETURN {a: {b: 1}}"),
+    # No parameters at all, written for str.format: its doubled braces still collapse.
+    ("MATCH (n {{active: true}}) RETURN n", [], "MATCH (n {active: true}) RETURN n"),
+    # '{{name}}' is the literal text {name} under str.format, not a placeholder.
+    ("MATCH (p) WHERE p.t = '{{name}}' AND p.n = {name} RETURN p", ["name"],
+     "MATCH (p) WHERE p.t = '{name}' AND p.n = $name RETURN p"),
+    # An apostrophe in a comment does not open a string.
+    ("// don't splice\nMATCH (p {name: '{name}'}) RETURN p", ["name"],
+     "// don't splice\nMATCH (p {name: $name}) RETURN p"),
+    ("/* it's {name} */ MATCH (p {name: {name}}) RETURN p", ["name"],
+     "/* it's {name} */ MATCH (p {name: $name}) RETURN p"),
+    # A backticked name with no placeholder in it is left as it is.
+    ("MATCH (p:`My Label` {name: {name}}) RETURN p", ["name"], "MATCH (p:`My Label` {name: $name}) RETURN p"),
 ])
 def test_bind_template(template, names, expected):
     from samyama_mcp.server import bind_template
 
     assert bind_template(template, names) == expected
+
+
+@pytest.mark.parametrize("template,says", [
+    ("MATCH (n:`{label}`) RETURN n", "where a label or property name goes"),
+    ("MATCH (n) RETURN n.`{prop}`", "where a label or property name goes"),
+    ("MATCH (n) WHERE n.t = 'Dr. {label}' RETURN n", "inside a longer string"),
+])
+def test_bind_template_refuses_a_parameter_that_is_not_a_whole_value(template, says):
+    from samyama_mcp.server import bind_template
+
+    with pytest.raises(ValueError, match=says):
+        bind_template(template, ["label", "prop"], tool="t")
