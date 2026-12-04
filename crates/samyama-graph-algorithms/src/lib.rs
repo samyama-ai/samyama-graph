@@ -36,6 +36,7 @@ pub mod traversal;
 pub mod temporal;
 pub mod embeddings;
 pub mod split;
+pub mod contamination;
 
 pub use common::{GraphView, NodeId};
 pub use constrained_path::{
@@ -86,7 +87,7 @@ pub use centrality_extra::{
     hits, index_of, katz_centrality, personalised_page_rank, ranked_scores, vote_rank,
 };
 pub use community_detect::{
-    louvain, modularity, with_ids, Communities,
+    louvain, louvain_with, modularity, with_ids, Communities,
 };
 pub use pathfinding_extra::{
     a_star, all_shortest_paths, article_rank, random_walk, yens_k_shortest,
@@ -108,6 +109,7 @@ pub use embeddings::{fastrp, node2vec, FastRpConfig, Node2VecConfig};
 #[cfg(test)]
 #[path = "lib_cov_tests.rs"]
 mod cov_tests;
+pub use contamination::{ngram_contamination, tokenize, Contamination, DEFAULT_NGRAM};
 pub use split::{assign_groups, entity_leaks, group_leaks, split_names, time_leaks, time_split, GroupLeak};
 #[cfg(test)]
 mod frontier_parity_tests;
