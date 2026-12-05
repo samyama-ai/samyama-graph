@@ -81,6 +81,7 @@ fn routes(state: AppState) -> Router {
         .route("/api/enrich/policy", post(set_enrich_policy_handler))
         .route("/api/enrich", post(enrich_handler))
         .route("/api/verify", post(verify_handler))
+        .route("/api/retract", post(retract_handler))
         .route("/api/nlq", post(nlq_handler))
         .route("/api/status", get(status_handler))
         .route("/api/memory", get(memory_handler))
@@ -515,6 +516,26 @@ async fn a_parameter_the_query_never_uses_is_a_400() {
         "{}",
         r.text()
     );
+}
+
+#[tokio::test]
+async fn explain_format_json_returns_the_plan_as_nested_json() {
+    // #2013: the plan arrives as an object a client reads, not text it parses.
+    let r = post_json(
+        routes(state()),
+        "/api/query",
+        json!({ "query": "EXPLAIN (FORMAT JSON) MATCH (n) RETURN n" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["columns"], json!(["plan"]));
+    let plan = &j["records"][0][0];
+    assert_eq!(plan["format_version"], 1, "{plan}");
+    assert_eq!(plan["kind"], "explain");
+    assert!(plan["root"]["operator"].is_string(), "{plan}");
+    assert!(plan["root"]["children"].is_array(), "{plan}");
+    assert!(plan["candidate_plans"].is_array(), "{plan}");
 }
 
 #[tokio::test]
@@ -1842,6 +1863,28 @@ async fn memory_reports_bytes_per_edge_and_the_tenant_count() {
 }
 
 #[tokio::test]
+async fn the_result_cache_is_on_metrics_and_memory() {
+    // #2080: the result cache was on neither page.
+    let s = indexed_graph().await;
+    {
+        let store = s.store.read().await;
+        for _ in 0..2 {
+            s.engine.execute_cached("MATCH (n) RETURN count(n) AS c", &store).unwrap();
+        }
+    }
+    let t = get_uri(routes(s.clone()), "/metrics").await.text();
+    assert!(t.contains("samyama_result_cache_entries 1\n"), "{t}");
+    assert!(t.contains("samyama_result_cache_hits 1\n"), "{t}");
+    assert!(t.contains("samyama_result_cache_misses 1\n"), "{t}");
+    assert!(!t.contains("samyama_result_cache_bytes 0\n"), "{t}");
+
+    let j = get_uri(routes(s), "/api/memory").await.json();
+    assert_eq!(j["result_cache"]["entries"], 1);
+    assert!(j["result_cache"]["bytes"].as_u64().unwrap() > 0);
+    assert!(j["result_cache"]["budget_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
 async fn algorithm_catalog_lists_every_algorithm_the_engine_dispatches() {
     let j = get_uri(routes(state()), "/api/algorithms/catalog").await.json();
     let list = j["algorithms"].as_array().unwrap();
@@ -1865,6 +1908,22 @@ async fn algorithm_catalog_lists_every_algorithm_the_engine_dispatches() {
     assert_eq!(katz["writes"], false);
     let fast_rp = list.iter().find(|e| e["name"] == "algo.fastRP").unwrap();
     assert_eq!(fast_rp["writes"], true);
+
+    // Parameters: what to pass, how, and the value used when left out.
+    let alpha = katz["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "alpha").unwrap();
+    assert_eq!(*alpha, serde_json::json!({
+        "name": "alpha", "kind": "config", "type": "float", "required": false, "default": 0.1
+    }));
+    let path = list.iter().find(|e| e["name"] == "algo.shortestPath").unwrap();
+    assert_eq!(path["parameters"][0]["kind"], "positional");
+    assert_eq!(path["parameters"][0]["type"], "node_id");
+    assert_eq!(path["parameters"][0]["required"], true);
+    // Projection and write-back support, read from the operator's own tables.
+    assert_eq!(katz["runs_on_projection"], true);
+    assert_eq!(katz["write_back_column"], "score");
+    let pca = list.iter().find(|e| e["name"] == "algo.pca").unwrap();
+    assert_eq!(pca["runs_on_projection"], false);
+    assert!(pca["write_back_column"].is_null());
 }
 
 #[tokio::test]
@@ -2352,6 +2411,111 @@ async fn enrich_and_verify_report_query_errors_and_empty_work() {
 }
 
 #[tokio::test]
+async fn retract_withdraws_what_the_model_wrote_and_leaves_ingested_data() {
+    use crate::agent::enrich::{ENRICHMENT_PROPERTY, GENERATED_PROPERTY};
+
+    let s = state();
+    let (pump, site) = {
+        let mut store = s.store.write().await;
+        crate::agent::enrich::seed_promoted_enrichment(&mut store)
+    };
+
+    let r = post_json(
+        routes(s.clone()),
+        "/api/retract",
+        json!({ "query": "MATCH (p:Pump) RETURN p" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let body = r.json();
+    assert_eq!(body["selected_node_ids"], json!([pump.as_u64()]));
+    assert_eq!(body["report"]["nodes_processed"], 1, "{}", r.text());
+    assert_eq!(body["report"]["properties_removed"], 1, "{}", r.text());
+    assert_eq!(body["report"]["edges_removed"], 1, "{}", r.text());
+    assert_eq!(
+        body["report"]["nodes_removed"],
+        1,
+        "the Mode node the model created whole: {}",
+        r.text()
+    );
+
+    let store = s.store.read().await;
+    let props = store.node_properties_merged(pump);
+    assert_eq!(
+        props.get("name"),
+        Some(&PropertyValue::String("P1".into())),
+        "ingested data survives retraction"
+    );
+    assert!(props.get("vendor").is_none(), "the promoted value is gone");
+    assert!(
+        props.get(GENERATED_PROPERTY).is_none(),
+        "and so is the marker that said it was generated"
+    );
+    assert!(
+        props.contains_key(ENRICHMENT_PROPERTY),
+        "the quarantined evidence stays: retraction withdraws the belief, \
+         not the evidence it was taken on"
+    );
+    let edges = store.get_outgoing_edges(pump);
+    assert_eq!(edges.len(), 1, "only the ordinary edge is left");
+    assert_eq!(edges[0].target, site);
+    assert!(
+        store
+            .nodes_with_label(&crate::graph::Label::new("Mode"))
+            .map(|ids| ids.is_empty())
+            .unwrap_or(true),
+        "the generated target goes with its edge"
+    );
+}
+
+#[tokio::test]
+async fn retract_and_verify_refuse_a_write_query_before_touching_the_graph() {
+    let s = state();
+    let (pump, _) = {
+        let mut store = s.store.write().await;
+        crate::agent::enrich::seed_promoted_enrichment(&mut store)
+    };
+    let before = s.store.read().await.node_count();
+
+    // Both routes take a client-supplied statement, so each refuses a write
+    // at the door rather than handing it to the engine.
+    //
+    // The refusal is asserted by its **exact** message, not by a `read-only`
+    // substring. The engine refuses the write too -- these handlers only ever
+    // pass it an immutable reborrow of the store -- and its own message
+    // ("`CREATE` writes, and this connection is read-only") contains that
+    // substring. A substring assertion therefore passes with the handler's
+    // guard deleted, proving nothing about the handler. Break-tested: removing
+    // the guard fails this on the message, and only on the message.
+    for (path, refusal) in [
+        ("/api/retract", "retract query must be read-only"),
+        ("/api/verify", "verify query must be read-only"),
+    ] {
+        let r = post_json(
+            routes(s.clone()),
+            path,
+            json!({ "query": "CREATE (:Sneaked) RETURN 1" }),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.text());
+        assert_eq!(r.json()["error"], refusal, "{path}: {}", r.text());
+    }
+    assert_eq!(
+        s.store.read().await.node_count(),
+        before,
+        "the write never ran"
+    );
+    assert!(
+        s.store
+            .read()
+            .await
+            .node_properties_merged(pump)
+            .contains_key("vendor"),
+        "and nothing was retracted on the way to the refusal"
+    );
+}
+
+#[tokio::test]
 async fn nlq_without_a_configured_provider_is_refused() {
     if std::env::var("NLQ_PROVIDER").is_ok() {
         return; // the refusal under test is for an unset provider
@@ -2550,6 +2714,11 @@ async fn a_stream_that_fails_after_its_first_chunk_ends_with_an_error_trailer() 
 
 /// A state whose default tenant asks a stub OpenAI at `base_url`.
 fn state_asking(base_url: &str) -> AppState {
+    state_asking_model(base_url, "stub")
+}
+
+/// `state_asking`, for a given model name.
+fn state_asking_model(base_url: &str, model: &str) -> AppState {
     let tenants = crate::persistence::TenantManager::new();
     tenants
         .update_nlq_config(
@@ -2557,7 +2726,7 @@ fn state_asking(base_url: &str) -> AppState {
             Some(crate::persistence::tenant::NLQConfig {
                 enabled: true,
                 provider: crate::persistence::tenant::LLMProvider::OpenAI,
-                model: "stub".to_string(),
+                model: model.to_string(),
                 api_key: Some("stub-key".to_string()),
                 api_base_url: Some(base_url.to_string()),
                 system_prompt: None,
@@ -2574,7 +2743,7 @@ async fn nlq_returns_the_tokens_and_latency_of_its_model_call() {
     let srv = crate::nlq::test_http::MockHttp::serve(vec![(
         200,
         json!({
-            "choices": [ { "message": { "content": "MATCH (n:Person) RETURN n.name LIMIT 5" } } ],
+            "choices": [ { "message": { "content": r#"{"cypher":"MATCH (n:Person) RETURN n.name LIMIT 5"}"# } } ],
             "usage": { "prompt_tokens": 412, "completion_tokens": 17, "total_tokens": 429 }
         })
         .to_string(),
@@ -2595,16 +2764,40 @@ async fn nlq_returns_the_tokens_and_latency_of_its_model_call() {
     let ms = j["llm_latency_ms"].as_f64().unwrap();
     assert!(ms > 0.0 && ms.is_finite(), "{ms}");
     assert!(
-        j.get("cost_usd").is_none(),
-        "no price is known, so none is made up"
+        j["cost_usd"].is_null(),
+        "no price is known for `stub`, so none is made up: {j}"
     );
+    assert_eq!(j["model"], "stub");
+}
+
+#[tokio::test]
+async fn nlq_prices_a_call_from_nlq_prices_for_the_model_that_ran() {
+    // AI-15 (#1732): tokens, latency and dollars per call. The price names a
+    // model no other test uses, so the tests that assert a null cost for
+    // `stub` cannot see it while this one runs beside them.
+    std::env::set_var("NLQ_PRICES", "other=9/9, stub-priced=2.50/10.00");
+    let srv = crate::nlq::test_http::MockHttp::serve(vec![(
+        200,
+        json!({
+            "choices": [ { "message": { "content": r#"{"cypher":"MATCH (n) RETURN n"}"# } } ],
+            "usage": { "prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500 }
+        })
+        .to_string(),
+    )]);
+    let j = post_json(routes(state_asking_model(&srv.base_url, "stub-priced")), "/api/nlq", json!({ "question": "all" }))
+        .await
+        .json();
+    std::env::remove_var("NLQ_PRICES");
+    let cost = j["cost_usd"].as_f64().unwrap_or_else(|| panic!("priced: {j}"));
+    // 1000 x $2.50/M + 500 x $10.00/M
+    assert!((cost - 0.0075).abs() < 1e-12, "{cost}");
 }
 
 #[tokio::test]
 async fn nlq_says_null_when_the_provider_reported_no_tokens() {
     let srv = crate::nlq::test_http::MockHttp::serve(vec![(
         200,
-        json!({ "choices": [ { "message": { "content": "MATCH (n) RETURN n" } } ] }).to_string(),
+        json!({ "choices": [ { "message": { "content": r#"{"cypher":"MATCH (n) RETURN n"}"# } } ] }).to_string(),
     )]);
     let j = post_json(
         routes(state_asking(&srv.base_url)),
@@ -2632,4 +2825,72 @@ async fn metrics_lists_the_model_call_counters() {
     ] {
         assert!(t.contains(&format!("# TYPE {name} counter")), "{name}");
     }
+}
+
+#[tokio::test]
+async fn the_plan_body_fields_force_a_plan_or_are_refused() {
+    // CH-PLANEQ's `body_field_plan` probe (LANG-06, #2252): `plan` and
+    // `planner` in the body used to be dropped by serde and answered 200
+    // with the default plan. They are now `CYPHER plan=… planner=…`.
+    let st = state();
+    run(&st, "UNWIND range(1,10) AS i CREATE (:P {id: i})").await;
+    run(&st, "MATCH (a:P),(b:P) WHERE b.id = a.id + 1 CREATE (a)-[:R]->(b)").await;
+    let plan_text = |r: &Reply| r.json()["records"][0][0].as_str().unwrap_or_default().to_string();
+
+    let chain = "EXPLAIN MATCH (a:P)-[:R]->(b:P) RETURN a.id";
+    let r = post_json(
+        routes(st.clone()),
+        "/api/query",
+        json!({ "query": chain, "plan": 2, "planner": "cost" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let forced = plan_text(&r);
+    assert!(forced.contains("Chosen plan: #2, forced by CYPHER plan=N"), "{forced}");
+    let r = post_json(routes(st.clone()), "/api/query", json!({ "query": chain })).await;
+    // Without the fields nothing is forced. (The default plan is cost-based
+    // since #1729, so it does list candidates; it just picks its own.)
+    assert!(!plan_text(&r).contains("forced by CYPHER plan=N"), "{}", r.text());
+
+    // The probe's own statement has one node, so one plan: refused with the
+    // count rather than answered with plan 1.
+    let r = post_json(
+        routes(st.clone()),
+        "/api/query",
+        json!({
+            "query": "EXPLAIN MATCH (p:P) WHERE p.id = 1 RETURN p.id",
+            "plan": 2,
+            "planner": "cost",
+        }),
+    )
+    .await;
+    assert_ne!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("cannot honour CYPHER plan=2"), "{}", r.text());
+
+    // Checked as the prefix is: an unknown planner or runtime is named.
+    for (body, why) in [
+        (json!({ "query": chain, "planner": "idp" }), "planner=cost"),
+        (json!({ "query": chain, "runtime": "slotted" }), "one runtime"),
+        (json!({ "query": "CYPHER plan=1 MATCH (p:P) RETURN p.id", "plan": 1 }), "given twice"),
+    ] {
+        let r = post_json(routes(st.clone()), "/api/query", body.clone()).await;
+        assert_ne!(r.status, StatusCode::OK, "{body}: {}", r.text());
+        assert!(r.text().contains(why), "{body}: {}", r.text());
+    }
+    // A value is spliced into the statement, so only a bare word is taken.
+    let r = post_json(
+        routes(st.clone()),
+        "/api/query",
+        json!({ "query": "MATCH (p:P) RETURN p.id", "planner": "cost MATCH (n) DETACH DELETE n //" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(st.store.read().await.node_count(), 10);
+    let r = post_json(
+        routes(st),
+        "/api/query",
+        json!({ "query": "MATCH (p:P) RETURN p.id", "runtime": "volcano", "planner": "legacy" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }

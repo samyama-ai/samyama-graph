@@ -8,9 +8,9 @@
 //!
 //! `OPTIONS {quantization: "fp16"}` accepted and ignored would be worse than
 //! the refusal it replaced: the caller would believe their vectors were half
-//! the size. So the index holds `f16` in the HNSW graph **and** in the copy
-//! kept for persistence. `vector_bytes()` reports both, and the case below
-//! asserts the ratio rather than trusting the type.
+//! the size. So the index holds `f16` in the HNSW graph, which since #1973 is
+//! the only copy of the vectors. `vector_bytes()` reports it, and the case
+//! below asserts the ratio rather than trusting the type.
 //!
 //! # Why recall is compared, not asserted
 //!
@@ -163,14 +163,14 @@ fn an_unrecognised_quantization_is_refused_rather_than_defaulted() {
     // asked for `fp8` would believe their index was a quarter of the size.
     for bad in [
         "CREATE VECTOR INDEX x FOR (n:X) ON (n.v) OPTIONS {dimensions: 4, quantization: 'fp8'}",
-        "CREATE VECTOR INDEX x FOR (n:X) ON (n.v) OPTIONS {dimensions: 4, quantization: 'int8'}",
+        "CREATE VECTOR INDEX x FOR (n:X) ON (n.v) OPTIONS {dimensions: 4, quantization: 'int4'}",
         "CREATE VECTOR INDEX x FOR (n:X) ON (n.v) OPTIONS {dimensions: 4, quantization: 7}",
     ] {
         assert!(parse_query(bad).is_err(), "{bad} should be refused");
     }
     // The spellings that are accepted, so the refusal above is about the value
     // and not about the option existing.
-    for good in ["none", "fp16", "f16", "FP16"] {
+    for good in ["none", "fp16", "f16", "FP16", "int8", "INT8"] {
         let ddl = format!(
             "CREATE VECTOR INDEX x FOR (n:X) ON (n.v) OPTIONS {{dimensions: 4, quantization: '{good}'}}"
         );

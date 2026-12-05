@@ -9,7 +9,7 @@ use reqwest::Client;
 
 use crate::client::SamyamaClient;
 use crate::error::{SamyamaError, SamyamaResult};
-use crate::models::{QueryResult, ServerStatus};
+use crate::models::{ExportFormat, QueryResult, ServerStatus};
 
 /// How a `RemoteClient` treats the network (API-06).
 ///
@@ -32,6 +32,12 @@ pub struct ConnectionConfig {
     /// Idle connections kept per host.
     pub pool_max_idle_per_host: usize,
     /// How many times a *retryable* failure is retried. Zero disables retry.
+    ///
+    /// A connection failure is retryable for every request. A timeout is
+    /// retryable only for requests that cannot write (`query_readonly`,
+    /// streaming reads, `nlq`, `status`): a write that timed out may already
+    /// have been applied, so it is reported as [`SamyamaError::Timeout`]
+    /// rather than sent again (#2175).
     pub max_retries: u32,
     /// Delay before the first retry; doubled each attempt.
     ///
@@ -113,6 +119,16 @@ impl RemoteClient {
         }
     }
 
+    /// `GET path` on the server: the status code and the body as text, whatever
+    /// the code. For a caller that reads an endpoint the SDK has no model for,
+    /// and for whom a 404 is an answer rather than an error.
+    pub async fn get_raw(&self, path: &str) -> SamyamaResult<(u16, String)> {
+        let url = format!("{}{path}", self.http_base_url);
+        let response = self.send_with_retry(Replay::Safe, || self.http_client.get(&url)).await?;
+        let code = response.status().as_u16();
+        Ok((code, response.text().await?))
+    }
+
     /// The settings this client was built with.
     pub fn config(&self) -> &ConnectionConfig {
         &self.config
@@ -120,17 +136,23 @@ impl RemoteClient {
 
     /// Is this failure worth retrying?
     ///
-    /// Only connection and timeout failures. A 4xx is the server answering, and
-    /// retrying it repeats a request the server has already refused; a 5xx may
-    /// have had an effect, and a blind retry of a non-idempotent write is how a
-    /// retry turns one duplicate into several.
-    fn is_retryable(err: &reqwest::Error) -> bool {
-        err.is_timeout() || err.is_connect()
+    /// A connection failure always: the request never reached the server, so
+    /// sending it again cannot apply it twice. A timeout only when `replay` is
+    /// [`Replay::Safe`]: a timed-out request may already have been executed,
+    /// and repeating a write the server has applied is how one `CREATE`
+    /// became three with the default settings (#2175).
+    ///
+    /// A 4xx is the server answering, and retrying it repeats a request the
+    /// server has already refused; a 5xx may have had an effect, so neither is
+    /// retried.
+    fn is_retryable(err: &reqwest::Error, replay: Replay) -> bool {
+        err.is_connect() || (replay == Replay::Safe && err.is_timeout())
     }
 
     /// Send with retry and exponential backoff.
     async fn send_with_retry(
         &self,
+        replay: Replay,
         make: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, reqwest::Error> {
         let mut delay = self.config.retry_base_delay;
@@ -138,7 +160,7 @@ impl RemoteClient {
         loop {
             match make().send().await {
                 Ok(r) => return Ok(r),
-                Err(e) if attempt < self.config.max_retries && Self::is_retryable(&e) => {
+                Err(e) if attempt < self.config.max_retries && Self::is_retryable(&e, replay) => {
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                     attempt += 1;
@@ -212,11 +234,10 @@ impl RemoteClient {
         let url = format!("{}/api/nlq", self.http_base_url);
         let body = serde_json::json!({ "question": question });
 
-        // Translation has no side effects on the server, so the retry policy
-        // that applies to queries (connection and timeout failures only) is
-        // safe here too.
+        // Translation has no side effects on the server, so a timeout is
+        // retried as well as a connection failure.
         let response = self
-            .send_with_retry(|| self.http_client.post(&url).json(&body))
+            .send_with_retry(Replay::Safe, || self.http_client.post(&url).json(&body))
             .await?;
 
         let status = response.status();
@@ -321,7 +342,8 @@ impl RemoteClient {
         // The client-wide timeout is a deadline for the whole body, which a
         // stream must not have; the per-wait bound below replaces it.
         let whole_stream = std::time::Duration::from_secs(60 * 60 * 24 * 365);
-        let send = self.send_with_retry(|| {
+        // Sent `read_only`: the server refuses a write, so a replay is safe.
+        let send = self.send_with_retry(Replay::Safe, || {
             self.http_client
                 .post(&url)
                 .header(reqwest::header::ACCEPT, NDJSON)
@@ -373,6 +395,53 @@ impl RemoteClient {
         Ok(stream)
     }
 
+    /// A read query's result as Arrow IPC or Parquet bytes, from
+    /// `POST /api/query/export` (ML-01, #2267).
+    ///
+    /// The bytes are the server's response body, undecoded: Arrow IPC *stream*
+    /// format, or a Parquet file. The server refuses a write, and that refusal
+    /// -- like an unknown graph or a query that does not parse -- arrives as
+    /// [`SamyamaError::QueryError`] carrying the server's message.
+    ///
+    /// [`ConnectionConfig::timeout`] bounds the whole download, as it does a
+    /// buffered query; a large export needs a client built with a longer one.
+    /// The request reads only -- the server runs it through the read path and
+    /// refuses a write -- so it is [`Replay::Safe`]: a connection failure or a
+    /// timeout is retried, as for a `read_only` query (#2175).
+    pub async fn export(
+        &self,
+        graph: &str,
+        cypher: &str,
+        format: ExportFormat,
+    ) -> SamyamaResult<Vec<u8>> {
+        let url = format!("{}/api/query/export", self.http_base_url);
+        let body = serde_json::json!({
+            "query": cypher,
+            "graph": graph,
+            "format": format.as_str(),
+        });
+        let response = self
+            .send_with_retry(Replay::Safe, || self.http_client.post(&url).json(&body))
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.bytes().await?.to_vec());
+        }
+        let error_body: serde_json::Value = response
+            .json()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
+        let msg = error_body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error")
+            .to_string();
+        Err(SamyamaError::QueryError(format!(
+            "{} from /api/query/export: {msg}",
+            status.as_u16()
+        )))
+    }
+
     /// Execute a POST request to /api/query
     async fn post_query(&self, graph: &str, cypher: &str) -> SamyamaResult<QueryResult> {
         self.post_query_with(graph, cypher, serde_json::json!({}), false)
@@ -400,8 +469,15 @@ impl RemoteClient {
             body["params"] = params;
         }
 
+        // A `read_only` request is refused by the server if it writes, so it
+        // can be repeated after a timeout. Anything else may be a write.
+        let replay = if read_only {
+            Replay::Safe
+        } else {
+            Replay::Unsafe
+        };
         let response = self
-            .send_with_retry(|| self.http_client.post(&url).json(&body))
+            .send_with_retry(replay, || self.http_client.post(&url).json(&body))
             .await?;
 
         if response.status().is_success() {
@@ -445,7 +521,9 @@ impl SamyamaClient for RemoteClient {
 
     async fn status(&self) -> SamyamaResult<ServerStatus> {
         let url = format!("{}/api/status", self.http_base_url);
-        let response = self.send_with_retry(|| self.http_client.get(&url)).await?;
+        let response = self
+            .send_with_retry(Replay::Safe, || self.http_client.get(&url))
+            .await?;
 
         if response.status().is_success() {
             let status: ServerStatus = response.json().await?;
@@ -471,6 +549,20 @@ impl SamyamaClient for RemoteClient {
 
 const NDJSON: &str = "application/x-ndjson";
 
+/// May a request be sent again after it timed out (#2175)?
+///
+/// A timeout says nothing about whether the server ran the request. Only a
+/// request that cannot change anything (a `read_only` query, NLQ translation,
+/// a status check) is [`Safe`](Replay::Safe) to repeat. A connection failure
+/// is retried either way, since the request never arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    /// Has no effect on the server; repeat it after a timeout.
+    Safe,
+    /// May write; after a timeout report [`SamyamaError::Timeout`] instead.
+    Unsafe,
+}
+
 /// `fut`, or a timeout error if `limit` passes first. `None` waits forever.
 async fn bounded<T>(
     limit: Option<std::time::Duration>,
@@ -478,9 +570,9 @@ async fn bounded<T>(
 ) -> SamyamaResult<T> {
     match limit {
         None => Ok(fut.await),
-        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
-            SamyamaError::ConnectionError(format!("no data from the server for {d:?}"))
-        }),
+        Some(d) => tokio::time::timeout(d, fut)
+            .await
+            .map_err(|_| SamyamaError::Timeout(format!("no data from the server for {d:?}"))),
     }
 }
 

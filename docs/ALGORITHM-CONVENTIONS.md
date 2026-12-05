@@ -25,6 +25,32 @@ Conventions are stated for the algorithm as the engine calls it. `algo.*`,
 the namespace and lower-cases, so `algo.pageRank`, `pagerank` and
 `gds.pageRank` are the same row.
 
+## One walk, two neighbour readings
+
+Fifteen of the algorithms below walk the graph through one shared module,
+`samyama_graph_algorithms::frontier` (ALGO-13): closeness, harmonic,
+betweenness, eccentricity (and so diameter and radius), average neighbour
+degree, all-pairs shortest path (and so the Wiener index), transitive closure,
+global efficiency, bipartite, shortest path (unweighted), all shortest paths
+and k-hop negative sampling. Where the rows below say "BFS", it is that walk:
+breadth-first, nodes expanded in the order they were reached, neighbours in
+stored order with successors before predecessors.
+
+Two readings of "neighbour" are in use, and the rows say which:
+
+- **Every edge** (`neighbours`): a parallel relationship is two neighbours.
+  Betweenness, closeness and harmonic read the graph this way, so two
+  parallel edges are two shortest paths.
+- **Each neighbour once** (`distinct_neighbours`): a parallel pair or a
+  reciprocal `a -> b`, `b -> a` is one adjacency and a self-loop none, as in
+  NetworkX's `nx.Graph(D)`. Bipartite, matching and global efficiency read the
+  graph this way. Average neighbour degree and degree assortativity do too when
+  undirected (the default); with `undirected: false` they count every outgoing
+  edge except a self-loop, so a parallel pair still counts twice.
+
+Moving these algorithms onto the shared walk changed no answer:
+`frontier_parity_tests` holds each to the output it gave before, bit for bit.
+
 ## How to read the columns
 
 | Column | Means |
@@ -76,6 +102,7 @@ the namespace and lower-cases, so `algo.pageRank`, `pagerank` and
 | Shortest path | shortestPath | Out-edges | Ignored: hop counts | Never re-entered | No path: nothing comes back | The first parent to reach a node wins, in FIFO order over adjacency — deterministic for a given graph | Cost is the hop count; the path is returned source-first |
 | Weighted path | weightedPath | Out-edges | Used, 1.0 when absent. A negative weight is **refused** by the Cypher call, which names `bellmanFord`; the algorithm itself would skip it and return a path through a different graph | Never improves a distance | No path: nothing comes back | Equal-cost pops are in heap order, which is not defined by node id **(differs)** | None: the raw sum of weights |
 | A* | aStar | Out-edges | Used, 1.0 when absent. A negative weight is **refused** by the Cypher call; the algorithm itself has no guard, and its quantised heap key would order a negative edge wrongly | No effect when non-negative | No path: nothing comes back | Ties break to the smaller node index. Costs within `1e-6` tie artificially, since the heap key is quantised **(differs)** | None: the exact f64 sum |
+| Constrained shortest path (OPT-06) | or.constrainedShortestPath, or.shortestPathWithConstraints | Out-edges | Two properties, both summed along the path: the cost (`costProperty`, or 1.0 per relationship when it is not given, a hop count) and the resource (`resourceProperty`); each is 1.0 on a relationship where it is absent or non-numeric. A negative or NaN cost or resource is **refused**: the search is exact only when neither can fall along a path. Parallel relationships are separate choices | Never part of an answer: it adds cost and resource, and an equal partial path is pruned | No path within `maxResource`: one row with `feasible` false and the path, `cost`, `resource`, `objective` and `gap` null | Exact: the cheapest path within the limit. Among equally cheap ones, the lower resource, then the one found first; deterministic for a given graph | None: raw sums; the limit is `<=` `maxResource`, compared exactly. Every row carries the OPT-09 envelope: `objective` (the cost), `feasible`, `gap` (0, the search being exact), `iterations` (partial paths expanded) and `total_time_ms` |
 | All shortest paths | allShortestPaths | Out-edges | Ignored: hop counts | Never a predecessor | No path: an empty result | Every tied path is returned, then sorted lexicographically by node id | Cost is the hop count per path |
 | Yen's k shortest | yens | Out-edges | Used, 1.0 when absent; a parallel edge contributes its **minimum** weight. A negative weight is **refused** by the Cypher call | Not special-cased | Empty when the first path fails; fewer than `k` when candidates run out | Sorted by cost, then by the path lexicographically | None: raw weight sums |
 | Bellman-Ford | bellmanFord | Out-edges | Used, 1.0 when absent. Negative weights are correct here; a negative cycle reachable from the source refuses | An ordinary edge; a negative self-loop is a negative cycle | Unreachable nodes come back as "no distance" | Nothing to break: distances only | None: raw distances |
@@ -84,6 +111,12 @@ the namespace and lower-cases, so `algo.pageRank`, `pagerank` and
 | Transitive closure | transitiveClosure | Out-edges | Ignored | `(s,s)` appears when a real cycle, including a self-loop, returns to `s` | Unreachable pairs are absent | All pairs returned, sorted | None |
 | DAG longest path | dagLongestPath, longestPath | Out-edges | Ignored: longest by edge count | A self-loop makes the graph cyclic, and the call refuses | The best endpoint is chosen across all components | Smallest index among equally long endpoints | None |
 | Random walk | randomWalk | Out-edges | **Ignored**: the step is uniform over successors, not weight-proportional **(differs)** | Traversed like any edge | A dead end ends the walk early; there is no restart | Not applicable | Reproducible from the seed: a fixed xorshift, no clock. Seeds `2k` and `2k+1` give the same walk **(differs)** |
+| Neighbour sampling | sample.neighbors, sample.neighbours, sampleNeighbors, sampleNeighbours, neighbourSampling, neighborSampling | `direction`: `'out'` (default) follows each relationship, `'in'` goes against it, `'both'` ignores it | Uniform unless `weightProperty` is given; then drawn in proportion to the weight, without replacement (Efraimidis-Spirakis). Weight 0 is never drawn; a negative, infinite or NaN weight is refused; a relationship without the property counts as 1, as in every weighted algorithm here. Parallel relationships are one neighbour, their weights added | A self-loop is a relationship like any other: a node can be drawn as its own neighbour. It is not expanded again | A node with no neighbours gives no rows; a seed outside the projection is refused | Seeded (`seed`, default 42), with a fixed SplitMix64 rather than `rand`: the same seed returns the same rows in the same order. A node is expanded at most once per batch | None: one row per sampled relationship, `batch, hop, node, neighbour`, grouped by batch, then hop; at most `fanout` neighbours per node per hop, all of them when it has fewer |
+| Forest fire | sample.forestFire, forestFire, forestFireSample, forestFireSampling | `direction`: `'out'` (default) follows each relationship, `'in'` goes against it, `'both'` ignores it | Ignored | A self-loop is never burnt: its node is already alight | When the fire dies before `size` it restarts at the next unburnt seed, else at a uniformly chosen unburnt node, so it always reaches `size` | Seeded (`seed`, default 42), with the fixed SplitMix64 neighbour sampling uses: the same seed returns the same rows in the same order; neighbours are taken in id order before the draw | None: `node, position`, one row per node in the order it caught fire; mean burnt per node `p/(1-p)` for `forwardProbability` p (default 0.7) |
+| Snowball sampling | sample.snowball, snowball, snowballSample, snowballSampling | `direction`: `'out'` (default) follows each relationship, `'in'` goes against it, `'both'` ignores it | Ignored | A self-loop adds nothing: its node is already in the sample | Stays within the seeds' reach; fewer rows when it is smaller than `maxNodes` | Seeded (`seed`, default 42), with the fixed SplitMix64 neighbour sampling uses: the same seed returns the same rows in the same order; with `perNode: -1` (default) nothing is random | None: `node, hop`, seeds at hop 0, at most `perNode` new neighbours per node per wave |
+| Ego network | sample.egoNetwork, egoNetwork, ego, egoGraph | `direction`: `'out'` (default) follows each relationship, `'in'` goes against it, `'both'` ignores it | Ignored: hops, not weighted distance | A self-loop adds nothing | Only the seeds' own components | Not random; ordered by distance, then node id | None: `node, distance`, each node at its smallest number of hops from a seed, up to `hops` (default 1) |
+| Random walk sampling | sample.randomWalk, randomWalkSample, randomWalkSampling | `direction`: `'out'` (default) follows each relationship, `'in'` goes against it, `'both'` ignores it | Ignored: each step is uniform over neighbours | A self-loop is a step like any other | A walk cannot leave its seeds' components: fewer than `size` rows when they hold fewer nodes, or `maxSteps` (default `100 * size`) runs out | Seeded (`seed`, default 42), with the fixed SplitMix64 neighbour sampling uses: the same seed returns the same rows in the same order | None: `node, position`, first-visit order; restarts at a uniformly chosen seed with `restartProbability` (default 0.15) or at a dead end |
+| Stratified sampling | sample.stratified, stratifiedSample, stratifiedSampling | Not applicable: reads node labels, not relationships | Not applicable | Not applicable | Every node is in exactly one stratum, its labels sorted and joined with `:`; an unlabelled node is in `""` | Seeded (`seed`, default 42), with the fixed SplitMix64 neighbour sampling uses: the same seed returns the same rows in the same order; members are taken in id order before the draw | `fraction`: the nearest whole number of each stratum (a stratum can round to 0); `perStratum`: that many, or the whole stratum when it is smaller. `node, stratum`, by stratum, then node id |
 | Topological sort | topologicalSort, toposort | Out-edges | Ignored | A self-loop keeps the in-degree above 0 forever, so the graph reports as cyclic | All components emitted in one order, interleaved by index | The smallest ready index | None |
 | Cycle detection | cycleDetection, findCycle | Out-edges | Ignored | Detected: a self-loop is a one-node cycle | The search restarts from every unvisited node | The first back edge, from the lowest start index | None |
 | Max flow | maxFlow | Out-edges; each arc gets a reverse arc at capacity 0 | Used as capacity, 1.0 when absent; parallel edges sum | Inert | An unreachable sink is a flow of 0. A node that is not in the graph, and a source equal to the sink, are refused | The augmenting path comes from a hash-ordered scan, so **which** path is chosen varies; the flow value does not **(differs)** | None: the raw flow |
@@ -142,6 +175,7 @@ road not taken rather than left implicit.
 | Overlap coefficient | overlap, overlapCoefficient | Symmetrised neighbour sets | Ignored | Excluded from the neighbour set | Refuses when the smaller set is empty | Nothing to break | Divided by `min(\|A\|,\|B\|)` |
 | Common neighbours | commonNeighbors, commonNeighbours | Symmetrised neighbour sets | Ignored | Excluded from the neighbour set | Pairs scoring 0 never appear | Score descending, then both node ids ascending | None: a raw count |
 | Adamic-Adar | adamicAdar | Symmetrised neighbour sets | Ignored | Excluded from the neighbour set | Pairs scoring 0 never appear | Score descending, then both node ids ascending; the sum is taken in sorted order so the float is reproducible | None: the raw sum of `1/ln(deg)` |
+| Negative sampling | negativeSampling, negativeSamples | Symmetrised: a pair connected in either direction is never a negative | Ignored | Never a negative: a node is not paired with itself | Pairs may span components, except `khop`, which stays within one by definition | Seeded (`seed`, default 42): the same seed returns the same pairs in the same order | None: `node1, node2` with the smaller id first, no pair twice; fewer than `count` rows when fewer exist |
 | Effective size | effectiveSize | Symmetrised neighbour sets | Ignored: the unweighted form | Excluded from the neighbour set | Refuses for an isolated node | Nothing to break | None: `n - 2t/n`, between 1 and the degree |
 | Constraint | constraint, burtConstraint | Symmetrised neighbour sets | Ignored: each tie is a uniform `1/\|N\|` **(differs)** | Excluded from the neighbour set | Refuses for an isolated node | The summation order is sorted so the float sum is reproducible | None: Burt's sum of squared proportions |
 
@@ -207,6 +241,7 @@ returns, and `node` in those rows carries the written property.
 | Greedy colouring | colouring | colour |
 | Effective size, Burt's constraint | effectiveSize, constraint | value |
 | Bellman-Ford | bellmanFord | distance |
+| Train/val/test split | split, trainTestSplit | split |
 
 The list is `AlgorithmOperator::WRITE_BACK`; `tests/algorithm_write_back.rs`
 runs every entry, under every alias, and fails if this table misses one.
@@ -301,6 +336,68 @@ What it refuses:
 - a `graph` that names no projection, or is not a non-empty string;
 - a `graph` an algorithm never takes a view from, rather than ignoring it.
 
+## Incremental updates
+
+`incremental: true` keeps an algorithm's result with the graph between calls
+and updates it from what was added since, instead of computing it again from
+the whole graph (ALGO-14):
+
+```cypher
+CALL algo.pageRank({incremental: true}) YIELD node, score
+
+CALL algo.wcc({incremental: true}) YIELD node, componentId
+
+CALL algo.degree({incremental: true}) YIELD node, score
+```
+
+The first call builds the result as a plain call does and keeps it. A later
+call reads the nodes and relationships created since and applies just those,
+so one new relationship costs about what it changes rather than a full run.
+`label` and `edgeType` work as they do without the key; each combination of
+them -- and, for PageRank, each `damping` -- keeps its own result.
+
+What it promises against a plain call on the same graph:
+
+| Algorithm | Same answer? |
+|---|---|
+| `algo.degree` | Exactly the same scores. |
+| `algo.wcc` | The same components. The first call's `componentId`s are the plain call's; after that an untouched component keeps its id, and two components that merge take one of their ids, which a plain call may number differently. Compare which nodes share an id, not the ids. |
+| `algo.pageRank` | The same fixed point, to within an L1 distance of `2 * 1e-4 / (1 - damping)` (1.3e-3 at 0.85) on a graph with no dangling nodes. A plain call stops after `iterations` (20), which leaves more error than that; `iterations: 1000` is the plain call to compare against. |
+
+When it computes from scratch instead -- still the right answer, at a plain
+call's cost:
+
+- **anything was deleted** -- a node or a relationship -- **or a node gained or
+  lost a label**, since the last call. Deletions are not applied as updates: a
+  removed relationship can split a component or move PageRank mass anywhere;
+- more nodes and relationships were added since the last call than the graph's
+  log of additions keeps -- between half a million and a million, depending on
+  when it last made room (`MAX_RECORDED_ADDITIONS`);
+- after the update, the result's node count (or, with no filter, its
+  relationship count) differs from the graph's. Every write is meant to reach
+  the update; this check turns one that did not into a recompute rather than
+  a wrong answer.
+
+What it keeps, and where:
+
+- with the graph, in memory, per tenant. A restart forgets it, as it forgets
+  projections;
+- at most 8 results per graph; the least recently used goes first. A PageRank
+  result holds a copy of the graph's adjacency, so this bounds the memory it
+  can hold to a few times the graph's own relationship arrays.
+
+What it refuses:
+
+- `incremental` on any other algorithm (`unknown config key`). Closeness,
+  betweenness and the like depend on paths through the whole graph, which one
+  new relationship can change anywhere;
+- an `incremental` that is not `true` or `false`;
+- `incremental: true` with `graph`: a projection is a snapshot, and the
+  incremental result follows the live graph;
+- `incremental: true` with `iterations` on PageRank: it runs until every
+  residual is small, not for a number of iterations;
+- a `damping` that is not above 0 and below 1.
+
 ## Embeddings
 
 **`gds.fastRP` and `gds.node2vec` are the one exception to "`gds.*` is the
@@ -316,10 +413,30 @@ Both write a vector as a node property (`writeProperty`, default `embedding`)
 rather than only streaming it -- ML-06 asks for the result "stored as vector
 properties". They write whether or not `writeProperty` is given, which the
 algorithms under "Write-back" above do only when asked; that is the
-deliberate exception, documented at the call site. Both require write access (`CALL ... YIELD node, embedding` through
-`MutQueryExecutor`) for that reason, and both are seeded and reproducible: no
-call to a clock or a process RNG, every random draw is a pure function of
-`(seed, node index, dimension index)` computed with SplitMix64.
+deliberate exception, documented at the call site. Both require write access
+(`CALL ... YIELD node, embedding` through `MutQueryExecutor`) for that reason,
+and both are seeded and reproducible: no call to a clock or a process RNG,
+every random draw is a pure function of `(seed, node index, dimension index)`
+computed with SplitMix64.
+
+| Config | Effect | Access |
+|---|---|---|
+| (none), or `write: true` | Stores `embedding` on every node in scope and yields it | Write |
+| `writeProperty: 'p'` | Stores `p` instead | Write |
+| `write: false` | Yields the rows and stores nothing (#1736) | Read |
+| `write: false, writeProperty: 'p'` | Refused: it asks for no write and for one | -- |
+
+The stored value is a `Vector` (`f32` per dimension), the type the vector index
+reads directly, so an index on the property finds a node by its own embedding
+with no conversion (`tests/graph_embeddings.rs`). The yielded
+`embedding` carries the same `f32` values widened back to floats, so a stream
+returns exactly what a write would have stored. A list literal stays 64-bit
+(#628); the narrowing applies to stored embeddings only.
+
+Running the call again overwrites the stored vectors, which is how they are
+refreshed. Nothing records which run, config or seed produced a stored vector:
+versioning (ML-06's "versioned") is not built. `mutate` mode is not built either,
+because a projection cannot hold a property yet (ALGO-05).
 
 **node2vec here runs the real biased 2nd-order random walks (`returnFactor` =
 p, `inOutFactor` = q) but embeds them with a random-projection of the walks'
@@ -332,12 +449,60 @@ drop-in replacement for a from-scratch SGNS-trained node2vec.
 | FastRP | fastRP | Both, symmetrised: successors and predecessors are merged into one neighbour list before propagating | Ignored | Counted twice: a self-loop's target appears in both the out- and in-neighbour list that gets merged | An isolated node's row is the zero vector: nothing propagates into it at any depth | Not applicable: one row per node, no ranking | L2-normalised per row by default (`normalize: true`); deterministic given `seed`, no RNG |
 | node2vec | node2vec | Both, symmetrised, the same way as FastRP, for both the walk and the co-occurrence projection | Ignored | A self-loop is a neighbour like any other and can be walked to and from | An isolated node's walk never leaves it, so it records no co-occurrence pair and its row is the zero vector | Not applicable: one row per node, no ranking | L2-normalised per row; deterministic given `seed`, no RNG. **Not skip-gram-trained (differs)** -- see above |
 
+## Training datasets
+
+A split that puts the same entity, the same community, the same source or a
+later timestamp on both sides of the train/test boundary lets a model score
+well by recognising what it was trained on (ML-05). `split` keeps whole groups
+on one side; `splitLeakage` reads a stored split back and lists every leak
+across it, so a clean split returns no rows and a naive one is measured.
+
+```cypher
+CALL algo.split({strategy: 'entity', label: 'Record', edgeType: 'SAME_AS',
+                 ratios: [0.8, 0.1, 0.1], seed: 7, writeProperty: 'split'})
+YIELD node, split RETURN split, count(*);
+
+CALL algo.splitLeakage({strategy: 'entity', label: 'Record', edgeType: 'SAME_AS', hops: 3})
+YIELD node1, node2, split1, split2, reason RETURN count(*) AS leaks;
+```
+
+Strategies: `entity` (components of `edgeType`), `community` (Louvain),
+`source` (a value of `property`), `time` (`property` as a number or a
+date/datetime: earliest to train, latest to test) and `random`, the negative
+control, which `splitLeakage` refuses because it keeps nothing together.
+A node missing the `property` a strategy reads is refused, not dropped.
+**Sizes are approximate when groups are large**: a group is never cut to hit a
+ratio, and placing them largest first keeps the overshoot to one group per split.
+
+| Algorithm | Cypher name | Directedness | Weights | Self-loops | Disconnected | Tie-breaking | Normalisation |
+|---|---|---|---|---|---|---|---|
+| Train/val/test split | split, trainTestSplit | entity: weak components of `edgeType`, direction ignored; community: Louvain's symmetrised graph; time, source, random: edges unused | Ignored | entity: a self-loop links a record to itself, so it changes no group | Each component, community or source is a group of its own; an isolated node is a group of one | Groups are shuffled by `seed`, placed largest first, each into the split furthest below its target, the earlier split on a tie; time: ordered by time then node id, and equal times share a split | Ratios must sum to 1; `[train, test]` or `[train, val, test]`. Reproducible from `seed` |
+| Split leakage check | splitLeakage, leakageCheck | entity: walks `edgeType` in both directions up to `hops` (default 3); community: Louvain recomputed on the graph as it is now; time, source: edges unused | Ignored | entity: a self-loop is walked like any edge and never pairs a node with itself | Nodes in different components are never a leak; every node in scope must hold a split, or the call is refused | Rows ordered by node ids; community and source report one row per group and pair of splits it spans, with its smallest node on each side | None: one row per leak, so `count(*)` is the leakage figure; an equal time across a boundary is not a leak |
+| Benchmark contamination | contamination, ngramOverlap, contaminationCheck | No edges: it compares the text property of the `corpusLabel` nodes with that of the `benchmarkLabel` nodes | Ignored | Not applicable; a node with both labels is never paired with itself | Not applicable: every corpus text is compared with every benchmark item; an empty text (no tokens) never matches; a label with no nodes, or a node without a string text, is refused | Rows by overlap, highest first, then corpus node id, then benchmark node id | `overlap` = the benchmark item's distinct word n-grams found in the corpus text / all of its distinct n-grams, in (0, 1]; text lower-cased and split on every non-alphanumeric character; an item shorter than `n` tokens is one gram, its whole sequence |
+
+`contamination` checks the other direction (ML-12): whether a training corpus
+already contains the items of a test set. The benchmark is whatever is loaded
+under `benchmarkLabel`; none ships with the engine. A pair is reported when at
+least `minOverlap` (default 0.5) of the benchmark item's word `n`-grams
+(default 8) occur in the corpus text, so a question quoted verbatim inside a
+long document scores 1.0.
+
+```cypher graph=benchmark-contamination
+CALL algo.contamination({corpusLabel: 'Doc', benchmarkLabel: 'Question',
+                         property: 'text', n: 8, minOverlap: 0.5})
+YIELD corpus, benchmark, shared, ngrams, overlap
+RETURN count(DISTINCT benchmark) AS seenQuestions;
+```
+
+Exact overlap only: a paraphrase shares no long n-grams and is not found, and
+a small `n` (2 or 3) reports common phrases rather than copying.
+
 ## Not a graph algorithm
 
 | Algorithm | Cypher name | Directedness | Weights | Self-loops | Disconnected | Tie-breaking | Normalisation |
 |---|---|---|---|---|---|---|---|
 | PCA | pca | No edges: it reads numeric node properties | Node properties, not edge weights; a non-numeric or missing value is the caller's to handle | Not applicable | Not applicable: there is no graph | Components in eigenvalue-descending order; equal eigenvalues give an arbitrary but reproducible basis | Centred by default, scaled on request. **Component sign is not fixed** **(differs)**. Deterministic: a fixed start vector and a seeded RNG |
-| Optimisation solvers | or.solve | Not applicable | Not applicable | Not applicable | Not applicable | Solver-specific; every solver is seed-reproducible (OPT-08) | Solver-specific. Every row carries `objective`, `feasible`, `gap` and `total_time_ms` (OPT-09); `fitness` includes the constraint penalty, `objective` does not |
+| Optimisation solvers | or.solve | Not applicable | Not applicable | Not applicable | Not applicable | Solver-specific; every solver is seed-reproducible (OPT-08) | Solver-specific. Every row carries `objective`, `feasible`, `gap`, `iterations`, `max_iterations` and `total_time_ms` (OPT-09), multi-objective rows included, and `evaluations` and `stopped_by` (`iterations`, `time_budget` or `evaluation_budget`) for the optional `timeBudgetMs` and `maxEvaluations` limits (OPT-11); `fitness` includes the constraint penalty, `objective` does not |
 
 ## Where a convention differs from the obvious one
 

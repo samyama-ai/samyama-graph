@@ -1,7 +1,7 @@
 //! HTTP handlers for the Visualizer API
 
 use crate::graph::PropertyValue;
-use crate::http::server::{AppState, Subject};
+use crate::http::server::{AppState, AuditEnabled, AuditedChange, Subject};
 use crate::query::Value;
 use axum::http::StatusCode;
 use axum::{
@@ -58,13 +58,64 @@ pub struct QueryRequest {
     /// before anything runs.
     #[serde(default)]
     pub read_only: bool,
+    /// Return `snapshot_hash`, the content hash of the graph the statement saw
+    /// (TRUST-06, #1706). Opt-in: the hash is one pass over the graph the first
+    /// time after a write, so it is computed only for a caller that asks.
+    #[serde(default)]
+    pub include_snapshot_hash: bool,
+    /// `CYPHER plan=N` as a body field (LANG-06, #2252): run the N-th
+    /// candidate plan of each MATCH. Exactly as if the query began with
+    /// `CYPHER plan=N`, so a plan the query does not have is refused, never
+    /// run as plan 1.
+    ///
+    /// The field used to be absent, and serde dropped it: a `plan` key came
+    /// back 200 with the default plan, which reads exactly like a forced plan
+    /// that happened to equal it.
+    #[serde(default)]
+    pub plan: Option<usize>,
+    /// `CYPHER planner=…` as a body field: `cost` or `legacy` (#2252).
+    #[serde(default)]
+    pub planner: Option<String>,
+    /// `CYPHER runtime=…` as a body field: `volcano`, the one runtime (#2252).
+    #[serde(default)]
+    pub runtime: Option<String>,
+}
+
+/// Fold the body's `plan`, `planner` and `runtime` fields into the query
+/// text as a `CYPHER` prefix (#2252), so they are checked by the same code
+/// as the prefix and cannot mean anything it does not.
+///
+/// A value is spliced into the statement, so it must be the shape an option
+/// value is (letters, digits, `_`, `-`, `.`); anything else is refused here
+/// rather than parsed as Cypher.
+fn apply_plan_fields(payload: &mut QueryRequest) -> Result<(), String> {
+    let mut opts = Vec::new();
+    for (key, value) in [("planner", &payload.planner), ("runtime", &payload.runtime)] {
+        if let Some(v) = value {
+            let shaped = !v.is_empty()
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if !shaped {
+                return Err(format!(
+                    "`{key}` must be a bare word such as \"cost\"; got {v:?}"
+                ));
+            }
+            opts.push(format!("{key}={v}"));
+        }
+    }
+    if let Some(n) = payload.plan {
+        opts.push(format!("plan={n}"));
+    }
+    if !opts.is_empty() {
+        payload.query = format!("CYPHER {} {}", opts.join(" "), payload.query);
+    }
+    Ok(())
 }
 
 /// The request's parameters as bound values, or the 400 the caller gets.
 ///
 /// Two refusals, both before the query runs: a value that cannot be
 /// represented exactly, and a key the query never mentions.
-fn bound_params(payload: &QueryRequest) -> Result<crate::query::BoundParams, String> {
+pub(crate) fn bound_params(payload: &QueryRequest) -> Result<crate::query::BoundParams, String> {
     let bound = crate::query::bind::properties_from_json(&payload.params)?;
     crate::query::bind::reject_unused(&payload.query, &bound)?;
     Ok(bound)
@@ -118,7 +169,13 @@ pub(crate) fn reject_foreign_graph(graph: &str) -> Option<axum::response::Respon
 }
 
 /// Request for exporting a query result as Arrow or Parquet (#1097).
+///
+/// `deny_unknown_fields` because a field this struct did not declare was
+/// dropped with HTTP 200: `seed` was, and the bytes came back identical to the
+/// call without it, so a caller believed a sample was seeded when it was not
+/// (ML-08, #1747).
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportRequest {
     pub query: String,
     #[serde(default = "default_graph")]
@@ -127,6 +184,48 @@ pub struct ExportRequest {
     /// one that needs no intermediate file at either end.
     #[serde(default = "default_export_format")]
     pub format: String,
+    /// Seeds `rand()` and `randomUUID()` for this statement, so the same query
+    /// over the same graph with the same seed returns the same bytes.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// The graph this export must run against, as an earlier export's
+    /// manifest reported it. When the graph's content hash differs, the export
+    /// is refused with 409 instead of quietly building a different dataset.
+    #[serde(default)]
+    pub snapshot_hash: Option<String>,
+}
+
+/// The manifest an export carries (ML-08, #1747): what the bytes are, and
+/// everything needed to rebuild them -- `(snapshot_hash, query, seed)` plus
+/// the format and the engine whose random stream the seed drove.
+#[derive(Serialize)]
+pub struct DatasetManifest {
+    pub snapshot_hash: String,
+    pub query: String,
+    pub seed: Option<u64>,
+    pub format: String,
+    pub graph: String,
+    pub engine_version: String,
+    pub rows: usize,
+    pub content_hash: String,
+}
+
+/// JSON with every non-ASCII character escaped, so it can travel as an HTTP
+/// header value: a query can hold any text, and a header holds ASCII.
+fn ascii_json(value: &impl Serialize) -> String {
+    let json = serde_json::to_string(value).unwrap_or_default();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{:04x}", u));
+            }
+        }
+    }
+    out
 }
 
 fn default_export_format() -> String {
@@ -146,8 +245,20 @@ fn default_export_format() -> String {
 pub async fn export_handler(
     State(state): State<AppState>,
     subject: Option<Extension<Subject>>,
-    Json(payload): Json<ExportRequest>,
+    body: Result<Json<ExportRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
+    // 400 naming the field, rather than axum's bare 422: an unknown field is
+    // now refused, and the caller who typed `sed` needs to be told which one.
+    let payload = match body {
+        Ok(Json(p)) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid export request: {}", e.body_text()) })),
+            )
+                .into_response()
+        }
+    };
     // Export runs its statement, writes included, so it is checked the same
     // way as `/api/query`.
     if let Some(Extension(Subject(user))) = &subject {
@@ -186,15 +297,38 @@ pub async fn export_handler(
     // Nodes are resolved to the store's merged view *inside* the read guard, so
     // export renders their real properties without holding the lock through
     // Parquet encoding (#545).
-    let batch = {
-        let store_guard = state.store.read().await;
-        state
+    //
+    // The content hash is taken under the same guard as the query, so it names
+    // the graph the rows were read from and not one a write produced between.
+    let (batch, snapshot_hash) = {
+        let store_guard = crate::store_lock::read(&state.store).await;
+        let snapshot_hash = crate::snapshot::content_hash::cached_content_hash(&store_guard);
+        if let Some(pinned) = &payload.snapshot_hash {
+            if *pinned != snapshot_hash {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!(
+                            "the graph is not the one this export was pinned to: its content \
+                             hash is {snapshot_hash}, not {pinned}. Load that snapshot to \
+                             rebuild the dataset, or drop `snapshot_hash` to export from the \
+                             graph as it is now."
+                        ),
+                        "snapshot_hash": snapshot_hash,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        let _seeded = payload.seed.map(crate::query::executor::operator::statement_rng::seed);
+        let batch = state
             .engine
             .execute(&payload.query, &*store_guard)
             .map(|mut b| {
                 crate::export::resolve_nodes(&mut b, &*store_guard);
                 b
-            })
+            });
+        (batch, snapshot_hash)
     };
     let batch = match batch {
         Ok(b) => b,
@@ -251,6 +385,32 @@ pub async fn export_handler(
             );
             if let Ok(v) = format!("attachment; filename=\"{filename}\"").parse() {
                 headers.insert(axum::http::header::CONTENT_DISPOSITION, v);
+            }
+            // The dataset manifest (ML-08, #1747), in headers for the same
+            // reason as the CSV report: the body is the file. The three
+            // headers anyone needs most are also given on their own.
+            let manifest = DatasetManifest {
+                snapshot_hash: snapshot_hash.clone(),
+                query: payload.query.clone(),
+                seed: payload.seed,
+                format: format.clone(),
+                graph: payload.graph.clone(),
+                engine_version: crate::VERSION.to_string(),
+                rows: batch.records.len(),
+                content_hash: crate::snapshot::content_hash::bytes_hash(&bytes),
+            };
+            for (name, value) in [
+                ("x-samyama-dataset-manifest", ascii_json(&manifest)),
+                ("x-samyama-snapshot-hash", manifest.snapshot_hash.clone()),
+                ("x-samyama-content-hash", manifest.content_hash.clone()),
+                (
+                    "x-samyama-seed",
+                    manifest.seed.map(|s| s.to_string()).unwrap_or_else(|| "none".to_string()),
+                ),
+            ] {
+                if let Ok(v) = value.parse() {
+                    headers.insert(axum::http::HeaderName::from_static(name), v);
+                }
             }
             if let Some(r) = &csv_report {
                 // Header values are ASCII-only; the report is counts and field
@@ -395,6 +555,41 @@ pub struct QueryResponse {
     /// CALL subquery).
     #[serde(skip_serializing_if = "Option::is_none")]
     plan_hash: Option<String>,
+    /// Content hash of the graph the statement saw, `sha256:<hex>` (TRUST-06,
+    /// #1706), when the request set `include_snapshot_hash`. The same value
+    /// `snapshot export` reports for the same data, and the same after a
+    /// restart, because it is computed from the data, not from a counter.
+    /// Taken while the statement's lock is still held, so it is the data this
+    /// result was computed against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_hash: Option<String>,
+    /// What this statement cost (#2079, COST-06).
+    stats: QueryStats,
+}
+
+/// What one statement cost, on every query response (#2079, COST-06).
+///
+/// Only what is measured for free: two clock readings around work the handler
+/// does anyway, and counts it already holds. Rows examined and peak memory
+/// are not here: either needs a counter in every operator on every query, and
+/// `PROFILE` already reports rows per operator for a query worth looking at.
+#[derive(Serialize, Debug, Clone, Copy, Default)]
+pub struct QueryStats {
+    /// Parsing, planning and running the statement, in milliseconds. A result
+    /// served from the result cache reports the lookup, not the original run.
+    pub elapsed_ms: f64,
+    /// Waiting for the store's read or write lock before the statement could
+    /// start. Contention shows here and not in `elapsed_ms`. `0` inside a
+    /// transaction, which already holds the lock.
+    pub lock_wait_ms: f64,
+    /// Rows in the result.
+    pub rows: usize,
+    /// Whether the statement was run as a write.
+    pub is_write: bool,
+}
+
+pub(crate) fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
 }
 
 /// Handler for Cypher queries
@@ -408,7 +603,7 @@ pub struct QueryResponse {
 /// Synchronous, and called while the store guard is already held: a `RecordBatch` is not
 /// `Send`, so awaiting anything after the query has run would make the handler's future
 /// non-`Send`.
-fn merged_node_properties(
+pub(crate) fn merged_node_properties(
     records: &[crate::query::Record],
     store: &crate::graph::GraphStore,
 ) -> HashMap<u64, HashMap<String, PropertyValue>> {
@@ -429,7 +624,7 @@ fn merged_node_properties(
 ///
 /// A statement that does not parse is let through: it fails with its parse
 /// error on the read path, which cannot write.
-fn read_only_refusal(state: &AppState, payload: &QueryRequest) -> Option<axum::response::Response> {
+pub(crate) fn read_only_refusal(state: &AppState, payload: &QueryRequest) -> Option<axum::response::Response> {
     if !payload.read_only
         || !state
             .engine
@@ -455,8 +650,49 @@ pub async fn query_handler(
     State(state): State<AppState>,
     subject: Option<Extension<Subject>>,
     headers: axum::http::HeaderMap,
+    Json(mut payload): Json<QueryRequest>,
+) -> axum::response::Response {
+    // The graph is in the body, which the request layer never reads; name it
+    // on the request's span here so every event below carries it (#2076).
+    tracing::Span::current().record("tenant", crate::logging::loggable_name(&payload.graph));
+    // Before anything reads the statement: authorization, the read-only check
+    // and the audit hash all see the query that runs (#2252).
+    if let Err(e) = apply_plan_fields(&mut payload) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e, "code": crate::query::error_code::BAD_ARGUMENT })),
+        )
+            .into_response();
+    }
+    // What the audit layer cannot see from outside: it never reads the body,
+    // so the statement's kind, graph and hash travel back on the response
+    // (#2081). A statement that does not parse counts as a write, as on RESP.
+    let audit = crate::http::server::AuditedQuery {
+        tenant: payload.graph.clone(),
+        is_write: state.engine.statement_is_write(&payload.query).unwrap_or(true),
+        query_hash: crate::http::server::query_hash(&payload.query),
+    };
+    let mut res = run_query(State(state), subject, headers, Json(payload))
+        .await
+        .into_response();
+    res.extensions_mut().insert(audit);
+    res
+}
+
+async fn run_query(
+    State(state): State<AppState>,
+    subject: Option<Extension<Subject>>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<QueryRequest>,
 ) -> impl IntoResponse {
+    // A named subgraph of the tenant graph is addressed by `graph` (#337).
+    if payload.graph != default_graph() {
+        let scope = crate::store_lock::read(&state.store).await.subgraph(&payload.graph);
+        if let Some(scope) = scope {
+            return crate::http::subgraphs::query_subgraph(&state, subject, &headers, &payload, &scope).await;
+        }
+    }
+
     // Tenant binding and the statement's role (#1328). The route itself was
     // let through at Read by `require_credential`.
     if let Some(Extension(Subject(user))) = &subject {
@@ -478,7 +714,8 @@ pub async fn query_handler(
             Json(serde_json::json!({
                 "error": format!(
                     "This build serves a single graph ('{}'); the requested graph '{}' does not \
-                     exist and the argument cannot be honoured. Previously it was ignored and \
+                     exist, no named subgraph has that name, and the argument cannot be \
+                     honoured. Previously it was ignored and \
                      the query silently ran against '{}', merging datasets. Omit the argument, \
                      or use a separate data directory per dataset.",
                     default_graph(), payload.graph, default_graph()
@@ -546,11 +783,17 @@ pub async fn query_handler(
     }
 
     let snapshot_version: u64;
+    let snapshot_hash: Option<String>;
+    let want_hash = payload.include_snapshot_hash;
+    let mut stats = QueryStats { is_write, ..QueryStats::default() };
+    let asked = std::time::Instant::now();
     let (result, full_props) = if is_write {
         // `mutate` records the changes and persists them: a write here used to reach
         // memory only, and returned 200 all the same (#1094).
         let (result, version, props) = state
             .mutate(&payload.graph, |store| {
+                stats.lock_wait_ms = ms(asked.elapsed());
+                let started = std::time::Instant::now();
                 let result = state.engine.execute_mut_with_params_within(
                     &payload.query,
                     store,
@@ -558,17 +801,27 @@ pub async fn query_handler(
                     &params,
                     time_limit,
                 );
+                stats.elapsed_ms = ms(started.elapsed());
                 let props = result
                     .as_ref()
                     .map(|b| merged_node_properties(&b.records, store))
                     .unwrap_or_default();
-                (result, store.current_version, props)
+                let hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(store));
+                (result, (store.current_version, hash), props)
             })
             .await;
-        snapshot_version = version;
+        (snapshot_version, snapshot_hash) = version;
         (result, props)
     } else {
-        let store_guard = state.store.read().await;
+        let store_guard = {
+            use tracing::Instrument;
+            // A stage of the request's trace (#2077).
+            crate::store_lock::read(&state.store).instrument(tracing::debug_span!("samyama.lock.acquire", mode = "read")).await
+        };
+        // Measured after the span closes, so the wait in `stats` is the wait
+        // the trace shows (#2079).
+        stats.lock_wait_ms = ms(asked.elapsed());
+        let started = std::time::Instant::now();
         // The result cache is keyed on the statement text, which does not say which
         // dialect it was read under, so a GQL request must not be served from it until
         // the key carries the dialect. Bypassing is the conservative half of that:
@@ -596,10 +849,12 @@ pub async fn query_handler(
                 requested_dialect(&payload),
             )
         };
+        stats.elapsed_ms = ms(started.elapsed());
         // Read while the guard is still held: taken afterwards it could name a
         // version this result was not computed against, which is worse than
         // no provenance at all.
         snapshot_version = store_guard.current_version;
+        snapshot_hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(&store_guard));
         let props = result
             .as_ref()
             .map(|b| merged_node_properties(&b.records, &store_guard))
@@ -607,7 +862,7 @@ pub async fn query_handler(
         (result, props)
     };
 
-    render_query_result(result, &full_props, served_from_cache, snapshot_version)
+    render_query_result(result, &full_props, served_from_cache, snapshot_version, snapshot_hash, stats)
 }
 
 /// The media type a client sends in `Accept` to ask for a streamed result.
@@ -637,7 +892,7 @@ fn stream_stall_budget() -> std::time::Duration {
 }
 
 /// Did the client ask for `application/x-ndjson`?
-fn accepts_ndjson(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn accepts_ndjson(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get_all(axum::http::header::ACCEPT)
         .iter()
@@ -721,14 +976,28 @@ async fn stream_query(
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamMsg>(STREAM_CHANNEL_CHUNKS);
-    let guard = std::sync::Arc::clone(&state.store).read_owned().await;
+    let guard = {
+        use tracing::Instrument;
+        // A stage of the request's trace (#2077).
+        crate::store_lock::read_owned(std::sync::Arc::clone(&state.store))
+            .instrument(tracing::debug_span!("samyama.lock.acquire", mode = "read"))
+            .await
+    };
     let engine = std::sync::Arc::clone(&state.engine);
     let time_limit = state.query_time_limit(&payload.graph);
     let runtime = tokio::runtime::Handle::current();
     let stall = stream_stall_budget();
+    let want_hash = payload.include_snapshot_hash;
     let query = payload.query;
+    // A blocking thread inherits neither the caller's span nor its subscriber;
+    // carry both across, so a slow streamed query is logged under its request
+    // like any other, by the same subscriber (#2076).
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(|d| d.clone());
 
     tokio::task::spawn_blocking(move || {
+        let _subscriber = tracing::dispatcher::set_default(&dispatch);
+        let _request = span.enter();
         // A send that waits at most `stall` for room in the channel.
         let send = |msg: StreamMsg| -> Result<(), String> {
             match runtime.block_on(tokio::time::timeout(stall, tx.send(msg))) {
@@ -742,12 +1011,19 @@ async fn stream_query(
             }
         };
         let snapshot_version = guard.current_version;
+        // Opt-in, as on the buffered path (#1706); computed under the same read
+        // lock the rows are streamed from.
+        let snapshot_hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(&guard));
         let header = |columns: &[String]| {
-            let mut line = serde_json::to_vec(&json!({
+            let mut head = json!({
                 "columns": columns,
                 "snapshot_version": snapshot_version,
                 "engine_version": crate::VERSION,
-            }))
+            });
+            if let Some(h) = &snapshot_hash {
+                head["snapshot_hash"] = json!(h);
+            }
+            let mut line = serde_json::to_vec(&head)
             .unwrap_or_default();
             line.push(b'\n');
             line
@@ -874,6 +1150,7 @@ async fn query_in_transaction(
         .statement_is_write(&payload.query)
         .unwrap_or(false);
     let time_limit = state.query_time_limit(&payload.graph);
+    let started = std::time::Instant::now();
     let result = if is_write {
         state.engine.execute_mut_with_params_within(
             &payload.query,
@@ -887,12 +1164,17 @@ async fn query_in_transaction(
             .engine
             .execute_with_params_within(&payload.query, store, params, time_limit)
     };
+    let stats = QueryStats { elapsed_ms: ms(started.elapsed()), is_write, ..QueryStats::default() };
     let props = result
         .as_ref()
         .map(|b| merged_node_properties(&b.records, store))
         .unwrap_or_default();
     let version = store.current_version;
-    render_query_result(result, &props, false, version)
+    // Inside a transaction: the data this transaction sees, uncommitted writes included.
+    let hash = payload
+        .include_snapshot_hash
+        .then(|| crate::snapshot::content_hash::cached_content_hash(store));
+    render_query_result(result, &props, false, version, hash, stats)
 }
 
 /// One result row as JSON, in column order.
@@ -1028,14 +1310,17 @@ fn render_value(
     }
 }
 
-fn render_query_result(
+pub(crate) fn render_query_result(
     result: Result<crate::query::RecordBatch, Box<dyn std::error::Error>>,
     full_props: &HashMap<u64, HashMap<String, PropertyValue>>,
     served_from_cache: bool,
     snapshot_version: u64,
+    snapshot_hash: Option<String>,
+    stats: QueryStats,
 ) -> axum::response::Response {
     match result {
         Ok(batch) => {
+            let stats = QueryStats { rows: batch.records.len(), ..stats };
             let mut nodes = HashMap::new();
             let mut edges = HashMap::new();
             let mut records = Vec::new();
@@ -1071,6 +1356,8 @@ fn render_query_result(
                 notifications: crate::query::executor::operator::notifications::take(),
                 snapshot_version,
                 plan_hash: batch.plan_hash.map(|h| format!("{h:016x}")),
+                snapshot_hash,
+                stats,
             })
             .into_response()
         }
@@ -1084,14 +1371,18 @@ fn render_query_result(
 
 /// Handler for system status
 pub async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let store_guard = state.store.read().await;
+    let store_guard = crate::store_lock::read(&state.store).await;
     let stats = state.engine.cache_stats();
+    // The one thing here that can stop being true of a running server: after a
+    // failed persist, every write is refused until a restart (#2082).
+    let degraded = crate::persistence::health::is_degraded();
     Json(json!({
-        "status": "healthy",
+        "status": if degraded { "degraded" } else { "healthy" },
         "version": crate::VERSION,
         "storage": {
             "nodes": store_guard.node_count(),
             "edges": store_guard.edge_count(),
+            "persistence_degraded": degraded,
         },
         "cache": {
             "hits": stats.hits(),
@@ -1099,6 +1390,56 @@ pub async fn status_handler(State(state): State<AppState>) -> impl IntoResponse 
             "size": state.engine.cache_len(),
         }
     }))
+}
+
+/// Query string for `GET /api/changes`.
+#[derive(Deserialize, Debug, Default)]
+pub struct ChangesParams {
+    /// The token from an earlier reply. Absent means "I have seen nothing".
+    pub since: Option<String>,
+}
+
+/// Names this server process in a change token. A restart starts the data
+/// counter again from zero, so without it a client holding `…-42` could see
+/// `…-42` again after a restart and forty-two writes of different data, and
+/// keep a stale view. Random, not the start time: two processes started in
+/// the same instant must still differ.
+fn process_token_prefix() -> &'static str {
+    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| uuid::Uuid::new_v4().simple().to_string()[..16].to_string())
+}
+
+/// The change token for a store: this process, and how many times its data
+/// has changed. Opaque to clients; compared only for equality.
+pub fn change_token(store: &crate::graph::GraphStore) -> String {
+    format!("{}-{}", process_token_prefix(), store.data_changes())
+}
+
+/// `GET /api/changes[?since=<token>]` — has the graph's data changed? (#1771)
+///
+/// A view that wants to stay current polls this instead of re-running its
+/// query: `changed: false` means no node, relationship, label or property
+/// changed since `since` was issued, so the result it holds is still the
+/// answer. The token moves on every data change and on nothing else -- not on
+/// reads, not on cache or index housekeeping (`GraphStore::data_changes`).
+///
+/// It says *that* the graph changed, not *what* changed: any write moves it,
+/// as any write invalidates the result cache. It errs only towards
+/// "changed": a write that fails part-way can move it too, which costs a
+/// poller one re-run, never a stale view. A token from another server
+/// process, or one that does not parse, reads as changed; the safe answer to
+/// "is my copy current?" when we cannot tell is "no".
+pub async fn changes_handler(
+    State(state): State<AppState>,
+    Query(params): Query<ChangesParams>,
+) -> impl IntoResponse {
+    let token = change_token(&*crate::store_lock::read(&state.store).await);
+    let changed = params.since.as_deref() != Some(token.as_str());
+    (
+        // A cached "unchanged" is the one wrong answer this route can give.
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "token": token, "changed": changed })),
+    )
 }
 
 /// `GET /api/algorithms/catalog` — every algorithm `CALL algo.*` runs (#2013).
@@ -1109,6 +1450,55 @@ pub async fn status_handler(State(state): State<AppState>) -> impl IntoResponse 
 pub async fn algorithm_catalog_handler() -> impl IntoResponse {
     let algorithms = crate::query::executor::algorithm_catalog::ALGORITHM_CATALOG;
     Json(json!({ "count": algorithms.len(), "algorithms": algorithms }))
+}
+
+/// The RocksDB stall gauges `/metrics` serves (#2128). Gauges: each is the
+/// state at the moment of the scrape, not a count over time.
+fn render_rocksdb_stalls(s: &crate::persistence::StallStats) -> String {
+    let rows: [(&str, &str, u64); 7] = [
+        (
+            "samyama_rocksdb_write_stopped",
+            "1 while RocksDB has stopped writes until a flush or compaction catches up (rocksdb.is-write-stopped). A write statement holds the graph write lock while it waits.",
+            u64::from(s.write_stopped),
+        ),
+        (
+            "samyama_rocksdb_delayed_write_rate_bytes",
+            "Rate RocksDB is throttling writes to, bytes per second; 0 when writes are not delayed (rocksdb.actual-delayed-write-rate).",
+            s.delayed_write_rate,
+        ),
+        (
+            "samyama_rocksdb_l0_files",
+            "Level-0 SST files in the fullest column family (rocksdb.num-files-at-level0). Writes slow at 20 and stop at 36 by default.",
+            s.l0_files,
+        ),
+        (
+            "samyama_rocksdb_pending_compaction_bytes",
+            "Estimated bytes compaction must rewrite, over all column families (rocksdb.estimate-pending-compaction-bytes).",
+            s.pending_compaction_bytes,
+        ),
+        (
+            "samyama_rocksdb_running_compactions",
+            "Compactions running now (rocksdb.num-running-compactions).",
+            s.running_compactions,
+        ),
+        (
+            "samyama_rocksdb_running_flushes",
+            "Memtable flushes running now (rocksdb.num-running-flushes).",
+            s.running_flushes,
+        ),
+        (
+            "samyama_rocksdb_immutable_memtables",
+            "Full memtables waiting to be flushed, over all column families (rocksdb.num-immutable-mem-table).",
+            s.immutable_memtables,
+        ),
+    ];
+    let mut out = String::new();
+    for (name, help, value) in rows {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+        ));
+    }
+    out
 }
 
 /// `GET /metrics` — Prometheus text exposition (REL-10).
@@ -1124,7 +1514,7 @@ pub async fn algorithm_catalog_handler() -> impl IntoResponse {
 /// asked is worse than an absent one -- Prometheus reads a reset as a restart
 /// and produces a spike.
 pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let store_guard = state.store.read().await;
+    let store_guard = crate::store_lock::read(&state.store).await;
     let r = store_guard.memory_report();
     let stats = state.engine.cache_stats();
     let indexes = store_guard.index_memory();
@@ -1147,9 +1537,19 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     );
     gauge(
         "samyama_memory_attributed_bytes",
-        "Resident bytes attributed to the graph. An estimate from a walk of the          structures, and a floor: allocator slack and the Arc-held indexes are not          counted.",
+        "Resident bytes attributed to the graph. An estimate from a walk of the structures, and a floor: allocator slack is not counted, and the indexes are reported separately in samyama_index_memory_bytes.",
         r.attributed().to_string(),
     );
+    // What the OS says the process holds, so the estimates above have something
+    // to be compared against (#2080). Absent, not zero, where there is no
+    // procfs to read it from: a zero would plot as a process using no memory.
+    if let Some(rss) = process_resident_bytes() {
+        gauge(
+            "samyama_process_resident_memory_bytes",
+            "Resident set size of the server process, from /proc/self/status (VmRSS). Not an estimate. Its gap to attributed + index + result cache bytes is allocator slack and memory no walk reaches.",
+            rss.to_string(),
+        );
+    }
     gauge(
         "samyama_index_memory_bytes",
         "Resident bytes held by every index: property, unique constraint, full-text, vector (including its HNSW graph) and hierarchy.",
@@ -1170,6 +1570,31 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         "AST cache misses since start.",
         stats.misses().to_string(),
     );
+    // The result cache holds whole answers, up to `result_cache_budget` bytes
+    // (256 MB by default), and was on neither this page nor `/api/memory`: the
+    // biggest structure the engine keeps outside the graph was invisible
+    // (#2080).
+    let result_stats = state.engine.result_cache_stats();
+    gauge(
+        "samyama_result_cache_entries",
+        "Query results held in the result cache.",
+        state.engine.result_cache_len().to_string(),
+    );
+    gauge(
+        "samyama_result_cache_bytes",
+        "Estimated bytes held by the result cache.",
+        state.engine.result_cache_bytes().to_string(),
+    );
+    gauge(
+        "samyama_result_cache_hits",
+        "Reads answered from the result cache since start.",
+        result_stats.hits().to_string(),
+    );
+    gauge(
+        "samyama_result_cache_misses",
+        "Cacheable reads the result cache could not answer since start.",
+        result_stats.misses().to_string(),
+    );
 
     // Per-index, because "indexes cost 4 GB" and "this one index costs 4 GB"
     // lead to different actions.
@@ -1186,6 +1611,47 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         ));
     }
 
+    // Dead entries a vector index still walks through (#1972). A ratio that
+    // climbs towards a fifth means a rebuild is near; one that stays high
+    // means deletes are outpacing it.
+    out.push_str(
+        "# HELP samyama_vector_index_superseded Entries in a vector index's graph that no longer answer for a node.\n",
+    );
+    out.push_str("# TYPE samyama_vector_index_superseded gauge\n");
+    for i in &indexes {
+        if let Some(dead) = i.superseded {
+            out.push_str(&format!(
+                "samyama_vector_index_superseded{{label=\"{}\",property=\"{}\",name=\"{}\"}} {}\n",
+                i.label.replace('"', ""),
+                i.property.replace('"', ""),
+                i.name.as_deref().unwrap_or("").replace('"', ""),
+                dead
+            ));
+        }
+    }
+
+    // Clients being served now: RESP connections and HTTP requests in flight,
+    // the same count `max_connections` admits against (#1594, #2080). Absent
+    // where the server runs without a tenant manager, which counts nothing.
+    if let Some(usage) = state
+        .tenant_manager
+        .as_ref()
+        .and_then(|tm| tm.get_usage("default").ok())
+    {
+        out.push_str(&format!(
+            "# HELP samyama_active_connections Clients being served now: open RESP connections and HTTP requests in progress, as max_connections counts them. This scrape is one of them.\n\
+             # TYPE samyama_active_connections gauge\n\
+             samyama_active_connections {}\n",
+            usage.active_connections
+        ));
+    }
+    // RocksDB's write back-pressure (#2128). A write statement persists while
+    // it holds the graph's write lock, so a stalled RocksDB write is time
+    // every reader waits; these say whether that is happening. Absent on a
+    // server with no persistence, which has no RocksDB to ask.
+    if let Some(pm) = state.persistence.as_ref() {
+        out.push_str(&render_rocksdb_stalls(&pm.storage().stall_stats()));
+    }
     // Query latency last, because it is the part an operator opens this page
     // for. Everything above describes the graph; this describes what asking it
     // questions costs (REL-10).
@@ -1212,24 +1678,32 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
 ///
 /// **Every figure is an estimate and the response says so.** It is a walk of
 /// the structures, not a reading of the allocator: `HashMap` load factor,
-/// `BTreeMap` node overhead and allocator slack are not visible from here, and
-/// the `Arc`-held hierarchy and vector indexes are still not walked at all.
-/// `attributed_bytes` is a floor on the graph's footprint, not the process's
-/// RSS, and calling it `total` would invite exactly the comparison it cannot
-/// survive.
+/// `BTreeMap` node overhead and allocator slack are not visible from here.
+/// Every index, vector and hierarchy included, is in `indexes`, outside
+/// `attributed_bytes`. `attributed_bytes` is a floor on the graph's footprint,
+/// not the process's RSS, and calling it `total` would invite exactly the
+/// comparison it cannot survive.
+///
+/// The RSS is in `process`, beside what the walks account for, so the gap
+/// between them is a number on the page and not a subtraction somebody has to
+/// know to do (#2080).
 pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let store_guard = state.store.read().await;
+    let store_guard = crate::store_lock::read(&state.store).await;
     let r = store_guard.memory_report();
     let indexes = store_guard.index_memory();
     let index_bytes: usize = indexes.iter().map(|i| i.bytes).sum();
     let nodes = store_guard.node_count();
     let edges = store_guard.edge_count();
+    let result_cache_bytes = state.engine.result_cache_bytes();
+    let accounted = (r.attributed() + index_bytes + result_cache_bytes) as u64;
+    let rss = process_resident_bytes();
     Json(json!({
         "estimate": true,
         "note": concat!(
             "A walk of the graph's structures, not a reading of the allocator. ",
-            "Allocator slack, hash-map load factor and the Arc-held vector and ",
-            "hierarchy indexes are not included, so these are floors."),
+            "Allocator slack and hash-map load factor are not included, so these ",
+            "are floors. Indexes, vector and hierarchy included, are under ",
+            "indexes, outside attributed_bytes."),
         "graph": {
             "nodes": nodes,
             "edges": edges,
@@ -1258,8 +1732,71 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
         },
         "index_memory_bytes": index_bytes,
         "indexes": indexes,
+        // Outside the graph and the indexes, so outside `attributed_bytes` too.
+        "result_cache": {
+            "entries": state.engine.result_cache_len(),
+            "bytes": result_cache_bytes,
+            "budget_bytes": state.engine.result_cache_budget(),
+        },
+        // The one figure here that is a reading and not an estimate. Null where
+        // the platform has no procfs. The gap is signed: the walks count
+        // capacity, so on a small graph they can exceed what is resident, and
+        // clamping that to 0 would hide an over-count.
+        "process": {
+            "resident_bytes": rss,
+            "accounted_bytes": accounted,
+            "rss_minus_accounted_bytes": rss.map(|r| r as i64 - accounted as i64),
+        },
         "tenants": state.tenant_manager.as_ref().map(|tm| tm.list_tenants().len()),
     }))
+}
+
+/// The server process's resident set size in bytes, from `/proc/self/status`.
+///
+/// `None` where there is no procfs (macOS, Windows), so callers report the
+/// figure as absent rather than as a process holding no memory. `VmRSS` and not
+/// `/proc/self/statm`: statm counts pages, and the page size differs between
+/// the x86 and ARM machines this runs on.
+pub fn process_resident_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(parse_vm_rss)
+}
+
+/// `VmRSS:     1234 kB` from a `/proc/<pid>/status` body, in bytes. The kernel
+/// always writes kB; any other unit is refused rather than guessed at.
+pub fn parse_vm_rss(status: &str) -> Option<u64> {
+    let rest = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    let mut parts = rest.split_whitespace();
+    let kib: u64 = parts.next()?.parse().ok()?;
+    (parts.next()? == "kB").then(|| kib * 1024)
+}
+
+/// `?limit=N` on `GET /api/slowlog`.
+#[derive(Debug, Deserialize)]
+pub struct SlowlogParams {
+    limit: Option<usize>,
+}
+
+/// `GET /api/slowlog` — the most recent queries past `SLOW_QUERY_MS`, newest
+/// first (#2079). `limit` defaults to, and is capped at, the ring's size.
+///
+/// `samyama_slow_queries_total` said slow queries happened; this says which,
+/// without access to the server's stderr.
+pub async fn slowlog_handler(Query(params): Query<SlowlogParams>) -> impl IntoResponse {
+    use crate::query::slowlog;
+    let limit = params.limit.unwrap_or(slowlog::max_len()).min(slowlog::max_len());
+    Json(json!({
+        "len": slowlog::len(),
+        "max_len": slowlog::max_len(),
+        "entries": slowlog::recent(limit),
+    }))
+}
+
+/// `DELETE /api/slowlog` — empty the ring; reports how many entries it held.
+pub async fn slowlog_reset_handler() -> impl IntoResponse {
+    Json(json!({ "cleared": crate::query::slowlog::reset() }))
 }
 
 /// Handler for graph schema introspection
@@ -1281,10 +1818,24 @@ pub fn sorted_label_strs(labels: &std::collections::HashSet<crate::graph::Label>
     v
 }
 
-const SCHEMA_PROPERTY_SAMPLE: usize = 1000;
+pub(crate) const SCHEMA_PROPERTY_SAMPLE: usize = 1000;
 
-pub async fn schema_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let store_guard = state.store.read().await;
+/// `GET /api/schema` query string.
+#[derive(Deserialize, Default)]
+pub struct SchemaQuery {
+    /// Describe this named subgraph instead of the whole graph (#337).
+    #[serde(default)]
+    pub subgraph: Option<String>,
+}
+
+pub async fn schema_handler(
+    State(state): State<AppState>,
+    query: Option<Query<SchemaQuery>>,
+) -> axum::response::Response {
+    let store_guard = crate::store_lock::read(&state.store).await;
+    if let Some(name) = query.and_then(|Query(q)| q.subgraph) {
+        return crate::http::subgraphs::subgraph_schema_response(&store_guard, &name);
+    }
 
     let total_nodes = store_guard.node_count();
     let total_edges = store_guard.edge_count();
@@ -1402,6 +1953,7 @@ pub async fn schema_handler(State(state): State<AppState>) -> impl IntoResponse 
             "avg_out_degree": avg_out_degree,
         }
     }))
+    .into_response()
 }
 
 /// Request for sampling a subgraph for visualization
@@ -1427,7 +1979,7 @@ pub async fn sample_handler(
     State(state): State<AppState>,
     Json(payload): Json<SampleRequest>,
 ) -> impl IntoResponse {
-    let store_guard = state.store.read().await;
+    let store_guard = crate::store_lock::read(&state.store).await;
     let max_nodes = payload.max_nodes.min(1000); // Cap at 1000
 
     // Determine which labels to sample
@@ -2553,7 +3105,7 @@ impl<'a> CsvImport<'a> {
                 )
                     .into_response());
             };
-            let endpoints = EdgeEndpoints::new(&*self.state.store.read().await, spec);
+            let endpoints = EdgeEndpoints::new(&*crate::store_lock::read(&self.state.store).await, spec);
             self.edge = Some(CsvEdgeState {
                 src_idx,
                 tgt_idx,
@@ -3055,7 +3607,7 @@ pub async fn import_json_handler(
 
 /// POST /api/snapshot/export — export a .sgsnap snapshot
 pub async fn export_snapshot_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let store_guard = state.store.read().await;
+    let store_guard = crate::store_lock::read(&state.store).await;
 
     let mut buf = Vec::new();
     // Encrypted when a key is configured (REL-09). The filename below says so
@@ -3181,21 +3733,30 @@ pub async fn restore_snapshot_handler(
         }
     }
 
-    // persistence: the snapshot bytes are committed to `data_path/snapshots` below
-    // and reloaded by `restore_persisted_snapshots` at boot (HA-08), so this path
-    // does not go through the mutation journal -- one journal entry per node of a
-    // hundred-million-node snapshot is not the right shape for it.
-    let mut store_guard = state.store.write().await;
+    // Persistence (#2348): with a persistence layer the import is journalled
+    // like any other write -- every node and edge it creates or merges is
+    // written to RocksDB before the reply, and a restart recovers it with the
+    // rest of the graph.
+    //
+    // It used to skip the journal and keep the snapshot bytes under
+    // `data_path/snapshots` instead, replayed at boot only when RocksDB
+    // recovered nothing, so a server that also had ordinary writes lost the
+    // import on restart. The side file is still written when there is no
+    // persistence layer, the one case where replaying it is all there is.
+    let mut store_guard = crate::store_lock::write(&state.store).await;
+    if state.persistence.is_some() {
+        store_guard.enable_write_log();
+    }
 
     // The ceiling every row of the import is charged against. The import takes
     // the store lock itself rather than going through `AppState::mutate`, so
     // nothing else installs one, and without it a body longer than its header
     // was unbounded.
     //
-    // "Used" is the larger of the quota counter and what the store holds. A
-    // snapshot import is not journalled, so the counter never learns of its
-    // rows; taken alone it would let each upload start again from the count
-    // before the last one.
+    // "Used" is the larger of the quota counter and what the store holds.
+    // Imports made before #2348 were not journalled, so the counter never
+    // learnt of their rows; taken alone it would let each upload start again
+    // from the count before the last one.
     let admission = state
         .persistence
         .as_ref()
@@ -3242,11 +3803,19 @@ pub async fn restore_snapshot_handler(
             )
         }
     });
+    // Drained whatever happened: a failed import has been rolled back, and
+    // its entries name rows that are no longer there.
+    let journal = if state.persistence.is_some() {
+        store_guard.take_write_log()
+    } else {
+        Vec::new()
+    };
     match imported {
         Ok(stats) => {
-            // HA-08: Persist snapshot atomically (tmp → fsync → rename → marker)
-            // so it survives server restart. Crash-before-marker = ignored on boot.
-            if let Some(ref data_path) = state.data_path {
+            // HA-08: without a persistence layer, keep the snapshot atomically
+            // (tmp → fsync → rename → marker) so it survives a restart.
+            // Crash-before-marker = ignored on boot.
+            if let (None, Some(data_path)) = (&state.persistence, &state.data_path) {
                 match crate::snapshot::persist::persist_snapshot(data_path, &data) {
                     Ok(_) => eprintln!(
                         "[snapshot-persist] Committed snapshot to {}/snapshots ({} bytes)",
@@ -3271,6 +3840,26 @@ pub async fn restore_snapshot_handler(
                 Some(r) => (r.vector, Some(r)),
                 None => (store_guard.rebuild_vector_index_full(), None),
             };
+
+            if let Some(pm) = &state.persistence {
+                if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
+                    // The rows are in memory but not on disk. Said so here
+                    // rather than answered "ok": a restart would lose them.
+                    crate::persistence::health::mark_degraded(e.to_string());
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": format!(
+                                "the snapshot was imported but could not be saved, \
+                                 so it will not survive a restart: {e}"
+                            ),
+                            "nodes_imported": stats.node_count,
+                            "edges_imported": stats.edge_count,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
 
             Json(json!({
                 "status": "ok",
@@ -3358,14 +3947,17 @@ pub async fn set_enrich_policy_handler(Json(cfg): Json<EnrichConfig>) -> impl In
 /// Real properties are untouched until POST /api/verify.
 pub async fn enrich_handler(
     State(state): State<AppState>,
+    audit_enabled: Option<Extension<AuditEnabled>>,
     Json(req): Json<EnrichRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    let capture_audit = audit_enabled.is_some();
+    let statement = req.query;
     let cfg = enrich::global_config().read().unwrap().clone();
 
     // Read phase: nothing async is awaited while the store guard or the (non-Send) batch lives.
     let (gaps, ctxs) = {
-        let store = state.store.read().await;
-        let batch = match state.engine.execute(&req.query, &*store) {
+        let store = crate::store_lock::read(&state.store).await;
+        let batch = match state.engine.execute(&statement, &*store) {
             Ok(b) => b,
             Err(e) => {
                 return (
@@ -3420,51 +4012,273 @@ pub async fn enrich_handler(
     // `/api/enrich` is single-graph by design -- `EnrichRequest` carries no graph and
     // the policy is global -- so the tenant is the default one. A per-graph enrich
     // would have to thread the name through here as well.
-    let filled = state
+    let mut node_ids: Vec<crate::graph::NodeId> = outcomes
+        .iter()
+        .map(|outcome| crate::graph::NodeId(outcome.node_id))
+        .collect();
+    node_ids.sort_unstable();
+    node_ids.dedup();
+    let (filled, before, after) = state
         .mutate("default", |store| {
+            let before = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
             let mut filled = 0usize;
             for o in &outcomes {
                 if enrich::quarantine(store, o).is_ok() {
                     filled += 1;
                 }
             }
-            filled
+            let after = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
+            (filled, before, after)
         })
         .await;
 
-    (
+    // What the model calls cost (AI-15, #1732): every call this request made,
+    // summed. A token total is null when any call left its count unknown, and
+    // `cost_usd` is null when the model has no price in `NLQ_PRICES`.
+    let spent = worker.spent();
+    let usage = spent.usage();
+    let mut response = (
         StatusCode::OK,
-        Json(json!({ "gaps": gaps.len(), "filled": filled, "declined": declined })),
+        Json(json!({
+            "gaps": gaps.len(),
+            "filled": filled,
+            "declined": declined,
+            "llm_calls": spent.calls,
+            "usage": usage,
+            "llm_latency_ms": spent.latency.as_secs_f64() * MILLIS_PER_SECOND,
+            "cost_usd": crate::nlq::pricing::cost_usd(&usage, worker.model()),
+            "model": worker.model(),
+        })),
     )
-        .into_response()
+    .into_response();
+    if let (Some(before), Some(after)) = (before, after) {
+        let (node_ids, edge_ids) = audit_entity_ids(&before, &after);
+        response.extensions_mut().insert(AuditedChange {
+            statement,
+            node_ids,
+            edge_ids,
+            before,
+            after,
+        });
+    }
+    response
 }
 
 /// POST /api/verify — promote pending enrichments on the nodes `query` surfaces, iff each
 /// clears its spec's `trust_floor`; sets the real property, retains provenance.
 pub async fn verify_handler(
     State(state): State<AppState>,
+    audit_enabled: Option<Extension<AuditEnabled>>,
     Json(req): Json<EnrichRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    let capture_audit = audit_enabled.is_some();
+    if state.engine.statement_is_write(&req.query).unwrap_or(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "verify query must be read-only" })),
+        )
+            .into_response();
+    }
+    if let Some(refusal) = state.writes_refused() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": refusal })),
+        )
+            .into_response();
+    }
     let cfg = enrich::global_config().read().unwrap().clone();
-    let node_ids = {
-        let store = state.store.read().await;
-        let batch = match state.engine.execute(&req.query, &*store) {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("{:?}", e) })),
-                )
-                    .into_response();
-            }
-        };
-        enrich::collect_result_nodes(&batch)
-    };
-    // Single-graph, as `/api/enrich` is.
-    let report = state
-        .mutate("default", |store| enrich::verify(&cfg, store, &node_ids))
+    let statement = req.query;
+    let engine = state.engine.clone();
+    // Select, snapshot and promote under the same writer lock so the audit
+    // record describes exactly the nodes this request changed.
+    let outcome = state
+        .mutate("default", |store| {
+            let batch = engine.execute(&statement, store).map_err(|err| format!("{:?}", err))?;
+            let mut node_ids = enrich::collect_result_nodes(&batch);
+            node_ids.sort_unstable();
+            let before = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
+            let report = enrich::verify(&cfg, store, &node_ids);
+            let after = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
+            Ok::<_, String>((node_ids, report, before, after))
+        })
         .await;
-    (StatusCode::OK, Json(report)).into_response()
+    let (_node_ids, report, before, after) = match outcome {
+        Ok(result) => result,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+    let mut response = (StatusCode::OK, Json(report)).into_response();
+    if let (Some(before), Some(after)) = (before, after) {
+        let (node_ids, edge_ids) = audit_entity_ids(&before, &after);
+        response.extensions_mut().insert(AuditedChange {
+            statement,
+            node_ids,
+            edge_ids,
+            before,
+            after,
+        });
+    }
+    response
+}
+
+/// Snapshot the selected nodes and model-generated outgoing subgraph for the
+/// before/after record attached to an agent retraction audit entry.
+fn agent_data_audit_snapshot(
+    store: &crate::graph::GraphStore,
+    roots: &[crate::graph::NodeId],
+) -> serde_json::Value {
+    fn node_snapshot(
+        store: &crate::graph::GraphStore,
+        id: crate::graph::NodeId,
+    ) -> Option<serde_json::Value> {
+        let node = store.get_node(id)?;
+        let labels: BTreeSet<String> = node.labels.iter().map(|label| label.as_str().to_owned()).collect();
+        Some(json!({
+            "id": id.0,
+            "labels": labels,
+            "properties": store.node_properties_merged(id),
+        }))
+    }
+
+    let mut nodes = BTreeMap::<u64, serde_json::Value>::new();
+    let mut edges = BTreeMap::<u64, serde_json::Value>::new();
+    for &root in roots {
+        let agent_state = store.node_properties_merged(root);
+        let generated_edges: Vec<_> = store
+            .get_outgoing_edges(root)
+            .into_iter()
+            .filter(|edge| {
+                store
+                    .edge_properties_merged(edge.id)
+                    .contains_key(enrich::GENERATED_PROPERTY)
+            })
+            .collect();
+        if !agent_state.contains_key(enrich::ENRICHMENT_PROPERTY)
+            && !agent_state.contains_key(enrich::GENERATED_PROPERTY)
+            && generated_edges.is_empty()
+        {
+            continue;
+        }
+        if let Some(node) = node_snapshot(store, root) {
+            nodes.insert(root.0, node);
+        }
+        for edge in generated_edges {
+            edges.insert(
+                edge.id.0,
+                json!({
+                    "id": edge.id.0,
+                    "source": edge.source.0,
+                    "target": edge.target.0,
+                    "type": edge.edge_type.as_str(),
+                    "properties": store.edge_properties_merged(edge.id),
+                }),
+            );
+            if let Some(target) = node_snapshot(store, edge.target) {
+                nodes.insert(edge.target.0, target);
+            }
+        }
+    }
+    json!({
+        "nodes": nodes.into_values().collect::<Vec<_>>(),
+        "edges": edges.into_values().collect::<Vec<_>>(),
+    })
+}
+
+/// Explicit IDs for every node and edge represented on either side of an
+/// agent-change snapshot. Taking the union preserves IDs for entities that
+/// were created or removed by the operation.
+fn audit_entity_ids(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> (Vec<u64>, Vec<u64>) {
+    fn ids<'a>(snapshot: &'a serde_json::Value, key: &str) -> impl Iterator<Item = u64> + 'a {
+        snapshot
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entity| entity.get("id").and_then(serde_json::Value::as_u64))
+    }
+
+    let node_ids = ids(before, "nodes")
+        .chain(ids(after, "nodes"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let edge_ids = ids(before, "edges")
+        .chain(ids(after, "edges"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    (node_ids, edge_ids)
+}
+
+/// POST /api/retract — withdraw only model-generated properties and edges
+/// from nodes selected by a read-only Cypher query. The audit entry includes
+/// the selection statement, affected node IDs, and entity snapshots on both
+/// sides of the operation.
+pub async fn retract_handler(
+    State(state): State<AppState>,
+    audit_enabled: Option<Extension<AuditEnabled>>,
+    Json(req): Json<EnrichRequest>,
+) -> axum::response::Response {
+    let capture_audit = audit_enabled.is_some();
+    if state.engine.statement_is_write(&req.query).unwrap_or(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "retract query must be read-only" })),
+        )
+            .into_response();
+    }
+    if let Some(refusal) = state.writes_refused() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": refusal })),
+        )
+            .into_response();
+    }
+
+    let statement = req.query;
+    let engine = state.engine.clone();
+    // Select and retract under one writer lock. Otherwise a concurrent update
+    // between the selection read and retract could change what this request
+    // withdraws, while the audit entry describes the earlier selection.
+    let outcome = state
+        .mutate("default", |store| {
+            let batch = engine.execute(&statement, store).map_err(|err| format!("{:?}", err))?;
+            let mut node_ids = enrich::collect_result_nodes(&batch);
+            node_ids.sort_unstable();
+            let before = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
+            let report = enrich::retract(store, &node_ids);
+            let after = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
+            Ok::<_, String>((node_ids, report, before, after))
+        })
+        .await;
+    let (node_ids, report, before, after) = match outcome {
+        Ok(result) => result,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+    let ids_for_audit: Vec<u64> = node_ids.iter().map(|id| id.0).collect();
+
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({ "selected_node_ids": ids_for_audit.clone(), "report": report })),
+    )
+        .into_response();
+    if let (Some(before), Some(after)) = (before, after) {
+        let (node_ids, edge_ids) = audit_entity_ids(&before, &after);
+        response.extensions_mut().insert(AuditedChange {
+            statement,
+            node_ids,
+            edge_ids,
+            before,
+            after,
+        });
+    }
+    response
 }
 
 /// Seconds to milliseconds, for `llm_latency_ms`.
@@ -3512,6 +4326,7 @@ pub async fn nlq_handler(
         }
     };
 
+    let model = config.model.clone();
     let pipeline = match NLQPipeline::new(config) {
         Ok(p) => p,
         Err(e) => {
@@ -3525,24 +4340,37 @@ pub async fn nlq_handler(
 
     // Snapshot the schema summary and drop the read guard before the async LLM call.
     let schema = {
-        let store_guard = state.store.read().await;
+        let store_guard = crate::store_lock::read(&state.store).await;
         store_guard.schema_summary()
     };
 
     match pipeline.translate(&payload.question, &schema).await {
         // What the call cost, so a caller can account for it per access
-        // method (COST-07, #1790). The provider's token counts used to be
-        // dropped. There is no `cost_usd`: the engine holds no price for any
-        // model, and a made-up one would be worse than none.
-        Ok(t) => (
-            StatusCode::OK,
-            Json(json!({
-                "cypher": t.cypher,
-                "usage": t.usage,
-                "llm_latency_ms": t.llm_latency.as_secs_f64() * MILLIS_PER_SECOND,
-            })),
-        )
-            .into_response(),
+        // method (COST-07 #1790, AI-15 #1732): tokens, latency and dollars.
+        // `cost_usd` is priced from `NLQ_PRICES` for the model that ran, and is
+        // null when that model has no listed price or the provider reported no
+        // token counts -- never a guess. A cached translation made no call, so
+        // it cost nothing.
+        Ok(t) => {
+            let cost_usd = if t.cached {
+                Some(0.0)
+            } else {
+                crate::nlq::pricing::cost_usd(&t.usage, &model)
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "cypher": t.cypher,
+                    "usage": t.usage,
+                    "llm_latency_ms": t.llm_latency.as_secs_f64() * MILLIS_PER_SECOND,
+                    "cost_usd": cost_usd,
+                    "model": model,
+                    // From the translation cache: no model call, no tokens (AI-13).
+                    "cached": t.cached,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
@@ -3987,6 +4815,67 @@ mod tests {
         assert_eq!(merged.get("age"), Some(&PropertyValue::Integer(0)));
     }
 
+    /// A state with an empty store and nothing else, for `snapshot_hash`.
+    fn bare_state() -> AppState {
+        AppState {
+            store: Arc::new(RwLock::new(GraphStore::new())),
+            engine: Arc::new(QueryEngine::new()),
+            data_path: None,
+            tenant_manager: None,
+            embed_pipeline: None,
+            embed_cache: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            persistence: None,
+            snapshot_key: None,
+            transactions: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_hash_is_returned_when_asked_and_names_the_data() {
+        // TRUST-06 (#1706): engine version, plan hash and a content hash of the
+        // snapshot, the last on request.
+        let state = bare_state();
+        let store = Arc::clone(&state.store);
+        let app = Router::new()
+            .route("/api/query", axum::routing::post(query_handler))
+            .with_state(state);
+        let hash_of = |s: &GraphStore| crate::snapshot::content_hash::content_hash(s);
+
+        let (status, j) = post_query(app.clone(), r#"{"query":"CREATE (:T {n: 1})"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{j}");
+        assert!(j.get("snapshot_hash").is_none(), "not asked for, so not computed: {j}");
+        assert!(j["snapshot_version"].is_u64(), "{j}");
+
+        let (_, j) = post_query(
+            app.clone(),
+            r#"{"query":"MATCH (t:T) RETURN t.n","include_snapshot_hash":true}"#,
+        )
+        .await;
+        let read = j["snapshot_hash"].as_str().expect("asked for").to_string();
+        assert!(read.starts_with("sha256:") && read.len() == 7 + 64, "{read}");
+        assert_eq!(read, hash_of(&*store.read().await), "the hash of the data the read saw");
+        assert!(j["snapshot_version"].is_u64(), "snapshot_version stays on every response: {j}");
+
+        let (_, j) = post_query(
+            app.clone(),
+            r#"{"query":"CREATE (:T {n: 2})","include_snapshot_hash":true}"#,
+        )
+        .await;
+        let written = j["snapshot_hash"].as_str().expect("asked for").to_string();
+        assert_ne!(written, read, "a write changes the data, so the hash");
+        assert_eq!(written, hash_of(&*store.read().await), "the data after the write");
+
+        // Derived from the data, not a counter: another server holding the same
+        // graph answers the same hash, as the same server would after a restart.
+        let other = Router::new()
+            .route("/api/query", axum::routing::post(query_handler))
+            .with_state(bare_state());
+        post_query(other.clone(), r#"{"query":"CREATE (:T {n: 1})"}"#).await;
+        post_query(other.clone(), r#"{"query":"CREATE (:T {n: 2})"}"#).await;
+        let (_, j) = post_query(other, r#"{"query":"RETURN 1","include_snapshot_hash":true}"#).await;
+        assert_eq!(j["snapshot_hash"].as_str(), Some(written.as_str()), "{j}");
+    }
+
     /// Helper: send a POST /api/query with the given body and return (status, json).
     async fn post_query(app: Router, body: &str) -> (StatusCode, serde_json::Value) {
         let response = app
@@ -4047,7 +4936,7 @@ mod tests {
 
         // Seed data into the store
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let alice = store.create_node("Person");
             store
                 .get_node_mut(alice)
@@ -4060,7 +4949,7 @@ mod tests {
 
         // Run a query through the engine to populate cache stats
         {
-            let store_guard = state.store.read().await;
+            let store_guard = crate::store_lock::read(&state.store).await;
             let _ = state
                 .engine
                 .execute("MATCH (n:Person) RETURN n", &*store_guard);
@@ -4097,7 +4986,7 @@ mod tests {
 
         // Seed data
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let alice = store.create_node("Person");
             store
                 .get_node_mut(alice)
@@ -4136,7 +5025,7 @@ mod tests {
 
         // Seed data
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let n = store.create_node("Person");
             store.get_node_mut(n).unwrap().set_property("name", "Bob");
         }
@@ -4159,7 +5048,7 @@ mod tests {
 
         // Seed data: Alice -[:KNOWS]-> Bob
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let alice = store.create_node("Person");
             store
                 .get_node_mut(alice)
@@ -4210,7 +5099,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         // Verify the node was actually created in the store
-        let store = state.store.read().await;
+        let store = crate::store_lock::read(&state.store).await;
         assert_eq!(store.node_count(), 1);
     }
 
@@ -4224,7 +5113,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         // Verify node was created
-        let store = state.store.read().await;
+        let store = crate::store_lock::read(&state.store).await;
         assert_eq!(store.node_count(), 1);
     }
 
@@ -4234,7 +5123,7 @@ mod tests {
 
         // Seed data with integer property
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let n = store.create_node("Person");
             store.get_node_mut(n).unwrap().set_property("age", 30i64);
         }
@@ -4301,7 +5190,7 @@ mod tests {
 
         // Seed a node without 'age' property
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let n = store.create_node("Person");
             store.get_node_mut(n).unwrap().set_property("name", "Alice");
         }
@@ -4321,7 +5210,7 @@ mod tests {
 
         // Seed data with a path
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let a = store.create_node("Person");
             store.get_node_mut(a).unwrap().set_property("name", "Alice");
             let b = store.create_node("Person");
@@ -4355,7 +5244,7 @@ mod tests {
         let (app, state) = test_app();
 
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let n = store.create_node("Person");
             store.get_node_mut(n).unwrap().set_property("name", "Alice");
             store.get_node_mut(n).unwrap().set_property("age", 30i64);
@@ -4388,7 +5277,7 @@ mod tests {
 
         // Create 2 nodes with edges between them
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let a = store.create_node("Person");
             store.get_node_mut(a).unwrap().set_property("name", "Alice");
             let b = store.create_node("Person");
@@ -4416,7 +5305,7 @@ mod tests {
 
         // Seed data
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let n = store.create_node("Person");
             store.get_node_mut(n).unwrap().set_property("name", "Alice");
         }
@@ -4436,7 +5325,7 @@ mod tests {
         let (app, state) = test_app();
 
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             store.create_node("Person");
             store.create_node("Person");
         }
@@ -4459,7 +5348,7 @@ mod tests {
 
         // Create an edge with properties
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let a = store.create_node("Person");
             store.get_node_mut(a).unwrap().set_property("name", "Alice");
             let b = store.create_node("Person");
@@ -4637,7 +5526,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         assert_eq!(
-            state.store.read().await.node_count(),
+            crate::store_lock::read(&state.store).await.node_count(),
             2,
             "imported into memory"
         );
@@ -4691,7 +5580,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["nodes_created"], 1);
 
-        let store = state.store.read().await;
+        let store = crate::store_lock::read(&state.store).await;
         let node_id = store.get_nodes_by_label(&"Person".into())[0].id;
         // Through the merged view, not `node.properties` (#1505). Since #1188
         // `set_node_property` writes the column and deliberately drops the row
@@ -4729,7 +5618,7 @@ mod tests {
             json["nodes_created"], 1,
             "a quoted newline made a second node"
         );
-        assert_eq!(state.store.read().await.node_count(), 1);
+        assert_eq!(crate::store_lock::read(&state.store).await.node_count(), 1);
     }
 
     /// A row with the wrong number of fields used to be truncated in silence: the
@@ -4746,7 +5635,7 @@ mod tests {
         let (status, json) = post_csv(app, "Person", "name,age\nada,36\ngrace\nalan,41\n").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(
-            state.store.read().await.node_count(),
+            crate::store_lock::read(&state.store).await.node_count(),
             0,
             "the rows before the ragged one were committed anyway"
         );
@@ -4827,7 +5716,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(
-            state.store.read().await.node_count(),
+            crate::store_lock::read(&state.store).await.node_count(),
             0,
             "an import sent to tenant_b landed in the default graph"
         );
@@ -4845,7 +5734,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-        assert_eq!(state.store.read().await.node_count(), 0);
+        assert_eq!(crate::store_lock::read(&state.store).await.node_count(), 0);
         pm.checkpoint().unwrap();
         let on_disk = pm.recover("tenant_b").map(|(n, _)| n.len()).unwrap_or(0);
         assert_eq!(on_disk, 0);
@@ -4872,7 +5761,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
-        assert_eq!(state.store.read().await.node_count(), 0);
+        assert_eq!(crate::store_lock::read(&state.store).await.node_count(), 0);
     }
 
     /// Nodes, then the edges between them, the way the issue's loader does it:
@@ -4917,7 +5806,7 @@ mod tests {
         assert_eq!(json["created"], 3);
         assert_eq!(json["skipped"], 0);
 
-        let store = state.store.read().await;
+        let store = crate::store_lock::read(&state.store).await;
         assert_eq!(store.edge_count(), 3);
         let placed = store.get_edges_by_type(&"PLACED".into());
         assert_eq!(placed.len(), 3);
@@ -4980,7 +5869,7 @@ mod tests {
         assert_eq!(json["missing_targets"], 1, "{json}");
         assert_eq!(json["created"], 0);
         assert_eq!(
-            state.store.read().await.edge_count(),
+            crate::store_lock::read(&state.store).await.edge_count(),
             0,
             "a strict import with a dangling record wrote the good ones anyway"
         );
@@ -4992,7 +5881,7 @@ mod tests {
         assert_eq!(json["processed"], 3);
         assert_eq!(json["created"], 1);
         assert_eq!(json["skipped"], 2);
-        let store = state.store.read().await;
+        let store = crate::store_lock::read(&state.store).await;
         assert_eq!(store.edge_count(), 1);
         assert!(store.check_integrity().is_empty());
     }
@@ -5021,7 +5910,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["ambiguous"], 1, "{json}");
-        assert_eq!(state.store.read().await.edge_count(), 0);
+        assert_eq!(crate::store_lock::read(&state.store).await.edge_count(), 0);
     }
 
     /// The JSON importer takes the same edge mode, and its keys may be numbers.
@@ -5055,7 +5944,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["created"], 2, "{json}");
         assert_eq!(json["missing_targets"], 1, "{json}");
-        let store = state.store.read().await;
+        let store = crate::store_lock::read(&state.store).await;
         assert_eq!(store.get_edges_by_type(&"ROAD".into()).len(), 2);
         assert!(store.check_integrity().is_empty());
     }
@@ -5096,7 +5985,7 @@ mod tests {
             let (status, json) = post_query(app, &body).await;
             assert_eq!(status, StatusCode::OK, "{query} -> {json}");
 
-            assert_eq!(state.store.read().await.node_count(), expected, "{query}");
+            assert_eq!(crate::store_lock::read(&state.store).await.node_count(), expected, "{query}");
             pm.checkpoint().unwrap();
             let (nodes, _) = pm.recover("default").unwrap();
             assert_eq!(
@@ -5127,7 +6016,7 @@ mod tests {
         let offenders: Vec<(usize, &str)> = lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.contains("store.write().await"))
+            .filter(|(_, l)| l.contains("store_lock::write("))
             // The waiver is a `persistence:` note in the comment block above the
             // line, so it has room to say *how* the path is durable instead.
             .filter(|(i, _)| {

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Samyama Graph Database API
-  version: 1.15.0
+  version: 1.18.0
   description: |
     HTTP API for the Samyama high-performance distributed graph database.
     Supports OpenCypher queries, graph status, and CRUD operations.
@@ -193,6 +193,17 @@ paths:
         Returns the full schema of the graph database including node types with
         property keys/types, edge types with source/target labels, indexes,
         constraints, and basic statistics.
+
+        With `subgraph`, the same response restricted to that named subgraph:
+        only its labels and relationship types are named, counts are of its
+        members, and `subgraph` is set to its name.
+      parameters:
+        - name: subgraph
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Describe this named subgraph instead of the whole graph
       responses:
         '200':
           description: Graph schema
@@ -200,6 +211,150 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SchemaResponse'
+        '404':
+          description: No named subgraph has that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/subgraphs:
+    get:
+      operationId: listSubgraphs
+      summary: List the named subgraphs of the tenant graph
+      description: |
+        Every named subgraph, with its definition and the number of nodes and
+        relationships in its view now.
+      responses:
+        '200':
+          description: The named subgraphs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subgraphs, count]
+                properties:
+                  subgraphs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Subgraph'
+                  count:
+                    type: integer
+        '403':
+          description: The subject may not read the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createSubgraph
+      summary: Define a named subgraph
+      description: |
+        A named subgraph is a persisted, read-only view of the tenant graph: the
+        nodes carrying one of `labels` (and, for a label with a `where`
+        predicate, satisfying it) and the relationships of `edge_types` whose
+        two endpoints are both in the view. Query it by passing its name as
+        `graph` to `POST /api/query`. The definition is stored in the graph's
+        index catalog, so it survives a restart and travels in a snapshot.
+        Requires write access to the tenant graph.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubgraphDefinition'
+      responses:
+        '201':
+          description: The subgraph was defined
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subgraph'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: The subject may not write to the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: A subgraph with that name already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Writes are refused because an earlier one did not reach disk
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/subgraphs/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getSubgraph
+      summary: One named subgraph
+      responses:
+        '200':
+          description: The subgraph's definition and the size of its view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subgraph'
+        '403':
+          description: The subject may not read the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No named subgraph has that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteSubgraph
+      summary: Drop a named subgraph
+      description: |
+        Removes the definition. The nodes and relationships it showed are not
+        touched. Requires write access to the tenant graph.
+      responses:
+        '200':
+          description: The subgraph was dropped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dropped]
+                properties:
+                  dropped:
+                    type: string
+        '403':
+          description: The subject may not write to the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No named subgraph has that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Writes are refused because an earlier one did not reach disk
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/algorithms/catalog:
     get:
@@ -207,9 +362,12 @@ paths:
       summary: Algorithms `CALL algo.*` can run
       description: |
         Every graph algorithm the engine dispatches, with its aliases, category,
-        the columns each returned row carries, and whether it writes to the graph
-        (and so needs write access). Names resolve case-insensitively, with or
-        without the `algo.`/`samyama.` prefix. Parameters are not described yet.
+        a one-sentence description, parameters (with the minimum the engine
+        enforces, where it enforces one), the columns its rows carry, whether it writes to the graph
+        (and so needs write access), whether it can run on a named projection
+        (`graph`), and the column `writeProperty` stores when it can write its
+        result back. Names resolve case-insensitively, with or without the
+        `algo.`/`samyama.` prefix.
         The optimisation solvers `algo.or.solve` accepts are listed by
         `/optimize/algorithms`.
       responses:
@@ -227,7 +385,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [name, aliases, category, yields, writes]
+                      required: [name, aliases, category, description, parameters, yields, writes, runs_on_projection, write_back_column]
                       properties:
                         name:
                           type: string
@@ -239,8 +397,57 @@ paths:
                           example: [algo.katzCentrality]
                         category:
                           type: string
-                          enum: [centrality, community, path, link_prediction, similarity,
-                                 structure, graph_metric, temporal, embedding, optimization]
+                          description: Stable grouping; new algorithm families may be added.
+                          x-extensible-enum: [centrality, community, path, link_prediction, similarity,
+                                              structure, graph_metric, temporal, embedding, sampling,
+                                              optimization, dataset]
+                        description:
+                          type: string
+                          description: What the algorithm computes, in one sentence.
+                          example: "Katz centrality: influence counted over all walks, decaying with their length."
+                        parameters:
+                          type: array
+                          items:
+                            type: object
+                            required: [name, kind, type, required, default]
+                            properties:
+                              name:
+                                type: string
+                                example: alpha
+                              kind:
+                                type: string
+                                enum: [positional, config]
+                              type:
+                                type: string
+                                enum: [integer, float, boolean, string, node_id, list]
+                              required:
+                                type: boolean
+                              default:
+                                description: Value used when left out; null when required or when leaving it out applies nothing.
+                                example: 0.1
+                              also:
+                                type: string
+                                description: A second spelling the engine also accepts for this key.
+                              bound:
+                                type: object
+                                description: >-
+                                  The smallest value the engine accepts as given, present only
+                                  where the engine enforces one. Every enforced bound is a
+                                  minimum; absent means none is enforced.
+                                required: [min, inclusive, below]
+                                properties:
+                                  min:
+                                    type: number
+                                    example: 1
+                                  inclusive:
+                                    type: boolean
+                                    description: false when `min` itself is out of range.
+                                  below:
+                                    type: string
+                                    enum: [refused, clamped, replaced]
+                                    description: >-
+                                      What happens to a smaller value: an error naming the
+                                      parameter, raised to `min`, or replaced by the default.
                         yields:
                           type: array
                           items:
@@ -248,6 +455,12 @@ paths:
                           example: [node, score]
                         writes:
                           type: boolean
+                        runs_on_projection:
+                          type: boolean
+                        write_back_column:
+                          type: string
+                          nullable: true
+                          example: score
 
   /api/import/csv:
     post:
@@ -409,12 +622,38 @@ paths:
                   description: Target graph/tenant name
                 format:
                   type: string
-                  enum: [arrow, parquet]
+                  enum: [arrow, parquet, csv]
                   default: arrow
                   description: Output encoding
+                seed:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  description: Seeds rand() and randomUUID() for this statement, so the same query over the same graph returns the same bytes
+                snapshot_hash:
+                  type: string
+                  description: Pin the export to the graph an earlier manifest named; a different graph is refused with 409
+              additionalProperties: false
       responses:
         '200':
-          description: The result set
+          description: The result set, with its dataset manifest in headers (ML-08)
+          headers:
+            x-samyama-dataset-manifest:
+              description: 'JSON: snapshot_hash, query, seed, format, graph, engine_version, rows, content_hash'
+              schema:
+                type: string
+            x-samyama-snapshot-hash:
+              description: sha256 over the graph the query read
+              schema:
+                type: string
+            x-samyama-content-hash:
+              description: sha256 over the response body
+              schema:
+                type: string
+            x-samyama-seed:
+              description: The seed, or none
+              schema:
+                type: string
           content:
             application/vnd.apache.arrow.stream:
               schema:
@@ -425,7 +664,13 @@ paths:
                 type: string
                 format: binary
         '400':
-          description: Unknown format, unknown graph, or a query that does not run
+          description: Unknown format, unknown graph, an unknown request field, or a query that does not run
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: snapshot_hash was given and the graph's content hash differs
           content:
             application/json:
               schema:
@@ -547,7 +792,11 @@ paths:
                   description: >
                     Problem dimension; defaults to the benchmark's own. The only
                     spelling accepted — `n_var`, `dimensions` and
-                    `num_variables` are rejected, not silently ignored.
+                    `num_variables` are rejected, not silently ignored. Only a
+                    single-objective benchmark can change size; ZDT, DTLZ and
+                    `uc2_dosing` answer 400 to a `dim` other than their own
+                    (OPT-11). For a problem that grows with the graph, use
+                    `algo.or.solve`, one variable per node.
                 seed:
                   type: integer
                   format: int64
@@ -567,6 +816,15 @@ paths:
                     Stop once the objective has been evaluated this many times
                     (OPT-11). Checked between iterations, so a run can make up to
                     one iteration's evaluations more. Leave it out for no limit.
+                constraint_handling:
+                  type: string
+                  enum: [penalty, repair, feasibility]
+                  description: >
+                    How a candidate that breaks a constraint is treated (OPT-10):
+                    objective plus penalty, the problem's repair before scoring,
+                    or Deb's feasibility rules. Absent: penalty for a
+                    single-objective solver, feasibility for a multi-objective
+                    one. `repair` on a benchmark with no repair fails the solve.
       responses:
         '200':
           description: The run's id
@@ -630,7 +888,9 @@ paths:
         of the structures rather than a reading of the allocator: allocator slack,
         hash-map load factor and the Arc-held vector and hierarchy indexes are not
         counted, so these are floors. `bytes_per_edge` is null on a graph with no
-        edges, because zero would be a claim and a false one.
+        edges, because zero would be a claim and a false one. `result_cache`
+        reports the query-result cache (`entries`, `bytes`, `budget_bytes`),
+        which sits outside the graph and is not part of `attributed_bytes`.
       responses:
         '200':
           description: Memory attribution
@@ -654,6 +914,73 @@ paths:
             text/plain:
               schema:
                 type: string
+  /api/slowlog:
+    get:
+      operationId: getSlowlog
+      summary: Recent slow queries
+      description: >
+        The most recent queries that ran past `SLOW_QUERY_MS`, newest first, from
+        an in-memory ring of `SAMYAMA_SLOWLOG_MAX_LEN` entries (default 128). The
+        same queries the `slow query` log line names, without access to the
+        server's stderr. Admin role when credentials are configured: entries hold
+        query text from every tenant. Query text is cut at 512 characters.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Entries to return; defaults to, and is capped at, `max_len`.
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '200':
+          description: The slow-query log
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  len:
+                    type: integer
+                  max_len:
+                    type: integer
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                          description: Monotonic per process; not reused after a reset.
+                        timestamp_ms:
+                          type: integer
+                          description: When the query finished, ms since the Unix epoch.
+                        query:
+                          type: string
+                        elapsed_ms:
+                          type: integer
+                        threshold_ms:
+                          type: integer
+                        rows:
+                          type: integer
+                        failed:
+                          type: boolean
+    delete:
+      operationId: resetSlowlog
+      summary: Clear the slow-query log
+      description: Empties the ring. Admin role when credentials are configured.
+      responses:
+        '200':
+          description: How many entries were cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cleared:
+                    type: integer
   /api/status:
     get:
       operationId: getStatus
@@ -668,10 +995,98 @@ paths:
                 $ref: '#/components/schemas/StatusResponse'
               example:
                 status: healthy
-                version: 1.15.0
+                version: 1.18.0
                 storage:
                   nodes: 2000
                   edges: 11000
+                  persistence_degraded: false
+
+  /api/sparql:
+    post:
+      operationId: postSparql
+      summary: Run a SPARQL SELECT or ASK over the graph
+      description: |
+        Evaluates SPARQL 1.1 SELECT and ASK over the property graph read as
+        RDF where it is (#2100): no copy, nothing written. Triples follow the
+        `samyama convert` export: `<base>node/<id>`, `rdf:type <base>class/<Label>`,
+        `<base>prop/<key>`, `<base>rel/<TYPE>`, with edge properties reified
+        under `<base>statement/<id>`. `base` defaults to `https://samyama.ai/rdf/`.
+        CONSTRUCT, DESCRIBE and UPDATE are refused with 400, never answered
+        with an empty result. Read role, as `/api/query`.
+      requestBody:
+        required: true
+        content:
+          application/sparql-query:
+            schema:
+              type: string
+            example: "SELECT ?s WHERE { ?s a <https://samyama.ai/rdf/class/Person> }"
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                graph:
+                  type: string
+                  default: default
+                  description: Must be `default`; this build serves one graph.
+                base:
+                  type: string
+                  description: Base IRI the graph is read under.
+      responses:
+        '200':
+          description: W3C SPARQL 1.1 Query Results JSON
+          content:
+            application/sparql-results+json:
+              schema:
+                type: object
+              example:
+                head: { vars: [s] }
+                results:
+                  bindings:
+                    - s: { type: uri, value: "https://samyama.ai/rdf/node/1" }
+        '400':
+          description: A query that does not parse, a form not evaluated yet, or a graph other than `default`
+        '403':
+          description: The credential may not read this graph
+
+  /api/changes:
+    get:
+      operationId: getChanges
+      summary: Has the graph's data changed?
+      description: |
+        A change token for polling (#1771). Send back the token from the last
+        reply as `since`; `changed: false` means no node, relationship, label
+        or property changed in between, so a result fetched then is still
+        current and need not be re-run. The token moves on every data change
+        and on nothing else, except that a write which fails part-way may move
+        it too: it errs towards "changed", costing a re-run, never towards a
+        stale "unchanged". It says that the data changed, not what changed.
+        A token from another server process, or one that does not parse,
+        reads as changed. Opaque: compare it for equality only.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: The `token` from an earlier reply. Absent reads as changed.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The current token, and whether it differs from `since`
+          headers:
+            Cache-Control:
+              description: Always `no-store`; a cached "unchanged" would be wrong.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangesResponse'
+              example:
+                token: 3f9c2a7be41d0c58-42
+                changed: false
 
   /api/tenants:
     get:
@@ -704,6 +1119,8 @@ paths:
               id: analytics
               name: Analytics Team
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '201':
           description: Tenant created
           content:
@@ -783,6 +1200,8 @@ paths:
             schema:
               $ref: '#/components/schemas/UpdateTenantRequest'
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: Updated tenant
           content:
@@ -826,6 +1245,8 @@ paths:
                   type: string
                   description: Tenant/graph name.
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: A sampled subgraph
           content:
@@ -868,6 +1289,8 @@ paths:
                   type: string
                   description: Distance metric, e.g. cosine or euclidean.
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: The index was created
 
@@ -900,6 +1323,8 @@ paths:
                   type: integer
                   description: Number of neighbours to return.
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: The nearest neighbours, closest first
           content:
@@ -939,6 +1364,8 @@ paths:
                   type: string
                   format: binary
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: The snapshot was imported
 
@@ -973,6 +1400,8 @@ paths:
                         target_label: "FailureMode"
                         target_key: "name"
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: Policy accepted
           content:
@@ -994,6 +1423,9 @@ paths:
         surfaced nodes, fill each with a single LLM call, and quarantine the result
         under `_enrichment` with provenance. Honest-decline: an UNKNOWN answer writes
         nothing. Promotion into the live property happens only at `/api/verify`.
+        With `--audit-log`, successful changes record the selection statement,
+        affected node and edge IDs, and before/after entity snapshots. These may contain
+        graph values, so protect the audit file as sensitive data.
       requestBody:
         required: true
         content:
@@ -1020,6 +1452,27 @@ paths:
                     type: integer
                   declined:
                     type: integer
+                  llm_calls:
+                    type: integer
+                    description: Model calls this request made, failed ones included (AI-15).
+                  usage:
+                    type: object
+                    description: >
+                      Tokens across those calls. A count is null when any call left
+                      it unknown, rather than a smaller partial sum.
+                    properties:
+                      prompt_tokens: {type: integer, nullable: true}
+                      completion_tokens: {type: integer, nullable: true}
+                      total_tokens: {type: integer, nullable: true}
+                  llm_latency_ms:
+                    type: number
+                    description: Time spent in those calls, in milliseconds.
+                  cost_usd:
+                    type: number
+                    nullable: true
+                    description: Dollars across those calls, priced as `/api/nlq` prices; null when unknown.
+                  model:
+                    type: string
         '400':
           description: Query or enrichment error
           content:
@@ -1035,8 +1488,24 @@ paths:
         Walk quarantined `_enrichment` values, promote each whose confidence meets
         the policy trust floor into the live property, and materialise any declared
         subgraph edges (for example MONITORS edges to FailureMode nodes). Values
-        below the floor stay pending.
+        below the floor stay pending. With `--audit-log`, successful changes record
+        the selection statement, affected node and edge IDs, and before/after entity
+        snapshots; protect the audit file as sensitive data.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query
+              properties:
+                query:
+                  type: string
+                  description: Read-only Cypher query whose surfaced nodes are verified.
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: Verification completed
           content:
@@ -1052,6 +1521,59 @@ paths:
                     type: integer
                   still_pending:
                     type: integer
+  /api/retract:
+    post:
+      operationId: retractEnrichment
+      summary: Withdraw model-generated changes from selected nodes
+      description: |
+        Run a read-only Cypher query to select nodes, then remove only values,
+        edges, and orphaned target nodes marked as model-generated by enrichment.
+        Ordinary graph data is preserved. This operation is destructive and
+        requires an Admin credential. When `--audit-log` is enabled, the audit
+        entry includes the selection statement, affected node and edge IDs, and before/
+        after entity snapshots. The statement and snapshots may contain graph
+        values, so protect the audit file as sensitive data. The quarantined
+        evidence remains and returns to `pending_verification`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query
+              properties:
+                query:
+                  type: string
+                  description: Read-only Cypher query whose surfaced nodes are retracted.
+      responses:
+        '200':
+          description: Retraction completed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [selected_node_ids, report]
+                properties:
+                  selected_node_ids:
+                    type: array
+                    items:
+                      type: integer
+                  report:
+                    type: object
+                    properties:
+                      nodes_processed:
+                        type: integer
+                      properties_removed:
+                        type: integer
+                      edges_removed:
+                        type: integer
+                      nodes_removed:
+                        type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          description: Writes are refused because persistence is degraded
   /api/nlq:
     post:
       operationId: naturalLanguageQuery
@@ -1117,6 +1639,17 @@ paths:
                     description: >
                       Wall-clock time of the model call alone, in milliseconds;
                       the schema summary and safety check are not included.
+                  cost_usd:
+                    type: number
+                    nullable: true
+                    description: >
+                      Dollars, from the model's prices in `NLQ_PRICES` (per million
+                      input and output tokens). Null when the model is not listed or
+                      the provider reported no token counts; 0 for a cached
+                      translation, which made no call (AI-15).
+                  model:
+                    type: string
+                    description: The model the call was priced for.
         '400':
           description: NLQ disabled or generation error
           content:
@@ -1222,6 +1755,8 @@ paths:
                     Return at most this many nodes, chosen as the top
                     macro-subtrees.
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: The hierarchy's cues
           content:
@@ -1422,6 +1957,8 @@ paths:
                     A start and goal node whose manifold-guided A* shortest path
                     is returned in `astar_path`; null when no path exists.
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: The convention's cues
           content:
@@ -1484,6 +2021,17 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
 components:
+  responses:
+    BadRequest:
+      description: |
+        The request could not be read or acted on: broken JSON, a missing or
+        mistyped field, a body that is not the declared Content-Type, a
+        multipart body with no boundary, or a query string missing a
+        parameter. Always JSON, never plain text (API-01).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
     QueryRequest:
       type: object
@@ -1513,6 +2061,34 @@ components:
             `POST /api/tx/begin`. Its writes are visible only inside the
             transaction until `POST /api/tx/{id}/commit`, and
             `POST /api/tx/{id}/rollback` undoes them.
+        include_snapshot_hash:
+          type: boolean
+          default: false
+          description: >-
+            Return `snapshot_hash`, the content hash of the graph the statement
+            saw (TRUST-06). Opt-in, because it is one pass over the graph the
+            first time after a write.
+        plan:
+          type: integer
+          minimum: 1
+          description: >-
+            Run the N-th cheapest candidate plan of each MATCH (LANG-06), exactly
+            as if the query began with `CYPHER plan=N`. A plan the query does not
+            have is a 400 that says how many it has, never plan 1. EXPLAIN under
+            `planner: cost` prints `Forceable plans: K`, the range to loop over.
+        planner:
+          type: string
+          enum: [cost, legacy]
+          description: >-
+            `CYPHER planner=…` as a field: `cost` plans every MATCH with the
+            cost-based enumerator, `legacy` with the default planner. Any other
+            value is a 400.
+        runtime:
+          type: string
+          enum: [volcano, interpreted]
+          description: >-
+            `CYPHER runtime=…` as a field. There is one runtime, so this only
+            refuses (400) a runtime the engine does not have.
 
     QueryResponse:
       type: object
@@ -1547,6 +2123,16 @@ components:
           description: >-
             The MVCC version the read saw, tying the result to the data that
             produced it. Identifies the snapshot; it is not a content hash.
+        snapshot_hash:
+          type: string
+          description: >-
+            Present only when the request set `include_snapshot_hash`.
+            `sha256:<64 hex>` over the graph's content (nodes, labels,
+            properties, relationships), the value `snapshot export` reports for
+            the same data. Derived from the data, so it is the same after a
+            restart and on another server holding the same graph.
+          examples:
+            - "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         cached:
           type: boolean
           description: >-
@@ -1560,6 +2146,32 @@ components:
             query did not state and that the choice was observable in the rows.
           items:
             $ref: '#/components/schemas/Notification'
+        stats:
+          $ref: '#/components/schemas/QueryStats'
+
+    QueryStats:
+      type: object
+      description: >-
+        What one statement cost (COST-06). Only what is measured for free;
+        rows examined and peak memory are not reported (use PROFILE for rows
+        per operator).
+      properties:
+        elapsed_ms:
+          type: number
+          description: >-
+            Parsing, planning and running the statement, in milliseconds. A
+            result-cache hit reports the lookup, not the original run.
+        lock_wait_ms:
+          type: number
+          description: >-
+            Waiting for the store's read or write lock before the statement
+            started; contention shows here. 0 inside a transaction.
+        rows:
+          type: integer
+          description: Rows in the result.
+        is_write:
+          type: boolean
+          description: Whether the statement was run as a write.
 
     Notification:
       type: object
@@ -1614,6 +2226,16 @@ components:
           additionalProperties: true
           description: Edge properties
 
+    ChangesResponse:
+      type: object
+      required: [token, changed]
+      properties:
+        token:
+          type: string
+          description: Opaque. Send it back as `since` on the next poll.
+        changed:
+          type: boolean
+          description: True when `token` differs from `since`, or `since` was absent.
     StatusResponse:
       type: object
       properties:
@@ -1626,7 +2248,7 @@ components:
           type: string
           description: Server version
           examples:
-            - 1.15.0
+            - 1.18.0
         storage:
           type: object
           properties:
@@ -1636,6 +2258,9 @@ components:
             edges:
               type: integer
               description: Number of edges in the graph
+            persistence_degraded:
+              type: boolean
+              description: True after a write failed to reach disk. The server then refuses writes until restarted, and `status` is `degraded`.
 
     SchemaResponse:
       type: object
@@ -1780,6 +2405,49 @@ components:
             What the engine will use: the explicit conventions plus those
             detected from the data.
 
+    SubgraphDefinition:
+      type: object
+      required: [name, labels]
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          description: >-
+            Letters, digits, `_` and `-`, starting with a letter or `_`. Not
+            `default`.
+        labels:
+          type: array
+          minItems: 1
+          items:
+            type: string
+          description: Node labels in the view
+        edge_types:
+          type: array
+          items:
+            type: string
+          description: >-
+            Relationship types in the view. A relationship is in the view when
+            its type is listed and both its endpoints are in the view. Empty
+            means the view has no relationships.
+        where:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Label -> predicate a node must satisfy to be in the view through
+            that label, over its properties by bare name, e.g.
+            `{"Trial": "status = 'Recruiting'"}`.
+    Subgraph:
+      allOf:
+        - $ref: '#/components/schemas/SubgraphDefinition'
+        - type: object
+          properties:
+            nodes:
+              type: integer
+              description: Nodes in the view now
+            relationships:
+              type: integer
+              description: Relationships in the view now
     ErrorResponse:
       type: object
       properties:

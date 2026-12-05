@@ -276,7 +276,7 @@ fn parse_list_handles_star_and_bullet_markers_and_case_insensitive_unknown() {
 
 #[tokio::test]
 async fn fill_scalar_returns_trimmed_answer_with_provenance() {
-    let srv = MockHttp::serve(vec![ollama("  A cooling machine.  ")]);
+    let srv = MockHttp::serve(vec![ollama(r#"{"value":"  A cooling machine.  "}"#)]);
     let gap = GapEvent {
         node_id: 7,
         label: "Chiller".into(),
@@ -299,12 +299,23 @@ async fn fill_scalar_returns_trimmed_answer_with_provenance() {
     );
     assert!(out.targets.is_none() && out.materialize.is_none());
     let sent = srv.requests()[0].json();
-    assert_eq!(sent["prompt"], build_prompt("Chiller", "description", &ctx));
+    assert!(sent["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Known properties:"));
+    assert!(sent["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Return a JSON object"));
+    assert!(sent["format"]["properties"]["value"].is_object());
 }
 
 #[tokio::test]
 async fn fill_scalar_declines_on_unknown_or_empty_answer() {
-    let srv = MockHttp::serve(vec![ollama("unknown"), ollama("   ")]);
+    let srv = MockHttp::serve(vec![
+        ollama(r#"{"value":"UNKNOWN"}"#),
+        ollama(r#"{"value":"   "}"#),
+    ]);
     let w = worker(&srv.base_url);
     let gap = GapEvent {
         node_id: 1,
@@ -336,7 +347,7 @@ async fn fill_returns_none_when_the_model_call_fails() {
 
 #[tokio::test]
 async fn fill_relationship_parses_targets() {
-    let srv = MockHttp::serve(vec![ollama("- Fouling\n- Leak\n")]);
+    let srv = MockHttp::serve(vec![ollama(r#"{"targets":["Fouling","Leak"]}"#)]);
     let m = mat("FAILS_BY", "FailureMode");
     let gap = GapEvent {
         node_id: 3,
@@ -361,7 +372,10 @@ async fn fill_relationship_parses_targets() {
 
 #[tokio::test]
 async fn fill_relationship_declines_on_unknown_or_blank_list() {
-    let srv = MockHttp::serve(vec![ollama(" UNKNOWN "), ollama("-\n\n")]);
+    let srv = MockHttp::serve(vec![
+        ollama(r#"{"targets":[]}"#),
+        ollama(r#"{"targets":[]}"#),
+    ]);
     let w = worker(&srv.base_url);
     let gap = GapEvent {
         node_id: 3,
@@ -722,3 +736,55 @@ fn worker_from_env_refuses_an_unset_or_unknown_provider() {
         assert!(err.contains("NLQ_PROVIDER"), "{err}");
     }
 }
+
+// ------------------------------------------------------------ what calls cost (#1732)
+
+fn ollama_counted(answer: &str, prompt: u64, completion: u64) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({ "response": answer, "prompt_eval_count": prompt, "eval_count": completion }).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn the_worker_sums_what_its_calls_cost() {
+    let srv = MockHttp::serve(vec![
+        ollama_counted(r#"{"value":"A pump."}"#, 100, 7),
+        ollama_counted(r#"{"value":"UNKNOWN"}"#, 90, 3),
+    ]);
+    let gap = GapEvent { node_id: 1, label: "Asset".into(), property: "description".into(), materialize: None };
+    let w = worker(&srv.base_url);
+    assert_eq!(w.spent().calls, 0);
+    assert!(w.fill(&gap, &[]).await.is_some());
+    assert!(w.fill(&gap, &[]).await.is_none(), "a decline still cost a call");
+    let spent = w.spent();
+    assert_eq!(spent.calls, 2);
+    assert_eq!((spent.prompt_tokens, spent.completion_tokens), (Some(190), Some(10)));
+    assert_eq!(spent.usage().total_tokens, Some(200));
+    assert!(spent.latency > std::time::Duration::ZERO);
+    assert_eq!(w.model(), "m1");
+}
+
+#[tokio::test]
+async fn one_uncounted_call_makes_the_total_unknown_not_smaller() {
+    let srv = MockHttp::serve(vec![ollama_counted(r#"{"value":"A pump."}"#, 100, 7), ollama(r#"{"value":"A valve."}"#)]);
+    let gap = GapEvent { node_id: 1, label: "Asset".into(), property: "description".into(), materialize: None };
+    let w = worker(&srv.base_url);
+    w.fill(&gap, &[]).await;
+    w.fill(&gap, &[]).await;
+    let spent = w.spent();
+    assert_eq!(spent.calls, 2);
+    assert_eq!((spent.prompt_tokens, spent.completion_tokens), (None, None), "{spent:?}");
+    assert_eq!(spent.usage().total_tokens, None);
+}
+
+#[tokio::test]
+async fn a_failed_call_counts_and_leaves_the_tokens_unknown() {
+    let gap = GapEvent { node_id: 1, label: "Asset".into(), property: "description".into(), materialize: None };
+    let w = worker(&dead_base_url());
+    assert!(w.fill(&gap, &[]).await.is_none());
+    let spent = w.spent();
+    assert_eq!(spent.calls, 1);
+    assert_eq!(spent.prompt_tokens, None);
+}
+

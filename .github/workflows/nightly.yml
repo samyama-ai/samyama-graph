@@ -47,7 +47,7 @@ env:
 jobs:
   sweep:
     name: sweep (${{ matrix.stage }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
       # One stage failing must not cancel the others -- each answers its own
@@ -93,6 +93,61 @@ jobs:
           path: ${{ runner.temp }}/sweep/logs/
           retention-days: 14
 
+  # The flake hunt (#2205, #2120). The whole workspace suite, repeated under
+  # `cargo nextest run --stress-duration`: each test in its own process, run
+  # again and again for two hours, so a test that depends on scheduling, on
+  # timing or on what else is running fails here, on a schedule, instead of on
+  # somebody's pull request. The `stress` profile has `retries = 0`.
+  #
+  # Dev profile, like the PR lane: the flakes worth finding are the ones the
+  # PR lane can hit.
+  stress:
+    name: stress (nextest --stress-duration, flake hunt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-stress
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151
+
+      - name: Build the test binaries
+        # Separately, so the stress clock below measures runs and not a build.
+        run: cargo nextest run --workspace --profile stress --no-run
+
+      - name: Run the suite repeatedly
+        # Each iteration is one complete run of every test; the JUnit report
+        # names a failure's iteration as `@stress-N`.
+        run: cargo nextest run --workspace --profile stress --stress-duration 120m
+
+      - name: Keep the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-junit
+          path: target/nextest/stress/junit.xml
+          retention-days: 30
+          if-no-files-found: warn
+
   # The Python extension, built and then actually imported.
   #
   # ci.yml runs `cargo check` on `sdk/python` and deliberately does not select
@@ -106,7 +161,7 @@ jobs:
   # compiles all of it whether an integer comes back as an `int` or as
   # something else entirely.
   python-extension:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

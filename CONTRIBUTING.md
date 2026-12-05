@@ -134,6 +134,36 @@ For more detail on the architecture and available example demos, see
 
 4. Add or update tests for any behavior you change.
 
+### Adding a graph algorithm
+
+Anything that walks the graph outward from some nodes -- distances,
+reachability, shortest paths, k-hop neighbourhoods, a level-by-level colouring --
+goes through `samyama_graph_algorithms::frontier` rather than a queue of its
+own (ALGO-13, #1695):
+
+- **`Direction`** says which edges a step follows, and **`neighbours`** /
+  **`distinct_neighbours`** say whether a parallel edge or a reciprocal pair
+  counts once or every time. Pick one of the two readings and say which in the
+  doc comment; they give different answers on a multigraph.
+- **`Bfs`** walks: `walk` from fresh, `extend` to carry on into another
+  component, `expand` to prune, `visit` to see every edge and to stop.
+- **`aggregate_neighbours`** folds a value over each node's neighbours.
+
+Then:
+
+1. Add the function to `BUILT_ON_FRONTIER` in `frontier.rs`, with the `CALL`
+   names that reach it. `every_listed_algorithm_is_built_on_the_frontier`
+   checks that it really uses the module, and `tests/frontier_algorithms.rs`
+   that every name is in the catalogue and runs from Cypher.
+2. Write its row in `docs/ALGORITHM-CONVENTIONS.md`.
+3. **Moving an existing algorithm onto the framework must not change its
+   answer.** Add it to `answers()` in `frontier_parity_tests.rs` and record its
+   fingerprint *before* touching it, in a commit of its own; the port then has
+   to reproduce it bit for bit.
+
+The module's own documentation (`cargo doc -p samyama-graph-algorithms`,
+`frontier`) has a complete example.
+
 ## Commit Message Convention
 
 This project uses [Conventional Commits](https://www.conventionalcommits.org/).
@@ -186,8 +216,8 @@ Small, well-scoped PRs are reviewed and merged faster than large ones.
 
 | Workflow | Trigger | What it does | Typical time |
 |---|---|---|---|
-| **CI** (`ci.yml`) | every PR, push to `main` | `cargo test --workspace` (dev profile) and `cargo check --all-targets` | ~7 min |
-| **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study | ~50 min |
+| **CI** (`ci.yml`) | every PR, push to `main` | `cargo nextest run --workspace` and `cargo test --doc --workspace` (dev profile), `cargo check --all-targets` | ~7 min |
+| **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study; and the nextest stress run (the whole suite repeated for two hours, to surface flakes) | ~50 min |
 | **GPU CI** (`gpu-ci.yml`) | manual dispatch only | GPU-path tests on a self-hosted runner | — |
 | **Triage SLA** (`triage-sla.yml`) | 03:30 UTC on weekdays, or manual dispatch | `scripts/triage_sla.py` — fails if an outside issue waited more than 2 business days for a first response ([SUPPORT.md](SUPPORT.md)) | ~1 min |
 
@@ -195,10 +225,18 @@ Small, well-scoped PRs are reviewed and merged faster than large ones.
 suite in `ci.yml` and passes only if each one succeeded or was skipped by the
 path filter, so a PR cannot merge until it does.
 
+Among those suites, `semver` (cargo-semver-checks on the library crates) and
+`openapi-breaking` (oasdiff on `openapi/openapi.yaml`) fail a pull request that
+breaks a public API; an intended break is acknowledged with the
+`breaking-change` label. Three more jobs only **report**, in their job summary:
+diff coverage of the changed lines, mutation testing of the changed code, and
+SonarCloud's New-Code analysis. [docs/CI-QUALITY-GATES.md](docs/CI-QUALITY-GATES.md)
+lists which job blocks and which reports, and why.
+
 The `test` matrix runs on **x86-64 Linux** (`ubuntu-latest`) and **ARM64 Linux**
 (`ubuntu-24.04-arm`) for every PR that touches code. The `platforms` job adds
 **macOS ARM64** (`macos-15`) and **Windows x64** (`windows-2022`) and runs
-`cargo test --workspace` there for every PR into `main`, every push to `main`,
+the same nextest run there for every PR into `main`, every push to `main`,
 and any PR that edits `ci.yml`. Releases are tagged from `main`, so a release
 PR cannot merge until it has passed on all four (HW-16, #1696). A PR into
 `dev` skips them to stay fast; if your change is platform-sensitive (paths,
@@ -217,12 +255,25 @@ be red from its first run. Adopting them is tracked in
 reformat files you are not otherwise touching; it makes review harder and the
 mechanical reformat is planned as a single reviewable commit.
 
+Tests run under [cargo-nextest](https://nexte.st), which runs **each test in
+its own process** and runs test binaries concurrently (`.config/nextest.toml`).
+So a test must not depend on what another test left in the process, and must
+not share a fixed file path or port with any other test: use `tempfile`, a path
+that includes `std::process::id()`, and port `0`. There are **no retries** — a
+test that fails one run in ten fails CI. Doctests do not run under nextest and
+are a separate step.
+
 You can run the fast lane locally before pushing:
 
 ```bash
-cargo test --workspace          # what the PR check runs
-./scripts/verify-sweep.sh       # what the nightly runs
+cargo install cargo-nextest --locked                   # once
+cargo nextest run --workspace --no-fail-fast --profile ci   # what the PR check runs
+cargo test --doc --workspace                           # ...and its doctest step
+./scripts/verify-sweep.sh                              # what the nightly runs
 ```
+
+`cargo test --workspace` still works and runs the same tests, but in shared
+processes: it can pass a test that nextest fails, and the other way round.
 
 The nightly's bench timings come from a shared hosted runner and are **not
 comparable between runs** — they answer "does it still run", not "how fast".

@@ -87,6 +87,20 @@ pub struct PlanDiagnostics {
 thread_local! {
     /// Thread-local storage for planner diagnostics, consumed by EXPLAIN
     pub static PLAN_DIAGNOSTICS: RefCell<Option<PlanDiagnostics>> = RefCell::new(None);
+    /// How many plans `CYPHER plan=N` can force for the whole query being
+    /// planned (LANG-06, #2252): the fewest candidates any of its MATCH
+    /// clauses has, since `plan=N` picks the N-th of each. `None` when the
+    /// cost-based planner planned nothing, so there is nothing to force.
+    ///
+    /// `PLAN_DIAGNOSTICS` describes one MATCH -- the last one planned -- so on
+    /// a query with several its count is not the range a harness may loop
+    /// `plan=1..` over. This is.
+    pub static FORCEABLE_PLANS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fold one MATCH clause's plan count into [`FORCEABLE_PLANS`].
+fn note_forceable_plans(n: usize) {
+    FORCEABLE_PLANS.with(|f| f.set(Some(f.get().map_or(n, |m| m.min(n)))));
 }
 
 /// Recursively extract aggregate function calls (sum, avg, count, min, max, collect)
@@ -840,6 +854,13 @@ pub struct QueryPlanner {
     /// The query's `CYPHER planner=… plan=N` options (#1616), set per `plan`
     /// call for the same reason as `hints`.
     forcing: std::sync::Mutex<Forcing>,
+    /// The point-index scan a single-node `ORDER BY point.distance(n.p, c)
+    /// LIMIT k` can start from (#2255), set per `plan` call like `hints`.
+    /// Taken by the first scan choice for its variable.
+    nearest: std::sync::Mutex<Option<NearestTopK>>,
+    /// The named subgraph every plan is confined to (#337). `None` plans
+    /// against the whole tenant graph, as always.
+    subgraph: Option<super::operator::SubgraphScopeRef>,
 }
 
 /// `CYPHER` options in force for the query being planned (#1616).
@@ -904,24 +925,38 @@ fn plan_return_projection(
 /// `every_listed_procedure_plans` keeps the list honest.
 pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.checkIntegrity",
+    "db.hybrid.search",
     "db.index.fulltext.queryNodes",
     "db.index.point.nearest",
     "db.index.vector.queryNodes",
     "db.labels",
     "db.propertyKeys",
     "db.relationshipTypes",
+    "db.retention.drop",
+    "db.retention.list",
+    "db.retention.set",
     "db.schema.forLLM",
     "db.schema.visualization",
 ];
 
+/// Named procedures outside `db.*`, offered as "did you mean" beside
+/// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
+/// nothing is close (#2098).
+pub const KNOWN_OTHER_PROCEDURES: &[&str] = &["ai.rag.retrieve"];
+
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
 pub fn unknown_procedure_message(name: &str) -> String {
-    match crate::query::suggest::closest(name, KNOWN_DB_PROCEDURES.iter().copied()) {
+    let known = KNOWN_DB_PROCEDURES
+        .iter()
+        .chain(KNOWN_OTHER_PROCEDURES)
+        .chain(super::feature_ops::FeatureProcedure::NAMES)
+        .copied();
+    match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),
         None => format!(
-            "Unknown procedure: `{name}`. The schema procedures are {}; graph \
-             algorithms are called as `algo.<name>()`.",
+            "Unknown procedure: `{name}`. Use one of the schema procedures instead: {}; \
+             graph algorithms are called as `algo.<name>()`.",
             KNOWN_DB_PROCEDURES.join(", ")
         ),
     }
@@ -936,6 +971,8 @@ impl QueryPlanner {
             trail_enumeration: std::sync::atomic::AtomicBool::new(false),
             hints: std::sync::Mutex::new((Vec::new(), HashSet::new())),
             forcing: std::sync::Mutex::new(Forcing::default()),
+            nearest: std::sync::Mutex::new(None),
+            subgraph: None,
         }
     }
 
@@ -947,12 +984,68 @@ impl QueryPlanner {
             trail_enumeration: std::sync::atomic::AtomicBool::new(false),
             hints: std::sync::Mutex::new((Vec::new(), HashSet::new())),
             forcing: std::sync::Mutex::new(Forcing::default()),
+            nearest: std::sync::Mutex::new(None),
+            subgraph: None,
         }
     }
 
     /// Get the current planner configuration
     pub fn config(&self) -> &PlannerConfig {
         &self.config
+    }
+
+    /// Confine every plan this planner makes to a named subgraph (#337).
+    ///
+    /// The scope is enforced by the operators, not by rewriting the query:
+    /// the plan is made as for the whole graph, with the shortcuts that
+    /// answer from whole-graph counts or indexes turned off, and then every
+    /// operator is handed the scope. One that cannot honour it fails the
+    /// plan -- see [`super::operator::restrict_plan_to_subgraph`].
+    pub fn with_subgraph(mut self, scope: super::operator::SubgraphScopeRef) -> Self {
+        self.subgraph = Some(scope);
+        self
+    }
+
+    /// The named subgraph this planner is confined to, if any.
+    pub fn subgraph(&self) -> Option<&super::operator::SubgraphScopeRef> {
+        self.subgraph.as_ref()
+    }
+
+    /// What a scoped query may not contain, checked before planning.
+    ///
+    /// Each of these is evaluated straight against the store from inside an
+    /// expression, where no operator stands between it and the whole graph:
+    /// a pattern predicate or `EXISTS {}` in a filter, a pattern
+    /// comprehension, and the hierarchy functions, which read the OEH index.
+    /// Read off the query's own structure, so a form not listed here that
+    /// nests one of them is still caught.
+    fn check_subgraph_query(query: &Query) -> ExecutionResult<()> {
+        if query.is_write() {
+            return Err(ExecutionError::PlanningError(
+                crate::graph::subgraph::WRITE_REFUSED.to_string(),
+            ));
+        }
+        if query.plan_options.plan.is_some() || query.plan_options.planner.is_some() {
+            return Err(ExecutionError::PlanningError(
+                "CYPHER planner options are not supported inside a named subgraph".to_string(),
+            ));
+        }
+        let shape = format!("{query:?}").to_ascii_lowercase();
+        for (needle, what) in [
+            ("existssubquery", "pattern predicates and EXISTS { } subqueries"),
+            ("patterncomprehension", "pattern comprehensions"),
+            ("\"subsumes\"", "subsumes()"),
+            ("\"hierarchy_rollup\"", "hierarchy_rollup()"),
+            ("\"hierarchy_lca\"", "hierarchy_lca()"),
+        ] {
+            if shape.contains(needle) {
+                return Err(ExecutionError::PlanningError(format!(
+                    "{what} are not supported inside a named subgraph yet; \
+                     run the query against the tenant graph"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Build the physical plan for a detected hierarchy rewrite (ADR-035 §8).
@@ -1300,10 +1393,26 @@ impl QueryPlanner {
     }
 
     pub fn plan(&self, query: &Query, store: &GraphStore) -> ExecutionResult<ExecutionPlan> {
+        let Some(scope) = self.subgraph.clone() else {
+            return self.plan_whole_graph(query, store);
+        };
+        Self::check_subgraph_query(query)?;
+        let mut plan = self.plan_whole_graph(query, store)?;
+        if plan.is_write {
+            return Err(ExecutionError::PlanningError(
+                crate::graph::subgraph::WRITE_REFUSED.to_string(),
+            ));
+        }
+        super::operator::restrict_plan_to_subgraph(&mut plan.root, &scope)?;
+        Ok(plan)
+    }
+
+    fn plan_whole_graph(&self, query: &Query, store: &GraphStore) -> ExecutionResult<ExecutionPlan> {
         use crate::query::ast::PlannerChoice;
         // Diagnostics are left for EXPLAIN to take; a query that ran without
         // EXPLAIN would otherwise leave its candidates for the next one to print.
         PLAN_DIAGNOSTICS.with(|d| d.borrow_mut().take());
+        FORCEABLE_PLANS.with(|f| f.set(None));
         let options = &query.plan_options;
         *self.forcing.lock().unwrap() = Forcing {
             graph_native: match options.planner {
@@ -1313,7 +1422,11 @@ impl QueryPlanner {
             },
             plan: options.plan,
         };
+        // Saved and put back rather than cleared: a subquery planned through
+        // `plan` must not hand its outer query's scan away, or keep it.
+        let outer = std::mem::replace(&mut *self.nearest.lock().unwrap(), nearest_top_k(query, store));
         let plan = self.plan_with_hints(query, store);
+        *self.nearest.lock().unwrap() = outer;
         *self.forcing.lock().unwrap() = Forcing::default();
         plan
     }
@@ -1586,8 +1699,8 @@ impl QueryPlanner {
         // checks are independent and this keeps the statement arms together.
         if query.analyze {
             return Ok(ExecutionPlan {
-                root: Box::new(super::analyze_ops::AnalyzeOperator::new()),
-                output_columns: super::analyze_ops::analyze_columns(),
+                root: Box::new(super::analyze_ops::AnalyzeOperator::for_label(query.analyze_label.clone())),
+                output_columns: super::analyze_ops::columns_for(query.analyze_label.as_ref()),
                 // A cache, not the graph. Marking it a write would put it
                 // behind write access and make it unavailable to the person
                 // diagnosing a slow read, which is who asks for it.
@@ -1602,7 +1715,16 @@ impl QueryPlanner {
         if query.show_indexes {
             return Ok(ExecutionPlan {
                 root: Box::new(ShowIndexesOperator::new()),
-                output_columns: vec!["label".to_string(), "property".to_string(), "type".to_string()],
+                // The last two are a vector index's dead entries (#1972),
+                // null for the other kinds; appended so a reader of the first
+                // three by position is unaffected.
+                output_columns: vec![
+                    "label".to_string(),
+                    "property".to_string(),
+                    "type".to_string(),
+                    "superseded".to_string(),
+                    "supersededRatio".to_string(),
+                ],
                 is_write: false, candidates_evaluated: 0, chosen_plan_cost: 0.0, candidate_costs: Vec::new(),
             });
         }
@@ -1795,7 +1917,8 @@ impl QueryPlanner {
                     clause.similarity.clone(),
                 ).with_name(clause.index_name.clone())
                  .with_quantization(clause.quantization)
-                 .with_params(clause.params)),
+                 .with_params(clause.params)
+                 .with_kind(clause.kind)),
                 output_columns: vec![],
                 is_write: true, candidates_evaluated: 0, chosen_plan_cost: 0.0, candidate_costs: Vec::new(),
             });
@@ -1836,7 +1959,10 @@ impl QueryPlanner {
         // correlated `CALL { WITH p, x MATCH (p)-[]->(x) RETURN count(*) }` came
         // back as EdgeCount over every relationship (#1236). A seeded plan takes
         // the general pipeline, which starts from the seed.
-        if seed.is_none() {
+        //
+        // Off inside a named subgraph (#337) too: each answers from an index
+        // or a count over the whole graph, which no operator can confine.
+        if seed.is_none() && self.subgraph.is_none() {
             // ADR-035: answer a reflexive subtree aggregate or enumeration from the OEH
             // hierarchy index. The detector is conservative — when it returns Some, the
             // rewrite is answer-preserving and only the cost changes.
@@ -3076,8 +3202,9 @@ impl QueryPlanner {
 
         // 2. Handle CALL if present
         if let Some(call_clause) = &query.call_clause {
-            let pushdown = Self::vector_call_pushdown(query, call_clause);
-            let call_op = self.plan_call_filtered(call_clause, store, pushdown)?;
+            let scope = Self::vector_hierarchy_scope(query, call_clause, store);
+            let pushdown = Self::vector_call_pushdown(query, call_clause, scope.is_some());
+            let call_op = self.plan_call_filtered(call_clause, store, pushdown, scope)?;
             if let Some(existing_op) = operator {
                 // Check for shared variables to decide between Join and Cartesian Product
                 let mut shared_vars = Vec::new();
@@ -3511,6 +3638,7 @@ impl QueryPlanner {
             // thing there is. `is_write` is already computed above and covers
             // every write clause, so it is the whole condition.
             let use_label_count = has_aggregation
+                && self.subgraph.is_none()
                 && !is_write
                 && !seeded
                 && aggregates.len() == 1
@@ -3549,6 +3677,7 @@ impl QueryPlanner {
             // Edge type count cache: O(1) shortcut for MATCH ()-[r]->() RETURN type(r), count(r)
             // Detect: one count aggregate, one group-by with type() function, single edge path, no WHERE
             let use_edge_type_count = has_aggregation
+                && self.subgraph.is_none()
                 && !is_write
                 && !seeded
                 && aggregates.len() == 1
@@ -3599,6 +3728,7 @@ impl QueryPlanner {
                 None
             };
             let use_edge_count = has_aggregation
+                && self.subgraph.is_none()
                 && !is_write
                 && !seeded
                 && aggregates.len() == 1
@@ -3797,7 +3927,7 @@ impl QueryPlanner {
     }
 
     fn plan_call(&self, call_clause: &CallClause, store: &GraphStore) -> ExecutionResult<OperatorBox> {
-        self.plan_call_filtered(call_clause, store, None)
+        self.plan_call_filtered(call_clause, store, None, None)
     }
 
     /// The part of `CALL db.index.vector.queryNodes(...) YIELD node WHERE ...`
@@ -3816,20 +3946,19 @@ impl QueryPlanner {
     /// that calls `rand()` would be drawn once inside the search and again
     /// above it, so a node could count towards k and then be dropped, giving
     /// short results and a skewed sample. Those stay above the search.
-    fn vector_call_pushdown(query: &Query, call_clause: &CallClause) -> Option<Expression> {
+    ///
+    /// `anchored` is set when the only MATCH pins one node that the search is
+    /// scoped under (`vector_hierarchy_scope`): that MATCH contributes exactly
+    /// one row, so it does not share the WHERE any more than no MATCH does.
+    fn vector_call_pushdown(query: &Query, call_clause: &CallClause, anchored: bool) -> Option<Expression> {
         if call_clause.procedure_name != "db.index.vector.queryNodes"
-            || !query.match_clauses.is_empty()
+            || !(query.match_clauses.is_empty() || anchored)
             || query.with_clause.is_some()
         {
             return None;
         }
         let where_clause = query.where_clause.as_ref()?;
-        let node_var = call_clause
-            .yield_items
-            .iter()
-            .find(|item| item.name == "node")
-            .map(|item| item.alias.clone().unwrap_or_else(|| item.name.clone()))
-            .unwrap_or_else(|| "node".to_string());
+        let node_var = Self::vector_node_var(call_clause);
         flatten_and_predicates(&where_clause.predicate)
             .into_iter()
             .filter(|conjunct| {
@@ -3844,11 +3973,98 @@ impl QueryPlanner {
             })
     }
 
+    /// The variable `YIELD node` binds.
+    fn vector_node_var(call_clause: &CallClause) -> String {
+        call_clause
+            .yield_items
+            .iter()
+            .find(|item| item.name == "node")
+            .map(|item| item.alias.clone().unwrap_or_else(|| item.name.clone()))
+            .unwrap_or_else(|| "node".to_string())
+    }
+
+    /// A vector search the WHERE confines to one hierarchy subtree (#445):
+    ///
+    /// ```text
+    /// CALL db.index.vector.queryNodes(...) YIELD node
+    /// MATCH (r:Term {code: "T0"}) WHERE subsumes(node, r) ...
+    /// ```
+    ///
+    /// Recognised only when the query's one MATCH is that single node
+    /// pattern, it pins exactly one node (`resolve_pinned_node`), and a
+    /// top-level conjunct of the WHERE is `subsumes(node, r)` or
+    /// `subsumes(node, r, 'index')`. The index that answers it is fixed from
+    /// the root alone only when no other usable hierarchy holds the root --
+    /// otherwise which one `subsumes` consults depends on `node`.
+    ///
+    /// Returned with the subtree's size, which the OEH index answers without
+    /// enumerating it: that is the cardinality the planner orders the two
+    /// searches by. As with the property pushdown (#1969), the subtree then
+    /// decides which nodes count towards k; the WHERE is still applied above,
+    /// so no row passes that did not before -- the search just no longer
+    /// returns fewer than k because the global nearest lay outside the subtree.
+    fn vector_hierarchy_scope(
+        query: &Query,
+        call_clause: &CallClause,
+        store: &GraphStore,
+    ) -> Option<(super::operator::HierarchyScope, usize)> {
+        if call_clause.procedure_name != "db.index.vector.queryNodes"
+            || query.with_clause.is_some()
+            || query.match_clauses.len() != 1
+            || store.hierarchy_index.is_empty()
+        {
+            return None;
+        }
+        let mc = &query.match_clauses[0];
+        if mc.optional || mc.pattern.paths.len() != 1 {
+            return None;
+        }
+        let path = &mc.pattern.paths[0];
+        if !path.segments.is_empty() || path.path_variable.is_some() {
+            return None;
+        }
+        let anchor = path.start.variable.as_ref()?;
+        let node_var = Self::vector_node_var(call_clause);
+        if *anchor == node_var || path.start.property_exprs.as_ref().is_some_and(|p| !p.is_empty()) {
+            return None;
+        }
+        let where_clause = query.where_clause.as_ref()?;
+        let named = flatten_and_predicates(&where_clause.predicate).into_iter().find_map(|c| match c {
+            Expression::Function { name, args, distinct: false }
+                if name.eq_ignore_ascii_case("subsumes") && (args.len() == 2 || args.len() == 3) =>
+            {
+                match (&args[0], &args[1], args.get(2)) {
+                    (Expression::Variable(x), Expression::Variable(y), None)
+                        if *x == node_var && y == anchor => Some(None),
+                    (Expression::Variable(x), Expression::Variable(y), Some(Expression::Literal(PropertyValue::String(n))))
+                        if *x == node_var && y == anchor => Some(Some(n.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })?;
+        let root = super::hierarchy_detector::resolve_pinned_node(store, &path.start)?;
+        let entry = match &named {
+            Some(n) => store.hierarchy_index.usable_named(n)?,
+            None => store.hierarchy_index.only_usable_containing(root)?,
+        };
+        let guard = entry.read().ok()?;
+        let index = guard.index.as_ref()?;
+        let subtree = index.descendant_count(index.poset().idx(root)?);
+        let scope = super::operator::HierarchyScope {
+            root,
+            index: guard.spec.name.clone(),
+            anchor: anchor.clone(),
+        };
+        Some((scope, subtree))
+    }
+
     fn plan_call_filtered(
         &self,
         call_clause: &CallClause,
         store: &GraphStore,
         vector_filter: Option<Expression>,
+        scope: Option<(super::operator::HierarchyScope, usize)>,
     ) -> ExecutionResult<OperatorBox> {
         if call_clause.procedure_name == "db.index.fulltext.queryNodes" {
             // Neo4j's signature: (indexName, queryString) with an optional
@@ -3971,6 +4187,47 @@ impl QueryPlanner {
             )));
         }
 
+        // Declarative feature definitions and their values (ML-07, #1742).
+        if let Some(procedure) = super::feature_ops::FeatureProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::feature_ops::FeatureOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        // Per-label retention rules (#2217).
+        if let Some(procedure) = super::retention_ops::RetentionProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::retention_ops::RetentionOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        // BM25 + vector + local expansion, fused and reranked (#1279).
+        if super::hybrid_ops::is_procedure(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::hybrid_ops::HybridSearchOperator::new(
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
         // Similarity graphs from a vector index (#1979).
         if let Some(procedure) = super::vector_ops::VectorProcedure::from_name(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -3983,6 +4240,43 @@ impl QueryPlanner {
                 call_clause.arguments.clone(),
                 &yields,
             )?));
+        }
+
+        if call_clause.procedure_name == super::rag_ops::NAME {
+            // (label, property, queryVector, k, hops) (#2098). The first four
+            // are `db.index.vector.queryNodes`' own, planned by it, so the two
+            // read their arguments the same way and refuse the same mistakes.
+            let args = &call_clause.arguments;
+            if args.len() != 5 {
+                return Err(ExecutionError::PlanningError(format!(
+                    "{} takes (label, property, queryVector, k, hops)",
+                    super::rag_ops::NAME
+                )));
+            }
+            let hops = match super::operator::eval_expression(&args[4], &super::Record::new(), store) {
+                Ok(super::Value::Property(PropertyValue::Integer(h))) if h >= 0 => h as usize,
+                _ => {
+                    return Err(ExecutionError::PlanningError(format!(
+                        "{}: hops must be a non-negative integer",
+                        super::rag_ops::NAME
+                    )))
+                }
+            };
+            let search = CallClause {
+                procedure_name: "db.index.vector.queryNodes".to_string(),
+                arguments: args[..4].to_vec(),
+                yield_items: ["node", "score"]
+                    .iter()
+                    .map(|n| crate::query::ast::YieldItem { name: n.to_string(), alias: None })
+                    .collect(),
+            };
+            let search = self.plan_call_filtered(&search, store, None, None)?;
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::rag_ops::RagRetrieveOperator::new(search, hops, &yields)?));
         }
 
         if call_clause.procedure_name == "db.index.vector.queryNodes" {
@@ -4137,10 +4431,63 @@ impl QueryPlanner {
                 }
             }
 
+            // With a hierarchy scope the subtree size is the estimate (#445):
+            // exact over the subtree when it is small, the graph search with
+            // the subtree as its filter when it is most of the index. A
+            // further filter whose selectivity is unknown is priced as
+            // passing everything, the dearest case for the exact side.
+            let (scope, subtree) = match scope {
+                Some((scope, subtree)) => (Some(scope), Some(subtree)),
+                None => (None, None),
+            };
+            // The width each strategy is priced at is the one the search
+            // would use: the query's, else the index's, else `max(2k, 64)`,
+            // as `VectorIndex::search_ef` picks it (#1999).
+            let plan = if let Some(subtree) = subtree {
+                let filter_selectivity = vector_filter
+                    .as_ref()
+                    .map_or(Some(1.0), |filter| vector_filter_selectivity(filter, &node_var, &label, store))
+                    .unwrap_or(1.0);
+                store.vector_index.get_index(&label, &property).and_then(|index| {
+                    let index = index.read().ok()?;
+                    let params = index.params();
+                    if let Some((nlist, nprobe)) = ivf_probe(&index, ef) {
+                        return Some(crate::vector::strategy::FilterPlan::estimate_enumerated_ivf(
+                            index.len(), index.dimensions(), k, nlist, nprobe, subtree, filter_selectivity,
+                        ));
+                    }
+                    Some(crate::vector::strategy::FilterPlan::estimate_enumerated(
+                        index.len(), index.dimensions(), k, ef.or(params.ef).unwrap_or((2 * k).max(64)), params.m, subtree, filter_selectivity,
+                    ))
+                })
+            } else {
+                vector_filter.as_ref().and_then(|filter| {
+                    let selectivity = vector_filter_selectivity(filter, &node_var, &label, store)?;
+                    let index = store.vector_index.get_index(&label, &property)?;
+                    let index = index.read().ok()?;
+                    let params = index.params();
+                    if let Some((nlist, nprobe)) = ivf_probe(&index, ef) {
+                        return Some(crate::vector::strategy::FilterPlan::estimate_ivf(
+                            index.len(), index.dimensions(), k, nlist, nprobe, selectivity,
+                        ));
+                    }
+                    Some(crate::vector::strategy::FilterPlan::estimate(
+                        index.len(), index.dimensions(), k, ef.or(params.ef).unwrap_or((2 * k).max(64)), params.m, selectivity,
+                    ))
+                })
+            };
+            // The index's kind, for EXPLAIN (#1975).
+            let index_kind = store
+                .vector_index
+                .get_index(&label, &property)
+                .and_then(|index| index.read().ok().map(|i| i.kind()));
             Ok(Box::new(
                 VectorSearchOperator::new(label, property, query_vector, k, node_var, score_var)
+                    .with_plan(plan)
+                    .with_scope(scope)
                     .with_filter(vector_filter)
                     .with_ef(ef)
+                    .with_kind(index_kind)
                     .with_distance_var(distance_var),
             ))
         } else if call_clause.procedure_name == "db.checkIntegrity"
@@ -4189,6 +4536,32 @@ impl QueryPlanner {
                 )));
             }
             Ok(Box::new(SchemaForLlmOperator::new(token_budget)))
+        } else if call_clause.procedure_name.eq_ignore_ascii_case("rdf.sparql") {
+            // SPARQL over the graph from Cypher (#2100, part 3b). The query and
+            // the optional base are string literals, as the full-text
+            // procedure's are: read at plan time, so a wrong argument is a
+            // planning error rather than a row that never arrives.
+            use crate::query::executor::sparql_call::SparqlCallOperator;
+            let args = &call_clause.arguments;
+            let text = |e: &Expression, what: &str| -> ExecutionResult<String> {
+                match e {
+                    Expression::Literal(PropertyValue::String(s)) => Ok(s.clone()),
+                    _ => Err(ExecutionError::PlanningError(format!(
+                        "rdf.sparql: {what} must be a string literal"
+                    ))),
+                }
+            };
+            match args.len() {
+                1 | 2 => {}
+                n => {
+                    return Err(ExecutionError::PlanningError(format!(
+                        "rdf.sparql takes (query) or (query, baseIri); got {n} arguments"
+                    )))
+                }
+            }
+            let query = text(&args[0], "the query")?;
+            let base = args.get(1).map(|b| text(b, "the base IRI")).transpose()?;
+            Ok(Box::new(SparqlCallOperator::new(query, base)))
         } else if let Some((mode, bare)) =
             AlgorithmOperator::unsupported_gds_mode(&call_clause.procedure_name)
         {
@@ -4592,10 +4965,14 @@ impl QueryPlanner {
     }
 
     fn dispatch_plan_match_inner(&self, match_clause: &MatchClause, where_clause: Option<&WhereClause>, store: &GraphStore) -> ExecutionResult<OperatorBox> {
-        let (graph_native, forced) = {
+        let (graph_native, forced, asked_for_cost) = {
             let f = self.forcing.lock().unwrap();
-            (f.graph_native.unwrap_or(self.config.graph_native), f.plan)
+            (f.graph_native.unwrap_or(self.config.graph_native), f.plan, f.graph_native == Some(true))
         };
+        // The cost-based enumerator can choose operators no subgraph can
+        // confine (a worst-case-optimal join); a scoped plan takes the
+        // default planner, whose operators all can (#337).
+        let graph_native = graph_native && self.subgraph.is_none();
         if let Some(n) = forced {
             // A pattern the enumerator cannot plan has the one plan the
             // default planner gives it, so `plan=1` is that plan and any
@@ -4604,6 +4981,7 @@ impl QueryPlanner {
             // plan with itself and could never fail.
             if let Some(why) = Self::not_enumerable(match_clause) {
                 if n == 1 {
+                    note_forceable_plans(1);
                     return self.plan_match(match_clause, where_clause, store);
                 }
                 return Err(ExecutionError::PlanningError(format!(
@@ -4611,19 +4989,122 @@ impl QueryPlanner {
                      cost-based enumerator does not plan {why}"
                 )));
             }
-            return self.plan_match_native(match_clause, where_clause, store, n - 1);
+            let plan = self.plan_match_native(match_clause, where_clause, store, n - 1)?;
+            Self::note_native_plan_count();
+            return Ok(plan);
+        }
+        if graph_native && !asked_for_cost && Self::is_cyclic(match_clause) {
+            // A cyclic pattern closes on a TrieJoin in the default planner,
+            // which counts parallel relationships correctly. The enumerator's
+            // plan closes it with an ExpandInto behind relationship-uniqueness
+            // Filters, which its TrieJoin rewrite cannot merge across, so with
+            // the graph-native planner on (the default from #1729 until
+            // v1.18.0, opt-in since) cyclic
+            // patterns lost their worst-case-optimal join (#2249, PERF-07).
+            // Until the enumerator's TrieJoin binds relationships with their
+            // multiplicity, a cycle goes to the planner that plans it right.
+            // Only by default: `CYPHER planner=cost` asks for the enumerator
+            // by name, and gets it.
+            return self.plan_match(match_clause, where_clause, store);
+        }
+        let nearest_pending = self.nearest.lock().unwrap().is_some();
+        if graph_native
+            && !asked_for_cost
+            && (nearest_pending || where_clause.is_some_and(|w| Self::uses_default_only_index(&w.predicate)))
+        {
+            // The same, for predicates only the default planner answers from an
+            // index: `subsumes()` from a hierarchy (OEH) index and the
+            // `point.*` functions from a point index (NDS-04). The enumerator
+            // plans them as generic filters, which on a hierarchy query meant
+            // a plan that ran past its deadline and on a point query a full
+            // scan (hier_cross_hierarchy, index_definitions_survive_restart).
+            // A pending nearest scan (`ORDER BY point.distance(...) LIMIT k`,
+            // found before the MATCH is planned) is consumed only there too.
+            return self.plan_match(match_clause, where_clause, store);
         }
         if graph_native {
             match self.plan_match_native(match_clause, where_clause, store, 0) {
-                Ok(plan) => Ok(plan),
+                Ok(plan) => {
+                    Self::note_native_plan_count();
+                    Ok(plan)
+                }
                 Err(_) => {
                     // Fallback to legacy planner for patterns the graph-native
                     // planner can't handle (e.g., no labels, variable-length paths)
+                    //
+                    // `plan=1` takes the same fallback for a pattern the
+                    // enumerator does not plan, so that MATCH has one plan.
+                    // Any other refusal fails `plan=1` too: it has none.
+                    note_forceable_plans(usize::from(Self::not_enumerable(match_clause).is_some()));
                     self.plan_match(match_clause, where_clause, store)
                 }
             }
         } else {
             self.plan_match(match_clause, where_clause, store)
+        }
+    }
+
+    /// Whether a WHERE calls a function only the default planner answers from
+    /// an index: `subsumes` (hierarchy index) or `point.*` (point index). Looks
+    /// through AND/OR/NOT and comparisons, where those planners find them.
+    fn uses_default_only_index(e: &Expression) -> bool {
+        match e {
+            Expression::Function { name, args, .. } => {
+                let n = name.to_ascii_lowercase();
+                n == "subsumes" || n.starts_with("point.") || args.iter().any(Self::uses_default_only_index)
+            }
+            Expression::Binary { left, right, .. } => {
+                Self::uses_default_only_index(left) || Self::uses_default_only_index(right)
+            }
+            Expression::Unary { expr, .. } => Self::uses_default_only_index(expr),
+            _ => false,
+        }
+    }
+
+    /// Whether this MATCH's pattern closes a cycle: some relationship joins two
+    /// node variables its other relationships already connect (#2249). Each
+    /// anonymous node is its own; a relationship from a node to itself is a
+    /// cycle of one.
+    fn is_cyclic(match_clause: &MatchClause) -> bool {
+        let mut parent: Vec<usize> = Vec::new();
+        let mut named: HashMap<String, usize> = HashMap::new();
+        fn find(parent: &mut Vec<usize>, mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        let mut id = |node: &crate::query::ast::NodePattern, parent: &mut Vec<usize>| -> usize {
+            let fresh = |parent: &mut Vec<usize>| {
+                parent.push(parent.len());
+                parent.len() - 1
+            };
+            match &node.variable {
+                Some(v) => *named.entry(v.clone()).or_insert_with(|| fresh(parent)),
+                None => fresh(parent),
+            }
+        };
+        for path in &match_clause.pattern.paths {
+            let mut prev = id(&path.start, &mut parent);
+            for segment in &path.segments {
+                let next = id(&segment.node, &mut parent);
+                let (a, b) = (find(&mut parent, prev), find(&mut parent, next));
+                if a == b {
+                    return true;
+                }
+                parent[a] = b;
+                prev = next;
+            }
+        }
+        false
+    }
+
+    /// Fold the candidate count of the MATCH `plan_match_native` just planned
+    /// into [`FORCEABLE_PLANS`]; it left that count in `PLAN_DIAGNOSTICS`.
+    fn note_native_plan_count() {
+        if let Some(n) = PLAN_DIAGNOSTICS.with(|d| d.borrow().as_ref().map(|d| d.candidates_evaluated)) {
+            note_forceable_plans(n);
         }
     }
 
@@ -4985,6 +5466,10 @@ impl QueryPlanner {
             } else if let Some(op) = point_index_scan(&start_var, &path.start.labels, &remaining_predicates, store) {
                 // A spatial predicate on an R-tree-indexed property (#1618).
                 // The predicate stays in the filter: the region is a superset.
+                op
+            } else if let Some(op) = self.nearest_scan(&start_var, &remaining_predicates) {
+                // `ORDER BY point.distance(n.p, c) LIMIT k` over the R-tree
+                // (#2255). The Sort and Limit above stay: this is a superset.
                 op
             } else {
                 Box::new(NodeScanOperator::new(
@@ -7890,6 +8375,125 @@ fn point_index_scan(
     None
 }
 
+/// A single-node `MATCH (n:L) RETURN ... ORDER BY point.distance(n.p, c)
+/// LIMIT k` that a point index on `:L(p)` can answer from its k nearest
+/// (#2255). Found from the whole query, because the scan choice that uses it
+/// never sees the ORDER BY or the LIMIT.
+#[derive(Debug, Clone)]
+struct NearestTopK {
+    var: String,
+    label: Label,
+    property: String,
+    centre: (f64, f64, bool),
+    k: usize,
+}
+
+/// The nearest-first scan a query can start from, or `None`.
+///
+/// Declined unless every row the label scan would produce reaches the sort, so
+/// the index's k nearest are a superset of the rows the `LIMIT` keeps:
+///
+/// * one MATCH, not OPTIONAL, of one node with one label and no inline
+///   properties -- a filter, a join or a second label would drop some of the
+///   k nearest and leave fewer than k rows;
+/// * nothing else in the query: no WHERE, WITH, UNWIND, CALL, UNION or write.
+///   The check compares against an empty query, so a clause added to the AST
+///   later is declined until someone decides it is safe;
+/// * no DISTINCT and no aggregate in RETURN, which would change the row count
+///   between the scan and the sort;
+/// * the first ORDER BY key is ascending `point.distance(n.p, c)` with `c`
+///   constant, written out or through its RETURN alias. Later keys are fine:
+///   the scan includes every node tied with the k-th;
+/// * the index holds at least `SKIP + LIMIT` points. With fewer, a node with
+///   no point -- a null distance, sorted last -- would be in the answer and
+///   not in the index.
+///
+/// A node whose `p` is not a point at all is not in the index, and the scan
+/// never meets it. Over the whole label `point.distance` raises an error on
+/// such a node; through the index the query answers. The spatial predicate
+/// scan above has the same property.
+fn nearest_top_k(query: &Query, store: &GraphStore) -> Option<NearestTopK> {
+    if store.point_index.is_empty() {
+        return None;
+    }
+    let first = query.order_by.as_ref()?.items.first()?;
+    if !first.ascending {
+        return None;
+    }
+    let k = query.skip.unwrap_or(0).checked_add(query.limit?)?;
+    if k == 0 {
+        return None;
+    }
+    let ret = query.return_clause.as_ref()?;
+    if ret.distinct {
+        return None;
+    }
+    let [mc] = query.match_clauses.as_slice() else { return None };
+    let [path] = mc.pattern.paths.as_slice() else { return None };
+    if mc.optional || !path.segments.is_empty() || path.path_variable.is_some() || path.path_type != PathType::Normal {
+        return None;
+    }
+    let node = &path.start;
+    let var = node.variable.clone()?;
+    let [label] = node.labels.as_slice() else { return None };
+    if node.properties.as_ref().is_some_and(|p| !p.is_empty())
+        || node.property_exprs.as_ref().is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    let mut counter = 0usize;
+    if ret.items.iter().any(|i| !extract_nested_aggregates(&i.expression, &mut counter).1.is_empty()) {
+        return None;
+    }
+    let mut rest = query.clone();
+    rest.match_clauses.clear();
+    rest.return_clause = None;
+    rest.order_by = None;
+    rest.limit = None;
+    rest.skip = None;
+    rest.clauses.clear();
+    rest.params.clear();
+    rest.hints.clear();
+    rest.plan_options = PlanOptions::default();
+    rest.explain = false;
+    rest.profile = false;
+    rest.plan_json = false;
+    if rest != Query::new() {
+        return None;
+    }
+    // `ORDER BY d` where the RETURN wrote `point.distance(...) AS d`.
+    let key = match &first.expression {
+        Expression::Variable(a) => ret
+            .items
+            .iter()
+            .find(|i| i.alias.as_deref() == Some(a.as_str()))
+            .map_or(&first.expression, |i| &i.expression),
+        e => e,
+    };
+    let (property, centre) = super::point_ops::distance_sort_key(&var, key, store)?;
+    let held = store.point_index.with(label.as_str(), &property, |i| i.len())?;
+    if held < k {
+        return None;
+    }
+    Some(NearestTopK { var, label: label.clone(), property, centre, k })
+}
+
+impl QueryPlanner {
+    /// The nearest-first scan `nearest_top_k` found, if it is for `var` and
+    /// nothing is left to filter it.
+    fn nearest_scan(&self, var: &str, preds: &[Expression]) -> Option<OperatorBox> {
+        if !preds.is_empty() {
+            return None;
+        }
+        let mut slot = self.nearest.lock().unwrap();
+        if !slot.as_ref().is_some_and(|n| n.var == var) {
+            return None;
+        }
+        let n = slot.take()?;
+        Some(Box::new(super::point_ops::PointNearestScanOperator::new(n.var, n.label, n.property, n.centre, n.k)))
+    }
+}
+
 /// What remains of a closing segment after a fused cyclic close bound it
 /// (#1614): a filter on the closing relationship's inline properties, if any.
 struct FusedCloseSegment {
@@ -8580,7 +9184,7 @@ fn choose_anchor_index(
 /// `timestamp()` and the temporal constructors read the statement clock, which
 /// is fixed for the statement, so they are not volatile. `rand()`,
 /// `randomUUID()` and the `*.realtime` functions read a fresh value each call.
-fn is_volatile(expr: &Expression) -> bool {
+pub(crate) fn is_volatile(expr: &Expression) -> bool {
     match expr {
         Expression::Function { name, args, .. } => {
             let name = name.to_ascii_lowercase();
@@ -8631,9 +9235,12 @@ fn is_volatile(expr: &Expression) -> bool {
     }
 }
 
-/// The `ef` of `db.index.vector.queryNodes`'s options map (#1971). Any other
-/// key is refused: an option the search ignored would answer at a width the
-/// caller did not ask for, and say nothing.
+/// The `ef` of `db.index.vector.queryNodes`'s options map (#1971), or its
+/// `nprobe` (#1975): the search width, which for an IVF index is the number
+/// of lists it scores. Either name is accepted for either kind, since the
+/// options are read before the index is. Any other key is refused: an option
+/// the search ignored would answer at a width the caller did not ask for,
+/// and say nothing.
 fn vector_query_ef(options: &Expression) -> ExecutionResult<Option<usize>> {
     let bad = |msg: String| ExecutionError::PlanningError(format!("db.index.vector.queryNodes: {msg}"));
     let entries: Vec<(String, Option<i64>)> = match options {
@@ -8661,16 +9268,42 @@ fn vector_query_ef(options: &Expression) -> ExecutionResult<Option<usize>> {
     };
     let mut ef = None;
     for (key, value) in entries {
-        if key != "ef" {
-            return Err(bad(format!("unknown option `{key}`; the accepted option is `ef`")));
+        if key != "ef" && key != "nprobe" {
+            return Err(bad(format!(
+                "unknown option `{key}`; the accepted options are `ef` (HNSW) and `nprobe` (IVF)"
+            )));
+        }
+        if ef.is_some() {
+            return Err(bad("give one of `ef` and `nprobe`, not both".to_string()));
         }
         let value = value
             .filter(|v| *v > 0)
-            .ok_or_else(|| bad("`ef` must be a positive integer literal".to_string()))?;
-        crate::vector::index::check_ef(value as usize).map_err(bad)?;
+            .ok_or_else(|| bad(format!("`{key}` must be a positive integer literal")))?;
+        if key == "ef" {
+            crate::vector::index::check_ef(value as usize).map_err(bad)?;
+        } else {
+            crate::vector::IvfParams { nlist: None, nprobe: Some(value as usize) }
+                .validate()
+                .map_err(bad)?;
+        }
         ef = Some(value as usize);
     }
     Ok(ef)
+}
+
+/// The lists an IVF index has and the number a search of width `width`
+/// would probe, for pricing a filtered search (#1975). `None` for HNSW. An
+/// untrained index is one list, probed whole: it scans everything.
+fn ivf_probe(index: &crate::vector::VectorIndex, width: Option<usize>) -> Option<(usize, usize)> {
+    let crate::vector::IndexKind::Ivf(p) = index.kind() else {
+        return None;
+    };
+    let nlist = index.ivf_lists().max(1);
+    let nprobe = width
+        .or(p.nprobe)
+        .unwrap_or_else(|| crate::vector::index::ivf::auto_nprobe(nlist))
+        .clamp(1, nlist);
+    Some((nlist, nprobe))
 }
 
 /// Flatten an AND-chain expression into a list of individual predicates.
@@ -11612,7 +12245,9 @@ mod tests {
             show_indexes: false,
             show_constraints: false,
             profile: false,
+            plan_json: false,
             analyze: false,
+            analyze_label: None,
             hints: Vec::new(),
             plan_options: Default::default(),
             params: std::collections::HashMap::new(),
@@ -12885,3 +13520,23 @@ mod tests {
 #[cfg(test)]
 #[path = "planner_cov_tests.rs"]
 mod cov_tests;
+
+/// Estimate only supported node-property comparisons. Unsupported shapes retain
+/// adaptive runtime routing rather than pretending an arbitrary estimate is fact.
+fn vector_filter_selectivity(expr: &Expression, variable: &str, label: &str, store: &GraphStore) -> Option<f64> {
+    let Expression::Binary { left, op, right } = expr else { return None; };
+    if matches!(op, BinaryOp::And) {
+        return Some(vector_filter_selectivity(left, variable, label, store)? * vector_filter_selectivity(right, variable, label, store)?);
+    }
+    let (Expression::Property { variable: v, property }, Expression::Literal(literal)) = (left.as_ref(), right.as_ref()) else { return None; };
+    if v != variable { return None; }
+    let value = literal;
+    let label = Label::new(label);
+    let stats = store.statistics();
+    if !stats.property_stats.contains_key(&(label.clone(), property.clone())) { return None; }
+    if matches!(op, BinaryOp::Eq) {
+        Some(stats.estimate_equality_selectivity_for_value(&label, property, value))
+    } else {
+        stats.estimate_comparison_selectivity(&label, property, op, value)
+    }
+}

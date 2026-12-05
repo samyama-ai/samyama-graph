@@ -75,7 +75,9 @@ use rayon::prelude::*;
 use samyama_optimization::common::{
     duration_ms, gap_to_best_known, is_feasible, MultiObjectiveProblem, Problem, SolverConfig,
 };
-use samyama_optimization::algorithms::{JayaSolver, RaoSolver, RaoVariant, TLBOSolver, FireflySolver, CuckooSolver, GWOSolver, GASolver, SASolver, BatSolver, ABCSolver, GSASolver, NSGA2Solver, MOTLBOSolver, HSSolver, FPASolver, PSOSolver, DESolver, BMRSolver, BWRSolver, BMWRSolver, QOJayaSolver, SAMPJayaSolver, EHRJayaSolver, ITLBOSolver, GOTLBOSolver, QORaoSolver, SAPHRSolver, LSHADESolver, MOBMWRSolver, MOBMWRVariant, MORaoDESolver};
+use samyama_optimization::budget::{Budget, Budgeted, StopReason};
+use samyama_optimization::constraints::{Constrained, ConstraintHandling};
+use samyama_optimization::algorithms::{JayaSolver, RaoSolver, RaoVariant, TLBOSolver, FireflySolver, CuckooSolver, GWOSolver, GASolver, SASolver, BatSolver, ABCSolver, GSASolver, NSGA2Solver, MOTLBOSolver, HSSolver, FPASolver, PSOSolver, DESolver, BMRSolver, BWRSolver, BMWRSolver, QOJayaSolver, SAMPJayaSolver, EHRJayaSolver, ITLBOSolver, GOTLBOSolver, QORaoSolver, SAPHRSolver, LSHADESolver, SPEA2Solver, MOEADSolver, CMAESSolver, MOBMWRSolver, MOBMWRVariant, MORaoDESolver};
 use ndarray::Array1;
 
 /// A store error on a write path, classified for the caller (#1483).
@@ -533,6 +535,54 @@ pub(crate) mod statement_clock {
     }
 }
 
+/// The random source `rand()` and `randomUUID()` draw from (ML-08, #1747).
+///
+/// Unseeded, each call draws from the thread's generator, as before. Seeded --
+/// `POST /api/query/export` with `seed` -- the statement draws from one
+/// generator built from that seed, so the same query over the same graph with
+/// the same seed returns the same rows, byte for byte. Without that, a dataset
+/// sampled with `WHERE rand() < 0.1` could never be rebuilt.
+///
+/// Thread-local, like `statement_clock`: a statement runs on one thread, and a
+/// filter that calls `rand()` is never split across threads (see
+/// `FilterOperator::predicate_is_parallel`), so the draws come in row order.
+/// The generator is `StdRng` from `rand` 0.8, whose stream is fixed for that
+/// version; the export manifest records the engine version for that reason.
+pub mod statement_rng {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RNG: RefCell<Option<StdRng>> = const { RefCell::new(None) };
+    }
+
+    /// Seed this thread's statement generator. The guard unseeds it on drop.
+    pub fn seed(seed: u64) -> Guard {
+        RNG.with(|r| *r.borrow_mut() = Some(StdRng::seed_from_u64(seed)));
+        Guard
+    }
+
+    /// The next `rand()` value in `[0, 1)`.
+    pub fn next_f64() -> f64 {
+        RNG.with(|r| match r.borrow_mut().as_mut() {
+            Some(g) => g.gen::<f64>(),
+            None => rand::thread_rng().gen::<f64>(),
+        })
+    }
+
+    /// 128 random bits from the seeded generator, or `None` when unseeded.
+    pub fn seeded_u128() -> Option<u128> {
+        RNG.with(|r| r.borrow_mut().as_mut().map(|g| g.gen::<u128>()))
+    }
+
+    pub struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RNG.with(|r| *r.borrow_mut() = None);
+        }
+    }
+}
+
 
 /// Build a `Duration` with `nanos` carried into `seconds`.
 ///
@@ -864,7 +914,8 @@ fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<V
         // query text -- an error that names no token can only be pointed at by
         // guessing (LANG-12).
         _ => return Err(ExecutionError::TypeError(format!(
-            "`{}` needs a value on the left, and got a node, relationship or path",
+            "`{}` needs a value on the left, and got a node, relationship or path. Use \
+             one of its properties instead, e.g. `x.name`.",
             op.symbol()
         ))),
     };
@@ -872,7 +923,8 @@ fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<V
         Value::Property(p) => p,
         Value::Null => PropertyValue::Null,
         _ => return Err(ExecutionError::TypeError(format!(
-            "`{}` needs a value on the right, and got a node, relationship or path",
+            "`{}` needs a value on the right, and got a node, relationship or path. Use \
+             one of its properties instead, e.g. `x.name`.",
             op.symbol()
         ))),
     };
@@ -1269,17 +1321,9 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
         // another, and reporting one for the other sends the reader to the
         // wrong operand.
         (Value::Property(p), _) if p.as_list_items().is_some() => {
-            Err(ExecutionError::TypeError(format!(
-                "a list index must be an integer, not {}. Convert it with \
-                 toInteger(), e.g. `list[toInteger(i)]`.",
-                type_name_of(&index)
-            )))
+            Err(list_index_error(&index))
         }
-        (Value::List(_), _) => Err(ExecutionError::TypeError(format!(
-            "a list index must be an integer, not {}. Convert it with \
-             toInteger(), e.g. `list[toInteger(i)]`.",
-            type_name_of(&index)
-        ))),
+        (Value::List(_), _) => Err(list_index_error(&index)),
         (Value::Property(PropertyValue::Map(_)) | Value::Map(_), _) => {
             Err(ExecutionError::TypeError(format!(
                 "a map key must be a string, not {}",
@@ -1294,8 +1338,12 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
         (Value::Property(p), Value::Property(PropertyValue::String(component))) => {
             match crate::query::executor::record::temporal_property(p, component) {
                 Some(v) => Ok(Value::Property(v)),
+                // Names the field, so the span points at `.first` in
+                // `n.name.first` rather than nowhere (DX-06).
                 None => Err(ExecutionError::TypeError(format!(
-                    "cannot index {}: it is not a list or a map",
+                    "cannot index {} with `{component}`: it is not a node, relationship, map \
+                     or temporal value, so it has no fields. Use the value itself instead, \
+                     without `.{component}`.",
                     type_name_of(&collection)
                 ))),
             }
@@ -1305,6 +1353,23 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
             type_name_of(&collection)
         ))),
     }
+}
+
+/// The refusal for a list indexed by something other than an integer. A string
+/// index is quoted the way a query writes it: when it was a literal, the
+/// error's span finds it and points there; when it came from a variable, the
+/// value is still shown and no span is attached, since that text is not in the
+/// query (DX-06).
+fn list_index_error(index: &Value) -> ExecutionError {
+    let shown = match index {
+        Value::Property(PropertyValue::String(s)) if !s.contains('\'') => format!(" (`'{s}'`)"),
+        _ => String::new(),
+    };
+    ExecutionError::TypeError(format!(
+        "a list index must be an integer, not {}{shown}. Use toInteger() to convert \
+         it, e.g. `list[toInteger(i)]`.",
+        type_name_of(index)
+    ))
 }
 
 /// A value's type, for an error message that names the operand rather than
@@ -1330,7 +1395,7 @@ fn operand_error(
 /// (DX-06).
 fn by_zero_error(what: &str, op: &str) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
-        "{what} by zero: `{op}` with a divisor of 0. Guard it, e.g. \
+        "{what} by zero: `{op}` with a divisor of 0. Use a guard instead, e.g. \
          `CASE WHEN d = 0 THEN null ELSE n {op} d END`."
     ))
 }
@@ -1344,7 +1409,7 @@ pub(crate) fn unresolved_parameter(name: &str) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
         "Unresolved parameter: `${name}`. Supply it with the request: as key \
          `{name}` in the `params` object over HTTP, or as `{name} <value>` after the \
-         query in GRAPH.QUERY over RESP."
+         query in GRAPH.QUERY over RESP. Or replace `${name}` with a literal value."
     ))
 }
 
@@ -2698,14 +2763,14 @@ fn temporal_arg_map(v: &Value) -> Option<std::collections::HashMap<String, Prope
 /// `None` for `LocalTime`/`Time`, which genuinely have no date — the caller
 /// turns that into a type error rather than substituting the epoch, because a
 /// substituted 1970-01-01 reads as a real answer (#689).
-fn date_part_of(v: &PropertyValue) -> Option<i32> {
+fn date_part_of(v: &PropertyValue) -> Option<i64> {
     match v {
         PropertyValue::Date(d) => Some(*d),
-        PropertyValue::LocalDateTime { secs, .. } => Some(secs.div_euclid(86_400) as i32),
+        PropertyValue::LocalDateTime { secs, .. } => Some(secs.div_euclid(86_400)),
         PropertyValue::ZonedDateTime { secs, offset_seconds, .. } => {
-            Some((secs + *offset_seconds as i64).div_euclid(86_400) as i32)
+            Some((secs + *offset_seconds as i64).div_euclid(86_400))
         }
-        PropertyValue::DateTime(ms) => Some(ms.div_euclid(86_400_000) as i32),
+        PropertyValue::DateTime(ms) => Some(ms.div_euclid(86_400_000)),
         _ => None,
     }
 }
@@ -2720,8 +2785,8 @@ fn date_part_of(v: &PropertyValue) -> Option<i32> {
 /// Seconds are the wider unit and cover ±292 *billion* years, so the days go
 /// through seconds and only the sub-day remainder is ever counted in
 /// nanoseconds (#814).
-fn day_and_nanos_to_secs(days: i32, nanos_of_day: i64) -> (i64, u32) {
-    let secs = days as i64 * 86_400 + nanos_of_day.div_euclid(1_000_000_000);
+fn day_and_nanos_to_secs(days: i64, nanos_of_day: i64) -> (i64, u32) {
+    let secs = days * 86_400 + nanos_of_day.div_euclid(1_000_000_000);
     (secs, nanos_of_day.rem_euclid(1_000_000_000) as u32)
 }
 
@@ -2734,25 +2799,25 @@ fn day_and_nanos_to_secs(days: i32, nanos_of_day: i64) -> (i64, u32) {
 /// means the calendar fields are not consulted — which is why this dispatches
 /// on which keys are present rather than defaulting each field.
 fn apply_date_overrides(
-    base: i32,
+    base: i64,
     map: &std::collections::HashMap<String, PropertyValue>,
-) -> Result<i32, ExecutionError> {
-    use chrono::Datelike;
+) -> Result<i64, ExecutionError> {
+    use crate::graph::civil;
     const KEYS: &[&str] = &[
         "year", "month", "day", "ordinalDay", "week", "dayOfWeek", "quarter", "dayOfQuarter",
     ];
     if !KEYS.iter().any(|k| map.contains_key(*k)) {
         return Ok(base);
     }
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-    let cur = epoch
-        .checked_add_signed(chrono::Duration::days(base as i64))
-        .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
+    let (cur_year, cur_month, cur_day) = civil::civil_from_days(base);
     let g = |k: &str| map.get(k).and_then(|v| v.as_integer());
-    let year = g("year").unwrap_or(cur.year() as i64) as i32;
+    // A component outside u32 is no valid month, week or day; 0 makes the
+    // validated constructors refuse it rather than wrap it.
+    let small = |v: i64| u32::try_from(v).unwrap_or(0);
+    let year = g("year").unwrap_or(cur_year);
 
     let out = if let Some(ord) = g("ordinalDay") {
-        chrono::NaiveDate::from_yo_opt(year, ord as u32)
+        civil::from_yo(year, small(ord))
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid ordinalDay {ord}")))?
     } else if map.contains_key("week") || map.contains_key("dayOfWeek") {
         // In a week date the year is the **ISO week year**, which is not the
@@ -2763,38 +2828,38 @@ fn apply_date_overrides(
         //
         // An explicit `year` still wins, and is likewise read as the week year:
         // `{date: date('1816-12-31'), year: 1817, week: 2}` is 1817-W02.
-        let week_year = g("year").unwrap_or(cur.iso_week().year() as i64) as i32;
-        let week = g("week").unwrap_or(cur.iso_week().week() as i64) as u32;
-        let dow = g("dayOfWeek").unwrap_or(cur.weekday().number_from_monday() as i64) as u32;
-        chrono::NaiveDate::from_isoywd_opt(week_year, week, weekday_from_iso_num(dow))
+        let (cur_week_year, cur_week) = civil::iso_week(base);
+        let week_year = g("year").unwrap_or(cur_week_year);
+        let week = g("week").unwrap_or(cur_week as i64);
+        let dow = g("dayOfWeek").unwrap_or(civil::weekday(base) as i64);
+        civil::from_isoywd(week_year, small(week), small(dow))
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid week date {week_year}-W{week}-{dow}")))?
     } else if map.contains_key("quarter") || map.contains_key("dayOfQuarter") {
-        let q = g("quarter").unwrap_or(((cur.month() - 1) / 3 + 1) as i64);
+        let q = g("quarter").unwrap_or(((cur_month - 1) / 3 + 1) as i64);
         // The day within the quarter defaults to the **current** one, exactly
         // as `week`/`dayOfWeek` above default from `cur`. Defaulting to 1 made
         // `{date: <1984-11-11>, quarter: 3}` answer 1984-07-01 instead of
         // 1984-08-11: an override that names one component silently reset two
         // others, and the result is a perfectly ordinary date (#838).
-        let cur_quarter_start = chrono::NaiveDate::from_ymd_opt(
-            cur.year(),
-            ((cur.month() - 1) / 3) * 3 + 1,
-            1,
-        )
-        .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
-        let cur_day_of_quarter = cur.signed_duration_since(cur_quarter_start).num_days() + 1;
+        let cur_quarter_start =
+            civil::days_from_civil(cur_year, ((cur_month - 1) / 3) * 3 + 1, 1);
+        let cur_day_of_quarter = base - cur_quarter_start + 1;
         let d = g("dayOfQuarter").unwrap_or(cur_day_of_quarter);
-        let start = chrono::NaiveDate::from_ymd_opt(year, ((q - 1) * 3 + 1) as u32, 1)
+        let start = (1..=4)
+            .contains(&q)
+            .then(|| civil::from_ymd(year, ((q - 1) * 3 + 1) as u32, 1))
+            .flatten()
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid quarter {q}")))?;
         start
-            .checked_add_signed(chrono::Duration::days(d - 1))
+            .checked_add(d - 1)
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid dayOfQuarter {d}")))?
     } else {
-        let month = g("month").unwrap_or(cur.month() as i64) as u32;
-        let day = g("day").unwrap_or(cur.day() as i64) as u32;
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
+        let month = g("month").unwrap_or(cur_month as i64);
+        let day = g("day").unwrap_or(cur_day as i64);
+        civil::from_ymd(year, small(month), small(day))
             .ok_or_else(|| ExecutionError::RuntimeError(format!("invalid date {year}-{month}-{day}")))?
     };
-    Ok(out.signed_duration_since(epoch).num_days() as i32)
+    Ok(out)
 }
 
 /// Apply a map's clock components on top of an already-selected time.
@@ -2825,11 +2890,6 @@ fn apply_time_overrides(
 }
 
 
-fn weekday_from_iso_num(dow: u32) -> chrono::Weekday {
-    use chrono::Weekday::*;
-    match dow { 1 => Mon, 2 => Tue, 3 => Wed, 4 => Thu, 5 => Fri, 6 => Sat, _ => Sun }
-}
-
 
 /// Nanoseconds-since-midnight of any temporal value that has a time part.
 fn time_part_of(v: &PropertyValue) -> Option<i64> {
@@ -2856,9 +2916,8 @@ fn time_part_of(v: &PropertyValue) -> Option<i64> {
 /// takes the date from `d` and the clock from the components.
 fn compose_date_and_time(
     map: &std::collections::HashMap<String, PropertyValue>,
-) -> Result<(i32, i64), ExecutionError> {
+) -> Result<(i64, i64), ExecutionError> {
     use crate::query::executor::temporal as tmp;
-    use chrono::Datelike;
 
     // A selected value is the *base*; individual components then override
     // parts of it. `{date: d, time: t, second: 42}` keeps 12:31 from `t` and
@@ -2938,16 +2997,14 @@ fn parse_naive_date_time(s: &str) -> Result<(i64, u32), ExecutionError> {
         Some((d, ti)) => (d, Some(ti)),
         None => (t, None),
     };
-    let days = tmp::parse_iso_date(date_part)? as i64;
+    let days = tmp::parse_iso_date(date_part)?;
     let nanos = match time_part {
         Some(ti) if !ti.is_empty() => tmp::parse_iso_time(ti)?,
         _ => 0,
     };
-    let total = days * 86_400 * 1_000_000_000 + nanos;
-    Ok((
-        total.div_euclid(1_000_000_000),
-        total.rem_euclid(1_000_000_000) as u32,
-    ))
+    // Through seconds, never nanoseconds: days in nanoseconds overflow i64
+    // ±292 years from 1970, and a date here may be ±999,999,999 years (#1009).
+    Ok(day_and_nanos_to_secs(days, nanos))
 }
 
 /// The `PropertyValue` inside a `Value`, when there is one.
@@ -3078,7 +3135,8 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "date", "date.truncate", "datetime", "datetime.fromepoch",
     "datetime.fromepochmillis", "datetime.truncate", "degrees", "distance", "duration",
     "duration.between", "duration.indays", "duration.inmonths", "duration.inseconds",
-    "duration_between", "e", "elementid", "endnode", "exists", "exp", "floor",
+    "duration_between", "e", "elementid", "endnode", "exists", "exp",
+    "feature.value", "feature.vector", "floor",
     "haslabels", "haversin", "head", "hierarchy_lca", "hierarchy_rollup", "id",
     "isempty", "isnan", "keys", "labels", "last", "left", "length", "localdatetime",
     "localdatetime.truncate", "localtime", "localtime.truncate", "log", "log10",
@@ -3090,7 +3148,8 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "timestamp", "toboolean", "tobooleanornull", "tofloat", "tofloatornull", "toint",
     "tointeger", "tointegerornull", "tolower", "tolowercase", "tostring",
     "tostringornull", "toupper", "touppercase", "trim", "type", "valuetype",
-    "vector.distance", "vector.similarity.cosine", "vector.similarity.euclidean",
+    "vector.distance", "vector.muvera.encode", "vector.similarity.cosine",
+    "vector.similarity.euclidean", "vector.similarity.maxsim", "vector.similarity.sparsedot",
     "vector_distance",
 ];
 
@@ -3281,8 +3340,13 @@ const MIN_ARITY: &[(&str, usize)] = &[
     ("haslabels", 2),
     ("point.distance", 2),
     ("point.withinbbox", 3),
+    ("feature.value", 2),
+    ("feature.vector", 2),
     ("vector.similarity.cosine", 2),
     ("vector.similarity.euclidean", 2),
+    ("vector.similarity.maxsim", 2),
+    ("vector.similarity.sparsedot", 2),
+    ("vector.muvera.encode", 2),
     ("vector.distance", 3),
     ("vector_distance", 3),
 ];
@@ -3308,7 +3372,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
     if let Some(min) = min_arity(name) {
         if args.len() < min {
             return Err(ExecutionError::bad_argument(format!(
-                "`{name}()` takes at least {min} argument{}; got {}. Call it as `{name}({})`.",
+                "`{name}()` takes at least {min} argument{}; got {}. Use it as `{name}({})`.",
                 if min == 1 { "" } else { "s" },
                 args.len(),
                 ARGUMENT_PLACEHOLDERS[..min.min(ARGUMENT_PLACEHOLDERS.len())].join(", ")
@@ -3751,11 +3815,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                 _ => Err(ExecutionError::TypeError("exp() requires numeric".to_string())),
             }
         }
-        "rand" => {
-            use rand::Rng;
-            let val = rand::thread_rng().gen::<f64>();
-            Ok(Value::Property(PropertyValue::Float(val)))
-        }
+        "rand" => Ok(Value::Property(PropertyValue::Float(statement_rng::next_f64()))),
         "timestamp" => {
             let ts = statement_clock::now().timestamp_millis();
             Ok(Value::Property(PropertyValue::Integer(ts)))
@@ -4023,7 +4083,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
         "date" => {
             use crate::query::executor::temporal as tmp;
             if args.is_empty() {
-                let days = (statement_clock::now().timestamp() / 86_400) as i32;
+                let days = statement_clock::now().timestamp().div_euclid(86_400);
                 return Ok(Value::Property(PropertyValue::Date(days)));
             }
             match &args[0] {
@@ -4817,6 +4877,33 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             let inside = p.x >= ll.x && p.x <= ur.x && p.y >= ll.y && p.y <= ur.y;
             Ok(Value::Property(PropertyValue::Boolean(inside)))
         }
+        // A materialized feature's value for one entity (ML-13, #1768), read
+        // per row: `MATCH (c:Customer) RETURN c.name, feature.value('spend', c)`.
+        // `feature.vector(['a', 'b'], c)` is the entity's feature vector, in
+        // the order named. Both read the latest materialization; null for an
+        // entity a feature has no value for. See `feature_ops`.
+        "feature.value" | "feature.vector" => {
+            let store = store.ok_or_else(|| ExecutionError::RuntimeError(format!(
+                "{name}() requires graph context")))?;
+            let who = if lowered == "feature.value" { "feature.value" } else { "feature.vector" };
+            let names = super::feature_ops::feature_names(&args[0], who)?;
+            if who == "feature.value" && names.len() != 1 {
+                return Err(ExecutionError::bad_argument(format!(
+                    "feature.value takes one feature name; for several, call \
+                     feature.vector({names:?}, n)")));
+            }
+            let Some(id) = super::feature_ops::entity_id(&args[1]) else {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{who}: the entity must be a node or its integer id, got {:?}", args[1])));
+            };
+            let values = store.features.lookup(&names, id)
+                .map_err(|e| ExecutionError::bad_argument(e.to_string()))?;
+            if who == "feature.value" {
+                Ok(Value::Property(values.into_iter().next().flatten().unwrap_or(PropertyValue::Null)))
+            } else {
+                Ok(super::feature_ops::value_list(values))
+            }
+        }
         // Neo4j 5's vector functions (#1980). The similarities are the
         // `score` of `db.index.vector.queryNodes` for the same pair, from the
         // same kernels: higher is better, in [0, 1].
@@ -4833,6 +4920,117 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             let (a, b) = vector_pair(&args[0], &args[1], "vector.similarity.euclidean")?;
             let metric = crate::vector::DistanceMetric::L2;
             Ok(Value::Property(PropertyValue::Float(metric.score(metric.distance(&a, &b)))))
+        }
+        // Late-interaction (ColBERT) scoring over multi-vectors (#1978): for
+        // each query token, its best match among the document's tokens, summed.
+        // Not in Neo4j. Raw dot or cosine, not the [0, 1] rescale of the
+        // functions above: a MaxSim is a sum, so it has no fixed range anyway.
+        "vector.similarity.maxsim" => {
+            let who = "vector.similarity.maxSim";
+            let query = multi_vector_arg(&args[0], who)?;
+            let doc = multi_vector_arg(&args[1], who)?;
+            if query[0].len() != doc[0].len() {
+                return Err(ExecutionError::bad_argument(format!(
+                    "`{who}()` takes query and document tokens of the same dimension; \
+                     got {} and {}",
+                    query[0].len(),
+                    doc[0].len()
+                )));
+            }
+            let cosine = match args.get(2) {
+                None => false,
+                Some(Value::Property(PropertyValue::String(m))) => {
+                    match m.to_ascii_uppercase().as_str() {
+                        "DOT" => false,
+                        "COSINE" => true,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "`{who}()`: unknown metric '{other}'; expected DOT or COSINE"
+                            )))
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "`{who}()` takes the metric as a string, DOT or COSINE"
+                    )))
+                }
+            };
+            if cosine && query.iter().chain(&doc).any(|t| is_zero_vector(t)) {
+                // As `vector.similarity.cosine`: a zero token has no direction.
+                return Ok(Value::Null);
+            }
+            Ok(Value::Property(PropertyValue::Float(max_sim(&query, &doc, cosine))))
+        }
+        // The inner product of two sparse vectors (#1978), the scoring of
+        // learned sparse retrievers such as SPLADE. Not in Neo4j.
+        "vector.similarity.sparsedot" => {
+            let who = "vector.similarity.sparseDot";
+            let (a, b) = (sparse_vector_arg(&args[0], who)?, sparse_vector_arg(&args[1], who)?);
+            Ok(Value::Property(PropertyValue::Float(sparse_dot(&a, &b))))
+        }
+        // A MUVERA fixed-dimensional encoding of a multi-vector (#1978): one
+        // vector whose inner product with another side's encoding estimates
+        // MaxSim, so a multi-vector can go in an ordinary vector index for
+        // candidate generation. Rerank with `vector.similarity.maxSim`.
+        "vector.muvera.encode" => {
+            let who = "vector.muvera.encode";
+            let tokens = multi_vector_arg(&args[0], who)?;
+            use crate::vector::muvera::{encode, Params, Role};
+            let role = match &args[1] {
+                Value::Property(PropertyValue::String(r)) => match r.to_ascii_uppercase().as_str() {
+                    "QUERY" => Role::Query,
+                    "DOCUMENT" => Role::Document,
+                    other => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "`{who}()`: unknown role '{other}'; expected QUERY or DOCUMENT"
+                        )))
+                    }
+                },
+                _ => {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "`{who}()` takes the role as a string, QUERY or DOCUMENT"
+                    )))
+                }
+            };
+            let mut params = Params::default();
+            match args.get(2) {
+                None => {}
+                Some(Value::Property(PropertyValue::Map(options))) => {
+                    for (key, value) in options {
+                        let n = match value {
+                            PropertyValue::Integer(i) if *i >= 0 => *i as u64,
+                            _ => {
+                                return Err(ExecutionError::bad_argument(format!(
+                                    "`{who}()`: option `{key}` must be a non-negative integer"
+                                )))
+                            }
+                        };
+                        let small = || usize::try_from(n).unwrap_or(usize::MAX);
+                        match key.as_str() {
+                            "bits" => params.bits = small(),
+                            "projection" => params.projection = small(),
+                            "repetitions" => params.repetitions = small(),
+                            "seed" => params.seed = n,
+                            other => {
+                                return Err(ExecutionError::bad_argument(format!(
+                                    "`{who}()`: unknown option `{other}`; expected bits, \
+                                     projection, repetitions or seed"
+                                )))
+                            }
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "`{who}()` takes its options as a map, such as \
+                         {{bits: 4, projection: 8, repetitions: 8, seed: 0}}"
+                    )))
+                }
+            }
+            let encoded = encode(&tokens, role, &params)
+                .map_err(|e| ExecutionError::bad_argument(format!("`{who}()`: {e}")))?;
+            Ok(Value::Property(PropertyValue::Vector(encoded)))
         }
         // A distance, lower is better, by the metric named in the third
         // argument -- Neo4j's `vector_distance`, under both spellings.
@@ -4892,7 +5090,9 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
         "randomuuid" => {
             use std::time::{SystemTime, UNIX_EPOCH};
             let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-            let seed = t.as_nanos();
+            // A seeded statement draws the bits from its seed, so an export
+            // that mints ids rebuilds with the same ones (ML-08, #1747).
+            let seed = statement_rng::seeded_u128().unwrap_or(t.as_nanos());
             // Simple v4-like UUID (not cryptographically secure, but unique enough)
             let uuid = format!("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
                 (seed & 0xFFFFFFFF) as u32,
@@ -5035,6 +5235,176 @@ fn vector_pair(a: &Value, b: &Value, who: &str) -> ExecutionResult<(Vec<f32>, Ve
 
 fn is_zero_vector(v: &[f32]) -> bool {
     v.iter().all(|x| *x == 0.0)
+}
+
+/// A multi-vector argument of `vector.similarity.maxSim` (#1978): a non-empty
+/// list of vectors (one per token), all of one dimension. Either a list
+/// literal of lists or a stored property holding one.
+fn multi_vector_arg(v: &Value, who: &str) -> ExecutionResult<Vec<Vec<f32>>> {
+    let bad = || {
+        ExecutionError::TypeError(format!(
+            "`{who}()` takes multi-vectors: non-empty lists of vectors, \
+             such as [[0.1, 0.2], [0.3, 0.4]]"
+        ))
+    };
+    let token = |t: Option<Vec<f32>>| match t {
+        Some(t) if !t.is_empty() && t.iter().all(|x| x.is_finite()) => Ok(t),
+        _ => Err(bad()),
+    };
+    let tokens = match v {
+        Value::List(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Property(pv) => token(pv.to_vector()),
+                Value::List(_) => vector_arg(item, who).map_err(|_| bad()),
+                _ => Err(bad()),
+            })
+            .collect::<ExecutionResult<Vec<_>>>()?,
+        Value::Property(PropertyValue::Array(items)) => items
+            .iter()
+            .map(|item| token(item.to_vector()))
+            .collect::<ExecutionResult<Vec<_>>>()?,
+        _ => return Err(bad()),
+    };
+    if tokens.is_empty() {
+        return Err(bad());
+    }
+    let dim = tokens[0].len();
+    if let Some(t) = tokens.iter().find(|t| t.len() != dim) {
+        return Err(ExecutionError::bad_argument(format!(
+            "`{who}()` takes tokens of the same dimension; got {dim} and {}",
+            t.len()
+        )));
+    }
+    Ok(tokens)
+}
+
+/// ColBERT's MaxSim: the sum over query tokens of the best dot product (or
+/// cosine) against any document token. In f64. No token may be zero when
+/// `cosine` is set; the caller checks.
+fn max_sim(query: &[Vec<f32>], doc: &[Vec<f32>], cosine: bool) -> f64 {
+    let dot = |a: &[f32], b: &[f32]| -> f64 {
+        a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum()
+    };
+    let norm = |a: &[f32]| dot(a, a).sqrt();
+    let doc_norms: Vec<f64> = doc.iter().map(|d| norm(d)).collect();
+    query
+        .iter()
+        .map(|q| {
+            let qn = norm(q);
+            doc.iter()
+                .zip(&doc_norms)
+                .map(|(d, dn)| if cosine { dot(q, d) / (qn * dn) } else { dot(q, d) })
+                .fold(f64::NEG_INFINITY, f64::max)
+        })
+        .sum()
+}
+
+/// A sparse vector argument of `vector.similarity.sparseDot` (#1978), as
+/// `(dimension, weight)` pairs sorted by dimension. Two spellings:
+///
+/// * `{indices: [3, 17], values: [0.5, 1.2]}` -- Qdrant's, parallel lists;
+/// * `{`3`: 0.5, `17`: 1.2}` -- a map from dimension to weight. Cypher map keys
+///   are strings, so each key must read as a non-negative integer.
+///
+/// Dimensions are non-negative integers, each at most once; weights are
+/// finite numbers. An empty map is the empty vector, whose product with
+/// anything is 0.
+fn sparse_vector_arg(v: &Value, who: &str) -> ExecutionResult<Vec<(u64, f64)>> {
+    let bad = |why: &str| {
+        ExecutionError::bad_argument(format!(
+            "`{who}()` takes sparse vectors, {{indices: [..], values: [..]}} or \
+             {{`<dimension>`: weight, ..}}; {why}"
+        ))
+    };
+    let entries: Vec<(String, Value)> = match v {
+        Value::Map(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Value::Property(PropertyValue::Map(m)) => m
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::Property(v.clone())))
+            .collect(),
+        _ => return Err(bad("got something that is not a map")),
+    };
+    let weight = |w: &Value| match w {
+        Value::Property(PropertyValue::Float(f)) if f.is_finite() => Some(*f),
+        Value::Property(PropertyValue::Integer(i)) => Some(*i as f64),
+        _ => None,
+    };
+    let list = |l: &Value| -> Option<Vec<Value>> {
+        match l {
+            Value::List(items) => Some(items.clone()),
+            Value::Property(PropertyValue::Array(items)) => {
+                Some(items.iter().cloned().map(Value::Property).collect())
+            }
+            Value::Property(PropertyValue::Vector(items)) => Some(
+                items
+                    .iter()
+                    .map(|f| Value::Property(PropertyValue::Float(*f as f64)))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    };
+    let has = |k: &str| entries.iter().any(|(key, _)| key == k);
+    let mut pairs: Vec<(u64, f64)> = if entries.len() == 2 && has("indices") && has("values") {
+        let get = |k: &str| entries.iter().find(|(key, _)| key == k).map(|(_, v)| v).unwrap();
+        let indices = list(get("indices")).ok_or_else(|| bad("`indices` is not a list"))?;
+        let values = list(get("values")).ok_or_else(|| bad("`values` is not a list"))?;
+        if indices.len() != values.len() {
+            return Err(bad(&format!(
+                "`indices` has {} entries and `values` {}",
+                indices.len(),
+                values.len()
+            )));
+        }
+        indices
+            .iter()
+            .zip(&values)
+            .map(|(i, w)| {
+                let i = match i {
+                    Value::Property(PropertyValue::Integer(i)) if *i >= 0 => *i as u64,
+                    _ => return Err(bad("an index is not a non-negative integer")),
+                };
+                let w = weight(w).ok_or_else(|| bad("a value is not a finite number"))?;
+                Ok((i, w))
+            })
+            .collect::<ExecutionResult<_>>()?
+    } else {
+        entries
+            .iter()
+            .map(|(k, w)| {
+                let i = k.parse::<u64>().map_err(|_| {
+                    bad(&format!("key '{k}' is not a non-negative integer dimension"))
+                })?;
+                let w = weight(w).ok_or_else(|| {
+                    bad(&format!("the weight of '{k}' is not a finite number"))
+                })?;
+                Ok((i, w))
+            })
+            .collect::<ExecutionResult<_>>()?
+    };
+    pairs.sort_by_key(|(i, _)| *i);
+    if let Some(w) = pairs.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(bad(&format!("dimension {} appears twice", w[0].0)));
+    }
+    Ok(pairs)
+}
+
+/// The inner product of two sparse vectors sorted by dimension: a merge.
+fn sparse_dot(a: &[(u64, f64)], b: &[(u64, f64)]) -> f64 {
+    let (mut i, mut j, mut sum) = (0, 0, 0.0);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                sum += a[i].1 * b[j].1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    sum
 }
 
 /// Helper: extract integer from Value
@@ -5224,12 +5594,12 @@ fn zone_aligned_instants(a: &PropertyValue, b: &PropertyValue) -> Option<(i128, 
     let (day_a, day_b) = (da.or(db).unwrap_or(0), db.or(da).unwrap_or(0));
     // A clock-less value is midnight, which is what a bare `date` means.
     let (ta, tb) = (time_part_of(a).unwrap_or(0), time_part_of(b).unwrap_or(0));
-    let instant = |own: &Option<_>, other: &Option<_>, day: i32, nanos_of_day: i64| {
+    let instant = |own: &Option<_>, other: &Option<_>, day: i64, nanos_of_day: i64| {
         // Own zone first; the other's only when there is none of one's own.
         let spec: Option<crate::query::executor::temporal::TzSpec> =
             own.clone().or_else(|| other.clone());
         let offset = match &spec {
-            Some(s) => resolve_offset(s, day as i64, nanos_of_day).ok()?,
+            Some(s) => resolve_offset(s, day, nanos_of_day).ok()?,
             None => 0,
         };
         // Seconds carry the day, so a far-off year cannot overflow the way a
@@ -5334,7 +5704,6 @@ fn shift_temporal(
     seconds: i64,
     nanos: i64,
 ) -> Result<PropertyValue, ExecutionError> {
-    use chrono::Datelike;
     // A `Date` has no clock, so a duration's **sub-day part is dropped** rather
     // than applied — and dropped *before* the components are combined.
     //
@@ -5384,7 +5753,7 @@ fn shift_temporal(
         0i128
     } else {
         let day0 = match v {
-            PropertyValue::Date(d) => *d as i64,
+            PropertyValue::Date(d) => *d,
             PropertyValue::LocalDateTime { secs, .. } => secs.div_euclid(86_400),
             PropertyValue::ZonedDateTime { secs, offset_seconds, .. } => {
                 (secs + *offset_seconds as i64).div_euclid(86_400)
@@ -5394,17 +5763,11 @@ fn shift_temporal(
                 "cannot add months to a value with no date part".to_string(),
             )),
         };
-        let base = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-            .and_then(|e| e.checked_add_signed(chrono::Duration::days(day0)))
-            .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
-        let total = base.year() as i64 * 12 + (base.month0() as i64) + months;
-        let (y, m0) = (total.div_euclid(12), total.rem_euclid(12));
         // Clamp the day into the target month, which is what a calendar month
         // shift means: 31 Jan + 1 month is 28/29 Feb.
-        let last = days_in_month(y as i32, m0 as u32 + 1);
-        let shifted = chrono::NaiveDate::from_ymd_opt(y as i32, m0 as u32 + 1, base.day().min(last))
+        let shifted = crate::graph::civil::shift_months_clamped(day0, months)
             .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))?;
-        (shifted.signed_duration_since(base).num_days() as i128) * 86_400 * 1_000_000_000
+        ((shifted - day0) as i128) * 86_400 * 1_000_000_000
     };
 
     // A date-time in a **named** zone has no single offset, so the shift
@@ -5459,22 +5822,12 @@ fn shift_temporal(
     Ok(rebuild_temporal_like(v, total))
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1);
-    let next = chrono::NaiveDate::from_ymd_opt(ny, nm, 1);
-    match (first, next) {
-        (Some(a), Some(b)) => b.signed_duration_since(a).num_days() as u32,
-        _ => 31,
-    }
-}
-
 /// Put an epoch-nanosecond total back into the same type it came from, so a
 /// `Date` plus a duration is still a `Date`.
 fn rebuild_temporal_like(like: &PropertyValue, total_nanos: i128) -> PropertyValue {
     const DAY: i128 = 86_400 * 1_000_000_000;
     match like {
-        PropertyValue::Date(_) => PropertyValue::Date(total_nanos.div_euclid(DAY) as i32),
+        PropertyValue::Date(_) => PropertyValue::Date(total_nanos.div_euclid(DAY) as i64),
         PropertyValue::LocalTime(_) => {
             PropertyValue::LocalTime(total_nanos.rem_euclid(DAY) as i64)
         }
@@ -5517,7 +5870,7 @@ fn temporal_difference_calendar(
     a: &PropertyValue,
     b: &PropertyValue,
 ) -> Result<PropertyValue, ExecutionError> {
-    use chrono::Datelike;
+    use crate::graph::civil;
 
     // Only the components the two values **share** are compared. A date has no
     // time and a time has no date, so `duration.between(date(...),
@@ -5561,32 +5914,12 @@ fn temporal_difference_calendar(
     //
     // The threshold is a differing (year, month), not a day count: 31 Jan to
     // 1 Feb is one day apart and *does* cross a month.
-    {
-        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-        let same_month = |x: i32, y: i32| {
-            match (
-                epoch.checked_add_signed(chrono::Duration::days(x as i64)),
-                epoch.checked_add_signed(chrono::Duration::days(y as i64)),
-            ) {
-                (Some(p), Some(q)) => {
-                    use chrono::Datelike;
-                    p.year() == q.year() && p.month() == q.month()
-                }
-                _ => false,
-            }
-        };
-        if same_month(da, db) {
-            return temporal_difference(a, b);
-        }
+    let (start, end) = (db, da);
+    let (start_y, start_m, _) = civil::civil_from_days(start);
+    let (end_y, end_m, _) = civil::civil_from_days(end);
+    if (start_y, start_m) == (end_y, end_m) {
+        return temporal_difference(a, b);
     }
-
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-    let to_date = |d: i32| {
-        epoch
-            .checked_add_signed(chrono::Duration::days(d as i64))
-            .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))
-    };
-    let (start, end) = (to_date(db)?, to_date(da)?);
     // The clock parts must be compared as **instants** when both sides carry an
     // offset, exactly as in the time-only path (#807). `time_part_of` returns
     // the local wall clock, which is right for rendering and wrong here:
@@ -5611,8 +5944,7 @@ fn temporal_difference_calendar(
     // Whole months, then leftover days, then the clock. Borrowing works as it
     // does on paper: if the clock difference is negative, one day is not yet
     // complete; if the day count then goes negative, one month is not either.
-    let mut months = (end.year() as i64 - start.year() as i64) * 12
-        + (end.month() as i64 - start.month() as i64);
+    let mut months = (end_y - start_y) * 12 + (end_m as i64 - start_m as i64);
     // The clock difference keeps its own sign; it is only borrowed into days
     // when the *whole* result is positive. Borrowing unconditionally produced
     // `P-28DT2H19M27.858S` where `P-27DT-21H-40M-32.142S` was expected — the
@@ -5629,10 +5961,7 @@ fn temporal_difference_calendar(
     };
     let _ = &mut nanos;
     let _ = &mut day_adjust;
-    let mut days = end
-        .signed_duration_since(shift_months_clamped(start, months)?)
-        .num_days()
-        + day_adjust;
+    let mut days = end - shift_months_clamped(start, months)? + day_adjust;
     // Borrow toward zero, not toward negative infinity. Going **backwards**, a
     // partial month stays as days rather than becoming a whole negative month
     // plus positive days: 2015-07-21 back to 2015-06-24 is `P-27D`, not
@@ -5640,16 +5969,10 @@ fn temporal_difference_calendar(
     // Cypher writes.
     if months > 0 && days < 0 {
         months -= 1;
-        days = end
-            .signed_duration_since(shift_months_clamped(start, months)?)
-            .num_days()
-            + day_adjust;
+        days = end - shift_months_clamped(start, months)? + day_adjust;
     } else if months < 0 && days > 0 {
         months += 1;
-        days = end
-            .signed_duration_since(shift_months_clamped(start, months)?)
-            .num_days()
-            + day_adjust;
+        days = end - shift_months_clamped(start, months)? + day_adjust;
     }
 
     Ok(PropertyValue::Duration {
@@ -5725,14 +6048,10 @@ fn named_zone_calendar_difference(
 
     // start + months + days on the local calendar, then its offset.
     let out_of_range = || ExecutionError::RuntimeError("date out of range".into());
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
-    let start_date = epoch
-        .checked_add_signed(chrono::Duration::days(local_b.div_euclid(DAY) as i64))
+    let start_date = i64::try_from(local_b.div_euclid(DAY)).map_err(|_| out_of_range())?;
+    let mid_day = shift_months_clamped(start_date, months)?
+        .checked_add(days)
         .ok_or_else(out_of_range)?;
-    let mid_date = shift_months_clamped(start_date, months)?
-        .checked_add_signed(chrono::Duration::days(days))
-        .ok_or_else(out_of_range)?;
-    let mid_day = mid_date.signed_duration_since(epoch).num_days();
     let mid_time = local_b.rem_euclid(DAY);
     let mid_offset = match resolve_offset(&TzSpec::Named(tz), mid_day, mid_time as i64) {
         Ok(o) => o as i128,
@@ -5755,15 +6074,8 @@ fn named_zone_calendar_difference(
 
 /// Move a date by whole months, clamping the day into the target month —
 /// 31 January plus one month is 28 February.
-fn shift_months_clamped(
-    d: chrono::NaiveDate,
-    months: i64,
-) -> Result<chrono::NaiveDate, ExecutionError> {
-    use chrono::Datelike;
-    let total = d.year() as i64 * 12 + d.month0() as i64 + months;
-    let (y, m0) = (total.div_euclid(12), total.rem_euclid(12));
-    let last = days_in_month(y as i32, m0 as u32 + 1);
-    chrono::NaiveDate::from_ymd_opt(y as i32, m0 as u32 + 1, d.day().min(last))
+fn shift_months_clamped(days: i64, months: i64) -> Result<i64, ExecutionError> {
+    crate::graph::civil::shift_months_clamped(days, months)
         .ok_or_else(|| ExecutionError::RuntimeError("date out of range".into()))
 }
 
@@ -6181,6 +6493,105 @@ impl Problem for GraphOptimizationProblem {
 
         penalty
     }
+
+    fn can_repair(&self) -> bool {
+        true
+    }
+
+    fn repair(&self, variables: &Array1<f64>) -> Option<Array1<f64>> {
+        Some(self.repair_point(variables))
+    }
+}
+
+impl GraphOptimizationProblem {
+    /// The repair behind `constraintHandling: 'repair'` (OPT-10, #2266).
+    ///
+    /// Greedy, deterministic, and a no-op on a feasible point:
+    ///
+    /// 1. clamp each variable to `[lower, upper]` (a NaN goes to `lower`);
+    /// 2. short of `minTotal`: raise the cheapest variables first, to `upper`;
+    /// 3. over `budget`: lower the most expensive first, but only by the
+    ///    surplus above `minTotal`;
+    /// 4. still over: move quantity from the most expensive variable to the
+    ///    cheapest one with room, which keeps the total and lowers the cost.
+    ///
+    /// Each limit is aimed at from a hair inside (1e-9 relative): feasibility
+    /// is checked strictly, and a point repaired exactly onto the boundary can
+    /// land 1e-15 outside it by rounding. When the constraints cannot all be
+    /// met within the bounds the result is as close as these steps get, and it
+    /// is reported infeasible like any other.
+    fn repair_point(&self, x: &Array1<f64>) -> Array1<f64> {
+        let (lo, hi) = (self.lower, self.upper);
+        let mut y = x.mapv(|v| if v.is_nan() { lo } else { v.clamp(lo, hi) });
+        let n = self.dim.min(y.len());
+        let costs: Vec<f64> = (0..n).map(|i| self.costs.get(i).copied().unwrap_or(1.0)).collect();
+        let inside = |limit: f64| 1e-9 * limit.abs().max(1.0);
+        let cost_of = |y: &Array1<f64>| (0..n).map(|i| y[i] * costs[i]).sum::<f64>();
+        let by_cost = |descending: bool| {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| {
+                let o = costs[a].total_cmp(&costs[b]).then(a.cmp(&b));
+                if descending { o.reverse() } else { o }
+            });
+            order
+        };
+
+        if let Some(min_total) = self.min_total {
+            let mut short = min_total + inside(min_total) - y.sum();
+            for i in by_cost(false) {
+                if short <= 0.0 {
+                    break;
+                }
+                let d = (hi - y[i]).min(short).max(0.0);
+                y[i] += d;
+                short -= d;
+            }
+        }
+
+        if let Some(budget) = self.budget {
+            let target = budget - inside(budget);
+            let mut over = cost_of(&y) - target;
+            if over > 0.0 {
+                let mut surplus = self
+                    .min_total
+                    .map_or(f64::INFINITY, |m| (y.sum() - m - inside(m)).max(0.0));
+                for i in by_cost(true) {
+                    if over <= 0.0 || surplus <= 0.0 {
+                        break;
+                    }
+                    if costs[i] <= 0.0 {
+                        continue;
+                    }
+                    let d = (y[i] - lo).min(surplus).min(over / costs[i]).max(0.0);
+                    y[i] -= d;
+                    surplus -= d;
+                    over -= d * costs[i];
+                }
+                // Each step saturates a variable or closes the gap, so 2n
+                // steps are enough; the cap is a guard against rounding.
+                for _ in 0..(2 * n + 2) {
+                    if over <= 0.0 {
+                        break;
+                    }
+                    let from = by_cost(true).into_iter().find(|&i| y[i] > lo);
+                    let to = by_cost(false).into_iter().find(|&j| y[j] < hi);
+                    let (Some(i), Some(j)) = (from, to) else { break };
+                    let saving = costs[i] - costs[j];
+                    if saving <= 0.0 {
+                        break;
+                    }
+                    let d = (y[i] - lo).min(hi - y[j]).min(over / saving).max(0.0);
+                    if d <= 0.0 {
+                        break;
+                    }
+                    y[i] -= d;
+                    y[j] += d;
+                    over -= d * saving;
+                }
+            }
+        }
+        y
+    }
 }
 
 impl MultiObjectiveProblem for GraphOptimizationProblem {
@@ -6200,12 +6611,27 @@ impl MultiObjectiveProblem for GraphOptimizationProblem {
         results
     }
 
+    /// The budget and minimum-total violation, as one constraint (OPT-10).
+    /// Without it the multi-objective solvers ran with no constraint at all:
+    /// a budget was only checked after the run, to report `feasible`.
+    fn penalties(&self, variables: &Array1<f64>) -> Vec<f64> {
+        vec![Problem::penalty(self, variables)]
+    }
+
     fn dim(&self) -> usize { self.dim }
     fn bounds(&self) -> (Array1<f64>, Array1<f64>) {
         (
             Array1::from_elem(self.dim, self.lower),
             Array1::from_elem(self.dim, self.upper)
         )
+    }
+
+    fn can_repair(&self) -> bool {
+        true
+    }
+
+    fn repair(&self, variables: &Array1<f64>) -> Option<Array1<f64>> {
+        Some(self.repair_point(variables))
     }
 }
 
@@ -6338,6 +6764,14 @@ pub trait PhysicalOperator: Send {
     /// Reset the operator to start from the beginning
     fn reset(&mut self);
 
+    /// Work this operator did that its time and row counts do not show, as
+    /// `(counter, value)` pairs, for PROFILE (#1970). Empty for an operator
+    /// with nothing to add. Read when the operator first produces and when it
+    /// finishes, like [`memory_bytes`](Self::memory_bytes).
+    fn work(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+
     /// Bytes this operator holds in rows it has buffered, or `None` for one
     /// that streams a row at a time (#2078).
     ///
@@ -6398,6 +6832,20 @@ pub trait PhysicalOperator: Send {
     /// EXPLAIN.
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         Vec::new()
+    }
+
+    /// Confine this operator to a named subgraph (#337). Returns whether it
+    /// can run inside one.
+    ///
+    /// `false` by default, so an operator nobody has reviewed for a view is
+    /// refused rather than run over the whole graph: a scoped query fails
+    /// closed. An operator that reads the graph itself (a scan, an expand)
+    /// keeps the scope and enforces it; one that only reshapes rows its
+    /// children produced returns `true` and does nothing. Called once per
+    /// operator by [`restrict_plan_to_subgraph`], which also walks the
+    /// children, so an implementation does not recurse.
+    fn restrict_to_subgraph(&mut self, _scope: &SubgraphScopeRef) -> bool {
+        false
     }
 
     /// Whether this operator can take over the `Filter` directly above it and
@@ -6834,6 +7282,67 @@ pub fn undescribed_plan_lines(plan_text: &str) -> Vec<String> {
 /// Type alias for boxed operators
 pub type OperatorBox = Box<dyn PhysicalOperator>;
 
+/// A compiled named subgraph, shared by every operator of a scoped plan.
+pub type SubgraphScopeRef = std::sync::Arc<crate::graph::subgraph::SubgraphScope>;
+
+/// Confine every operator of a plan to a named subgraph (#337).
+///
+/// Refuses the plan if any operator cannot run inside one, or if an operator
+/// holds children its [`PhysicalOperator::children_mut`] does not hand out --
+/// a child the walk cannot reach is a child that would read the whole graph.
+pub fn restrict_plan_to_subgraph(slot: &mut OperatorBox, scope: &SubgraphScopeRef) -> ExecutionResult<()> {
+    let described = slot.describe();
+    let refuse = || {
+        ExecutionError::PlanningError(format!(
+            "{} is not supported inside a named subgraph yet; run the query against the tenant graph",
+            described.name
+        ))
+    };
+    if !slot.restrict_to_subgraph(scope) {
+        return Err(refuse());
+    }
+    let children = slot.children_mut();
+    if children.len() != described.children.len() {
+        return Err(refuse());
+    }
+    for child in children {
+        restrict_plan_to_subgraph(child, scope)?;
+    }
+    Ok(())
+}
+
+/// The scope's relationship types, kept to those `requested` names, for an
+/// expand to walk instead of every type (#337). `requested` empty means every
+/// type, so the scope's own list replaces it. An intersection that comes out
+/// empty is left as it was: an empty list means "any type" to the operators,
+/// and the per-edge check already rejects every edge of a type outside the
+/// view.
+fn scoped_edge_types(requested: &mut Vec<String>, scope: &SubgraphScopeRef) {
+    let scoped = &scope.definition().edge_types;
+    if scoped.is_empty() {
+        return;
+    }
+    if requested.is_empty() {
+        *requested = scoped.clone();
+        return;
+    }
+    let kept: Vec<String> = requested.iter().filter(|t| scoped.contains(t)).cloned().collect();
+    if !kept.is_empty() {
+        *requested = kept;
+    }
+}
+
+/// Operators that only reshape the rows their children produce: they read no
+/// node or relationship the children did not hand them, so a view needs
+/// nothing from them.
+macro_rules! row_operator_in_subgraph {
+    () => {
+        fn restrict_to_subgraph(&mut self, _scope: &SubgraphScopeRef) -> bool {
+            true
+        }
+    };
+}
+
 /// Selectivity assumed for an equality whose statistics are not to hand.
 const EQUALITY_SELECTIVITY: f64 = 0.1;
 /// Selectivity assumed for a range comparison.
@@ -6956,6 +7465,8 @@ pub struct NodeScanOperator {
     retained: Option<Vec<Option<PropertyValue>>>,
     /// Nodes the fused filter tested since `take_internal_rows` last asked.
     tested: usize,
+    /// The named subgraph this scan is confined to (#337).
+    subgraph: Option<SubgraphScopeRef>,
 }
 
 impl NodeScanOperator {
@@ -6972,6 +7483,7 @@ impl NodeScanOperator {
             filter: None,
             retained: None,
             tested: 0,
+            subgraph: None,
         }
     }
 
@@ -6986,6 +7498,34 @@ impl NodeScanOperator {
             return;
         }
         self.initialized = true;
+
+        // Inside a named subgraph (#337) the candidates are the view's own
+        // labels, not every node, and the view's predicates are applied here
+        // rather than by a filter above: an early limit has to count members,
+        // and a limit taken before the membership test would count nodes the
+        // view excludes.
+        if let Some(scope) = self.subgraph.clone() {
+            let mut ids: Vec<NodeId> = match self.labels.first() {
+                None => store.subgraph_node_ids(&scope),
+                Some(first) => {
+                    let mut ids: Vec<NodeId> = store
+                        .node_ids_by_label(first, None)
+                        .into_iter()
+                        .filter(|id| {
+                            store.get_node(*id).is_some_and(|n| self.labels.iter().all(|l| n.has_label(l)))
+                                && scope.contains_node(store, *id)
+                        })
+                        .collect();
+                    ids.sort_unstable_by_key(|id| id.as_u64());
+                    ids
+                }
+            };
+            if let Some(limit) = self.early_limit {
+                ids.truncate(limit);
+            }
+            self.node_ids = ids;
+            return;
+        }
 
         // Three cases:
         //   1. No labels  → scan all nodes (rare)
@@ -7060,6 +7600,12 @@ impl NodeScanOperator {
 }
 
 impl PhysicalOperator for NodeScanOperator {
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        self.subgraph = Some(std::sync::Arc::clone(scope));
+        self.initialized = false;
+        true
+    }
+
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         self.initialize(store);
 
@@ -7731,6 +8277,13 @@ impl FilterOperator {
     /// Unset in normal use. `0` forces parallel, a large value forces
     /// sequential.
     pub fn predicate_is_parallel(predicate: &Expression) -> bool {
+        // A predicate that draws random numbers stays on one thread: split
+        // across threads, the rows would take the draws in a different order
+        // each run, and a seeded statement would stop being reproducible
+        // (ML-08, #1747). `WHERE rand() < 0.1` is how datasets are sampled.
+        if super::planner::is_volatile(predicate) {
+            return false;
+        }
         let threshold = std::env::var("SAMYAMA_FILTER_PARALLEL_COST")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -7943,6 +8496,8 @@ impl FilterOperator {
 }
 
 impl PhysicalOperator for FilterOperator {
+    row_operator_in_subgraph!();
+
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         vec![&mut self.input]
     }
@@ -8381,6 +8936,8 @@ pub struct ExpandOperator {
     fused_close: Option<FusedClose>,
     /// The closing edge of each entry of `current_edges`, when fused.
     current_close_edges: Vec<crate::graph::EdgeId>,
+    /// The named subgraph this expand is confined to (#337).
+    subgraph: Option<SubgraphScopeRef>,
 }
 
 /// The closing hop a fused expand binds. See `ExpandOperator::fused_close`.
@@ -8427,6 +8984,7 @@ impl ExpandOperator {
             edge_index: 0,
             path_variable: None,
             type_ids: None,
+            subgraph: None,
         }
     }
 
@@ -8671,6 +9229,15 @@ impl ExpandOperator {
         let node_id = source_val.node_id()
             .ok_or_else(|| ExecutionError::TypeError(format!("{} is not a node", self.source_var)))?;
 
+        // A source outside the view has no relationships in it (#337).
+        let subgraph = self.subgraph.clone();
+        if subgraph.as_ref().is_some_and(|s| !s.contains_node(store, node_id)) {
+            self.current_edges.clear();
+            self.current_close_edges.clear();
+            self.edge_index = 0;
+            return Ok(());
+        }
+
         // Filter on the interned edge-type id *during* the adjacency walk, and
         // resolve the `EdgeType` string only for the edges that survive.
         //
@@ -8882,6 +9449,12 @@ impl ExpandOperator {
             .filter_map(|c| Some((c, eval_expression(&c.bound, record, store).ok()?)))
             .collect();
         let keeps = |target: NodeId, eid: crate::graph::EdgeId| -> bool {
+            // The induced-edge rule: the type and the far end in the view.
+            if let Some(scope) = &subgraph {
+                if !scope.contains_edge_to(store, eid, target) {
+                    return false;
+                }
+            }
             // A closing hop can only land on the node it closes onto.
             if let Some(p) = pinned_target {
                 if target != p {
@@ -8977,17 +9550,28 @@ impl ExpandOperator {
         let closing_edges = |target: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<crate::graph::EdgeId>| {
             out.clear();
             let Some(c) = co_node else { return };
+            if subgraph.as_ref().is_some_and(|s| !s.contains_node(store, c)) {
+                return;
+            }
             if close_via_index {
                 for list in &co_lists {
                     for &(_, e2) in pinned_run(list, target) {
-                        if e2 != eid && !used_edges.contains(&e2) && !out.contains(&e2) {
+                        if e2 != eid
+                            && !used_edges.contains(&e2)
+                            && !out.contains(&e2)
+                            && subgraph.as_ref().is_none_or(|s| s.contains_edge_to(store, e2, c))
+                        {
                             out.push(e2);
                         }
                     }
                 }
             } else {
                 let mut keep = |e2: crate::graph::EdgeId| {
-                    if e2 != eid && !used_edges.contains(&e2) && !out.contains(&e2) {
+                    if e2 != eid
+                        && !used_edges.contains(&e2)
+                        && !out.contains(&e2)
+                        && subgraph.as_ref().is_none_or(|s| s.contains_edge_to(store, e2, c))
+                    {
                         out.push(e2);
                     }
                 };
@@ -9131,6 +9715,13 @@ impl ExpandOperator {
 }
 
 impl PhysicalOperator for ExpandOperator {
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        scoped_edge_types(&mut self.edge_types, scope);
+        self.type_ids = None;
+        self.subgraph = Some(std::sync::Arc::clone(scope));
+        true
+    }
+
     fn estimate_rows(&self, store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         let input = children.first().copied().flatten()?;
         let nodes = store.node_count().max(1) as f64;
@@ -9484,6 +10075,8 @@ pub struct VarLengthExpandOperator {
     in_index: std::cell::RefCell<Option<(u64, Option<std::sync::Arc<crate::graph::TypeAdjacency>>)>>,
     /// Neighbour walks so far, against `TYPE_INDEX_AFTER_WALKS`.
     type_walks: std::cell::Cell<usize>,
+    /// The named subgraph this walk is confined to (#337).
+    subgraph: Option<SubgraphScopeRef>,
 }
 
 impl VarLengthExpandOperator {
@@ -9529,6 +10122,7 @@ impl VarLengthExpandOperator {
             out_index: std::cell::RefCell::new(None),
             in_index: std::cell::RefCell::new(None),
             type_walks: std::cell::Cell::new(0),
+            subgraph: None,
         }
     }
 
@@ -9570,6 +10164,14 @@ impl VarLengthExpandOperator {
 
     /// Does this edge satisfy the segment's inline property constraints?
     fn edge_props_ok(&self, eid: crate::graph::EdgeId, store: &GraphStore) -> bool {
+        // Inside a named subgraph every hop is checked against the view
+        // (#337). The far end is checked by the walk's visit wrapper, which
+        // knows it; here the edge's own endpoints are read.
+        if let Some(scope) = &self.subgraph {
+            if !scope.contains_edge(store, eid) {
+                return false;
+            }
+        }
         if self.edge_properties.is_empty() {
             return true;
         }
@@ -9767,6 +10369,7 @@ impl VarLengthExpandOperator {
         out_index: Option<&crate::graph::TypeAdjacency>,
         in_index: Option<&crate::graph::TypeAdjacency>,
         edge_properties: &std::collections::HashMap<String, PropertyValue>,
+        subgraph: Option<&SubgraphScopeRef>,
         store: &GraphStore,
         visit: &mut impl FnMut(NodeId),
     ) {
@@ -9775,6 +10378,9 @@ impl VarLengthExpandOperator {
         // pattern excludes -- and the two would then disagree about the same
         // question depending on which end the planner anchored.
         let mut with_edge = |nb: NodeId, e: crate::graph::EdgeId| {
+            if subgraph.is_some_and(|s| !s.contains_edge(store, e)) {
+                return;
+            }
             if edge_properties.is_empty()
                 || edge_properties
                     .iter()
@@ -10031,7 +10637,7 @@ impl VarLengthExpandOperator {
             let mut reach: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
             let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
             visited.insert(target);
-            if self.min_hops == 0 {
+            if self.min_hops == 0 && self.subgraph.as_ref().is_none_or(|s| s.contains_node(store, target)) {
                 reach.insert(target);
             }
             let mut frontier = vec![target];
@@ -10040,7 +10646,7 @@ impl VarLengthExpandOperator {
                 depth += 1;
                 let mut next = Vec::new();
                 for &cur in &frontier {
-                    Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), &self.edge_properties, store, &mut |nb| {
+                    Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), &self.edge_properties, self.subgraph.as_ref(), store, &mut |nb| {
                         if visited.insert(nb) {
                             next.push(nb);
                             if depth >= self.min_hops {
@@ -10340,6 +10946,7 @@ impl VarLengthExpandOperator {
         // rather than failing (#671).
         if matches!(source_val, Value::Null) || matches!(source_val.as_property(), Some(PropertyValue::Null)) {
             self.pending.clear();
+            self.pending_ends.clear();
             return Ok(());
         }
         let source_id = source_val.node_id().ok_or_else(|| {
@@ -10354,6 +10961,16 @@ impl VarLengthExpandOperator {
         // reach it again, so a cycle is only found by enumerating trails, which
         // repeat nodes and not relationships.
         let closes_on_source = self.bound_end == Some(source_id);
+
+        // `ANY` / `ANY SHORTEST` over an unbounded WALK (#1648). Every route below
+        // either enumerates walks, which never ends on a cycle, or reaches each node
+        // once, which loses the source as an end node. See `expand_shortest_walks`.
+        if self.restrictor == crate::query::ast::PathRestrictor::Walk
+            && self.selector.bounds_an_unbounded_search()
+            && self.max_hops == usize::MAX
+        {
+            return self.expand_shortest_walks(record, source_id, store);
+        }
 
         // Edges an earlier segment of this clause already walked. This segment
         // may not retake them (#710). Empty for the first segment of a clause
@@ -10512,6 +11129,80 @@ impl VarLengthExpandOperator {
         Ok(())
     }
 
+    /// One shortest walk per end node, for `ANY` and `ANY SHORTEST` over an
+    /// unbounded WALK (#1648).
+    ///
+    /// The standard allows the query because the answer is finite: one walk per
+    /// endpoint pair. The search has to be finite too, and neither existing route
+    /// is. Enumerating walks never ends on a graph with a cycle. The first-reach
+    /// BFS ends, but it marks the source visited at depth zero, so the `(v, v)`
+    /// pair a cycle produces is lost: on `a -> b -> c -> a`,
+    /// `ANY SHORTEST (a)-[*1..]->(y)` must answer `a` (three hops) as well as `b`
+    /// and `c`.
+    ///
+    /// So the search is breadth-first over **states** `(node, k)`, where
+    /// `k = min(depth, min_hops)` says whether the walk is long enough yet. Each
+    /// state is visited once, which is what bounds it: at most
+    /// `|N| * (min_hops + 1)` states, whatever the length bound. A walk reaches
+    /// `(n, min_hops)` exactly when it ends at `n` with at least `min_hops` edges,
+    /// and breadth-first reaches it first by the shortest such walk. That one walk
+    /// is a conforming answer to `ANY SHORTEST`, and so to `ANY`.
+    ///
+    /// The walk may repeat nodes and edges, as WALK allows: the shortest walk of
+    /// at least five edges from `a` to `c` on that triangle goes round once. Edges
+    /// an earlier segment walked are not banned, as in `expand_trails`, whose
+    /// WALK branch reuses edges too.
+    fn expand_shortest_walks(
+        &mut self,
+        record: &Record,
+        source_id: NodeId,
+        store: &GraphStore,
+    ) -> ExecutionResult<()> {
+        type State = (NodeId, usize);
+        if self.min_hops > self.max_hops {
+            return Ok(());
+        }
+        self.ensure_type_ids(store);
+        let type_ids: Option<Vec<u16>> = self.type_ids.clone();
+        let type_filter = type_ids.as_deref();
+        let min = self.min_hops;
+
+        let start: State = (source_id, 0);
+        let mut parent: std::collections::HashMap<State, (State, crate::graph::EdgeId)> =
+            std::collections::HashMap::new();
+        let mut seen: std::collections::HashSet<State> = std::collections::HashSet::new();
+        seen.insert(start);
+        // The zero-length walk. With `min_hops == 0` every state has `k == 0`, so
+        // `start` is the source's only state and it is never emitted twice.
+        if min == 0 && self.emit_ok(source_id, store) {
+            self.buffer_walk(record, source_id, vec![source_id], Vec::new(), store);
+        }
+
+        let mut frontier = vec![start];
+        let mut depth = 0usize;
+        while !frontier.is_empty() && depth < self.max_hops {
+            depth += 1;
+            let mut next: Vec<State> = Vec::new();
+            for &(cur, k) in &frontier {
+                let reached = (k + 1).min(min);
+                self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
+                    if seen.insert((nb, reached)) {
+                        parent.insert((nb, reached), ((cur, k), eid));
+                        next.push((nb, reached));
+                    }
+                });
+            }
+            for &(nb, k) in &next {
+                if k == min && self.emit_ok(nb, store) {
+                    let (nodes, edges) = walk_to(&parent, start, (nb, k));
+                    self.buffer_walk(record, nb, nodes, edges, store);
+                }
+            }
+            frontier = next;
+        }
+        Ok(())
+    }
+
     /// Whether `node` qualifies as an emitted endpoint (target-label filter).
     fn emit_ok(&self, node: NodeId, store: &GraphStore) -> bool {
         // A target the row already binds: only that node ends a match (#1237).
@@ -10661,6 +11352,30 @@ impl VarLengthExpandOperator {
     }
 }
 
+/// The walk `start` → `end` recorded by `expand_shortest_walks`, as nodes and edges
+/// in the order walked. Keyed on states, so a node the walk passes twice is two
+/// different entries.
+fn walk_to(
+    parent: &std::collections::HashMap<(NodeId, usize), ((NodeId, usize), crate::graph::EdgeId)>,
+    start: (NodeId, usize),
+    end: (NodeId, usize),
+) -> (Vec<NodeId>, Vec<crate::graph::EdgeId>) {
+    let mut nodes = vec![end.0];
+    let mut edges = Vec::new();
+    let mut cur = end;
+    while cur != start {
+        let Some(&(prev, eid)) = parent.get(&cur) else {
+            break;
+        };
+        edges.push(eid);
+        nodes.push(prev.0);
+        cur = prev;
+    }
+    nodes.reverse();
+    edges.reverse();
+    (nodes, edges)
+}
+
 /// Reconstruct the BFS path source→target from a parent map.
 fn reconstruct_path(
     parent: &std::collections::HashMap<NodeId, (NodeId, crate::graph::EdgeId)>,
@@ -10685,6 +11400,13 @@ fn reconstruct_path(
 }
 
 impl PhysicalOperator for VarLengthExpandOperator {
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        scoped_edge_types(&mut self.edge_types, scope);
+        self.type_ids = None;
+        self.subgraph = Some(std::sync::Arc::clone(scope));
+        true
+    }
+
     // A write beneath this operator refused with "requires mutable store
     // access", because the default `next_mut` delegates to `next` and `next`
     // reads its input read-only. Shared body rather than a second, mutable copy
@@ -10701,6 +11423,15 @@ impl PhysicalOperator for VarLengthExpandOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         loop {
             if let Some(rec) = self.pending.pop_front() {
+                // In step with `pending`, always. `apply_selector` reads the ends of
+                // the rows the *current* input record produced as `skip(first_new)`,
+                // where `first_new` is `pending.len()`. An end left behind for a row
+                // already returned shifted that window onto the previous record's
+                // ends, so from the second input row on a selector partitioned on
+                // stale endpoints: `ANY SHORTEST (a)-[:E*1..3]->(b)` over a
+                // three-node cycle answered 6 rows where every one of the 3 sources
+                // reaches all 3 (#1648).
+                self.pending_ends.pop_front();
                 return Ok(Some(rec));
             }
             match self.input.next(store)? {
@@ -10713,6 +11444,7 @@ impl PhysicalOperator for VarLengthExpandOperator {
     fn reset(&mut self) {
         self.input.reset();
         self.pending.clear();
+        self.pending_ends.clear();
     }
 
     fn describe(&self) -> OperatorDescription {
@@ -11026,6 +11758,8 @@ impl ProjectOperator {
 }
 
 impl PhysicalOperator for ProjectOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         pass_through_estimate(children)
     }
@@ -11658,6 +12392,26 @@ impl AggregatorState {
     }
 }
 
+/// Rows an aggregate pulls from its input at a time (#2274).
+///
+/// An aggregate keeps only its group table; what it holds of its *input* is
+/// the one batch it is folding. That batch was 65,536 rows, which made the
+/// batch, not the aggregate, the peak: `MATCH (a:P)-[:R]->(b) RETURN count(b)`
+/// returned one row and peaked at 13.9 MB on 300,000 edges, which is 65,536
+/// records at about 212 bytes each, and the 2- and 3-hop counts at 20.4 and
+/// 25.0 MB as the records widened (`docs/QUERY-MEMORY.md`, finding 3). The
+/// 3-hop count folds 2.7 million rows, so a peak of 25 MB was never the whole
+/// expansion; it was one batch of it.
+///
+/// 4,096 rows bounds that batch at about 0.9 MB for the 1-hop count and
+/// 1.6 MB for the 3-hop, whatever the row count, and is still large enough
+/// that the per-batch costs -- a
+/// `Vec`, a call through the operator tree, the parallel record build in a
+/// scan, which starts at 1,024 rows -- stay amortised. The deadline is checked
+/// every ten batches, so it is now checked every 40,960 rows rather than every
+/// 655,360.
+const AGGREGATE_BATCH_ROWS: usize = 4096;
+
 /// Aggregate operator: GROUP BY + Aggregations
 pub struct AggregateOperator {
     input: OperatorBox,
@@ -11768,6 +12522,8 @@ impl AggregateOperator {
 }
 
 impl PhysicalOperator for AggregateOperator {
+    row_operator_in_subgraph!();
+
     /// One row per group, built before the first is returned.
     fn memory_bytes(&self) -> Option<usize> {
         self.peak_bytes
@@ -12055,7 +12811,7 @@ impl AggregateOperator {
         let mut groups: rustc_hash::FxHashMap<IdentityKey, Vec<AggregatorState>> =
             rustc_hash::FxHashMap::default();
 
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let mut batch_count = 0u64;
         while let Some(batch) = self.input.next_batch(store, batch_size)? {
             batch_count += 1;
@@ -12163,7 +12919,7 @@ impl AggregateOperator {
         // Probing first means the allocation happens once per group.
         let mut scratch: Vec<Value> = Vec::with_capacity(self.group_by.len());
 
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let mut batch_count = 0u64;
         while let Some(batch) = self.input.next_batch(store, batch_size)? {
             batch_count += 1;
@@ -12226,7 +12982,7 @@ impl AggregateOperator {
 
         let all_simple_count = Self::all_simple_count(&self.aggregates);
 
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let mut batch_count = 0u64;
         while let Some(batch) = self.input.next_batch(store, batch_size)? {
             batch_count += 1;
@@ -12283,7 +13039,7 @@ impl AggregateOperator {
         let mut readers: Vec<RowReader> =
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
 
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let mut batch_count = 0u64;
         while let Some(batch) = self.input.next_batch(store, batch_size)? {
             batch_count += 1;
@@ -13160,6 +13916,8 @@ impl EagerOperator {
 }
 
 impl PhysicalOperator for EagerOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         pass_through_estimate(children)
     }
@@ -13261,6 +14019,8 @@ impl BindPathOperator {
 }
 
 impl PhysicalOperator for BindPathOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         pass_through_estimate(children)
     }
@@ -13307,6 +14067,8 @@ impl LimitOperator {
 }
 
 impl PhysicalOperator for LimitOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         Some(children.first().copied().flatten()?.min(self.limit as f64))
     }
@@ -13605,12 +14367,11 @@ impl SortOperator {
     ///
     /// `select_nth_unstable_by` partitions in O(n) rather than sorting, so
     /// trimming a buffer is cheaper than sorting it and is done repeatedly as
-    /// the input streams in. Rows tied with the k-th are dropped along with
-    /// the rest of the tail; Cypher does not define a tie-break for
-    /// `ORDER BY … LIMIT`, so any k of a tied set is a valid answer, but two
-    /// runs may therefore disagree about *which* — the same latitude the
-    /// unstable sort below already takes.
-    fn trim_to(keyed: &mut Vec<(SortKey<'_>, Record)>, k: usize, items: &[(Expression, bool)]) {
+    /// the input streams in. A full tie is broken by the row's input position,
+    /// as the unbounded sort breaks it, so the rows kept are exactly the first
+    /// `k` the unbounded sort would return -- whatever the batch sizes, and
+    /// however often the buffer is trimmed (#2275).
+    fn trim_to(keyed: &mut Vec<(SortKey<'_>, usize, Record)>, k: usize, items: &[(Expression, bool)]) {
         if k == 0 {
             keyed.clear();
             return;
@@ -13618,8 +14379,17 @@ impl SortOperator {
         if keyed.len() <= k {
             return;
         }
-        keyed.select_nth_unstable_by(k - 1, |a, b| Self::cmp_keys(a.0.as_slice(), b.0.as_slice(), items));
+        keyed.select_nth_unstable_by(k - 1, |a, b| Self::cmp_ranked(a, b, items));
         keyed.truncate(k);
+    }
+
+    /// The bounded sort's total order: the key, then the input position.
+    fn cmp_ranked(
+        a: &(SortKey<'_>, usize, Record),
+        b: &(SortKey<'_>, usize, Record),
+        items: &[(Expression, bool)],
+    ) -> std::cmp::Ordering {
+        Self::cmp_keys(a.0.as_slice(), b.0.as_slice(), items).then(a.1.cmp(&b.1))
     }
 
     /// The row order for a key whose every part, in every row, is a non-null
@@ -13874,6 +14644,8 @@ impl SortOperator {
 }
 
 impl PhysicalOperator for SortOperator {
+    row_operator_in_subgraph!();
+
     /// Every input row, held to be ordered.
     fn memory_bytes(&self) -> Option<usize> {
         self.peak_bytes
@@ -14127,29 +14899,39 @@ impl SortOperator {
             return Ok(());
         }
 
-        let mut keyed: Vec<(SortKey<'_>, Record)> = Vec::new();
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            keyed.reserve(batch.records.len());
+        // Rows are fed into the top-k as they arrive, and the input is asked
+        // for batches no larger than the working size. Pulling 65,536 rows at
+        // a time held that many *projected* rows -- in the input's batch and
+        // again in the buffer -- before the first trim: a top-10 over 100,000
+        // rows peaked at 60% of sorting all of them (#2275). Now the buffer
+        // holds at most `trim_at` rows and a batch at most as many again.
+        let (Some(k), Some(trim_at)) = (bound, trim_at) else {
+            unreachable!("the unbounded sort returned above")
+        };
+        let pull = trim_at.min(batch_size);
+        let mut keyed: Vec<(SortKey<'_>, usize, Record)> = Vec::new();
+        let mut seq = 0usize;
+        while let Some(batch) = self.input.next_batch(store, pull)? {
             let mut known = known_values(&mut self.input, batch.records.len());
             for record in batch.records {
-                let k = retained_key.zip(known.next().flatten());
-                let key = Self::key_of_cached(&mut readers, &self.sort_items, &record, store, k)?;
-                keyed.push((key, record));
-            }
-            if let (Some(k), Some(threshold)) = (bound, trim_at) {
-                if keyed.len() >= threshold {
+                let r = retained_key.zip(known.next().flatten());
+                let key = Self::key_of_cached(&mut readers, &self.sort_items, &record, store, r)?;
+                keyed.push((key, seq, record));
+                seq += 1;
+                // Per row, not per batch, so an input that ignores the batch
+                // size still cannot grow the buffer past the working size.
+                if keyed.len() >= trim_at {
                     Self::trim_to(&mut keyed, k, &self.sort_items);
                 }
             }
         }
-        if let Some(k) = bound {
-            Self::trim_to(&mut keyed, k, &self.sort_items);
-        }
+        Self::trim_to(&mut keyed, k, &self.sort_items);
 
         let sort_items = &self.sort_items;
-        keyed.sort_by(|a, b| Self::cmp_keys(a.0.as_slice(), b.0.as_slice(), sort_items));
+        // A total order (key, then input position), so unstable is exact.
+        keyed.sort_unstable_by(|a, b| Self::cmp_ranked(a, b, sort_items));
 
-        self.records = keyed.into_iter().map(|(_, record)| record).collect();
+        self.records = keyed.into_iter().map(|(_, _, record)| record).collect();
         self.sorted_upto = self.records.len();
         self.executed = true;
         Ok(())
@@ -14335,6 +15117,8 @@ pub struct IndexScanOperator {
     /// missed `Float(150.0)`: `PropertyValue::cmp` orders `Integer(n)` just
     /// below `Float(n)`, and an exact bound on one variant cuts the other off.
     loose: bool,
+    /// The named subgraph this scan is confined to (#337).
+    subgraph: Option<SubgraphScopeRef>,
 }
 
 /// The value at the low end of `v`'s numeric tie (`Integer(n)` for `n` or
@@ -14403,6 +15187,7 @@ impl IndexScanOperator {
             satisfied,
             other_end: None,
             loose: false,
+            subgraph: None,
         }
     }
 
@@ -14458,6 +15243,11 @@ impl IndexScanOperator {
 }
 
 impl PhysicalOperator for IndexScanOperator {
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        self.subgraph = Some(std::sync::Arc::clone(scope));
+        true
+    }
+
     fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
         let stats = store.statistics();
         let selectivity = match self.op {
@@ -14500,7 +15290,7 @@ impl PhysicalOperator for IndexScanOperator {
             let node_id = self.node_ids[self.current];
             self.current += 1;
 
-            if store.has_node(node_id) {
+            if store.has_node(node_id) && self.subgraph.as_ref().is_none_or(|s| s.contains_node(store, node_id)) {
                 let mut record = Record::new();
                 record.bind(self.variable.clone(), Value::NodeRef(node_id));
                 return Ok(Some(record));
@@ -14522,7 +15312,7 @@ impl PhysicalOperator for IndexScanOperator {
             let node_id = self.node_ids[self.current];
             self.current += 1;
 
-            if store.has_node(node_id) {
+            if store.has_node(node_id) && self.subgraph.as_ref().is_none_or(|s| s.contains_node(store, node_id)) {
                 let mut record = Record::new();
                 record.bind(self.variable.clone(), Value::NodeRef(node_id));
                 records.push(record);
@@ -14562,6 +15352,19 @@ impl PhysicalOperator for IndexScanOperator {
     }
 }
 
+/// A vector search restricted to the reflexive subtree under one hierarchy
+/// root (#445): `CALL db.index.vector.queryNodes(...) YIELD node MATCH (r:L
+/// {k: v}) WHERE subsumes(node, r)`, with `r` pinned to one node.
+#[derive(Debug, Clone)]
+pub struct HierarchyScope {
+    /// The pinned root.
+    pub root: NodeId,
+    /// The hierarchy index that answers `subsumes(node, r)` for this root.
+    pub index: String,
+    /// The variable the root is bound to, for EXPLAIN.
+    pub anchor: String,
+}
+
 /// Vector search operator: CALL db.index.vector.queryNodes(...)
 pub struct VectorSearchOperator {
     /// Label to search in
@@ -14588,10 +15391,33 @@ pub struct VectorSearchOperator {
     /// This query's search width, from `{ef: ...}` (#1971). `None` is the
     /// index's default.
     ef: Option<usize>,
+    plan: Option<crate::vector::strategy::FilterPlan>,
+    /// The index's kind, when the planner knew it, for EXPLAIN (#1975).
+    kind: Option<crate::vector::IndexKind>,
+    /// The hierarchy subtree the search is restricted to (#445).
+    scope: Option<HierarchyScope>,
     /// Search results
     results: Vec<(NodeId, f32)>,
     /// Current index in results
     current: usize,
+    /// What the search did, for PROFILE (#1970); `None` until it has run.
+    work: Option<SearchWork>,
+}
+
+/// The work one vector search did (#1970): what its strategy cost, which its
+/// time alone does not say.
+#[derive(Clone, Copy, Debug, Default)]
+struct SearchWork {
+    /// Distances computed, by the graph walk and by exact scans.
+    distances: u64,
+    /// HNSW searches the widening loop ran; 0 when the plan went straight to
+    /// an exact scan.
+    graph_searches: u64,
+    /// Times widening abandoned the graph for an exact scan.
+    exact_fallbacks: u64,
+    /// Times the WHERE pushed into the search (#1969), or the hierarchy
+    /// scope (#445), was evaluated for a candidate.
+    filter_checks: u64,
 }
 
 impl VectorSearchOperator {
@@ -14614,8 +15440,12 @@ impl VectorSearchOperator {
             metric: None,
             filter: None,
             ef: None,
+            plan: None,
+            kind: None,
+            scope: None,
             results: Vec::new(),
             current: 0,
+            work: None,
         }
     }
 
@@ -14631,6 +15461,23 @@ impl VectorSearchOperator {
         self
     }
 
+    /// The kind of the index searched, so EXPLAIN can name it (#1975).
+    pub fn with_kind(mut self, kind: Option<crate::vector::IndexKind>) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_plan(mut self, plan: Option<crate::vector::strategy::FilterPlan>) -> Self {
+        self.plan = plan;
+        self
+    }
+
+    /// Search only the subtree under a hierarchy root (#445).
+    pub fn with_scope(mut self, scope: Option<HierarchyScope>) -> Self {
+        self.scope = scope;
+        self
+    }
+
     /// Bind the raw distance to this variable (`YIELD distance`, #1980).
     pub fn with_distance_var(mut self, distance_var: Option<String>) -> Self {
         self.distance_var = distance_var;
@@ -14641,11 +15488,49 @@ impl VectorSearchOperator {
         if !self.results.is_empty() || self.current > 0 {
             return Ok(());
         }
+        let before = crate::vector::work::Work::now();
+        let checks = std::cell::Cell::new(0u64);
+        let outcome = self.search(store, &checks);
+        let did = crate::vector::work::Work::now().since(before);
+        // Added to, not replaced: a search that found nothing runs again on
+        // the next pull, and PROFILE's time covers both runs.
+        let w = self.work.get_or_insert_with(SearchWork::default);
+        w.distances += did.distances;
+        w.graph_searches += did.graph_searches;
+        w.exact_fallbacks += did.exact_fallbacks;
+        w.filter_checks += checks.get();
+        outcome
+    }
+
+    /// Run the search into `self.results`, counting each filter evaluation
+    /// in `checks`.
+    fn search(&mut self, store: &GraphStore, checks: &std::cell::Cell<u64>) -> ExecutionResult<()> {
         // A missing index is reported by the search itself (#1660), so a
         // missing metric here only means there is nothing to score.
         self.metric = store.vector_index.metric(&self.label, &self.property_key);
 
-        let Some(filter) = &self.filter else {
+        // The subtree, from the index named when the plan was made. An index
+        // that has since become unusable drops the restriction: the WHERE
+        // above still applies, so the rows stay right and only the k
+        // guarantee is lost, as it is without the scope.
+        let entry = self
+            .scope
+            .as_ref()
+            .and_then(|scope| store.hierarchy_index.usable_named(&scope.index).map(|e| (scope.root, e)));
+        let guard = entry.as_ref().map(|(root, e)| (*root, e.read().unwrap()));
+        let hierarchy = guard.as_ref().and_then(|(root, g)| {
+            let index = g.index.as_ref()?;
+            Some((index, index.poset().idx(*root)?))
+        });
+        let in_scope = |id: NodeId| match hierarchy {
+            Some((index, root)) => index
+                .poset()
+                .idx(id)
+                .is_some_and(|x| index.subsumes(x, root)),
+            None => true,
+        };
+
+        if self.filter.is_none() && hierarchy.is_none() {
             self.results = store
                 .vector_search_where(
                     &self.label,
@@ -14657,25 +15542,41 @@ impl VectorSearchOperator {
                 )
                 .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
             return Ok(());
-        };
+        }
         // The search asks about one node at a time and takes a yes or no, so
         // the first error is kept and raised after it: a predicate that fails
         // must fail the query, as it would above the search, not read as
         // "no match".
         let error = std::cell::RefCell::new(None);
-        let results = store
-            .vector_search_where(&self.label, &self.property_key, &self.query_vector, self.k, self.ef, |id| {
-                if error.borrow().is_some() {
-                    return false;
-                }
-                let mut record = Record::new();
-                record.bind(self.node_var.clone(), Value::NodeRef(id));
-                eval_predicate_standalone(filter, &record, store).unwrap_or_else(|e| {
-                    *error.borrow_mut() = Some(e);
-                    false
-                })
+        let keep = |id: NodeId| {
+            checks.set(checks.get() + 1);
+            if error.borrow().is_some() || !in_scope(id) {
+                return false;
+            }
+            let Some(filter) = &self.filter else { return true };
+            let mut record = Record::new();
+            record.bind(self.node_var.clone(), Value::NodeRef(id));
+            eval_predicate_standalone(filter, &record, store).unwrap_or_else(|e| {
+                *error.borrow_mut() = Some(e);
+                false
             })
-            .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
+        };
+        let strategy = self.plan.as_ref().map(|p| p.strategy);
+        let results = match hierarchy {
+            // Hierarchy-first: enumerate the subtree from the index and score
+            // only it.
+            Some((index, root)) if strategy == Some(crate::vector::strategy::FilterStrategy::Exact) => {
+                let candidates: Vec<NodeId> = index
+                    .descendants(root)
+                    .into_iter()
+                    .map(|i| index.poset().node_at(i))
+                    .collect();
+                store.vector_search_among(&self.label, &self.property_key, &self.query_vector, self.k, &candidates, keep)
+            }
+            // Vector-first: the graph search, with the subtree test as its filter.
+            _ => store.vector_search_where_planned(&self.label, &self.property_key, &self.query_vector, self.k, self.ef, strategy, keep),
+        }
+        .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
         if let Some(e) = error.into_inner() {
             return Err(e);
         }
@@ -14727,13 +15628,39 @@ impl PhysicalOperator for VectorSearchOperator {
         self.current = 0;
     }
 
+    fn work(&self) -> Vec<(&'static str, u64)> {
+        let Some(w) = self.work else { return Vec::new() };
+        vec![
+            ("distances", w.distances),
+            ("graph_searches", w.graph_searches),
+            ("exact_fallbacks", w.exact_fallbacks),
+            ("filter_checks", w.filter_checks),
+        ]
+    }
+
     fn describe(&self) -> OperatorDescription {
         let mut details = format!("{}.{}, k={}", self.label, self.property_key, self.k);
+        if let Some(kind) = self.kind {
+            details.push_str(&format!(", index={}", kind.name()));
+        }
         if let Some(ef) = self.ef {
-            details.push_str(&format!(", ef={ef}"));
+            // An IVF index's search width is its `nprobe` (#1975).
+            let width = if self.kind.is_some_and(|k| k.is_ivf()) { "nprobe" } else { "ef" };
+            details.push_str(&format!(", {width}={ef}"));
         }
         if let Some(f) = &self.filter {
             details.push_str(&format!(", filter: {}", format_expression(f)));
+        }
+        if let Some(scope) = &self.scope {
+            details.push_str(&format!(
+                ", hierarchy: subsumes({}, {}) via {} (root id {})",
+                self.node_var, scope.anchor, scope.index, scope.root.as_u64()
+            ));
+        }
+        if let Some(plan) = &self.plan {
+            details.push_str(&format!(", {}", plan.describe()));
+        } else if self.filter.is_some() {
+            details.push_str(", strategy=adaptive, selectivity=unknown, reason=unsupported predicate statistics");
         }
         OperatorDescription {
             name: "VectorSearch".to_string(),
@@ -14795,6 +15722,8 @@ impl CartesianProductOperator {
 }
 
 impl PhysicalOperator for CartesianProductOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         match children {
             [Some(l), Some(r)] => Some(l * r),
@@ -15052,6 +15981,8 @@ impl JoinOperator {
 }
 
 impl PhysicalOperator for JoinOperator {
+    row_operator_in_subgraph!();
+
     /// The hashed left side and the buffered right side.
     fn memory_bytes(&self) -> Option<usize> {
         self.peak_bytes
@@ -15311,6 +16242,8 @@ impl LeftOuterJoinOperator {
 }
 
 impl PhysicalOperator for LeftOuterJoinOperator {
+    row_operator_in_subgraph!();
+
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         vec![&mut self.left, &mut self.right]
     }
@@ -15680,6 +16613,8 @@ pub struct CreateVectorIndexOperator {
     quantization: crate::vector::index::Quantization,
     /// `m`, `ef_construction` and the default `ef` (#1971).
     params: crate::vector::HnswParams,
+    /// HNSW or IVF (#1975).
+    kind: crate::vector::IndexKind,
     /// The name the DDL gave this index, kept so Neo4j's form of
     /// `db.index.vector.queryNodes(indexName, k, vector)` can resolve it (#1041).
     name: Option<String>,
@@ -15695,6 +16630,7 @@ impl CreateVectorIndexOperator {
             similarity,
             quantization: crate::vector::index::Quantization::None,
             params: crate::vector::HnswParams::default(),
+            kind: crate::vector::IndexKind::Hnsw,
             name: None,
             executed: false,
         }
@@ -15712,6 +16648,11 @@ impl CreateVectorIndexOperator {
 
     pub fn with_params(mut self, params: crate::vector::HnswParams) -> Self {
         self.params = params;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: crate::vector::IndexKind) -> Self {
+        self.kind = kind;
         self
     }
 }
@@ -15735,9 +16676,9 @@ impl PhysicalOperator for CreateVectorIndexOperator {
             _ => return Err(ExecutionError::RuntimeError(format!("Unsupported similarity metric: {}", self.similarity))),
         };
 
-        store.create_vector_index_with_params(self.name.as_deref(), self.label.as_str(),
-                                              &self.property_key, self.dimensions, metric,
-                                              self.quantization, self.params)
+        store.create_vector_index_with_kind(self.name.as_deref(), self.label.as_str(),
+                                            &self.property_key, self.dimensions, metric,
+                                            self.quantization, self.params, self.kind)
             .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
 
         // Backfill nodes that already carry the embedding. Registering the index without
@@ -15766,11 +16707,19 @@ impl PhysicalOperator for CreateVectorIndexOperator {
             Some(name) => format!("{} ON {}", name, target),
             None => target,
         };
+        // HNSW prints its parameters as before #1975; IVF names its kind.
+        let params = match self.kind {
+            crate::vector::IndexKind::Hnsw => self.params.to_string(),
+            crate::vector::IndexKind::Ivf(p) => {
+                let show = |v: Option<usize>| v.map_or_else(|| "auto".to_string(), |v| v.to_string());
+                format!("kind=ivf, nlist={}, nprobe={}", show(p.nlist), show(p.nprobe))
+            }
+        };
         OperatorDescription {
             name: "CreateVectorIndex".to_string(),
             details: format!(
                 "{} dims={} {} quantization={:?} {}",
-                named, self.dimensions, self.similarity, self.quantization, self.params
+                named, self.dimensions, self.similarity, self.quantization, params
             ),
             children: Vec::new(),
         }
@@ -16077,7 +17026,7 @@ impl PhysicalOperator for DropIndexOperator {
         // that only cleared memory came back on the next restart (#1477).
         if !store.drop_property_index(&self.label, &self.property) {
             return Err(ExecutionError::RuntimeError(format!(
-                "Index on `:{}({})` does not exist. SHOW INDEXES lists the ones that do.",
+                "Index on `:{}({})` does not exist. Use SHOW INDEXES to see the ones that do.",
                 self.label.as_str(),
                 self.property
             )));
@@ -16142,6 +17091,8 @@ impl DistinctOperator {
 }
 
 impl PhysicalOperator for DistinctOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         pass_through_estimate(children)
     }
@@ -16217,11 +17168,16 @@ impl PhysicalOperator for ShowIndexesOperator {
             // find out whether it had been created was to search it and read
             // an empty result -- which is what a correct index over no matching
             // data also returns.
-            let mut rows: Vec<(String, String, String)> = store
+            // The fourth field is a vector index's dead entries and its live
+            // ones (#1972); `None` for every other kind.
+            type Row = (String, String, String, Option<(usize, usize)>);
+            let mut rows: Vec<Row> = store
                 .property_index
                 .list_indexes()
                 .into_iter()
-                .map(|(label, property)| (label.as_str().to_string(), property, "BTREE".to_string()))
+                .map(|(label, property)| {
+                    (label.as_str().to_string(), property, "BTREE".to_string(), None)
+                })
                 .collect();
             rows.extend(
                 store
@@ -16231,12 +17187,19 @@ impl PhysicalOperator for ShowIndexesOperator {
                     .map(|k| {
                         // With its HNSW parameters (#1971), in the bracket the
                         // other kinds use for their name.
-                        let params = store
-                            .vector_index
-                            .get_index(&k.label, &k.property_key)
-                            .map(|i| i.read().unwrap().params())
-                            .unwrap_or_default();
-                        (k.label, k.property_key, format!("VECTOR[{params}]"))
+                        let index = store.vector_index.get_index(&k.label, &k.property_key);
+                        let index = index.as_ref().map(|i| i.read().unwrap());
+                        // An IVF index names its kind instead (#1975).
+                        let params = index
+                            .as_ref()
+                            .map(|i| i.describe())
+                            .unwrap_or_else(|| crate::vector::HnswParams::default().to_string());
+                        // Deleted and replaced vectors stay in the graph until
+                        // a fifth of it is dead and it is rebuilt (#1968), and a
+                        // search walks through them. How many there are is what
+                        // says how far from that rebuild the index is (#1972).
+                        let dead = index.as_ref().map(|i| (i.superseded(), i.len()));
+                        (k.label, k.property_key, format!("VECTOR[{params}]"), dead)
                     }),
             );
             // Full-text indexes too, or the only way to learn that one exists
@@ -16249,7 +17212,7 @@ impl PhysicalOperator for ShowIndexesOperator {
                     .listing()
                     .into_iter()
                     .map(|(name, label, property)| {
-                        (label, property, format!("FULLTEXT[{name}]"))
+                        (label, property, format!("FULLTEXT[{name}]"), None)
                     }),
             );
             rows.extend(
@@ -16257,18 +17220,34 @@ impl PhysicalOperator for ShowIndexesOperator {
                     .point_index
                     .listing()
                     .into_iter()
-                    .map(|(name, label, property)| (label, property, format!("POINT[{name}]"))),
+                    .map(|(name, label, property)| {
+                        (label, property, format!("POINT[{name}]"), None)
+                    }),
             );
             // Both registries are hash maps, so the listing order is otherwise
             // arbitrary and differs run to run.
             rows.sort();
 
             let mut records = Vec::new();
-            for (label, property, kind) in rows {
+            for (label, property, kind, dead) in rows {
                 let mut record = Record::new();
                 record.bind("label".to_string(), Value::Property(PropertyValue::String(label)));
                 record.bind("property".to_string(), Value::Property(PropertyValue::String(property)));
                 record.bind("type".to_string(), Value::Property(PropertyValue::String(kind)));
+                // `superseded`: entries still in a vector index's graph that no
+                // longer answer for a node. `supersededRatio`: their share of
+                // the graph, which triggers a rebuild at 0.2. Null for the
+                // kinds that delete in place.
+                let (superseded, ratio) = match dead {
+                    Some((dead, live)) => {
+                        let total = dead + live;
+                        let ratio = if total == 0 { 0.0 } else { dead as f64 / total as f64 };
+                        (PropertyValue::Integer(dead as i64), PropertyValue::Float(ratio))
+                    }
+                    None => (PropertyValue::Null, PropertyValue::Null),
+                };
+                record.bind("superseded".to_string(), Value::Property(superseded));
+                record.bind("supersededRatio".to_string(), Value::Property(ratio));
                 records.push(record);
             }
             self.results = Some(records.into_iter());
@@ -17745,6 +18724,8 @@ impl SingleRowOperator {
 }
 
 impl PhysicalOperator for SingleRowOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
         Some(1.0)
     }
@@ -17782,6 +18763,8 @@ impl MaterializedOperator {
 }
 
 impl PhysicalOperator for MaterializedOperator {
+    row_operator_in_subgraph!();
+
     fn is_materialized(&self) -> bool {
         true
     }
@@ -17815,6 +18798,16 @@ pub(crate) fn records_bytes<'a>(records: impl Iterator<Item = &'a Record>) -> us
 }
 
 /// Algorithm operator: CALL algo.pageRank(...)
+/// The five subgraph samplers behind `algo.sample.*` (ML-03, #1720).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubgraphMethod {
+    ForestFire,
+    Snowball,
+    EgoNetwork,
+    RandomWalk,
+    Stratified,
+}
+
 pub struct AlgorithmOperator {
     /// Procedure name
     name: String,
@@ -17866,17 +18859,43 @@ impl std::ops::Deref for AlgoView {
 }
 
 impl AlgorithmOperator {
-    /// Every algorithm this operator dispatches, with its calling convention.
+    /// Every algorithm this operator dispatches, read from the catalog.
     ///
     /// `Unknown algorithm: algo.bfs` gave the caller nothing to go on -- the
     /// name they wanted (`algo.shortestPath`) is not guessable from it, and
     /// the procedures do not share an argument shape either, so even the right
-    /// name fails on the first attempt. Listing both removes two rounds of
-    /// trial and error.
-    fn available() -> &'static str {
-        "pageRank({config}), shortestPath(source, target), weightedPath(source, target, weightProperty), \
-maxFlow(source, sink [, capacityProperty]), mst([weightProperty]), cdlp([label, edgeType, config]), \
-lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
+    /// name fails on the first attempt. The list used to be typed here by hand
+    /// and had fallen to 11 of the names that dispatch; reading the catalog
+    /// keeps it whole as algorithms are added. The argument shapes that list
+    /// carried are kept for those 11, and the endpoint has the rest.
+    fn available() -> String {
+        const SIGNATURES: &[(&str, &str)] = &[
+            ("pageRank", "pageRank({config})"),
+            ("shortestPath", "shortestPath(source, target)"),
+            ("weightedPath", "weightedPath(source, target, weightProperty)"),
+            ("maxFlow", "maxFlow(source, sink [, capacityProperty])"),
+            ("mst", "mst([weightProperty])"),
+            ("cdlp", "cdlp([label, edgeType, config])"),
+            ("lcc", "lcc([label, edgeType])"),
+            ("wcc", "wcc()"),
+            ("scc", "scc()"),
+            ("triangleCount", "triangleCount()"),
+            ("or.solve", "or.solve({config})"),
+        ];
+        let names: Vec<&str> = super::algorithm_catalog::ALGORITHM_CATALOG
+            .iter()
+            .map(|e| {
+                let name = e.name.strip_prefix("algo.").unwrap_or(e.name);
+                SIGNATURES
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map_or(name, |(_, sig)| *sig)
+            })
+            .collect();
+        format!(
+            "{} (arguments and columns: GET /api/algorithms/catalog)",
+            names.join(", ")
+        )
     }
 
     /// Error for a procedure name that does not dispatch, naming what does.
@@ -17961,9 +18980,9 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         "Rao1", "Rao2", "Rao3", "QORao", "TLBO", "ITLBO", "GOTLBO", "MOTLBO",
         "Jaya", "QOJaya", "SAMPJaya", "EHRJaya",
         "BMR", "BWR", "BMWR", "MOBMWR",
-        "PSO", "DE", "LSHADE", "GA", "SA", "ABC", "GSA", "HS", "FPA",
+        "PSO", "DE", "LSHADE", "CMAES", "GA", "SA", "ABC", "GSA", "HS", "FPA",
         "Firefly", "Cuckoo", "GWO", "Bat",
-        "NSGA2", "MORaoDE", "SAPHR",
+        "NSGA2", "MORaoDE", "SPEA2", "MOEAD", "SAPHR",
     ];
 
     /// The subset of `SOLVERS` that optimise more than one objective.
@@ -17975,7 +18994,7 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
     /// here rather than by remembering to edit an `||` chain — the omission
     /// that made `MOBMWR` and `MORaoDE` report a dispatch bug.
     const MULTI_OBJECTIVE_SOLVERS: &'static [&'static str] =
-        &["MOTLBO", "MOBMWR", "NSGA2", "MORaoDE"];
+        &["MOTLBO", "MOBMWR", "NSGA2", "MORaoDE", "SPEA2", "MOEAD"];
 
     /// Procedures that need `&mut GraphStore`, and the refusal the read path owes
     /// a caller who asks for one there.
@@ -18026,6 +19045,70 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
     /// `CALL algo.pageRank({graph: 'social'})`.
     pub const GRAPH_KEY: &'static str = "graph";
 
+    /// The config key that keeps an algorithm's state with the graph between
+    /// calls and updates it from what was added (ALGO-14, #1697):
+    /// `CALL algo.pageRank({incremental: true})`. Read by `algo.pageRank`,
+    /// `algo.wcc` and `algo.degree`; see `crate::algo::incremental`.
+    pub const INCREMENTAL_KEY: &'static str = "incremental";
+
+    /// Whether this call asked for `incremental: true`.
+    ///
+    /// The value must be a boolean: `incremental: 'yes'` is refused rather
+    /// than read as false and run from scratch, which would look like it
+    /// worked. A projection is refused alongside it: a projection is fixed
+    /// when it is made, and the incremental state follows the live graph, so
+    /// the two would answer about different graphs.
+    fn incremental_requested(&self) -> ExecutionResult<bool> {
+        let mut on = false;
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                match m.get(Self::INCREMENTAL_KEY) {
+                    None => {}
+                    Some(PropertyValue::Boolean(b)) => on = *b,
+                    Some(other) => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{}: `{}` must be true or false, got {other:?}",
+                            self.name,
+                            Self::INCREMENTAL_KEY
+                        )))
+                    }
+                }
+            }
+        }
+        if on && Self::config_has_key(&self.args, Self::GRAPH_KEY) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `{}` follows the live graph and a graph projection is fixed when it \
+                 is made, so `{}` and `{}` cannot be given together",
+                self.name,
+                Self::INCREMENTAL_KEY,
+                Self::INCREMENTAL_KEY,
+                Self::GRAPH_KEY
+            )));
+        }
+        Ok(on)
+    }
+
+    /// The query error for a failed incremental call, worded as the plain
+    /// call's errors are: a deadline stop is still `Query timed out`.
+    fn incremental_failed(&self, e: crate::algo::incremental::IncrementalError) -> ExecutionError {
+        use crate::algo::incremental::IncrementalError as E;
+        match e {
+            E::ViewStopped(s) => ExecutionError::RuntimeError(format!(
+                "Query timed out: {} stopped building its graph view after {} of {} nodes",
+                self.name, s.done, s.total
+            )),
+            E::RunStopped(s) => ExecutionError::RuntimeError(format!(
+                "Query timed out: {} stopped after {} of {} sweeps",
+                self.name, s.done, s.total
+            )),
+            E::Damping(d) => ExecutionError::bad_argument(format!(
+                "{}: with `{}: true`, damping must be above 0 and below 1, got {d}",
+                self.name,
+                Self::INCREMENTAL_KEY
+            )),
+        }
+    }
+
     /// Algorithms that cannot run on a projection, and why. A projection keeps
     /// topology and one weight; these read more of the graph than that, or no
     /// graph view at all. Matched on the canonical name.
@@ -18036,6 +19119,18 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         ("symptomexplanation", "it reads each relationship's time, which a projection does not keep"),
         ("pca", "it reads node properties, which a projection does not keep"),
         ("or.solve", "it optimises over node properties, not over a graph view"),
+        ("split", "it can read node properties (time, source), which a projection does not keep"),
+        ("traintestsplit", "it can read node properties (time, source), which a projection does not keep"),
+        ("splitleakage", "it reads the stored split from node properties, which a projection does not keep"),
+        ("leakagecheck", "it reads the stored split from node properties, which a projection does not keep"),
+        ("sample.stratified", "it groups nodes by their labels, which a projection does not keep"),
+        ("stratifiedsample", "it groups nodes by their labels, which a projection does not keep"),
+        ("stratifiedsampling", "it groups nodes by their labels, which a projection does not keep"),
+        ("contamination", "it compares node text properties, which a projection does not keep"),
+        ("ngramoverlap", "it compares node text properties, which a projection does not keep"),
+        ("contaminationcheck", "it compares node text properties, which a projection does not keep"),
+        ("or.constrainedshortestpath", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
+        ("or.shortestpathwithconstraints", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
     ];
 
     /// The projection `graph` names, or `None` when the call names none.
@@ -18151,8 +19246,13 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
     /// a `SET`. Any `writeProperty`, even an invalid one, counts: the refusal
     /// for an invalid one then comes from the write path, with its reason,
     /// instead of a read executor saying only that it cannot write.
+    ///
+    /// An embedding procedure with `write: false` streams (#1736), so it reads
+    /// -- unless it also names a `writeProperty`, which is then refused on the
+    /// write path for asking both.
     pub fn call_writes(name: &str, args: &[Expression]) -> bool {
-        Self::procedure_is_mutating(name) || Self::config_has_key(args, Self::WRITE_PROPERTY_KEY)
+        (Self::procedure_is_mutating(name) && !Self::embedding_streams(name, args))
+            || Self::config_has_key(args, Self::WRITE_PROPERTY_KEY)
     }
 
     /// Whether any literal config map among `args` holds `key`.
@@ -18197,7 +19297,20 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         (&["effectivesize"], "value"),
         (&["constraint", "burtconstraint"], "value"),
         (&["bellmanford"], "distance"),
+        (&["split", "traintestsplit"], "split"),
     ];
+
+    /// Whether this algorithm can run on a named projection: not one of
+    /// [`Self::NOT_ON_A_PROJECTION`]. For the catalogue (#2013).
+    pub fn runs_on_projection(name: &str) -> bool {
+        let canonical = Self::canonical_name(name);
+        !Self::NOT_ON_A_PROJECTION.iter().any(|(n, _)| *n == canonical)
+    }
+
+    /// [`Self::write_back_column`] by procedure name, for the catalogue (#2013).
+    pub fn write_back_column_for(name: &str) -> Option<&'static str> {
+        Self::write_back_column(&Self::canonical_name(name))
+    }
 
     /// The column `writeProperty` stores for this canonical name, if any.
     fn write_back_column(canonical: &str) -> Option<&'static str> {
@@ -18399,7 +19512,17 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
     }
 
     fn execute_pagerank(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        Self::reject_unknown_config_keys(&self.args, "pageRank", &["damping", "iterations"])?;
+        Self::reject_unknown_config_keys(&self.args, "pageRank", &["damping", "incremental", "iterations"])?;
+        let incremental = self.incremental_requested()?;
+        if incremental && Self::config_has_key(&self.args, "iterations") {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `iterations` has no meaning with `{}: true`, which updates its scores \
+                 until every residual is below {} rather than for a number of iterations",
+                self.name,
+                Self::INCREMENTAL_KEY,
+                crate::algo::RESIDUAL_TOLERANCE
+            )));
+        }
         // Arguments: (label?, edge_type?, config_map?)
         let mut label = None;
         let mut edge_type = None;
@@ -18428,11 +19551,32 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             }
         }
 
+        if incremental {
+            let (scores, _) = crate::algo::incremental::page_rank(
+                store,
+                label.as_deref(),
+                edge_type.as_deref(),
+                config.damping_factor,
+                &DeadlineProgress,
+                &DeadlineProgress,
+            )
+            .map_err(|e| self.incremental_failed(e))?;
+            return self.push_pagerank_rows(store, scores);
+        }
+
         // Build view and run
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
         let scores = crate::algo::page_rank_with(&view, config, &DeadlineProgress)
             .map_err(|stopped| algorithm_timed_out("algo.pageRank", stopped))?;
+        self.push_pagerank_rows(store, scores)
+    }
 
+    /// One `(node, score)` row per scored node, highest score first.
+    fn push_pagerank_rows(
+        &mut self,
+        store: &GraphStore,
+        scores: impl IntoIterator<Item = (u64, f64)>,
+    ) -> ExecutionResult<()> {
         // Convert to records. One per node, with a copy of the node, so on a
         // large graph this is not free either: checked like the iterations.
         for (i, (algo_id, score)) in scores.into_iter().enumerate() {
@@ -18518,7 +19662,7 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         // and reported success -- the silent drop `reject_unknown_config_keys`
         // exists to refuse. The filters are read from the map as well as
         // positionally, as the centrality procedures read them.
-        Self::reject_unknown_config_keys(&self.args, "wcc", &["edgeType", "label"])?;
+        Self::reject_unknown_config_keys(&self.args, "wcc", &["edgeType", "incremental", "label"])?;
         // Arguments: (label?, edge_type?) or ({label, edgeType})
         let mut label = None;
         let mut edge_type = None;
@@ -18544,13 +19688,26 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             }
         }
 
+        if self.incremental_requested()? {
+            let (components, _) =
+                crate::algo::incremental::wcc(store, label.as_deref(), edge_type.as_deref(), &DeadlineProgress)
+                    .map_err(|e| self.incremental_failed(e))?;
+            return self.push_component_rows(store, components);
+        }
+
         // Build view and run WCC
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
         let result = crate::algo::weakly_connected_components(&view);
+        self.push_component_rows(store, result.node_component)
+    }
 
-        // Convert to records
-        // For WCC, we return (node, componentId)
-        for (node_id, component_id) in result.node_component {
+    /// One `(node, componentId)` row per node, by component then node id.
+    fn push_component_rows(
+        &mut self,
+        store: &GraphStore,
+        components: impl IntoIterator<Item = (u64, usize)>,
+    ) -> ExecutionResult<()> {
+        for (node_id, component_id) in components {
             let nid = NodeId::new(node_id);
             let mut record = Record::new();
             if let Some(node) = store.get_node(nid) {
@@ -18842,7 +19999,15 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         store: &GraphStore,
         which: Centrality,
     ) -> ExecutionResult<()> {
-        Self::reject_unknown_config_keys(&self.args, &self.name, &["edgeType", "label", "undirected"])?;
+        // Only degree has an incremental form: the others' scores depend on
+        // paths through the whole graph, which one new relationship can change
+        // anywhere.
+        let keys: &[&str] = match which {
+            Centrality::Degree => &["edgeType", "incremental", "label", "undirected"],
+            _ => &["edgeType", "label", "undirected"],
+        };
+        Self::reject_unknown_config_keys(&self.args, &self.name, keys)?;
+        let incremental = self.incremental_requested()?;
         let (mut label, mut edge_type, mut undirected) = (None, None, None);
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
@@ -18863,6 +20028,17 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             if let Some(Expression::Literal(PropertyValue::String(s))) = self.args.first() {
                 label = Some(s.clone());
             }
+        }
+        if incremental {
+            // `undirected` is accepted and, as in the plain call, changes
+            // nothing: degree is in plus out either way.
+            let (mut scores, _) =
+                crate::algo::incremental::degree(store, label.as_deref(), edge_type.as_deref(), &DeadlineProgress)
+                    .map_err(|e| self.incremental_failed(e))?;
+            // `ranked`'s order: score descending, then node id.
+            scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+            self.push_centrality_rows(store, scores);
+            return Ok(());
         }
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
         // Undirected by default: centrality on a social or dependency graph is
@@ -18894,7 +20070,13 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 })?
             }
         };
-        for (node_id, score) in crate::algo::ranked(&view, &scores) {
+        self.push_centrality_rows(store, crate::algo::ranked(&view, &scores));
+        Ok(())
+    }
+
+    /// One `(node, score)` row per entry, in the order given.
+    fn push_centrality_rows(&mut self, store: &GraphStore, ranked: Vec<(u64, f64)>) {
+        for (node_id, score) in ranked {
             let mut record = Record::new();
             let nid = NodeId::new(node_id);
             match store.get_node(nid) {
@@ -18904,7 +20086,6 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             record.bind("score".to_string(), Value::Property(PropertyValue::Float(score)));
             self.results.push(record);
         }
-        Ok(())
     }
 
     /// `algo.jaccard({limit: 10})` and friends.
@@ -18984,6 +20165,608 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             bind(&mut rec, "node1", p.a);
             bind(&mut rec, "node2", p.b);
             rec.bind("score".to_string(), Value::Property(PropertyValue::Float(p.score)));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// The config keys every literal map argument holds, merged.
+    fn config_map(&self) -> std::collections::HashMap<String, PropertyValue> {
+        let mut out = std::collections::HashMap::new();
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                out.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        out
+    }
+
+    /// A string config value, or `None` when absent; anything else is refused.
+    fn config_string(
+        cfg: &std::collections::HashMap<String, PropertyValue>,
+        call: &str,
+        key: &str,
+    ) -> ExecutionResult<Option<String>> {
+        match cfg.get(key) {
+            None | Some(PropertyValue::Null) => Ok(None),
+            Some(PropertyValue::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` must be a non-empty string, got {other:?}"
+            ))),
+        }
+    }
+
+    /// `strategy`, required and one of the known ones. `random` is a split
+    /// (the negative control) but has no boundary for the leakage check to test.
+    fn split_strategy(
+        cfg: &std::collections::HashMap<String, PropertyValue>,
+        call: &str,
+        allow_random: bool,
+    ) -> ExecutionResult<String> {
+        let known: &[&str] = if allow_random {
+            &["entity", "community", "time", "source", "random"]
+        } else {
+            &["entity", "community", "time", "source"]
+        };
+        let strategy = Self::config_string(cfg, call, "strategy")?
+            .map(|s| s.to_ascii_lowercase())
+            .ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: `strategy` is required: one of {}",
+                    known.join(", ")
+                ))
+            })?;
+        if !known.contains(&strategy.as_str()) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: unknown strategy `{strategy}`; expected one of {}{}",
+                known.join(", "),
+                if strategy == "random" {
+                    ". A random split keeps nothing together, so there is no boundary to \
+                     check it against: check it with the strategy it should have respected \
+                     (entity, community, time or source) to measure the leak it makes"
+                } else {
+                    ""
+                }
+            )));
+        }
+        Ok(strategy)
+    }
+
+    /// A sortable time from a property: a number, or a date/datetime as epoch
+    /// milliseconds. `true` marks a temporal value, so the two are not mixed.
+    /// A time of day has no date and so no place on a timeline; it is refused.
+    fn split_time_key(value: &PropertyValue) -> Option<(bool, f64)> {
+        match value {
+            PropertyValue::Integer(i) => Some((false, *i as f64)),
+            PropertyValue::Float(f) if !f.is_nan() => Some((false, *f)),
+            PropertyValue::Date(_)
+            | PropertyValue::DateTime(_)
+            | PropertyValue::LocalDateTime { .. }
+            | PropertyValue::ZonedDateTime { .. } => {
+                value.as_epoch_millis().map(|ms| (true, ms as f64))
+            }
+            _ => None,
+        }
+    }
+
+    /// `property` read from every node in the view, refusing loudly when any
+    /// node lacks it: a node with no timestamp or source cannot be placed, and
+    /// dropping it silently would make the split smaller than the caller thinks.
+    fn split_property_values(
+        store: &GraphStore,
+        view: &crate::algo::GraphView,
+        call: &str,
+        strategy: &str,
+        property: &str,
+    ) -> ExecutionResult<Vec<(u64, PropertyValue)>> {
+        let mut ids = view.index_to_node.clone();
+        ids.sort_unstable();
+        let mut out = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for id in ids {
+            match store.node_property(NodeId::new(id), property) {
+                Some(v) if !matches!(v, PropertyValue::Null) => out.push((id, v)),
+                _ => missing.push(id),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: {strategy} reads `{property}` from every node, and {} of {} \
+                 node(s) have none (first: {:?}). Narrow the nodes with `label`, or set the \
+                 property, so none is left out without anyone noticing",
+                missing.len(),
+                missing.len() + out.len(),
+                &missing[..missing.len().min(5)]
+            )));
+        }
+        Ok(out)
+    }
+
+    /// The times of every node, all numbers or all dates.
+    fn split_times(
+        values: &[(u64, PropertyValue)],
+        call: &str,
+        property: &str,
+    ) -> ExecutionResult<Vec<(u64, f64)>> {
+        let mut kind = None;
+        let mut out = Vec::with_capacity(values.len());
+        for (id, v) in values {
+            let Some((temporal, t)) = Self::split_time_key(v) else {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: `{property}` on node {id} is {v:?}; a time split needs a number \
+                     or a date/datetime on every node"
+                )));
+            };
+            if *kind.get_or_insert(temporal) != temporal {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: `{property}` mixes numbers and dates (node {id}), which have no \
+                     common order"
+                )));
+            }
+            out.push((*id, t));
+        }
+        Ok(out)
+    }
+
+    /// A group key for a source value, keeping types apart: `1` and `'1'`
+    /// are different sources.
+    fn split_group_key(v: &PropertyValue) -> String {
+        format!("{v:?}")
+    }
+
+    /// `algo.split({strategy, ...})` -- a train/validation/test split that
+    /// keeps whole groups on one side of the boundary (ML-05, #1730).
+    ///
+    /// One row per node: `node`, `split` (`train`/`val`/`test`, or
+    /// `train`/`test` for two ratios) and `group` -- the entity component,
+    /// community, source value or time that decided it (null for `random`).
+    /// `writeProperty` stores `split` on each node, which is what
+    /// `algo.splitLeakage` reads back.
+    fn execute_split(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        const CALL: &str = "algo.split";
+        Self::reject_unknown_config_keys(
+            &self.args,
+            CALL,
+            &[
+                "edgeType", "label", "property", "ratios", "seed", "strategy",
+            ],
+        )?;
+        let cfg = self.config_map();
+        let strategy = Self::split_strategy(&cfg, CALL, true)?;
+        let ratios: Vec<f64> = match cfg.get("ratios") {
+            None => vec![0.8, 0.1, 0.1],
+            Some(v) => {
+                let items = v.as_list_items().unwrap_or_default();
+                let nums: Vec<f64> = items
+                    .iter()
+                    .filter_map(|x| match x {
+                        PropertyValue::Integer(i) => Some(*i as f64),
+                        PropertyValue::Float(f) => Some(*f),
+                        _ => None,
+                    })
+                    .collect();
+                let sum: f64 = nums.iter().sum();
+                if !(2..=3).contains(&items.len())
+                    || nums.len() != items.len()
+                    || nums.iter().any(|r| !r.is_finite() || *r < 0.0)
+                    || (sum - 1.0).abs() > 1e-6
+                    || nums[0] <= 0.0
+                {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "{CALL}: `ratios` must be [train, test] or [train, val, test]: \
+                         non-negative numbers summing to 1, with train above 0; got {v:?}"
+                    )));
+                }
+                nums
+            }
+        };
+        let seed = match cfg.get("seed") {
+            None => 42u64,
+            Some(PropertyValue::Integer(n)) => *n as u64,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `seed` must be an integer, got {other:?}"
+                )))
+            }
+        };
+        let label = Self::config_string(&cfg, CALL, "label")?;
+        let edge_type = Self::config_string(&cfg, CALL, "edgeType")?;
+        let property = Self::config_string(&cfg, CALL, "property")?;
+        if strategy == "entity" && edge_type.is_none() {
+            return Err(ExecutionError::bad_argument(format!(
+                "{CALL}: strategy `entity` needs `edgeType`, the relationship that links two \
+                 records of one entity (SAME_AS, say). Without it every relationship would \
+                 count as \"same entity\" and the split would keep whole connected components \
+                 together"
+            )));
+        }
+        let needs_property = strategy == "time" || strategy == "source";
+        if needs_property != property.is_some() {
+            return Err(ExecutionError::bad_argument(if needs_property {
+                format!("{CALL}: strategy `{strategy}` needs `property`, the node property holding each record's {}",
+                    if strategy == "time" { "timestamp" } else { "source" })
+            } else {
+                format!("{CALL}: strategy `{strategy}` does not read `property`; only time and source do")
+            }));
+        }
+        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+
+        // Groups, each sorted, ordered by their smallest node so the seed alone
+        // decides placement; and each node's `group` value.
+        let mut group_value: std::collections::HashMap<u64, PropertyValue> = Default::default();
+        let grouped = |mut groups: Vec<Vec<u64>>| {
+            for g in &mut groups {
+                g.sort_unstable();
+            }
+            groups.sort_unstable_by_key(|g| g[0]);
+            groups
+        };
+        let assigned: Vec<(u64, usize)> = match strategy.as_str() {
+            "random" => {
+                let groups = grouped(view.index_to_node.iter().map(|&n| vec![n]).collect());
+                crate::algo::assign_groups(&groups, &ratios, seed)
+            }
+            "entity" => {
+                let wcc = crate::algo::weakly_connected_components(&view);
+                let groups = grouped(wcc.components.into_values().collect());
+                for (i, g) in groups.iter().enumerate() {
+                    for &n in g {
+                        group_value.insert(n, PropertyValue::Integer(i as i64));
+                    }
+                }
+                crate::algo::assign_groups(&groups, &ratios, seed)
+            }
+            "community" => {
+                let comms = crate::algo::louvain(&view, 20);
+                let mut by: std::collections::BTreeMap<usize, Vec<u64>> = Default::default();
+                for (n, c) in crate::algo::with_ids(&view, &comms) {
+                    group_value.insert(n, PropertyValue::Integer(c as i64));
+                    by.entry(c).or_default().push(n);
+                }
+                crate::algo::assign_groups(&grouped(by.into_values().collect()), &ratios, seed)
+            }
+            "source" => {
+                let property = property.as_deref().unwrap_or_default();
+                let values = Self::split_property_values(
+                    store,
+                    &view,
+                    CALL,
+                    &format!("strategy `{strategy}`"),
+                    property,
+                )?;
+                let mut by: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
+                for (n, v) in values {
+                    by.entry(Self::split_group_key(&v)).or_default().push(n);
+                    group_value.insert(n, v);
+                }
+                crate::algo::assign_groups(&grouped(by.into_values().collect()), &ratios, seed)
+            }
+            _ => {
+                // time
+                let property = property.as_deref().unwrap_or_default();
+                let values = Self::split_property_values(
+                    store,
+                    &view,
+                    CALL,
+                    &format!("strategy `{strategy}`"),
+                    property,
+                )?;
+                let times = Self::split_times(&values, CALL, property)?;
+                group_value.extend(values);
+                crate::algo::time_split(&times, &ratios)
+            }
+        };
+
+        let names = crate::algo::split_names(ratios.len());
+        let mut assigned = assigned;
+        assigned.sort_unstable();
+        for (id, s) in assigned {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "node", id);
+            rec.bind(
+                "split".to_string(),
+                Value::Property(PropertyValue::String(names[s].to_string())),
+            );
+            rec.bind(
+                "group".to_string(),
+                Value::Property(group_value.remove(&id).unwrap_or(PropertyValue::Null)),
+            );
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.splitLeakage({strategy, splitProperty, ...})` -- every leak across
+    /// a stored split's boundary (ML-05, #1730). No rows means a clean split.
+    ///
+    /// Reads the split from `splitProperty` (default `split`), so it checks a
+    /// split made anywhere -- `algo.split` with `writeProperty`, or a naive
+    /// `SET n.split = CASE WHEN rand() < 0.8 ...`, which is the negative
+    /// control. One row per leak: `node1, node2, split1, split2, reason`.
+    ///
+    /// * entity: two nodes within `hops` (default 3) over `edgeType`, in
+    ///   different splits. Walked hop by hop, not read from components.
+    /// * community: a Louvain community, recomputed on the graph as it is now,
+    ///   found in two splits -- one row per pair of splits, with its two
+    ///   smallest nodes and the count on each side in `reason`.
+    /// * source: likewise, for a value of `property`.
+    /// * time: a node whose time is after the earliest time of a later split,
+    ///   paired with that earliest node.
+    fn execute_split_leakage(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        const CALL: &str = "algo.splitLeakage";
+        Self::reject_unknown_config_keys(
+            &self.args,
+            CALL,
+            &[
+                "edgeType",
+                "hops",
+                "label",
+                "property",
+                "splitProperty",
+                "strategy",
+            ],
+        )?;
+        let cfg = self.config_map();
+        let strategy = Self::split_strategy(&cfg, CALL, false)?;
+        let label = Self::config_string(&cfg, CALL, "label")?;
+        let edge_type = Self::config_string(&cfg, CALL, "edgeType")?;
+        let property = Self::config_string(&cfg, CALL, "property")?;
+        let split_property = Self::config_string(&cfg, CALL, "splitProperty")?
+            .unwrap_or_else(|| "split".to_string());
+        let hops = match cfg.get("hops") {
+            None => 3usize,
+            Some(PropertyValue::Integer(n)) if *n >= 1 => *n as usize,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `hops` must be an integer of at least 1, got {other:?}"
+                )))
+            }
+        };
+        if strategy == "entity" && edge_type.is_none() {
+            return Err(ExecutionError::bad_argument(format!(
+                "{CALL}: strategy `entity` needs `edgeType`, the relationship that links two \
+                 records of one entity (SAME_AS, say)"
+            )));
+        }
+        let needs_property = strategy == "time" || strategy == "source";
+        if needs_property != property.is_some() {
+            return Err(ExecutionError::bad_argument(if needs_property {
+                format!("{CALL}: strategy `{strategy}` needs `property`")
+            } else {
+                format!("{CALL}: strategy `{strategy}` does not read `property`; only time and source do")
+            }));
+        }
+        if strategy != "entity" && cfg.contains_key("hops") {
+            return Err(ExecutionError::bad_argument(format!(
+                "{CALL}: `hops` bounds the entity walk; strategy `{strategy}` does not read it"
+            )));
+        }
+        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+
+        // The stored split of every node, refused when absent or not a split name.
+        let names = crate::algo::split_names(3);
+        let membership =
+            Self::split_property_values(store, &view, CALL, "split membership", &split_property)?;
+        let mut split_of = std::collections::HashMap::with_capacity(membership.len());
+        for (id, v) in &membership {
+            let s = match v {
+                PropertyValue::String(s) => names.iter().position(|n| n == s),
+                _ => None,
+            };
+            let Some(s) = s else {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `{split_property}` on node {id} is {v:?}; expected one of {}",
+                    names.join(", ")
+                )));
+            };
+            split_of.insert(*id, s);
+        }
+
+        let push = |this: &mut Self, a: u64, b: u64, sa: usize, sb: usize, reason: String| {
+            let mut rec = Record::new();
+            this.bind_node(store, &mut rec, "node1", a);
+            this.bind_node(store, &mut rec, "node2", b);
+            rec.bind(
+                "split1".to_string(),
+                Value::Property(PropertyValue::String(names[sa].to_string())),
+            );
+            rec.bind(
+                "split2".to_string(),
+                Value::Property(PropertyValue::String(names[sb].to_string())),
+            );
+            rec.bind(
+                "reason".to_string(),
+                Value::Property(PropertyValue::String(reason)),
+            );
+            this.results.push(rec);
+        };
+        match strategy.as_str() {
+            "entity" => {
+                let edge = edge_type.as_deref().unwrap_or_default();
+                for (a, b, d) in crate::algo::entity_leaks(&view, &split_of, hops) {
+                    push(
+                        self,
+                        a,
+                        b,
+                        split_of[&a],
+                        split_of[&b],
+                        format!("same entity: {d} {edge} hop(s) apart"),
+                    );
+                }
+            }
+            "community" | "source" => {
+                let keys: Vec<(u64, String)> = if strategy == "community" {
+                    let comms = crate::algo::louvain(&view, 20);
+                    crate::algo::with_ids(&view, &comms)
+                        .into_iter()
+                        .map(|(n, c)| (n, c.to_string()))
+                        .collect()
+                } else {
+                    let property = property.as_deref().unwrap_or_default();
+                    Self::split_property_values(
+                        store,
+                        &view,
+                        CALL,
+                        &format!("strategy `{strategy}`"),
+                        property,
+                    )?
+                    .iter()
+                    .map(|(n, v)| (*n, Self::split_group_key(v)))
+                    .collect()
+                };
+                for l in crate::algo::group_leaks(&keys, &split_of) {
+                    let what = if strategy == "community" {
+                        format!("community {}", l.key)
+                    } else {
+                        format!("source {}", l.key)
+                    };
+                    push(
+                        self,
+                        l.node_a,
+                        l.node_b,
+                        l.split_a,
+                        l.split_b,
+                        format!(
+                            "{what} is on both sides: {} node(s) in {}, {} in {}",
+                            l.count_a, names[l.split_a], l.count_b, names[l.split_b]
+                        ),
+                    );
+                }
+            }
+            _ => {
+                let property = property.as_deref().unwrap_or_default();
+                let values = Self::split_property_values(
+                    store,
+                    &view,
+                    CALL,
+                    &format!("strategy `{strategy}`"),
+                    property,
+                )?;
+                let times = Self::split_times(&values, CALL, property)?;
+                let time_of: std::collections::HashMap<u64, &PropertyValue> =
+                    values.iter().map(|(n, v)| (*n, v)).collect();
+                for (late, early, sl, se) in crate::algo::time_leaks(&times, &split_of, 3) {
+                    push(
+                        self,
+                        late,
+                        early,
+                        sl,
+                        se,
+                        format!(
+                            "{} {} is after {}'s earliest {}",
+                            names[sl], time_of[&late], names[se], time_of[&early]
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `algo.contamination({corpusLabel, benchmarkLabel, ...})` -- which corpus
+    /// texts contain a benchmark item, by word n-gram overlap (ML-12, #1762).
+    ///
+    /// The benchmark is whatever the caller loaded under `benchmarkLabel`: no
+    /// benchmark ships with the engine. One row per (corpus text, benchmark
+    /// item) pair whose overlap is at least `minOverlap`: `corpus`,
+    /// `benchmark`, `shared` (benchmark n-grams found in the corpus text),
+    /// `ngrams` (the benchmark item's n-grams) and `overlap` (their ratio).
+    /// See `samyama_graph_algorithms::contamination` for normalisation, short
+    /// items and the ordering.
+    ///
+    /// Refused rather than guessed: a label that matches no node (a typo would
+    /// otherwise report a clean corpus), and a node of either label whose text
+    /// property is missing or not a string.
+    fn execute_contamination(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        const CALL: &str = "algo.contamination";
+        Self::reject_unknown_config_keys(
+            &self.args,
+            CALL,
+            &["benchmarkLabel", "benchmarkProperty", "corpusLabel", "minOverlap", "n", "property"],
+        )?;
+        let cfg = self.config_map();
+        let required = |key: &str, what: &str| -> ExecutionResult<String> {
+            Self::config_string(&cfg, CALL, key)?.ok_or_else(|| {
+                ExecutionError::bad_argument(format!("{CALL}: `{key}` is required: {what}"))
+            })
+        };
+        let n = match cfg.get("n") {
+            None => crate::algo::DEFAULT_NGRAM,
+            Some(PropertyValue::Integer(n)) if *n >= 1 => *n as usize,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `n` must be an integer of at least 1, got {other:?}"
+                )))
+            }
+        };
+        let min_overlap = match cfg.get("minOverlap") {
+            None => 0.5,
+            Some(PropertyValue::Float(f)) if *f > 0.0 && *f <= 1.0 => *f,
+            Some(PropertyValue::Integer(1)) => 1.0,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: `minOverlap` must be above 0 and at most 1, got {other:?}"
+                )))
+            }
+        };
+        let corpus_label = required("corpusLabel", "the label of the texts to check (training data)")?;
+        let benchmark_label = required("benchmarkLabel", "the label of the benchmark items to look for")?;
+        let property = Self::config_string(&cfg, CALL, "property")?.unwrap_or_else(|| "text".to_string());
+        let benchmark_property = Self::config_string(&cfg, CALL, "benchmarkProperty")?
+            .unwrap_or_else(|| property.clone());
+
+        let texts = |label: &str, property: &str, side: &str| -> ExecutionResult<Vec<(u64, String)>> {
+            let mut ids: Vec<u64> = store
+                .get_nodes_by_label(&Label::new(label))
+                .into_iter()
+                .map(|n| n.id.as_u64())
+                .collect();
+            if ids.is_empty() {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: no node has the {side} label `{label}`; a misspelt label would \
+                     otherwise report a clean corpus"
+                )));
+            }
+            ids.sort_unstable();
+            let mut out = Vec::with_capacity(ids.len());
+            let mut missing = Vec::new();
+            for id in ids {
+                match store.node_property(NodeId::new(id), property) {
+                    Some(PropertyValue::String(s)) => out.push((id, s)),
+                    None | Some(PropertyValue::Null) => missing.push(id),
+                    Some(other) => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{CALL}: `{property}` on {side} node {id} is {other:?}, not a string"
+                        )))
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{CALL}: {} of {} :{label} node(s) have no `{property}` (first: {:?}); set it, \
+                     or narrow the label, so no {side} text is left out without anyone noticing",
+                    missing.len(),
+                    missing.len() + out.len(),
+                    &missing[..missing.len().min(5)]
+                )));
+            }
+            Ok(out)
+        };
+        let corpus = texts(&corpus_label, &property, "corpus")?;
+        let benchmark = texts(&benchmark_label, &benchmark_property, "benchmark")?;
+        fn as_refs(v: &[(u64, String)]) -> Vec<(u64, &str)> {
+            v.iter().map(|(id, s)| (*id, s.as_str())).collect()
+        }
+
+        let rows =
+            crate::algo::ngram_contamination(&as_refs(&corpus), &as_refs(&benchmark), n, min_overlap);
+        for c in rows {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "corpus", c.corpus);
+            self.bind_node(store, &mut rec, "benchmark", c.benchmark);
+            rec.bind("shared".to_string(), Value::Property(PropertyValue::Integer(c.shared as i64)));
+            rec.bind("ngrams".to_string(), Value::Property(PropertyValue::Integer(c.ngrams as i64)));
+            rec.bind("overlap".to_string(), Value::Property(PropertyValue::Float(c.overlap)));
             self.results.push(rec);
         }
         Ok(())
@@ -19411,6 +21194,425 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             let mut rec = Record::new();
             self.bind_node(store, &mut rec, "node", id);
             rec.bind("step".to_string(), Value::Property(PropertyValue::Integer(i as i64)));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.sample.neighbors(seeds, {fanout, direction, weightProperty,
+    /// batchSize, seed})` yielding `batch, hop, node, neighbour`: GNN-style
+    /// neighbour sampling, one minibatch at a time (ML-02, #1717). See
+    /// `samyama_graph_algorithms::neighbour_sampling` for the rules every
+    /// sample keeps.
+    ///
+    /// `seeds` is a node id or a list of them. `fanout` is required: one
+    /// entry per hop, each at least 1, or -1 for every neighbour. Sampling is
+    /// uniform unless `weightProperty` names a weight. Each option is refused,
+    /// not clamped, when it is out of range: a training set drawn from a
+    /// silently substituted fanout is not the one the caller asked for.
+    fn execute_neighbour_sampling(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        const WHAT: &str = "algo.sample.neighbors()";
+        const DEFAULT_SEED: u64 = 42;
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "sample.neighbors",
+            &["batchSize", "direction", "edgeType", "fanout", "label", "seed", "weightProperty"],
+        )?;
+        let bad = |msg: String| ExecutionError::bad_argument(format!("{WHAT}: {msg}"));
+
+        let seed_ids: Vec<i64> = match self.args.first() {
+            Some(Expression::Literal(PropertyValue::Integer(n))) => vec![*n],
+            Some(Expression::Literal(PropertyValue::Array(items))) => items
+                .iter()
+                .map(|v| match v {
+                    PropertyValue::Integer(n) => Ok(*n),
+                    other => Err(bad(format!("every seed must be a node id, got {other:?}"))),
+                })
+                .collect::<ExecutionResult<_>>()?,
+            _ => {
+                return Err(bad(
+                    "the first argument must be a node id or a list of node ids, \
+                     e.g. algo.sample.neighbors([1, 2], {fanout: [10, 5]})"
+                        .to_string(),
+                ))
+            }
+        };
+        if seed_ids.is_empty() {
+            return Err(bad("the list of seed nodes is empty".to_string()));
+        }
+
+        let (mut fanout, mut direction, mut weight, mut batch_size, mut seed) =
+            (None, crate::algo::SampleDirection::Out, None, None, DEFAULT_SEED);
+        let (mut label, mut edge_type) = (None, None);
+        for arg in &self.args {
+            let Expression::Literal(PropertyValue::Map(m)) = arg else { continue };
+            for (key, value) in m {
+                match (key.as_str(), value) {
+                    ("fanout", PropertyValue::Array(hops)) => {
+                        let mut parsed = Vec::with_capacity(hops.len());
+                        for (i, h) in hops.iter().enumerate() {
+                            parsed.push(match h {
+                                PropertyValue::Integer(-1) => crate::algo::Fanout::All,
+                                PropertyValue::Integer(n) if *n >= 1 => crate::algo::Fanout::AtMost(*n as usize),
+                                other => {
+                                    return Err(bad(format!(
+                                        "`fanout` entry {i} is {other:?}; each hop's fanout is a \
+                                         whole number of at least 1, or -1 for every neighbour"
+                                    )))
+                                }
+                            });
+                        }
+                        fanout = Some(parsed);
+                    }
+                    ("fanout", other) => {
+                        return Err(bad(format!(
+                            "`fanout` must be a list with one entry per hop, e.g. [10, 5]; got {other:?}"
+                        )))
+                    }
+                    ("direction", PropertyValue::String(d)) => {
+                        direction = match d.to_ascii_lowercase().as_str() {
+                            "out" | "outgoing" => crate::algo::SampleDirection::Out,
+                            "in" | "incoming" => crate::algo::SampleDirection::In,
+                            "both" | "any" | "undirected" => crate::algo::SampleDirection::Both,
+                            _ => return Err(bad(format!(
+                                "unknown `direction` {d:?}; use 'out', 'in' or 'both'"
+                            ))),
+                        }
+                    }
+                    ("weightProperty", PropertyValue::String(w)) => weight = Some(w.clone()),
+                    ("batchSize", PropertyValue::Integer(n)) if *n >= 1 => batch_size = Some(*n as usize),
+                    ("batchSize", other) => {
+                        return Err(bad(format!("`batchSize` must be at least 1, got {other:?}")))
+                    }
+                    ("seed", PropertyValue::Integer(n)) => seed = *n as u64,
+                    ("label", PropertyValue::String(v)) => label = Some(v.clone()),
+                    ("edgeType", PropertyValue::String(v)) => edge_type = Some(v.clone()),
+                    (k @ ("direction" | "weightProperty" | "seed" | "label" | "edgeType"), other) => {
+                        return Err(bad(format!("`{k}` has the wrong type: {other:?}")))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(fanouts) = fanout else {
+            return Err(bad(
+                "`fanout` is required: one entry per hop, e.g. {fanout: [10, 5]}".to_string(),
+            ));
+        };
+        if fanouts.is_empty() {
+            return Err(bad("`fanout` is empty; give at least one hop".to_string()));
+        }
+
+        let view = self.view(store, label.as_deref(), edge_type.as_deref(), weight.as_deref())?;
+        let mut seeds = Vec::with_capacity(seed_ids.len());
+        for id in seed_ids {
+            let idx = u64::try_from(id).ok().and_then(|raw| view.node_to_index.get(&raw).copied());
+            seeds.push(idx.ok_or_else(|| {
+                ExecutionError::RuntimeError(format!(
+                    "{WHAT}: node {id} is not in the projected graph -- check the \
+                     `label` and `edgeType` filters"
+                ))
+            })?);
+        }
+        let spec = crate::algo::SampleSpec {
+            fanouts,
+            direction,
+            weighted: weight.is_some(),
+            batch_size: batch_size.unwrap_or(seeds.len()),
+            seed,
+        };
+        let rows = crate::algo::sample_neighbours(&view, &seeds, &spec).map_err(|e| match e {
+            crate::algo::SampleError::BadWeight { from, to, weight: w } => bad(format!(
+                "the relationship from node {from} to node {to} has `{}` = {w}; a sampling \
+                 weight must be a finite number of at least 0",
+                weight.as_deref().unwrap_or("weight")
+            )),
+            other => ExecutionError::RuntimeError(format!("{WHAT}: {other:?}")),
+        })?;
+        for r in rows {
+            let mut rec = Record::new();
+            rec.bind("batch".to_string(), Value::Property(PropertyValue::Integer(r.batch as i64)));
+            rec.bind("hop".to_string(), Value::Property(PropertyValue::Integer(r.hop as i64)));
+            self.bind_node(store, &mut rec, "node", r.node);
+            self.bind_node(store, &mut rec, "neighbour", r.neighbour);
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.sample.forestFire`, `.snowball`, `.egoNetwork`, `.randomWalk` and
+    /// `.stratified`: a smaller piece of the graph to train or test on (ML-03,
+    /// #1720). See `samyama_graph_algorithms::subgraph_sampling` for what each
+    /// method does and the rules every sample keeps.
+    ///
+    /// The first argument is the seed node(s): a node id or a list of them.
+    /// Forest fire may omit it and start anywhere; stratified sampling takes
+    /// none. Each option is refused, not clamped, when it is out of range: a
+    /// sample drawn from a silently substituted size is not the one asked for.
+    fn execute_subgraph_sampling(&mut self, store: &GraphStore, method: SubgraphMethod) -> ExecutionResult<()> {
+        use SubgraphMethod::*;
+        const DEFAULT_SEED: u64 = 42;
+        let (name, keys): (&str, &[&str]) = match method {
+            ForestFire => ("sample.forestFire", &["direction", "edgeType", "forwardProbability", "label", "seed", "size"]),
+            Snowball => ("sample.snowball", &["direction", "edgeType", "hops", "label", "maxNodes", "perNode", "seed"]),
+            EgoNetwork => ("sample.egoNetwork", &["direction", "edgeType", "hops", "label"]),
+            RandomWalk => (
+                "sample.randomWalk",
+                &["direction", "edgeType", "label", "maxSteps", "restartProbability", "seed", "size"],
+            ),
+            Stratified => ("sample.stratified", &["fraction", "perStratum", "seed"]),
+        };
+        Self::reject_unknown_config_keys(&self.args, name, keys)?;
+        let what = format!("algo.{name}()");
+        let bad = |msg: String| ExecutionError::bad_argument(format!("{what}: {msg}"));
+
+        let empty = HashMap::new();
+        let config = self
+            .args
+            .iter()
+            .find_map(|a| match a {
+                Expression::Literal(PropertyValue::Map(m)) => Some(m),
+                _ => None,
+            })
+            .unwrap_or(&empty);
+        let int = |key: &str, min: i64| -> ExecutionResult<Option<i64>> {
+            match config.get(key) {
+                None => Ok(None),
+                Some(PropertyValue::Integer(n)) if *n >= min => Ok(Some(*n)),
+                Some(other) => Err(bad(format!("`{key}` must be a whole number of at least {min}, got {other:?}"))),
+            }
+        };
+        let probability = |key: &str, default: f64| -> ExecutionResult<f64> {
+            let p = match config.get(key) {
+                None => return Ok(default),
+                Some(PropertyValue::Float(f)) => *f,
+                Some(PropertyValue::Integer(n)) => *n as f64,
+                Some(other) => return Err(bad(format!("`{key}` must be a number between 0 and 1, got {other:?}"))),
+            };
+            if (0.0..=1.0).contains(&p) {
+                Ok(p)
+            } else {
+                Err(bad(format!("`{key}` must be between 0 and 1, got {p}")))
+            }
+        };
+        let text = |key: &str| -> ExecutionResult<Option<String>> {
+            match config.get(key) {
+                None => Ok(None),
+                Some(PropertyValue::String(v)) => Ok(Some(v.clone())),
+                Some(other) => Err(bad(format!("`{key}` must be a string, got {other:?}"))),
+            }
+        };
+        let seed = match config.get("seed") {
+            None => DEFAULT_SEED,
+            Some(PropertyValue::Integer(n)) => *n as u64,
+            Some(other) => return Err(bad(format!("`seed` must be a whole number, got {other:?}"))),
+        };
+
+        // The seed nodes: a node id or a list of them, as the first argument.
+        let seed_ids: Option<Vec<i64>> = match self.args.first() {
+            Some(Expression::Literal(PropertyValue::Integer(n))) => Some(vec![*n]),
+            Some(Expression::Literal(PropertyValue::Array(items))) => Some(
+                items
+                    .iter()
+                    .map(|v| match v {
+                        PropertyValue::Integer(n) => Ok(*n),
+                        other => Err(bad(format!("every seed must be a node id, got {other:?}"))),
+                    })
+                    .collect::<ExecutionResult<_>>()?,
+            ),
+            _ => None,
+        };
+
+        if method == Stratified {
+            if seed_ids.is_some() {
+                return Err(bad("stratified sampling draws from every node and takes no seed nodes".to_string()));
+            }
+            let allocation = match (config.get("fraction"), int("perStratum", 1)?) {
+                (Some(_), Some(_)) => return Err(bad("give `fraction` or `perStratum`, not both".to_string())),
+                (None, Some(k)) => crate::algo::StratumAllocation::PerStratum(k as usize),
+                (Some(PropertyValue::Float(f)), None) if *f > 0.0 && *f <= 1.0 => {
+                    crate::algo::StratumAllocation::Fraction(*f)
+                }
+                (Some(PropertyValue::Integer(1)), None) => crate::algo::StratumAllocation::Fraction(1.0),
+                (Some(other), None) => {
+                    return Err(bad(format!("`fraction` must be above 0 and at most 1, got {other:?}")))
+                }
+                (None, None) => {
+                    return Err(bad(
+                        "say how much of each label group to take: `fraction` (e.g. 0.1) or `perStratum` (e.g. 100)"
+                            .to_string(),
+                    ))
+                }
+            };
+            // A node's stratum is its set of labels, sorted and joined, so
+            // every node is in exactly one; an unlabelled node is in "".
+            let population: Vec<(u64, String)> = store
+                .all_nodes()
+                .into_iter()
+                .map(|n| {
+                    let mut labels: Vec<&str> = n.labels.iter().map(|l| l.as_str()).collect();
+                    labels.sort_unstable();
+                    (n.id.as_u64(), labels.join(":"))
+                })
+                .collect();
+            for (id, stratum) in crate::algo::stratified(&population, allocation, seed) {
+                let mut rec = Record::new();
+                self.bind_node(store, &mut rec, "node", id);
+                rec.bind("stratum".to_string(), Value::Property(PropertyValue::String(stratum)));
+                self.results.push(rec);
+            }
+            return Ok(());
+        }
+
+        let seed_ids = match (seed_ids, method) {
+            (Some(ids), _) if ids.is_empty() => return Err(bad("the list of seed nodes is empty".to_string())),
+            (Some(ids), _) => ids,
+            (None, ForestFire) => Vec::new(),
+            (None, _) => {
+                return Err(bad(format!(
+                    "the first argument must be a seed node id or a list of them, e.g. algo.{name}([1, 2], {{...}})"
+                )))
+            }
+        };
+        let direction = match text("direction")?.map(|d| d.to_ascii_lowercase()).as_deref() {
+            None | Some("out") | Some("outgoing") => crate::algo::SampleDirection::Out,
+            Some("in") | Some("incoming") => crate::algo::SampleDirection::In,
+            Some("both") | Some("any") | Some("undirected") => crate::algo::SampleDirection::Both,
+            Some(d) => return Err(bad(format!("unknown `direction` {d:?}; use 'out', 'in' or 'both'"))),
+        };
+        let (label, edge_type) = (text("label")?, text("edgeType")?);
+        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let mut seeds = Vec::with_capacity(seed_ids.len());
+        for id in seed_ids {
+            let idx = u64::try_from(id).ok().and_then(|raw| view.node_to_index.get(&raw).copied());
+            seeds.push(idx.ok_or_else(|| {
+                ExecutionError::RuntimeError(format!(
+                    "{what}: node {id} is not in the projected graph -- check the `label` and `edgeType` filters"
+                ))
+            })?);
+        }
+        // The sample size, for the two methods that take one.
+        let size = |view_nodes: usize| -> ExecutionResult<usize> {
+            let Some(n) = int("size", 1)? else {
+                return Err(bad("`size` is required: how many nodes the sample should hold".to_string()));
+            };
+            if n as usize > view_nodes {
+                return Err(bad(format!(
+                    "`size` is {n}, and the projected graph has only {view_nodes} nodes"
+                )));
+            }
+            Ok(n as usize)
+        };
+
+        let (column, rows): (&str, Vec<(u64, i64)>) = match method {
+            ForestFire => {
+                let n = size(view.node_count)?;
+                let p = probability("forwardProbability", 0.7)?;
+                let order = crate::algo::forest_fire(&view, &seeds, n, p, direction, seed);
+                ("position", order.into_iter().enumerate().map(|(i, id)| (id, i as i64)).collect())
+            }
+            RandomWalk => {
+                let n = size(view.node_count)?;
+                let p = probability("restartProbability", 0.15)?;
+                let max_steps = int("maxSteps", 1)?.map_or(n.saturating_mul(100), |m| m as usize);
+                let order = crate::algo::random_walk_sample(&view, &seeds, n, p, max_steps, direction, seed);
+                ("position", order.into_iter().enumerate().map(|(i, id)| (id, i as i64)).collect())
+            }
+            Snowball => {
+                let hops = int("hops", 1)?.unwrap_or(2) as usize;
+                let per_node = match config.get("perNode") {
+                    None | Some(PropertyValue::Integer(-1)) => crate::algo::Fanout::All,
+                    Some(PropertyValue::Integer(k)) if *k >= 1 => crate::algo::Fanout::AtMost(*k as usize),
+                    Some(other) => {
+                        return Err(bad(format!(
+                            "`perNode` must be at least 1, or -1 for every neighbour; got {other:?}"
+                        )))
+                    }
+                };
+                let max_nodes = int("maxNodes", 1)?.map(|m| m as usize);
+                let got = crate::algo::snowball(&view, &seeds, hops, per_node, max_nodes, direction, seed);
+                ("hop", got.into_iter().map(|(id, h)| (id, h as i64)).collect())
+            }
+            EgoNetwork => {
+                let hops = int("hops", 0)?.unwrap_or(1) as usize;
+                let got = crate::algo::ego_network(&view, &seeds, hops, direction);
+                ("distance", got.into_iter().map(|(id, d)| (id, d as i64)).collect())
+            }
+            Stratified => unreachable!("answered above"),
+        };
+        for (id, n) in rows {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "node", id);
+            rec.bind(column.to_string(), Value::Property(PropertyValue::Integer(n)));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.negativeSampling({strategy, count, k, seed})` yielding `node1,
+    /// node2`: pairs that are not edges, for training link prediction (ML-04,
+    /// #1725). See `samyama_graph_algorithms::negative_sampling` for the three
+    /// strategies and the rules every negative keeps.
+    ///
+    /// Each option is refused, not clamped, when it is out of range: a
+    /// `count` of 0 or a `k` of 1 is a mistake to report, and a silent
+    /// substitute would hand back a training set the caller did not ask for.
+    fn execute_negative_sampling(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        /// Strategies by the name a caller passes.
+        const STRATEGIES: [&str; 3] = ["random", "degree", "khop"];
+        const DEFAULT_COUNT: i64 = 100;
+        const DEFAULT_K: i64 = 2;
+        const DEFAULT_SEED: u64 = 42;
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "negativeSampling",
+            &["count", "edgeType", "k", "label", "seed", "strategy"],
+        )?;
+        let (mut strategy, mut count, mut k, mut seed) =
+            ("random".to_string(), DEFAULT_COUNT, DEFAULT_K, DEFAULT_SEED);
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(PropertyValue::String(v)) = m.get("strategy") {
+                    strategy = v.to_lowercase();
+                }
+                if let Some(PropertyValue::Integer(v)) = m.get("count") {
+                    count = *v;
+                }
+                if let Some(PropertyValue::Integer(v)) = m.get("k") {
+                    k = *v;
+                }
+                if let Some(PropertyValue::Integer(v)) = m.get("seed") {
+                    seed = *v as u64;
+                }
+            }
+        }
+        if count < 1 {
+            return Err(ExecutionError::bad_argument(format!(
+                "algo.negativeSampling(): `count` must be at least 1, got {count}"
+            )));
+        }
+        let which = match strategy.as_str() {
+            "random" => crate::algo::NegativeStrategy::Random,
+            "degree" => crate::algo::NegativeStrategy::DegreeMatched,
+            "khop" if k >= 2 => crate::algo::NegativeStrategy::KHop(k as usize),
+            "khop" => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "algo.negativeSampling(): `k` must be at least 2 for the khop strategy, \
+                     got {k}; pairs 1 hop apart are edges"
+                )))
+            }
+            other => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "algo.negativeSampling(): unknown strategy `{other}`; use one of {}",
+                    STRATEGIES.map(|s| format!("`{s}`")).join(", ")
+                )))
+            }
+        };
+        let view = self.structural_view(store)?;
+        for (a, b) in crate::algo::negative_samples(&view, which, count as usize, seed) {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "node1", a);
+            self.bind_node(store, &mut rec, "node2", b);
             self.results.push(rec);
         }
         Ok(())
@@ -20018,26 +22220,197 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         Ok(())
     }
 
-    /// `CALL algo.fastRP(label?, {embeddingDimension, iterationWeights, seed,
-    /// normalize, writeProperty, edgeType}) YIELD node, embedding` -- FastRP
-    /// graph embeddings (ML-06).
+    /// The config key that turns an embedding call into a stream (#1736):
+    /// `CALL algo.fastRP('Node', {write: false})` returns the rows and stores
+    /// nothing.
     ///
-    /// Requires write access, like `algo.or.solve`: ML-06 asks for the
-    /// embedding "stored as vector properties", not only streamed, so this
-    /// writes `writeProperty` (default `embedding`) on every node in scope
-    /// before returning it as a row. That is a deliberate difference from
-    /// every other algorithm here, which streams and leaves persistence to
-    /// the caller's own `SET` -- ALGO-06's generic `write`/`mutate` modes
-    /// remain unbuilt, but ML-06 specifically asks this algorithm to persist
-    /// its own result.
+    /// The embeddings write by default, unlike every other algorithm here,
+    /// because ML-06 asks for them "stored as vector properties" (see
+    /// `execute_fastrp`). Turning that default round would silently stop
+    /// existing callers' writes, so the stream is the opt-in instead.
+    pub const EMBEDDING_WRITE_KEY: &'static str = "write";
+
+    /// The procedures that write by default and stream on `write: false`.
+    pub const EMBEDDING_PROCEDURES: &'static [&'static str] = &["fastrp", "node2vec"];
+
+    /// Is this a `CALL` to an embedding procedure that asks not to write?
+    ///
+    /// Read from literal config maps, as `call_writes` reads `writeProperty`,
+    /// so the router and the operator see the same request. Only the literal
+    /// `false` counts; anything else is refused by `embedding_write_target`
+    /// on the write path, with its reason.
+    pub fn embedding_streams(name: &str, args: &[Expression]) -> bool {
+        Self::EMBEDDING_PROCEDURES.contains(&Self::canonical_name(name).as_str())
+            && args.iter().any(|arg| {
+                matches!(
+                    arg,
+                    Expression::Literal(PropertyValue::Map(m))
+                        if m.get(Self::EMBEDDING_WRITE_KEY) == Some(&PropertyValue::Boolean(false))
+                )
+            })
+    }
+
+    /// Where an embedding call stores its vectors: `Some(property)` to write
+    /// (`writeProperty`, default `embedding`), `None` to stream only.
+    ///
+    /// `write: false` with a `writeProperty` is refused rather than resolved
+    /// one way or the other: the call asks for two opposite things, and
+    /// either guess loses a write or makes one the caller did not ask for.
+    fn embedding_write_target(&self, call: &str) -> ExecutionResult<Option<String>> {
+        let mut write = true;
+        let mut property = None;
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                match m.get(Self::EMBEDDING_WRITE_KEY) {
+                    None => {}
+                    Some(PropertyValue::Boolean(b)) => write = *b,
+                    Some(other) => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{call}: `{}` must be a boolean, got {other:?}",
+                            Self::EMBEDDING_WRITE_KEY
+                        )))
+                    }
+                }
+                match m.get(Self::WRITE_PROPERTY_KEY) {
+                    None => {}
+                    Some(PropertyValue::String(s)) if !s.trim().is_empty() => {
+                        property = Some(s.clone())
+                    }
+                    Some(other) => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{call}: `{}` must be a non-empty property name, got {other:?}",
+                            Self::WRITE_PROPERTY_KEY
+                        )))
+                    }
+                }
+            }
+        }
+        match (write, property) {
+            (false, Some(p)) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{}: false` asks for no write and `{}: '{p}'` asks for one. \
+                 Drop one of them.",
+                Self::EMBEDDING_WRITE_KEY,
+                Self::WRITE_PROPERTY_KEY
+            ))),
+            (false, None) => Ok(None),
+            (true, p) => Ok(Some(p.unwrap_or_else(|| "embedding".to_string()))),
+        }
+    }
+
+    /// Store each embedding (when `target` names a property) and emit its row.
+    ///
+    /// Stored as `PropertyValue::Vector`, `f32` per dimension -- the type a
+    /// float list literal parses to and the one the vector index reads
+    /// directly -- rather than an `Array` of `Float` values, each of which is
+    /// a full `PropertyValue` (#1736). The narrowing to `f32` is deliberate
+    /// here and nowhere else: a list literal stays 64-bit (#628), but an
+    /// embedding is a vector, and 4 bytes a dimension instead of a whole
+    /// `PropertyValue` is what makes one per node affordable. The row carries the same `f32` values,
+    /// so what a stream returns is exactly what a write would have stored.
+    fn emit_embeddings(
+        &mut self,
+        store: &mut GraphStore,
+        tenant_id: &str,
+        call: &str,
+        target: Option<&str>,
+        embeddings: Vec<(NodeId, Vec<f64>)>,
+    ) -> ExecutionResult<()> {
+        for (id, embedding) in embeddings {
+            let vector: Vec<f32> = embedding.into_iter().map(|f| f as f32).collect();
+            if let Some(property) = target {
+                store
+                    .set_node_property(
+                        tenant_id,
+                        id,
+                        property.to_string(),
+                        PropertyValue::Vector(vector.clone()),
+                    )
+                    .map_err(|e| {
+                        ExecutionError::RuntimeError(format!(
+                            "{call}: failed to write `{property}`: {e}"
+                        ))
+                    })?;
+            }
+            self.push_embedding_row(store, id, vector);
+        }
+        Ok(())
+    }
+
+    /// The read-path run of fastRP or node2vec: `write: false`, streamed.
+    ///
+    /// The write target is still read, so `write: false` together with a
+    /// `writeProperty` is refused with its reason here too. Kept out of the
+    /// dispatch match so the arm stays one line: the catalogue test reads
+    /// algorithm names from lines there that start with a string literal.
+    fn execute_embedding_stream(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let fastrp = Self::canonical_name(&self.name) == "fastrp";
+        let call = if fastrp { "algo.fastRP" } else { "algo.node2vec" };
+        if self.embedding_write_target(call)?.is_some() {
+            return Err(ExecutionError::RuntimeError(format!(
+                "{call} writes unless `{}: false`, and writing requires write \
+                 access (MutQueryExecutor)",
+                Self::EMBEDDING_WRITE_KEY
+            )));
+        }
+        let embeddings = if fastrp {
+            self.fastrp_embeddings(store)?
+        } else {
+            self.node2vec_embeddings(store)?
+        };
+        self.stream_embeddings(store, embeddings);
+        Ok(())
+    }
+
+    /// The read path's half of `emit_embeddings`: rows only, nothing stored.
+    fn stream_embeddings(&mut self, store: &GraphStore, embeddings: Vec<(NodeId, Vec<f64>)>) {
+        for (id, embedding) in embeddings {
+            let vector: Vec<f32> = embedding.into_iter().map(|f| f as f32).collect();
+            self.push_embedding_row(store, id, vector);
+        }
+    }
+
+    fn push_embedding_row(&mut self, store: &GraphStore, id: NodeId, vector: Vec<f32>) {
+        if let Some(node) = store.get_node(id) {
+            let mut record = Record::new();
+            record.bind("node".to_string(), Value::Node(id, Box::new(node.clone())));
+            record.bind(
+                "embedding".to_string(),
+                Value::List(
+                    vector
+                        .into_iter()
+                        .map(|f| Value::Property(PropertyValue::Float(f as f64)))
+                        .collect(),
+                ),
+            );
+            self.results.push(record);
+        }
+    }
+
+    /// `CALL algo.fastRP(label?, {embeddingDimension, iterationWeights, seed,
+    /// normalize, writeProperty, write, edgeType}) YIELD node, embedding` --
+    /// FastRP graph embeddings (ML-06).
+    ///
+    /// Writes by default, unlike every other algorithm here: ML-06 asks for
+    /// the embedding "stored as vector properties", not only streamed, so this
+    /// stores `writeProperty` (default `embedding`) on every node in scope
+    /// before returning it as a row, and needs write access to do it, like
+    /// `algo.or.solve`. `write: false` streams instead, stores nothing, and
+    /// runs on the read path (#1736). Running it again overwrites the stored
+    /// vectors, which is how they are refreshed.
     fn execute_fastrp(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<()> {
+        let target = self.embedding_write_target("algo.fastRP")?;
+        let embeddings = self.fastrp_embeddings(store)?;
+        self.emit_embeddings(store, tenant_id, "algo.fastRP", target.as_deref(), embeddings)
+    }
+
+    /// FastRP's config and run, shared by the write and the read path.
+    fn fastrp_embeddings(&self, store: &GraphStore) -> ExecutionResult<Vec<(NodeId, Vec<f64>)>> {
         Self::reject_unknown_config_keys(&self.args, "fastRP", &[
             "label", "edgeType", "embeddingDimension", "iterationWeights", "seed",
-            "normalize", "writeProperty",
+            "normalize", "writeProperty", "write",
         ])?;
         let view = self.structural_view(store)?;
         let mut config = crate::algo::FastRpConfig::default();
-        let mut write_property = "embedding".to_string();
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
                 if let Some(v) = m.get("embeddingDimension") {
@@ -20068,36 +22441,20 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 }
                 if let Some(PropertyValue::Integer(v)) = m.get("seed") { config.seed = *v as u64; }
                 if let Some(PropertyValue::Boolean(b)) = m.get("normalize") { config.normalize = *b; }
-                if let Some(PropertyValue::String(s)) = m.get("writeProperty") { write_property = s.clone(); }
             }
         }
-
         let embeddings = crate::algo::fastrp(&view, &config);
-        for (idx, embedding) in embeddings.into_iter().enumerate() {
-            let id = NodeId::new(view.index_to_node[idx]);
-            let values: Vec<PropertyValue> = embedding.into_iter().map(PropertyValue::Float).collect();
-            store
-                .set_node_property(tenant_id, id, write_property.clone(), PropertyValue::Array(values.clone()))
-                .map_err(|e| ExecutionError::RuntimeError(format!(
-                    "algo.fastRP: failed to write `{write_property}`: {e}"
-                )))?;
-            if let Some(node) = store.get_node(id) {
-                let mut record = Record::new();
-                record.bind("node".to_string(), Value::Node(id, Box::new(node.clone())));
-                record.bind(
-                    "embedding".to_string(),
-                    Value::List(values.into_iter().map(Value::Property).collect()),
-                );
-                self.results.push(record);
-            }
-        }
-        Ok(())
+        Ok(embeddings
+            .into_iter()
+            .enumerate()
+            .map(|(idx, e)| (NodeId::new(view.index_to_node[idx]), e))
+            .collect())
     }
 
     /// `CALL algo.node2vec(label?, {embeddingDimension, walkLength,
     /// walksPerNode, returnFactor, inOutFactor, windowSize, seed,
-    /// writeProperty, edgeType}) YIELD node, embedding` -- node2vec graph
-    /// embeddings (ML-06).
+    /// writeProperty, write, edgeType}) YIELD node, embedding` -- node2vec
+    /// graph embeddings (ML-06).
     ///
     /// **This runs node2vec's real biased 2nd-order random walks
     /// (`returnFactor` = p, `inOutFactor` = q) but embeds them with a
@@ -20106,15 +22463,22 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
     /// for what that means and why. Calling this "node2vec" is only honest
     /// with that caveat attached, so it is repeated at both call sites.
     ///
-    /// Requires write access for the same reason `algo.fastRP` does above.
+    /// Writes by default and streams on `write: false`, as `algo.fastRP` does
+    /// above.
     fn execute_node2vec(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<()> {
+        let target = self.embedding_write_target("algo.node2vec")?;
+        let embeddings = self.node2vec_embeddings(store)?;
+        self.emit_embeddings(store, tenant_id, "algo.node2vec", target.as_deref(), embeddings)
+    }
+
+    /// node2vec's config and run, shared by the write and the read path.
+    fn node2vec_embeddings(&self, store: &GraphStore) -> ExecutionResult<Vec<(NodeId, Vec<f64>)>> {
         Self::reject_unknown_config_keys(&self.args, "node2vec", &[
             "label", "edgeType", "embeddingDimension", "walkLength", "walksPerNode",
-            "returnFactor", "inOutFactor", "windowSize", "seed", "writeProperty",
+            "returnFactor", "inOutFactor", "windowSize", "seed", "writeProperty", "write",
         ])?;
         let view = self.structural_view(store)?;
         let mut config = crate::algo::Node2VecConfig::default();
-        let mut write_property = "embedding".to_string();
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
                 if let Some(v) = m.get("embeddingDimension") {
@@ -20168,30 +22532,15 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                     config.window_size = *v as usize;
                 }
                 if let Some(PropertyValue::Integer(v)) = m.get("seed") { config.seed = *v as u64; }
-                if let Some(PropertyValue::String(s)) = m.get("writeProperty") { write_property = s.clone(); }
             }
         }
 
         let embeddings = crate::algo::node2vec(&view, &config);
-        for (idx, embedding) in embeddings.into_iter().enumerate() {
-            let id = NodeId::new(view.index_to_node[idx]);
-            let values: Vec<PropertyValue> = embedding.into_iter().map(PropertyValue::Float).collect();
-            store
-                .set_node_property(tenant_id, id, write_property.clone(), PropertyValue::Array(values.clone()))
-                .map_err(|e| ExecutionError::RuntimeError(format!(
-                    "algo.node2vec: failed to write `{write_property}`: {e}"
-                )))?;
-            if let Some(node) = store.get_node(id) {
-                let mut record = Record::new();
-                record.bind("node".to_string(), Value::Node(id, Box::new(node.clone())));
-                record.bind(
-                    "embedding".to_string(),
-                    Value::List(values.into_iter().map(Value::Property).collect()),
-                );
-                self.results.push(record);
-            }
-        }
-        Ok(())
+        Ok(embeddings
+            .into_iter()
+            .enumerate()
+            .map(|(idx, e)| (NodeId::new(view.index_to_node[idx]), e))
+            .collect())
     }
 
     /// CALL algo.pca(label, properties, nComponents?) YIELD node, projection
@@ -20296,6 +22645,155 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         Ok(())
     }
 
+    /// `algo.or.constrainedShortestPath(source, target, {resourceProperty,
+    /// maxResource [, costProperty, label, edgeType]})` (OPT-06, #1770).
+    ///
+    /// The cheapest path from `source` to `target` whose `resourceProperty`
+    /// adds up to at most `maxResource`. Cost is `costProperty`, or one per
+    /// relationship (hops) without it. Exact: see
+    /// `samyama_graph_algorithms::constrained_path`.
+    ///
+    /// Always one row: `path` (node ids), `cost` and `resource`, and the
+    /// result envelope every solve carries (OPT-09, #2265) -- `objective`
+    /// (the cost), `feasible`, `gap` (0: the search is exact),
+    /// `iterations` (partial paths expanded) and `total_time_ms`. When no
+    /// path is within the limit the row says `feasible: false`, with the
+    /// path, its totals, `objective` and `gap` null.
+    fn execute_constrained_shortest_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let call = "algo.or.constrainedShortestPath";
+        Self::reject_unknown_config_keys(
+            &self.args,
+            call,
+            &["costProperty", "edgeType", "label", "maxResource", "resourceProperty"],
+        )?;
+        let id = |i: usize, what: &str| match self.args.get(i) {
+            Some(Expression::Literal(PropertyValue::Integer(id))) if *id >= 0 => Ok(*id as u64),
+            other => Err(ExecutionError::bad_argument(format!(
+                "{call}: {what} must be a node id (a non-negative integer), got {other:?}"
+            ))),
+        };
+        let (source, target) = (id(0, "the source")?, id(1, "the target")?);
+        let config = match self.args.get(2) {
+            Some(Expression::Literal(PropertyValue::Map(m))) => m.clone(),
+            _ => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: the third argument must be a map of values with `resourceProperty` \
+                     and `maxResource`, e.g. {{resourceProperty: 'minutes', maxResource: 120}}. \
+                     A parameter inside the map is not read here; pass the whole map as one \
+                     parameter instead, e.g. $config"
+                )))
+            }
+        };
+        let text = |key: &str| match config.get(key) {
+            None => Ok(None),
+            Some(PropertyValue::String(v)) if !v.trim().is_empty() => Ok(Some(v.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` must be a non-empty string, got {other:?}"
+            ))),
+        };
+        let resource_property = text("resourceProperty")?.ok_or_else(|| {
+            ExecutionError::bad_argument(format!(
+                "{call}: `resourceProperty` is required: the relationship property the limit is on"
+            ))
+        })?;
+        let cost_property = text("costProperty")?;
+        let (label, edge_type) = (text("label")?, text("edgeType")?);
+        let max_resource = match config.get("maxResource") {
+            Some(PropertyValue::Integer(v)) => *v as f64,
+            Some(PropertyValue::Float(v)) => *v,
+            None => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: `maxResource` is required: the most `{resource_property}` a path may add up to"
+                )))
+            }
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: `maxResource` must be a number, got {other:?}"
+                )))
+            }
+        };
+
+        // One view per property: a view holds one weight. Built from the same
+        // nodes and relationships, so they list the edges in the same order --
+        // checked, because the resources are matched to the costs by position.
+        let costs = self.view(store, label.as_deref(), edge_type.as_deref(), cost_property.as_deref())?;
+        let resources = self.view(store, label.as_deref(), edge_type.as_deref(), Some(&resource_property))?;
+        if costs.out_offsets != resources.out_offsets || costs.out_targets != resources.out_targets {
+            return Err(ExecutionError::RuntimeError(format!(
+                "{call}: the cost and resource views list different relationships"
+            )));
+        }
+        let resource_per_edge = resources.weights.as_deref().unwrap_or(&[]);
+
+        let started = std::time::Instant::now();
+        let searched = crate::algo::constrained_shortest_path_search(
+            &costs,
+            resource_per_edge,
+            source,
+            target,
+            max_resource,
+            &|| check_deadline().is_err(),
+        )
+        .map_err(|e| match e {
+            crate::algo::ConstrainedPathError::Interrupted => {
+                ExecutionError::RuntimeError(format!("Query timed out: {call} was still searching"))
+            }
+            crate::algo::ConstrainedPathError::NegativeCost(_) => ExecutionError::bad_argument(format!(
+                "{call}: `{}` holds a negative value; {e}",
+                cost_property.as_deref().unwrap_or("cost")
+            )),
+            crate::algo::ConstrainedPathError::NegativeResource(_) => ExecutionError::bad_argument(
+                format!("{call}: `{resource_property}` holds a negative value; {e}"),
+            ),
+            other => ExecutionError::bad_argument(format!("{call}: {other}")),
+        })?;
+
+        let total_time_ms = duration_ms(started.elapsed());
+
+        // Always one row, with the result envelope (OPT-09, #2265): a search
+        // that finds nothing within the limit says so with `feasible: false`
+        // rather than an empty result, which cannot say why it is empty.
+        let mut record = Record::new();
+        let float = |v: f64| Value::Property(PropertyValue::Float(v));
+        let null = || Value::Property(PropertyValue::Null);
+        match &searched.found {
+            Some(found) => {
+                record.bind(
+                    "path".to_string(),
+                    Value::Property(PropertyValue::Array(
+                        found.path.iter().map(|&n| PropertyValue::Integer(n as i64)).collect(),
+                    )),
+                );
+                record.bind("cost".to_string(), float(found.cost));
+                record.bind("resource".to_string(), float(found.resource));
+                // Exact: the path is the cheapest within the limit, proven by
+                // the search, so its gap to the optimum is 0.
+                Self::bind_result_envelope(
+                    &mut record,
+                    float(found.cost),
+                    Value::Property(PropertyValue::Boolean(true)),
+                    float(0.0),
+                    total_time_ms,
+                );
+            }
+            None => {
+                for column in ["path", "cost", "resource"] {
+                    record.bind(column.to_string(), null());
+                }
+                Self::bind_result_envelope(
+                    &mut record,
+                    null(),
+                    Value::Property(PropertyValue::Boolean(false)),
+                    null(),
+                    total_time_ms,
+                );
+            }
+        }
+        record.bind("iterations".to_string(), Value::Property(PropertyValue::Integer(searched.expanded as i64)));
+        self.results.push(record);
+        Ok(())
+    }
+
     fn execute_weighted_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         // Arguments: (source_node_id, target_node_id, weight_property)
         if self.args.len() < 3 {
@@ -20342,6 +22840,27 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         Ok(())
     }
 
+    /// One node's cost for `or.solve`'s objective, read from `cost_property`
+    /// (OPT-07, #2264).
+    ///
+    /// A whole number is that number. The cost used to be read with
+    /// `as_float`, which is `None` for an `Integer`, so `{cost: 3}` was
+    /// solved as a cost of `1.0` and the call reported success on an
+    /// objective the caller never wrote -- the same misreading #2266 fixed
+    /// for `budget`. A node without the property costs `1.0`, as documented;
+    /// any other value is refused by node and property rather than replaced.
+    fn or_solve_cost(store: &GraphStore, node: NodeId, cost_property: &str) -> ExecutionResult<f64> {
+        match store.node_property(node, cost_property) {
+            None | Some(PropertyValue::Null) => Ok(1.0),
+            Some(PropertyValue::Float(f)) => Ok(f),
+            Some(PropertyValue::Integer(i)) => Ok(i as f64),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "or.solve: cost property `{cost_property}` on node {} must be a number, got {other:?}",
+                node.as_u64()
+            ))),
+        }
+    }
+
     /// `bestKnown` (or `best_known`) from an `or.solve` config: the objective
     /// value the caller knows to be the best, which `gap` is measured against
     /// (OPT-09, #1776).
@@ -20371,6 +22890,40 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         Ok(Some(number))
     }
 
+    /// `constraintHandling` from an `or.solve` config (OPT-10, #2266):
+    /// `penalty`, `repair` or `feasibility` (Deb's rules).
+    ///
+    /// The default is what each kind of solver did before: `penalty` for a
+    /// single-objective solver, whose fitness has always been objective plus
+    /// penalty, and `feasibility` for a multi-objective one, whose constrained
+    /// dominance is Deb's rules -- now given the budget and minimum, which it
+    /// was not before.
+    fn or_solve_constraint_handling(
+        config: &HashMap<String, PropertyValue>,
+        is_multi_objective: bool,
+    ) -> ExecutionResult<ConstraintHandling> {
+        match config
+            .get("constraintHandling")
+            .or_else(|| config.get("constraint_handling"))
+        {
+            None => Ok(if is_multi_objective {
+                ConstraintHandling::FeasibilityRules
+            } else {
+                ConstraintHandling::Penalty
+            }),
+            Some(PropertyValue::String(name)) => ConstraintHandling::from_name(name).ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "or.solve: unknown constraintHandling `{name}`; use one of {}",
+                    ConstraintHandling::NAMES.join(", ")
+                ))
+            }),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "or.solve: `constraintHandling` must be one of {}, got {other:?}",
+                ConstraintHandling::NAMES.join(", ")
+            ))),
+        }
+    }
+
     /// Bind the four result-envelope columns every `or.solve` row carries
     /// (OPT-09, #1776), so the single- and multi-objective branches cannot
     /// drift apart on their names:
@@ -20395,6 +22948,49 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         record.bind("total_time_ms".to_string(), Value::Property(PropertyValue::Float(total_time_ms)));
     }
 
+    /// `or.solve`'s time and evaluation limits (OPT-11, #1798): `timeBudgetMs`
+    /// and `maxEvaluations`, each a whole number of at least 1 when present.
+    /// 0 is refused rather than read as "no limit" or "stop at once", as
+    /// `/optimize/solve` refuses it: either reading would be a guess.
+    fn or_solve_run_budget(
+        config_map: &HashMap<String, PropertyValue>,
+    ) -> ExecutionResult<Budget> {
+        let limit = |a: &str, b: &str| -> ExecutionResult<Option<u64>> {
+            match config_map.get(a).map(|v| (a, v)).or_else(|| config_map.get(b).map(|v| (b, v))) {
+                None => Ok(None),
+                Some((_, PropertyValue::Integer(n))) if *n >= 1 => Ok(Some(*n as u64)),
+                Some((key, other)) => Err(ExecutionError::bad_argument(format!(
+                    "or.solve: `{key}` must be a whole number of at least 1, got {other:?}; \
+                     leave it out for no limit"
+                ))),
+            }
+        };
+        Ok(Budget {
+            time: limit("timeBudgetMs", "time_budget_ms")?.map(std::time::Duration::from_millis),
+            evaluations: limit("maxEvaluations", "max_evaluations")?,
+        })
+    }
+
+    /// What a solve used of its budget: `evaluations` made and `stopped_by`,
+    /// `iterations` when it ran every iteration, else the limit that ended it
+    /// (`time_budget` or `evaluation_budget`) -- the names `/optimize/solve`
+    /// reports.
+    fn bind_run_budget_use<P>(record: &mut Record, problem: &Budgeted<P>) {
+        record.bind(
+            "evaluations".to_string(),
+            Value::Property(PropertyValue::Integer(problem.evaluations() as i64)),
+        );
+        let stopped_by = match problem.stop_reason() {
+            StopReason::Iterations => "iterations",
+            StopReason::TimeBudget => "time_budget",
+            StopReason::EvaluationBudget => "evaluation_budget",
+        };
+        record.bind(
+            "stopped_by".to_string(),
+            Value::Property(PropertyValue::String(stopped_by.to_string())),
+        );
+    }
+
     fn execute_or_solve(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<()> {
         if self.args.is_empty() {
              return Err(ExecutionError::bad_argument("algo.or.solve requires a config map".to_string()));
@@ -20411,11 +23007,12 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         // reported success. Both spellings are accepted now, and anything else
         // is refused (#1341).
         Self::reject_unknown_config_keys(&self.args, "or.solve", &[
-            "algorithm", "bestKnown", "best_known", "budget", "costProperties", "costProperty",
-            "cost_properties", "cost_property", "label", "lowerBound", "max", "maxIterations",
-            "max_iterations",
+            "algorithm", "bestKnown", "best_known", "budget", "constraintHandling",
+            "constraint_handling", "costProperties", "costProperty",
+            "cost_properties", "cost_property", "label", "lowerBound", "max", "maxEvaluations",
+            "maxIterations", "max_evaluations", "max_iterations",
             "minTotal", "min", "min_total", "populationSize", "population_size",
-            "property", "seed", "upperBound",
+            "property", "seed", "timeBudgetMs", "time_budget_ms", "upperBound",
         ])?;
         let algorithm = config_map.get("algorithm").and_then(|v| v.as_string()).unwrap_or("Jaya");
         if !Self::is_known_solver(algorithm) {
@@ -20433,14 +23030,26 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
         let property = config_map.get("property").and_then(|v| v.as_string())
             .ok_or_else(|| ExecutionError::RuntimeError("Missing 'property' in config".to_string()))?;
         
-        let cfg_f = |a: &str, b: &str| {
-            config_map.get(a).or_else(|| config_map.get(b)).and_then(|v| v.as_float())
+        // A number, whole or not. `as_float` is `Some` for a `Float` only, so
+        // `{budget: 10}` used to read as no budget at all and `{upperBound:
+        // 10}` as the default 100 -- a constraint the caller wrote, silently
+        // dropped (OPT-10, #2266). Anything present and not a number is
+        // refused for the same reason.
+        let cfg_f = |a: &str, b: &str| -> ExecutionResult<Option<f64>> {
+            match config_map.get(a).map(|v| (a, v)).or_else(|| config_map.get(b).map(|v| (b, v))) {
+                None => Ok(None),
+                Some((_, PropertyValue::Float(f))) => Ok(Some(*f)),
+                Some((_, PropertyValue::Integer(i))) => Ok(Some(*i as f64)),
+                Some((key, other)) => Err(ExecutionError::bad_argument(format!(
+                    "or.solve: `{key}` must be a number, got {other:?}"
+                ))),
+            }
         };
         let cfg_i = |a: &str, b: &str| {
             config_map.get(a).or_else(|| config_map.get(b)).and_then(|v| v.as_integer())
         };
-        let min_val = cfg_f("lowerBound", "min").unwrap_or(0.0);
-        let max_val = cfg_f("upperBound", "max").unwrap_or(100.0);
+        let min_val = cfg_f("lowerBound", "min")?.unwrap_or(0.0);
+        let max_val = cfg_f("upperBound", "max")?.unwrap_or(100.0);
         // The solvers draw their starting population with
         // `gen_range(lower..upper)`, which panics on an empty or inverted
         // range, so `{lowerBound: 5, upperBound: 5}` died with "cannot sample
@@ -20469,12 +23078,13 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             }
         }
 
-        let budget = config_map.get("budget").and_then(|v| v.as_float());
-        let min_total = cfg_f("minTotal", "min_total");
+        let budget = cfg_f("budget", "budget")?;
+        let min_total = cfg_f("minTotal", "min_total")?;
 
         let best_known = Self::or_solve_best_known(config_map)?;
         let is_multi_objective =
             Self::MULTI_OBJECTIVE_SOLVERS.contains(&algorithm) || cost_props.len() > 1;
+        let constraint_handling = Self::or_solve_constraint_handling(config_map, is_multi_objective)?;
         // A gap is a distance between two numbers; a Pareto front has a vector
         // per point and no single best known value. Ignoring the key would
         // report `gap: null` for a value the caller did supply. Checked before
@@ -20512,6 +23122,11 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 )))
             }
         };
+        // A time or evaluation limit on the solve (OPT-11, #1798), the two
+        // `/optimize/solve` takes. `budget` above is the cost constraint, so
+        // these have their own names. Either stops the solver between
+        // iterations with the best answer so far; `stopped_by` says which.
+        let run_budget = Self::or_solve_run_budget(config_map)?;
         macro_rules! solve_with_seed {
             ($solver:expr, $problem:expr) => {
                 match seed {
@@ -20547,11 +23162,9 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 if cost_props.is_empty() {
                     single_costs.push(1.0);
                 } else {
-                    let first = store.node_property(node.id, &cost_props[0]).and_then(|v| v.as_float()).unwrap_or(1.0);
-                    single_costs.push(first);
+                    single_costs.push(Self::or_solve_cost(store, node.id, &cost_props[0])?);
                     for (i, cp) in cost_props.iter().enumerate() {
-                        let cost = store.node_property(node.id, cp).and_then(|v| v.as_float()).unwrap_or(1.0);
-                        multi_costs[i].push(cost);
+                        multi_costs[i].push(Self::or_solve_cost(store, node.id, cp)?);
                     }
                 }
             }
@@ -20571,6 +23184,13 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             lower: min_val,
             upper: max_val,
         };
+        // The constraint strategy (OPT-10, #2266), applied around the problem
+        // so every solver gets it. `resolve` below turns a solver's answer into
+        // the point actually evaluated: the repaired one under `repair`.
+        let problem = Constrained::new(problem, constraint_handling)
+            .map_err(|e| ExecutionError::bad_argument(format!("or.solve: {e}")))?;
+        // Counts evaluations and stops the solver once `run_budget` is spent.
+        let problem = Budgeted::new(problem, run_budget);
 
         let solver_config = SolverConfig {
             population_size: pop_size,
@@ -20590,13 +23210,19 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 "MOTLBO" => solve_with_seed!(MOTLBOSolver::new(solver_config), &problem),
                 "MOBMWR" => solve_with_seed!(MOBMWRSolver::new(solver_config, MOBMWRVariant::MOBMR), &problem),
                 "MORaoDE" => solve_with_seed!(MORaoDESolver::new(solver_config), &problem),
+                // Strength Pareto EA 2 (OPT-13, #1803).
+                "SPEA2" => solve_with_seed!(SPEA2Solver::new(solver_config), &problem),
+                // Decomposition-based MOEA (OPT-13, #1803).
+                "MOEAD" => solve_with_seed!(MOEADSolver::new(solver_config), &problem),
                 _ => solve_with_seed!(NSGA2Solver::new(solver_config), &problem), // Default multi
             };
             let total_time_ms = duration_ms(started.elapsed());
 
-            // Write back first individual from Pareto Front
-            if let Some(best) = res.pareto_front.first() {
-                for (i, &val) in best.variables.iter().enumerate() {
+            // Write back first individual from Pareto Front: the point it was
+            // scored at, which `repair` may have moved.
+            let resolved = res.pareto_front.first().map(|best| problem.inner().resolve_multi(&best.variables));
+            if let Some(best) = &resolved {
+                for (i, &val) in best.iter().enumerate() {
                     let node_id = node_ids[i];
                     store
                         .set_node_property(
@@ -20623,19 +23249,30 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             // breaks the budget, and reading it would report every point
             // feasible. `objective` is the raw objective vector, which here is
             // `fitness` itself: no penalty is added to it.
-            let (objective, feasible) = match res.pareto_front.first() {
+            // `objective` is the raw objective vector of the point written
+            // back: under `penalty` the solver's `fitness` has the penalty
+            // folded into every objective, so it is recomputed here without.
+            let (objective, feasible) = match &resolved {
                 Some(best) => (
                     Value::Property(PropertyValue::Array(
-                        best.fitness.iter().map(|&f| PropertyValue::Float(f)).collect(),
+                        MultiObjectiveProblem::objectives(problem.inner().inner(), best)
+                            .into_iter()
+                            .map(PropertyValue::Float)
+                            .collect(),
                     )),
                     Value::Property(PropertyValue::Boolean(is_feasible(Problem::penalty(
-                        &problem,
-                        &best.variables,
+                        problem.inner().inner(),
+                        best,
                     )))),
                 ),
                 None => (Value::Null, Value::Null),
             };
             Self::bind_result_envelope(&mut record, objective, feasible, Value::Null, total_time_ms);
+            // Iterations run and the cap, as the single-objective row has them
+            // (OPT-09, #2265): `history` holds one entry per iteration here too.
+            record.bind("iterations".to_string(), Value::Property(PropertyValue::Integer(res.history.len() as i64)));
+            record.bind("max_iterations".to_string(), Value::Property(PropertyValue::Integer(max_iter as i64)));
+            Self::bind_run_budget_use(&mut record, &problem);
             self.results.push(record);
 
         } else {
@@ -20671,6 +23308,8 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 // Success-history adaptive DE with linear population
                 // reduction (OPT-13, #1803).
                 "LSHADE" => solve_with_seed!(LSHADESolver::new(solver_config), &problem),
+                // Covariance matrix adaptation ES (OPT-13, #1803).
+                "CMAES" => solve_with_seed!(CMAESSolver::new(solver_config), &problem),
                 // Jaya by name, and by omitting `algorithm` -- the default is
                 // applied where the name is read, not here.
                 "Jaya" => solve_with_seed!(JayaSolver::new(solver_config), &problem),
@@ -20689,8 +23328,10 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             };
             let total_time_ms = duration_ms(started.elapsed());
 
-            // 4. Write back results
-            for (i, &val) in result.best_variables.iter().enumerate() {
+            // 4. Write back results: the point the answer was scored at, which
+            // `repair` may have moved (OPT-10).
+            let best_variables = problem.inner().resolve(&result.best_variables);
+            for (i, &val) in best_variables.iter().enumerate() {
                 let node_id = node_ids[i];
                 store
                     .set_node_property(
@@ -20732,8 +23373,8 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
             // The result envelope (OPT-09, #1776). `fitness` is objective plus
             // penalty, so on its own it cannot say whether the answer obeys the
             // budget and minimum: these columns separate the two.
-            let objective = problem.objective(&result.best_variables);
-            let feasible = is_feasible(problem.penalty(&result.best_variables));
+            let objective = Problem::objective(problem.inner().inner(), &best_variables);
+            let feasible = is_feasible(Problem::penalty(problem.inner().inner(), &best_variables));
             let gap = match best_known {
                 Some(best) => Value::Property(PropertyValue::Float(gap_to_best_known(objective, best))),
                 None => Value::Null,
@@ -20745,6 +23386,7 @@ lcc([label, edgeType]), wcc(), scc(), triangleCount(), or.solve({config})"
                 gap,
                 total_time_ms,
             );
+            Self::bind_run_budget_use(&mut record, &problem);
 
             self.results.push(record);
         }
@@ -21033,7 +23675,9 @@ impl PhysicalOperator for AlgorithmOperator {
             // `Query::is_write()`; the message stays for a caller who builds a read
             // executor directly.
             if let Some(why) = Self::mutating_procedure_refusal(&self.name) {
-                return Err(ExecutionError::RuntimeError(why.to_string()));
+                if !Self::embedding_streams(&self.name, &self.args) {
+                    return Err(ExecutionError::RuntimeError(why.to_string()));
+                }
             }
             // Likewise a write-back call (ALGO-06), which `Query::is_write()`
             // routes to the write executor.
@@ -21052,6 +23696,9 @@ impl PhysicalOperator for AlgorithmOperator {
                 "wcc" => self.execute_wcc(store)?,
                 "scc" => self.execute_scc(store)?,
                 "weightedpath" => self.execute_weighted_path(store)?,
+                "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
+                    self.execute_constrained_shortest_path(store)?
+                }
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -21087,6 +23734,24 @@ impl PhysicalOperator for AlgorithmOperator {
                 "astar" => self.execute_path_enum(store, PathKind::AStar)?,
                 "yens" => self.execute_path_enum(store, PathKind::Yens)?,
                 "randomwalk" => self.execute_random_walk(store)?,
+                "sample.neighbors" | "sample.neighbours" | "sampleneighbors" | "sampleneighbours"
+                | "neighboursampling" | "neighborsampling" => self.execute_neighbour_sampling(store)?,
+                "sample.forestfire" | "forestfire" | "forestfiresample" | "forestfiresampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::ForestFire)?
+                }
+                "sample.snowball" | "snowball" | "snowballsample" | "snowballsampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::Snowball)?
+                }
+                "sample.egonetwork" | "egonetwork" | "ego" | "egograph" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::EgoNetwork)?
+                }
+                "sample.randomwalk" | "randomwalksample" | "randomwalksampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::RandomWalk)?
+                }
+                "sample.stratified" | "stratifiedsample" | "stratifiedsampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::Stratified)?
+                }
+                "negativesampling" | "negativesamples" => self.execute_negative_sampling(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -21113,9 +23778,15 @@ impl PhysicalOperator for AlgorithmOperator {
                 "effectivesize" => self.execute_structural_holes(store, true)?,
                 "constraint" | "burtconstraint" => self.execute_structural_holes(store, false)?,
                 "reciprocity" => self.execute_reciprocity(store)?,
-                // The three mutating procedures are refused from `MUTATING_PROCEDURES`
-                // before this match, so that the refusal and the routing decision read
-                // the same list (#1468).
+                "split" | "traintestsplit" => self.execute_split(store)?,
+                "splitleakage" | "leakagecheck" => self.execute_split_leakage(store)?,
+                "contamination" | "ngramoverlap" | "contaminationcheck" => self.execute_contamination(store)?,
+                // An embedding reaches here only with `write: false` (#1736):
+                // without it the refusal above has already fired.
+                "fastrp" | "node2vec" => self.execute_embedding_stream(store)?,
+                // `or.solve`, the remaining mutating procedure, is refused from
+                // `MUTATING_PROCEDURES` before this match, so that the refusal and
+                // the routing decision read the same list (#1468).
                 _ => return Err(Self::unknown_algorithm(&self.name)),
             }
             self.check_projection_used()?;
@@ -21150,6 +23821,9 @@ impl PhysicalOperator for AlgorithmOperator {
                 "wcc" => self.execute_wcc(store)?,
                 "scc" => self.execute_scc(store)?,
                 "weightedpath" => self.execute_weighted_path(store)?,
+                "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
+                    self.execute_constrained_shortest_path(store)?
+                }
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -21190,6 +23864,24 @@ impl PhysicalOperator for AlgorithmOperator {
                 "astar" => self.execute_path_enum(store, PathKind::AStar)?,
                 "yens" => self.execute_path_enum(store, PathKind::Yens)?,
                 "randomwalk" => self.execute_random_walk(store)?,
+                "sample.neighbors" | "sample.neighbours" | "sampleneighbors" | "sampleneighbours"
+                | "neighboursampling" | "neighborsampling" => self.execute_neighbour_sampling(store)?,
+                "sample.forestfire" | "forestfire" | "forestfiresample" | "forestfiresampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::ForestFire)?
+                }
+                "sample.snowball" | "snowball" | "snowballsample" | "snowballsampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::Snowball)?
+                }
+                "sample.egonetwork" | "egonetwork" | "ego" | "egograph" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::EgoNetwork)?
+                }
+                "sample.randomwalk" | "randomwalksample" | "randomwalksampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::RandomWalk)?
+                }
+                "sample.stratified" | "stratifiedsample" | "stratifiedsampling" => {
+                    self.execute_subgraph_sampling(store, SubgraphMethod::Stratified)?
+                }
+                "negativesampling" | "negativesamples" => self.execute_negative_sampling(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -21216,6 +23908,9 @@ impl PhysicalOperator for AlgorithmOperator {
                 "effectivesize" => self.execute_structural_holes(store, true)?,
                 "constraint" | "burtconstraint" => self.execute_structural_holes(store, false)?,
                 "reciprocity" => self.execute_reciprocity(store)?,
+                "split" | "traintestsplit" => self.execute_split(store)?,
+                "splitleakage" | "leakagecheck" => self.execute_split_leakage(store)?,
+                "contamination" | "ngramoverlap" | "contaminationcheck" => self.execute_contamination(store)?,
                 _ => return Err(Self::unknown_algorithm(&self.name)),
             }
             // Before the write-back, so a call refused here writes nothing.
@@ -21281,6 +23976,8 @@ impl SkipOperator {
 }
 
 impl PhysicalOperator for SkipOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         Some((children.first().copied().flatten()? - self.skip as f64).max(0.0))
     }
@@ -22043,6 +24740,8 @@ impl UnwindOperator {
 }
 
 impl PhysicalOperator for UnwindOperator {
+    row_operator_in_subgraph!();
+
     // A write beneath this operator refused with "requires mutable store
     // access", because the default `next_mut` delegates to `next` and `next`
     // reads its input read-only. Shared body rather than a second, mutable copy
@@ -24064,7 +26763,7 @@ impl WithBarrierOperator {
             // Aggregation path: group by non-aggregate items
             let mut groups: HashMap<Vec<Value>, Vec<AggregatorState>> = HashMap::new();
 
-            let batch_size = 65536;
+            let batch_size = AGGREGATE_BATCH_ROWS;
             while let Some(batch) = self.input.next_batch(store, batch_size)? {
                 for record in batch.records {
                     let mut key = Vec::new();
@@ -24261,6 +26960,8 @@ impl WithBarrierOperator {
 }
 
 impl PhysicalOperator for WithBarrierOperator {
+    row_operator_in_subgraph!();
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         pass_through_estimate(children)
     }
@@ -24363,6 +27064,8 @@ pub struct ExpandIntoOperator {
     edge_binding: Option<String>,
     /// The current input record and the edges still to emit it with.
     pending: Option<(Record, std::vec::IntoIter<crate::graph::EdgeId>)>,
+    /// The named subgraph this check is confined to (#337).
+    subgraph: Option<SubgraphScopeRef>,
 }
 
 impl ExpandIntoOperator {
@@ -24380,11 +27083,17 @@ impl ExpandIntoOperator {
             edge_type,
             edge_binding,
             pending: None,
+            subgraph: None,
         }
     }
 }
 
 impl PhysicalOperator for ExpandIntoOperator {
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        self.subgraph = Some(std::sync::Arc::clone(scope));
+        true
+    }
+
     // A write beneath this operator refused with "requires mutable store
     // access", because the default `next_mut` delegates to `next` and `next`
     // reads its input read-only. Shared body rather than a second, mutable copy
@@ -24439,7 +27148,10 @@ impl PhysicalOperator for ExpandIntoOperator {
                 .ok_or_else(|| ExecutionError::VariableNotFound(self.target_binding.clone()))?;
 
             let et = self.edge_type.as_ref().map(|t| EdgeType::new(t.as_str()));
-            let edges = store.edges_between(source_id, target_id, et.as_ref());
+            let mut edges = store.edges_between(source_id, target_id, et.as_ref());
+            if let Some(scope) = &self.subgraph {
+                edges.retain(|e| scope.contains_edge(store, *e));
+            }
             // None -- the record is filtered out, and the next one tried.
             if !edges.is_empty() {
                 self.pending = Some((record, edges.into_iter()));
@@ -24495,6 +27207,8 @@ pub struct NodeByIdOperator {
     /// id(n) = 5` would otherwise match a node of any label that happens to
     /// hold that id (#538).
     labels: Vec<Label>,
+    /// The named subgraph this lookup is confined to (#337).
+    subgraph: Option<SubgraphScopeRef>,
 }
 
 impl NodeByIdOperator {
@@ -24504,6 +27218,7 @@ impl NodeByIdOperator {
             position: 0,
             variable,
             labels: Vec::new(),
+            subgraph: None,
         }
     }
 
@@ -24515,6 +27230,11 @@ impl NodeByIdOperator {
 }
 
 impl PhysicalOperator for NodeByIdOperator {
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        self.subgraph = Some(std::sync::Arc::clone(scope));
+        true
+    }
+
     fn estimate_rows(&self, _store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
         Some(self.node_ids.len() as f64)
     }
@@ -24526,7 +27246,10 @@ impl PhysicalOperator for NodeByIdOperator {
 
             // Verify the node still exists and carries the pattern's labels.
             let matches = match store.get_node(node_id) {
-                Some(node) => self.labels.iter().all(|l| node.has_label(l)),
+                Some(node) => {
+                    self.labels.iter().all(|l| node.has_label(l))
+                        && self.subgraph.as_ref().is_none_or(|s| s.contains_node(store, node_id))
+                }
                 None => false,
             };
             if matches {
@@ -27503,7 +30226,7 @@ mod filter_sort_single_read {
                 3 => Some(PropertyValue::Float(k as f64 / 7.0 - 20.0)),
                 4 => Some(PropertyValue::String(format!("s{:03}", k % 40))),
                 5 => Some(PropertyValue::Boolean(k % 2 == 0)),
-                6 => Some(PropertyValue::Date(k as i32 % 30)),
+                6 => Some(PropertyValue::Date(k as i64 % 30)),
                 7 => Some(PropertyValue::Array(vec![PropertyValue::Integer(k as i64 % 4)])),
                 _ => Some(if k % 4 == 0 { PropertyValue::Float(f64::NAN) } else { PropertyValue::Integer(3) }),
             };

@@ -1088,8 +1088,9 @@ pub struct MemoryReport {
 }
 
 impl MemoryReport {
-    /// Everything the walk attributes. Deliberately not called `total`: the vector,
-    /// property and hierarchy index managers are behind `Arc` and are not walked, so
+    /// Everything the walk attributes. Deliberately not called `total`: the
+    /// indexes (vector and hierarchy included) are counted by
+    /// `GraphStore::index_memory`, not here, and allocator slack by nothing, so
     /// this is a floor on the graph's footprint and not the process's.
     pub fn attributed(&self) -> usize {
         self.node_columns
@@ -1355,6 +1356,18 @@ pub struct GraphStore {
     /// In memory only; see `crate::graph::projection`.
     pub graph_projections: Arc<crate::graph::projection::GraphProjections>,
 
+    /// Declarative feature definitions and their latest values (ML-07).
+    /// In memory only; see `crate::graph::feature`.
+    pub features: Arc<crate::graph::feature::FeatureRegistry>,
+
+    /// Per-label retention rules (#2217). Persisted through the index
+    /// catalog; see [`crate::graph::retention`].
+    retention: crate::graph::retention::RetentionRules,
+
+    /// Named subgraphs, by name (#337). Persisted through the index catalog;
+    /// see [`crate::graph::subgraph`].
+    subgraphs: std::collections::BTreeMap<String, Arc<crate::graph::subgraph::SubgraphScope>>,
+
     /// Columnar storage for node properties
     pub node_columns: ColumnStore,
 
@@ -1417,6 +1430,16 @@ pub struct GraphStore {
     /// here counts, so a mutator added later makes a projection look stale,
     /// never fresh: the safe direction.
     data_changes: std::sync::atomic::AtomicU64,
+    /// The nodes and relationships added since a point, for the incremental
+    /// algorithms (ALGO-14). See `structure_log.rs`.
+    structure_log: super::structure_log::StructureLog,
+    /// The incremental algorithms' saved state for this graph (ALGO-14).
+    /// Lives with the store so it is per tenant and goes when the graph does.
+    incremental: crate::algo::incremental::IncrementalStates,
+    /// The last content hash computed and the `data_changes` it was computed
+    /// at (ML-08, #1747). A hash is one pass over the whole graph, so an
+    /// export reuses it until the data changes.
+    content_hash_memo: std::sync::Mutex<Option<(u64, String)>>,
     /// Where this graph's data came from, from the `.sgsnap` headers it was
     /// imported from or a converter that built it (#1911). Written back into
     /// the header of every export.
@@ -1499,6 +1522,9 @@ impl GraphStore {
             hierarchy_index: Arc::new(HierarchyIndexManager::new()),
             structure_registry: Arc::new(crate::index::structure::StructureRegistry::new()),
             graph_projections: Arc::new(crate::graph::projection::GraphProjections::new()),
+            features: Arc::new(crate::graph::feature::FeatureRegistry::new()),
+            retention: Default::default(),
+            subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
             edge_columns: ColumnStore::new(),
             index_sender: None,
@@ -1511,6 +1537,9 @@ impl GraphStore {
             statistics_cache: std::sync::RwLock::new(None),
             epoch: std::sync::atomic::AtomicU64::new(0),
             data_changes: std::sync::atomic::AtomicU64::new(0),
+            structure_log: Default::default(),
+            incremental: Default::default(),
+            content_hash_memo: std::sync::Mutex::new(None),
             snapshot_sources: Vec::new(),
             snapshot_sources_epoch: 0,
             snapshot_sources_stale: false,
@@ -1736,9 +1765,9 @@ impl GraphStore {
     /// walked, so this is O(nodes + edges) and is a diagnostic rather than
     /// something to call per query.
     ///
-    /// Heap only. The `Arc`-held index managers report their own sizes if they can;
-    /// what is not attributed here is named in `unattributed_note` rather than
-    /// silently folded into another line.
+    /// Heap only, and the graph only. The `Arc`-held index managers report their
+    /// own sizes through [`GraphStore::index_memory`] rather than being folded
+    /// into a line here, so the two never count the same bytes.
     /// Resident bytes of every index the store holds, one row each, largest
     /// first (COST-06, NDS-14).
     ///
@@ -1753,6 +1782,7 @@ impl GraphStore {
         out.extend(self.hierarchy_index.list().into_iter().map(|h| crate::index::IndexMemory {
             kind: "hierarchy",
             entries: h.nodes,
+            superseded: None,
             label: String::new(),
             property: h.edge_types.join("|"),
             name: Some(h.name),
@@ -1762,6 +1792,7 @@ impl GraphStore {
             crate::index::IndexMemory {
                 kind: "graph_projection",
                 entries: p.nodes,
+                superseded: None,
                 label: p.spec.node_label.unwrap_or_default(),
                 property: p.spec.edge_type.unwrap_or_default(),
                 name: Some(p.name),
@@ -1772,6 +1803,7 @@ impl GraphStore {
             |(name, label, property, bytes, entries)| crate::index::IndexMemory {
                 kind: "point",
                 entries,
+                superseded: None,
                 label,
                 property,
                 name: Some(name),
@@ -2186,6 +2218,7 @@ NodeDeleted { id, .. } => {
             versions.push(node);
         }
         self.journal(crate::graph::event::Mutation::NodeUpserted(node_id));
+        self.structure_log.node_added(node_id);
     }
 
     /// Create a node with multiple labels and properties, refusing one that
@@ -2379,6 +2412,7 @@ NodeDeleted { id, .. } => {
             versions.push(node);
         }
         self.journal(crate::graph::event::Mutation::NodeUpserted(node_id));
+        self.structure_log.node_added(node_id);
         node_id
     }
 
@@ -2522,6 +2556,7 @@ NodeDeleted { id, .. } => {
             versions.push(node);
         }
         self.journal(crate::graph::event::Mutation::NodeUpserted(node_id));
+        self.structure_log.node_added(node_id);
         node_id
     }
 
@@ -2810,6 +2845,9 @@ NodeDeleted { id, .. } => {
         
         // Add to free list for reuse (In true MVCC, we only reuse after compaction/vacuum)
         self.free_node_ids.push(id.as_u64());
+        // The id is reused: a materialized feature must not answer for the
+        // next node that takes it (ML-13).
+        self.features.forget_node(id);
         // The history goes with the node. The id is reused, and the next node
         // to take it must not answer for this one's earlier states. A death
         // version is not recorded yet, so a snapshot loses a node deleted after
@@ -2900,6 +2938,7 @@ NodeDeleted { id, .. } => {
         }
 
         self.journal(crate::graph::event::Mutation::NodeDeleted(id));
+        self.structure_log.rewritten();
         Ok(node)
     }
 
@@ -2989,6 +3028,7 @@ NodeDeleted { id, .. } => {
         }
 
         self.journal(crate::graph::event::Mutation::NodeUpserted(node_id));
+        self.structure_log.rewritten();
         Ok(true)
     }
 
@@ -3150,6 +3190,7 @@ NodeDeleted { id, .. } => {
         }
 
         self.journal(crate::graph::event::Mutation::NodeUpserted(node_id));
+        self.structure_log.rewritten();
         Ok(())
     }
 
@@ -3206,6 +3247,7 @@ NodeDeleted { id, .. } => {
 
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
+        self.structure_log.edge_added(edge_id);
         Ok(edge_id)
     }
 
@@ -3309,6 +3351,7 @@ NodeDeleted { id, .. } => {
 
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
+        self.structure_log.edge_added(edge_id);
         Ok(edge_id)
     }
 
@@ -3418,6 +3461,7 @@ NodeDeleted { id, .. } => {
 
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
+        self.structure_log.edge_added(edge_id);
         Ok(edge_id)
     }
 
@@ -3724,6 +3768,7 @@ NodeDeleted { id, .. } => {
         self.catalog.on_edge_deleted(edge.source, &src_labels, &edge.edge_type, edge.target, &tgt_labels);
 
         self.journal(crate::graph::event::Mutation::EdgeDeleted(id));
+        self.structure_log.rewritten();
         Ok(edge)
     }
 
@@ -5005,6 +5050,22 @@ NodeDeleted { id, .. } => {
     /// How many times data may have changed: the epoch, less housekeeping.
     /// Equal readings mean no node, relationship, label or property changed in
     /// between. See `data_changes`.
+    /// The nodes and relationships added since a point, and whether anything
+    /// was removed (ALGO-14).
+    pub fn structure_log(&self) -> &super::structure_log::StructureLog {
+        &self.structure_log
+    }
+
+    /// The incremental algorithms' saved state (ALGO-14).
+    pub fn incremental_states(&self) -> &crate::algo::incremental::IncrementalStates {
+        &self.incremental
+    }
+
+    /// The memo `snapshot::content_hash::cached_content_hash` keeps.
+    pub(crate) fn content_hash_memo(&self) -> &std::sync::Mutex<Option<(u64, String)>> {
+        &self.content_hash_memo
+    }
+
     pub fn data_changes(&self) -> u64 {
         self.data_changes.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -6575,6 +6636,7 @@ NodeDeleted { id, .. } => {
     /// Clear all data from the graph
     pub fn clear(&mut self) {
         self.invalidate_statistics_cache();
+        self.structure_log.rewritten();
         self.snapshot_sources.clear();
         self.snapshot_sources_stale = false;
         self.structure_registry.clear();
@@ -6603,6 +6665,10 @@ NodeDeleted { id, .. } => {
         self.hierarchy_index = Arc::new(HierarchyIndexManager::new());
         // A projection is a copy of data that `clear` just removed.
         self.graph_projections = Arc::new(crate::graph::projection::GraphProjections::new());
+        // Materialized feature values name nodes `clear` just removed.
+        self.features = Arc::new(crate::graph::feature::FeatureRegistry::new());
+        self.retention.clear();
+        self.subgraphs.clear();
         self.node_columns = ColumnStore::new();
         self.edge_columns = ColumnStore::new();
         self.next_node_id = 1;
@@ -6738,6 +6804,92 @@ NodeDeleted { id, .. } => {
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Set `label`'s retention rule, replacing any it had (#2217). Returns
+    /// the rule it replaced.
+    pub fn set_retention(
+        &mut self,
+        label: &str,
+        rule: crate::graph::retention::RetentionRule,
+    ) -> Option<crate::graph::retention::RetentionRule> {
+        let old = self.retention.insert(label.to_string(), rule);
+        if old != Some(rule) {
+            // A cached `db.retention.list` must not outlive the rule it shows.
+            self.bump_epoch();
+            self.mark_index_catalog_changed();
+        }
+        old
+    }
+
+    /// Remove `label`'s retention rule. Returns it, or `None` if it had none.
+    pub fn drop_retention(&mut self, label: &str) -> Option<crate::graph::retention::RetentionRule> {
+        let old = self.retention.remove(label);
+        if old.is_some() {
+            self.bump_epoch();
+            self.mark_index_catalog_changed();
+        }
+        old
+    }
+
+    /// Define a named subgraph (#337). Refuses a name already in use: a
+    /// definition is replaced by dropping it first, so a typo cannot silently
+    /// rewrite a view other callers depend on.
+    pub fn create_subgraph(
+        &mut self,
+        definition: crate::graph::subgraph::SubgraphDefinition,
+    ) -> Result<Arc<crate::graph::subgraph::SubgraphScope>, String> {
+        let scope = Arc::new(crate::graph::subgraph::SubgraphScope::compile(definition)?);
+        if self.subgraphs.contains_key(scope.name()) {
+            return Err(format!("subgraph '{}' already exists; drop it first to redefine it", scope.name()));
+        }
+        self.subgraphs.insert(scope.name().to_string(), Arc::clone(&scope));
+        // A cached scoped answer must not outlive the definition it used.
+        self.bump_epoch();
+        self.mark_index_catalog_changed();
+        Ok(scope)
+    }
+
+    /// Remove a named subgraph. The data it viewed is untouched. Returns the
+    /// definition, or `None` if there was none by that name.
+    pub fn drop_subgraph(&mut self, name: &str) -> Option<Arc<crate::graph::subgraph::SubgraphScope>> {
+        let old = self.subgraphs.remove(name);
+        if old.is_some() {
+            self.bump_epoch();
+            self.mark_index_catalog_changed();
+        }
+        old
+    }
+
+    /// The named subgraph called `name`, if there is one.
+    pub fn subgraph(&self, name: &str) -> Option<Arc<crate::graph::subgraph::SubgraphScope>> {
+        self.subgraphs.get(name).cloned()
+    }
+
+    /// Every named subgraph, by name.
+    pub fn subgraphs(&self) -> impl Iterator<Item = &Arc<crate::graph::subgraph::SubgraphScope>> {
+        self.subgraphs.values()
+    }
+
+    /// Every label's retention rule, by label.
+    pub fn retention_rules(&self) -> &crate::graph::retention::RetentionRules {
+        &self.retention
+    }
+
+    /// Delete every node the retention rules no longer cover at `now_ms`,
+    /// with its relationships, and return how many nodes went (#2217).
+    ///
+    /// Each deletion is journalled like any other, so a caller with the
+    /// write log enabled persists the sweep the way it persists a statement.
+    pub fn sweep_retention(&mut self, tenant_id: &str, now_ms: i64) -> usize {
+        if self.retention.is_empty() {
+            return 0;
+        }
+        let doomed = crate::graph::retention::expired(self, &self.retention, now_ms);
+        doomed
+            .into_iter()
+            .filter(|id| self.delete_node(tenant_id, *id).is_ok())
+            .count()
+    }
+
     /// Every index declaration in the store, in the order `SHOW INDEXES` sorts
     /// them.
     ///
@@ -6771,6 +6923,20 @@ NodeDeleted { id, .. } => {
         definitions.extend(self.point_index.listing().into_iter().map(
             |(name, label, property)| IndexDefinition::Point { name, label, property },
         ));
+        definitions.extend(self.retention.iter().map(|(label, rule)| IndexDefinition::Retention {
+            label: label.clone(),
+            max_age_ms: rule.max_age_ms,
+            max_records: rule.max_records,
+        }));
+        definitions.extend(self.subgraphs.values().map(|scope| {
+            let d = scope.definition();
+            IndexDefinition::Subgraph {
+                name: d.name.clone(),
+                labels: d.labels.clone(),
+                edge_types: d.edge_types.clone(),
+                predicates: d.predicates.iter().map(|(l, p)| (l.clone(), p.clone())).collect(),
+            }
+        }));
         // Sorted so two runs of the same DDL produce byte-identical records and
         // a diff of the catalog is a diff of the indexes, not of hash order.
         definitions.sort_by_key(|d| match d {
@@ -6794,6 +6960,15 @@ NodeDeleted { id, .. } => {
             }
             IndexDefinition::VectorParams { label, property, .. } => {
                 (5u8, label.clone(), property.clone(), String::new())
+            }
+            IndexDefinition::VectorKind { label, property, .. } => {
+                (6u8, label.clone(), property.clone(), String::new())
+            }
+            IndexDefinition::Retention { label, .. } => {
+                (7u8, label.clone(), String::new(), String::new())
+            }
+            IndexDefinition::Subgraph { name, .. } => {
+                (8u8, name.clone(), String::new(), String::new())
             }
         });
         IndexCatalog { definitions }
@@ -6973,6 +7148,8 @@ NodeDeleted { id, .. } => {
         // Applied after every index is declared, so a record that comes before
         // its index's declaration still finds it (#1971).
         let mut vector_params = Vec::new();
+        // And its kind (#1975).
+        let mut vector_kinds = Vec::new();
 
         for def in &catalog.definitions {
             match def {
@@ -7002,6 +7179,38 @@ NodeDeleted { id, .. } => {
                 IndexDefinition::Point { name, label, property } => {
                     self.create_point_index(name, label, property);
                     report.point += 1;
+                }
+                IndexDefinition::VectorKind { label, property, kind } => {
+                    vector_kinds.push((label, property, *kind));
+                }
+                IndexDefinition::Retention { label, max_age_ms, max_records } => {
+                    self.retention.insert(
+                        label.clone(),
+                        crate::graph::retention::RetentionRule {
+                            max_age_ms: *max_age_ms,
+                            max_records: *max_records,
+                        },
+                    );
+                }
+                IndexDefinition::Subgraph { name, labels, edge_types, predicates } => {
+                    let definition = crate::graph::subgraph::SubgraphDefinition {
+                        name: name.clone(),
+                        labels: labels.clone(),
+                        edge_types: edge_types.clone(),
+                        predicates: predicates.iter().cloned().collect(),
+                    };
+                    match crate::graph::subgraph::SubgraphScope::compile(definition) {
+                        Ok(scope) => {
+                            self.subgraphs.insert(name.clone(), Arc::new(scope));
+                        }
+                        Err(e) => {
+                            // Accepted when it was created, so this is a rule
+                            // tightened since. Dropped with a warning rather
+                            // than failing the boot over a view.
+                            tracing::warn!("could not restore subgraph '{name}': {e}");
+                            report.failed += 1;
+                        }
+                    }
                 }
                 IndexDefinition::VectorParams { label, property, m, ef_construction, ef } => {
                     vector_params.push((
@@ -7048,6 +7257,19 @@ NodeDeleted { id, .. } => {
                 }
                 Err(e) => {
                     tracing::warn!("could not restore HNSW parameters on {label}.{property}: {e}");
+                    report.failed += 1;
+                }
+            }
+        }
+        for (label, property, kind) in vector_kinds {
+            match self.vector_index.set_kind(label, property, kind) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!("vector index kind for {label}.{property}, which has no vector index");
+                    report.failed += 1;
+                }
+                Err(e) => {
+                    tracing::warn!("could not restore the vector index kind on {label}.{property}: {e}");
                     report.failed += 1;
                 }
             }
@@ -7228,7 +7450,7 @@ NodeDeleted { id, .. } => {
         quantization: crate::vector::index::Quantization,
         params: crate::vector::HnswParams,
     ) -> VectorResult<()> {
-        self.vector_index.create_index_with_params(
+        self.create_vector_index_with_kind(
             name,
             label,
             property_key,
@@ -7236,6 +7458,32 @@ NodeDeleted { id, .. } => {
             metric,
             quantization,
             params,
+            crate::vector::IndexKind::Hnsw,
+        )
+    }
+
+    /// Create a named vector index of the given kind (#1975).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_vector_index_with_kind(
+        &self,
+        name: Option<&str>,
+        label: &str,
+        property_key: &str,
+        dimensions: usize,
+        metric: DistanceMetric,
+        quantization: crate::vector::index::Quantization,
+        params: crate::vector::HnswParams,
+        kind: crate::vector::IndexKind,
+    ) -> VectorResult<()> {
+        self.vector_index.create_index_with_kind(
+            name,
+            label,
+            property_key,
+            dimensions,
+            metric,
+            quantization,
+            params,
+            kind,
         )?;
         self.mark_index_catalog_changed();
         Ok(())
@@ -7274,16 +7522,114 @@ NodeDeleted { id, .. } => {
         ef: Option<usize>,
         keep: impl Fn(NodeId) -> bool,
     ) -> VectorResult<Vec<(NodeId, f32)>> {
-        // Only nodes that still carry the label: the HNSW graph cannot drop a
-        // node, so one that lost the label, or was deleted, is still in it and
-        // must not be returned (#1605).
-        let label_key = Label::new(label);
-        self.vector_index
-            .search_filtered_ef(label, property_key, query, k, ef, |id| {
+        self.vector_search_where_planned(label, property_key, query, k, ef, None, keep)
+    }
+
+    /// Execute the planner's priced strategy; unknown estimates retain adaptive widening.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vector_search_where_planned(
+        &self,
+        label: &str,
+        property_key: &str,
+        query: &[f32],
+        k: usize,
+        ef: Option<usize>,
+        strategy: Option<crate::vector::strategy::FilterStrategy>,
+        keep: impl Fn(NodeId) -> bool,
+    ) -> VectorResult<Vec<(NodeId, f32)>> {
+        // An int8 index answers from its codes (#1974). Take more candidates
+        // than asked for and rerank them with the f32 vector on the node.
+        let (factor, metric) = match self.vector_index.get_index(label, property_key) {
+            Some(index) => {
+                let index = index.read().unwrap();
+                (index.quantization().rerank_factor(), index.metric())
+            }
+            None => (1, crate::vector::DistanceMetric::Cosine),
+        };
+        let fetch = k.saturating_mul(factor);
+        let hits = if strategy == Some(crate::vector::strategy::FilterStrategy::Exact) {
+            let index = self.vector_index.get_index(label, property_key).ok_or_else(|| {
+                crate::vector::VectorError::IndexError(format!("no vector index on :{label}({property_key})"))
+            })?;
+            let label_key = Label::new(label);
+            let result = index.read().unwrap().search_exact_where(query, fetch, &|id| {
+                self.get_node(id).is_some_and(|n| n.labels.contains(&label_key)) && keep(id)
+            });
+            result?
+        } else {
+            // Only nodes that still carry the label: the HNSW graph cannot drop a
+            // node, so one that lost the label, or was deleted, is still in it and
+            // must not be returned (#1605).
+            let label_key = Label::new(label);
+            let live = |id| {
                 self.get_node(id)
                     .is_some_and(|n| n.labels.contains(&label_key))
                     && keep(id)
-            })
+            };
+            if strategy == Some(crate::vector::strategy::FilterStrategy::Inline) {
+                // The predicate inside the walk (#1999): one search, no widening.
+                self.vector_index
+                    .search_inline_ef(label, property_key, query, fetch, ef, live)?
+            } else {
+                self.vector_index
+                    .search_filtered_ef(label, property_key, query, fetch, ef, live)?
+            }
+        };
+        if factor > 1 {
+            Ok(self.rerank_vector_hits(property_key, metric, query, hits, k))
+        } else {
+            Ok(hits)
+        }
+    }
+
+    /// The `k` nearest of `hits` by the f32 vector each node holds in
+    /// `property_key` (#1974), at the distance an unquantized index would
+    /// report. A node whose property is not a vector of the query's length
+    /// keeps the index's own distance.
+    fn rerank_vector_hits(
+        &self,
+        property_key: &str,
+        metric: crate::vector::DistanceMetric,
+        query: &[f32],
+        mut hits: Vec<(NodeId, f32)>,
+        k: usize,
+    ) -> Vec<(NodeId, f32)> {
+        for (id, d) in &mut hits {
+            // Column first, row as fallback (#1187): a node's properties
+            // live in the column store, so its row copy may not hold them.
+            let exact = self
+                .node_property(*id, property_key)
+                .and_then(|p| p.to_vector())
+                .filter(|v| v.len() == query.len());
+            if let Some(v) = exact {
+                *d = metric.distance(query, &v);
+            }
+        }
+        hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(k);
+        hits
+    }
+
+    /// The `k` nearest among `candidates` that still carry the label and pass
+    /// `keep`, by exact distance, reading only the candidates (#445). The
+    /// hierarchy-first plan: the candidates are a subtree from the OEH index.
+    pub fn vector_search_among(
+        &self,
+        label: &str,
+        property_key: &str,
+        query: &[f32],
+        k: usize,
+        candidates: &[NodeId],
+        keep: impl Fn(NodeId) -> bool,
+    ) -> VectorResult<Vec<(NodeId, f32)>> {
+        let index = self.vector_index.get_index(label, property_key).ok_or_else(|| {
+            crate::vector::VectorError::IndexError(format!("no vector index on :{label}({property_key})"))
+        })?;
+        let label_key = Label::new(label);
+        let result = index.read().unwrap().search_exact_among(query, k, candidates, &|id| {
+            self.get_node(id).is_some_and(|n| n.labels.contains(&label_key)) && keep(id)
+        });
+        result
     }
 
     /// Vector search across ALL indices (every label + property), merged to a
@@ -7408,6 +7754,7 @@ NodeDeleted { id, .. } => {
     pub fn insert_recovered_node(&mut self, node: Node) {
         self.bump_epoch();
         let node_id = node.id;
+        self.structure_log.node_added(node_id);
         let idx = node_id.as_u64() as usize;
 
         // Ensure storage capacity
@@ -7462,6 +7809,7 @@ NodeDeleted { id, .. } => {
         if !self.has_node(target) {
             return Err(GraphError::InvalidEdgeTarget(target));
         }
+        self.structure_log.edge_added(edge_id);
 
         // Update adjacency lists (sorted insert)
         {
@@ -7575,7 +7923,7 @@ fn spawn_auto_embed(
             }
         };
         if let Some(store) = store {
-            let mut guard = store.write().await;
+            let mut guard = crate::store_lock::write(&store).await;
             match guard.set_node_property(
                 &tenant_id,
                 id,

@@ -44,7 +44,7 @@ pub use executor::{SparqlExecutor, ExecutionError};
 pub use results::{SparqlResults, ResultFormat, QuerySolution};
 pub use http::{SparqlHttpEndpoint, HttpError};
 
-use crate::rdf::RdfStore;
+use crate::rdf::{GraphAsRdf, RdfStore, TripleSource};
 use thiserror::Error;
 
 /// SPARQL errors
@@ -69,39 +69,67 @@ pub enum SparqlError {
 
 pub type SparqlResult<T> = Result<T, SparqlError>;
 
-/// SPARQL query engine
-pub struct SparqlEngine {
-    store: RdfStore,
-    executor: SparqlExecutor,
+/// SPARQL query engine, over an [`RdfStore`] by default or over any other
+/// [`TripleSource`], such as the property graph read in place.
+pub struct SparqlEngine<S: TripleSource = RdfStore> {
+    executor: SparqlExecutor<S>,
 }
 
 impl SparqlEngine {
     /// Create a new SPARQL engine
     pub fn new(store: RdfStore) -> Self {
-        Self {
-            store: store.clone(),
-            executor: SparqlExecutor::new(store),
+        Self::over(store)
+    }
+}
+
+impl<'g> SparqlEngine<GraphAsRdf<'g>> {
+    /// SPARQL over `graph` as it is now, with no copy (#2100, part 2). The
+    /// triples are the ones `GraphToRdfMapper` would export under `config`.
+    pub fn over_graph(graph: &'g crate::graph::GraphStore, config: crate::rdf::MappingConfig) -> Self {
+        Self::over(GraphAsRdf::new(graph, config))
+    }
+}
+
+impl<S: TripleSource> SparqlEngine<S> {
+    /// SPARQL over any source of triples.
+    pub fn over(source: S) -> Self {
+        Self { executor: SparqlExecutor::new(source) }
+    }
+
+    /// Execute a SPARQL query. SELECT and ASK are evaluated; a form or
+    /// feature that is not evaluated yet is an error, never an empty result.
+    pub fn query(&self, query_str: &str) -> SparqlResult<SparqlResults> {
+        use spargebra::Query;
+        let query = SparqlParser::parse(query_str).map_err(|e| SparqlError::Parse(e.to_string()))?;
+        let run = |p| self.executor.evaluate(p).map_err(|e| SparqlError::Execution(e.to_string()));
+        match &query {
+            Query::Select { pattern, .. } => {
+                let solutions = run(pattern)?;
+                Ok(SparqlResults::Bindings { variables: projected(pattern), solutions })
+            }
+            Query::Ask { pattern, .. } => Ok(SparqlResults::Boolean(!run(pattern)?.is_empty())),
+            Query::Construct { .. } | Query::Describe { .. } => Err(SparqlError::Execution(
+                "CONSTRUCT and DESCRIBE are not evaluated yet".into(),
+            )),
         }
     }
 
-    /// Execute a SPARQL query
-    ///
-    /// TODO: Full implementation
-    pub fn query(&self, _query_str: &str) -> SparqlResult<SparqlResults> {
-        // TODO: Implement query execution
-        // 1. Parse query using SparqlParser
-        // 2. Optimize using optimizer
-        // 3. Execute using SparqlExecutor
-        // 4. Return results
-        Ok(SparqlResults::empty())
-    }
-
-    /// Execute a SPARQL UPDATE operation
-    ///
-    /// TODO: Full implementation
+    /// Execute a SPARQL UPDATE operation. Not implemented: refused rather
+    /// than reported as done, since a caller would read `Ok` as "written".
     pub fn update(&mut self, _update_str: &str) -> SparqlResult<()> {
-        // TODO: Implement update execution
-        Ok(())
+        Err(SparqlError::Execution("SPARQL UPDATE is not supported yet".into()))
+    }
+}
+
+/// The variables a SELECT returns, in the order it names them.
+fn projected(pattern: &spargebra::algebra::GraphPattern) -> Vec<String> {
+    use spargebra::algebra::GraphPattern as P;
+    match pattern {
+        P::Project { variables, .. } => variables.iter().map(|v| v.as_str().to_string()).collect(),
+        P::Distinct { inner } | P::Reduced { inner } | P::Slice { inner, .. } | P::OrderBy { inner, .. } => {
+            projected(inner)
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -124,21 +152,16 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    // The engine is a declared-but-unimplemented surface (see the TODOs).
-    // These pin what the stubs return today so a real implementation shows
-    // up as a deliberate change rather than a silent one.
-
     #[test]
-    fn stub_query_returns_empty_bindings_and_update_succeeds() {
+    fn update_is_refused_rather_than_reported_as_written() {
         let mut engine = SparqlEngine::new(RdfStore::new());
-        match engine.query("ASK { ?s ?p ?o }").unwrap() {
-            SparqlResults::Bindings { variables, solutions } => {
-                assert!(variables.is_empty() && solutions.is_empty())
-            }
-            other => panic!("expected empty bindings, got {other:?}"),
-        }
-        assert!(engine.update("INSERT DATA { <a:s> <a:p> <a:o> }").is_ok());
-        assert_eq!(engine.store.len(), 0, "the update stub writes nothing");
+        assert!(engine.update("INSERT DATA { <a:s> <a:p> <a:o> }").is_err());
+        // Nothing was written: asked through the engine, which no longer
+        // holds a second copy of its store to inspect.
+        assert!(matches!(
+            engine.query("ASK { ?s ?p ?o }"),
+            Ok(SparqlResults::Boolean(false))
+        ));
     }
 
     #[test]
@@ -152,14 +175,18 @@ mod tests {
         assert!(SparqlHttpEndpoint::default().start(1).await.is_ok());
     }
 
+    /// Was `stub_results_serialize_to_empty_text_in_every_format`, pinning the
+    /// stub that answered every format with "": JSON is now the W3C document,
+    /// and what is not serialised yet is refused rather than returned empty.
     #[test]
-    fn stub_results_serialize_to_empty_text_in_every_format() {
+    fn results_serialize_to_json_and_refuse_other_formats() {
         let r = SparqlResults::Boolean(true);
-        for f in [ResultFormat::Json, ResultFormat::Xml, ResultFormat::Csv, ResultFormat::Tsv] {
-            assert_eq!(r.serialize(f).unwrap(), "");
+        assert_eq!(r.serialize(ResultFormat::Json).unwrap(), r#"{"boolean":true,"head":{}}"#);
+        for f in [ResultFormat::Xml, ResultFormat::Csv, ResultFormat::Tsv] {
+            assert!(r.serialize(f).is_err(), "{f:?}");
         }
         let g = SparqlResults::Graph(vec![]);
-        assert!(matches!(g.clone(), SparqlResults::Graph(t) if t.is_empty()));
+        assert!(g.serialize(ResultFormat::Json).is_err(), "a graph is not a results document");
     }
 
     #[test]
@@ -172,6 +199,7 @@ mod tests {
         assert_eq!(SparqlParseError::Unsupported("f".into()).to_string(), "Unsupported feature: f");
         assert_eq!(ExecutionError::Query("g".into()).to_string(), "Query error: g");
         assert_eq!(ExecutionError::TypeMismatch("h".into()).to_string(), "Type mismatch: h");
+        assert_eq!(ExecutionError::Unsupported("k".into()).to_string(), "Unsupported SPARQL feature: k");
         assert_eq!(HttpError::Server("i".into()).to_string(), "Server error: i");
         assert_eq!(HttpError::InvalidRequest("j".into()).to_string(), "Invalid request: j");
     }

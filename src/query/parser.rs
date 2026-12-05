@@ -105,11 +105,44 @@ static PRATT_PARSER: LazyLock<PrattParser<Rule>> = LazyLock::new(|| {
         .op(Op::infix(Rule::pow_op, Assoc::Left))
 });
 
+/// What a grammar failure wanted and where, as one sentence (DX-06).
+///
+/// `pest` puts its caret diagram first and says what it expected on the last
+/// line, after the diagram. A reader -- or a client that keeps the first line
+/// -- saw only "Parse error:" and a position. This states the cause before the
+/// diagram, from the same `= expected ...` line pest prints, so the two cannot
+/// disagree; the diagram follows unchanged.
+fn syntax_cause(e: &pest::error::Error<Rule>) -> String {
+    let (line, column) = match e.line_col {
+        pest::error::LineColLocation::Pos(p) => p,
+        pest::error::LineColLocation::Span(start, _) => start,
+    };
+    let rendered = e.to_string();
+    let wanted = rendered
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("= "));
+    match wanted {
+        // A short list reads as a cause: "expected label", "expected node".
+        Some(w) if w.matches(", ").count() + w.matches(" or ").count() < 3 => {
+            format!("{w} at line {line}, column {column}.")
+        }
+        // A long one is grammar-rule names ("expected label_check, index_op,
+        // member_op, ..."): it stays in pest's last line, below the diagram,
+        // and the first line says only where.
+        Some(_) => format!(
+            "unexpected input at line {line}, column {column}; what could come there is listed below."
+        ),
+        None => format!("the query does not parse at line {line}, column {column}."),
+    }
+}
+
 /// Parser errors
 #[derive(Error, Debug)]
 pub enum ParseError {
     /// Pest parsing error
-    #[error("[{}] Parse error: {0}", crate::query::error_code::SYNTAX)]
+    #[error("[{}] Parse error: {}\n{0}", crate::query::error_code::SYNTAX, syntax_cause(.0))]
     PestError(#[from] pest::error::Error<Rule>),
 
     /// Semantic error
@@ -182,8 +215,16 @@ fn parse_clause_pipeline(input: &str) -> ParseResult<Query> {
         for inner in pair.into_inner() {
             match inner.as_rule() {
                 Rule::explain_clause => {
-                    query.explain = true;
-                    query.profile = inner.as_str().eq_ignore_ascii_case("PROFILE");
+                    // As `parse_query` sets them: PROFILE is not also EXPLAIN.
+                    // Both flags set made the executor's EXPLAIN branch answer
+                    // a PROFILE without running it.
+                    let profile = inner.as_str().to_uppercase().starts_with("PROFILE");
+                    query.profile = profile;
+                    query.explain = !profile;
+                    query.plan_json = inner.clone().into_inner().any(|p| p.as_rule() == Rule::explain_format);
+                    for p in inner.into_inner().filter(|p| p.as_rule() == Rule::explain_options) {
+                        parse_cypher_options(p, &mut query.plan_options)?;
+                    }
                 }
                 Rule::cypher_options => parse_cypher_options(inner, &mut query.plan_options)?,
                 Rule::pipeline_stmt => {
@@ -191,15 +232,22 @@ fn parse_clause_pipeline(input: &str) -> ParseResult<Query> {
                         match c.as_rule() {
                             Rule::match_clause | Rule::optional_match_clause => {
                                 let optional = c.as_rule() == Rule::optional_match_clause;
+                                let mut as_of = None;
                                 for p in c.into_inner() {
                                     if p.as_rule() == Rule::pattern {
                                         query.clauses.push(Clause::Match(MatchClause {
                                             pattern: parse_pattern(p)?,
                                             optional,
                                         }));
+                                    } else if p.as_rule() == Rule::as_of_clause {
+                                        as_of = Some(parse_as_of_clause(p)?);
                                     } else if p.as_rule() == Rule::using_hint {
                                         query.hints.push(parse_using_hint(p)?);
                                     }
+                                }
+                                if let (Some(at), Some(Clause::Match(m))) = (as_of, query.clauses.last()) {
+                                    let predicate = as_of_predicate(&m.pattern, &at)?;
+                                    query.clauses.push(Clause::Where(WhereClause { predicate }));
                                 }
                             }
                             Rule::where_clause => {
@@ -519,6 +567,18 @@ fn max_nesting_depth(input: &str) -> usize {
 }
 
 pub fn parse_query(input: &str) -> ParseResult<Query> {
+    parse_query_checked(input, true)
+}
+
+/// [`parse_query`] without the semantic checks of `validate`: the grammar's
+/// verdict only. For a caller that parses a fragment it will rewrite before
+/// it is a query -- a named subgraph's predicate names properties as bare
+/// variables (#337) -- and that validates the rewritten form itself.
+pub(crate) fn parse_query_unvalidated(input: &str) -> ParseResult<Query> {
+    parse_query_checked(input, false)
+}
+
+fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
     // Before any recursion, including pest's own. See `MAX_NESTING_DEPTH`.
     let depth = max_nesting_depth(input);
     let limit = nesting_limit();
@@ -584,6 +644,12 @@ pub fn parse_query(input: &str) -> ParseResult<Query> {
                             } else {
                                 query.explain = true;
                             }
+                            query.plan_json =
+                                inner.clone().into_inner().any(|p| p.as_rule() == Rule::explain_format);
+                            // `EXPLAIN (plan=2)` is `EXPLAIN CYPHER plan=2` (#2252).
+                            for p in inner.into_inner().filter(|p| p.as_rule() == Rule::explain_options) {
+                                parse_cypher_options(p, &mut query.plan_options)?;
+                            }
                         }
                         Rule::union_clause => {
                             // Check if UNION ALL (inner has "ALL" text)
@@ -620,8 +686,10 @@ pub fn parse_query(input: &str) -> ParseResult<Query> {
     // arity, CREATE over an already-bound variable. Reported as a parse
     // failure because that is what they are to a caller: the query was never
     // well-formed, and running it would answer a question nobody asked.
-    crate::query::validate::validate(&query)
-        .map_err(|e| ParseError::Coded { code: e.code(), message: e.to_string() })?;
+    if validate {
+        crate::query::validate::validate(&query)
+            .map_err(|e| ParseError::Coded { code: e.code(), message: e.to_string() })?;
+    }
 
     Ok(query)
 }
@@ -634,6 +702,10 @@ fn parse_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -> Pars
             }
             Rule::analyze_stmt => {
                 query.analyze = true;
+                query.analyze_label = inner
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::label)
+                    .map(|p| Label::new(unescape_name(p.as_str())));
             }
             Rule::show_hierarchy_indexes_stmt => {
                 query.show_hierarchy_indexes = true;
@@ -880,7 +952,15 @@ fn parse_cypher_options(pair: pest::iterators::Pair<Rule>, options: &mut crate::
         let key = kv.next().map(|p| p.as_str().to_string()).unwrap_or_default();
         let value = kv.next().map(|p| p.as_str().to_string()).unwrap_or_default();
         let lower = key.to_ascii_lowercase();
-        if !seen.insert(lower.clone()) {
+        // Twice in one group, or once here and once in another group of the
+        // same query (`CYPHER plan=1 EXPLAIN (plan=2)`): either way one of
+        // the two would be dropped without a word.
+        let already = match lower.as_str() {
+            "planner" => options.planner.is_some(),
+            "plan" => options.plan.is_some(),
+            _ => false,
+        };
+        if !seen.insert(lower.clone()) || already {
             return Err(ParseError::Coded { code: c::BAD_ARGUMENT, message: format!("CYPHER option `{key}` is given twice") });
         }
         match lower.as_str() {
@@ -1275,6 +1355,7 @@ fn parse_create_vector_index_statement(pair: pest::iterators::Pair<Rule>, query:
     let mut similarity = "cosine".to_string(); // Default
     let mut quantization = Quantization::None; // NDS-09; unchanged unless asked for
     let mut params = crate::vector::HnswParams::default(); // #1971
+    let mut kind = crate::vector::IndexKind::Hnsw; // #1975
 
     for inner in pair.into_inner() {
         match inner.as_rule() {
@@ -1299,8 +1380,10 @@ fn parse_create_vector_index_statement(pair: pest::iterators::Pair<Rule>, query:
                 // 1536-dimension index, and the mismatch only surfaced later
                 // against the caller's *vector*, which is the wrong thing to
                 // blame (#474).
-                const ACCEPTED: [&str; 6] =
-                    ["dimensions", "similarity", "quantization", "m", "ef_construction", "ef"];
+                const ACCEPTED: [&str; 9] = [
+                    "dimensions", "similarity", "quantization", "m", "ef_construction", "ef",
+                    "kind", "nlist", "nprobe",
+                ];
                 let mut unknown: Vec<&String> = options_map
                     .keys()
                     .filter(|k| !ACCEPTED.contains(&k.as_str()))
@@ -1315,7 +1398,8 @@ fn parse_create_vector_index_statement(pair: pest::iterators::Pair<Rule>, query:
                     return Err(ParseError::SemanticError(format!(
                         "CREATE VECTOR INDEX: unknown option {listed}. Accepted options are \
 `dimensions` (integer), `similarity` (string), `quantization` (string), \
-`m`, `ef_construction` and `ef` (integers)."
+`kind` (string), `m`, `ef_construction` and `ef` (integers, HNSW), \
+`nlist` and `nprobe` (integers, IVF)."
                     )));
                 }
 
@@ -1342,6 +1426,40 @@ fn parse_create_vector_index_statement(pair: pest::iterators::Pair<Rule>, query:
                     .validate()
                     .map_err(|e| ParseError::SemanticError(format!("CREATE VECTOR INDEX: {e}")))?;
 
+                // The index kind (#1975). Each kind's parameters are refused
+                // on the other: an option the index ignores would build one
+                // the caller did not ask for, as above.
+                if let Some(value) = options_map.get("kind") {
+                    kind = match value {
+                        PropertyValue::String(s) => crate::vector::IndexKind::parse(s).ok_or_else(|| {
+                            ParseError::SemanticError(format!(
+                                "CREATE VECTOR INDEX: unknown `kind` {s:?}. Accepted values are `hnsw` and `ivf`."
+                            ))
+                        })?,
+                        other => {
+                            return Err(ParseError::SemanticError(format!(
+                                "CREATE VECTOR INDEX: `kind` must be a string, got {other:?}"
+                            )))
+                        }
+                    };
+                }
+                let foreign: &[&str] = match kind {
+                    crate::vector::IndexKind::Hnsw => &["nlist", "nprobe"],
+                    crate::vector::IndexKind::Ivf(_) => &["m", "ef_construction", "ef"],
+                };
+                if let Some(key) = foreign.iter().find(|k| options_map.contains_key(**k)) {
+                    return Err(ParseError::SemanticError(format!(
+                        "CREATE VECTOR INDEX: `{key}` does not apply to a `kind: '{}'` index",
+                        kind.name()
+                    )));
+                }
+                if let crate::vector::IndexKind::Ivf(ref mut ivf) = kind {
+                    ivf.nlist = positive("nlist")?;
+                    ivf.nprobe = positive("nprobe")?;
+                }
+                kind.validate()
+                    .map_err(|e| ParseError::SemanticError(format!("CREATE VECTOR INDEX: {e}")))?;
+
                 if let Some(value) = options_map.get("dimensions") {
                     match value {
                         PropertyValue::Integer(d) if *d > 0 => dimensions = *d as usize,
@@ -1363,7 +1481,7 @@ fn parse_create_vector_index_statement(pair: pest::iterators::Pair<Rule>, query:
                             None => {
                                 return Err(ParseError::SemanticError(format!(
                                     "CREATE VECTOR INDEX: unknown `quantization` {s:?}. \
-Accepted values are `none` and `fp16`."
+Accepted values are `none`, `fp16` and `int8`."
                                 )))
                             }
                         },
@@ -1393,6 +1511,7 @@ Accepted values are `none` and `fp16`."
         index_name,
         quantization,
         params,
+        kind,
         label: label.ok_or_else(|| ParseError::SemanticError("Missing label in CREATE VECTOR INDEX".to_string()))?,
         property_key: property_key.ok_or_else(|| ParseError::SemanticError("Missing property key in CREATE VECTOR INDEX".to_string()))?,
         dimensions,
@@ -1644,6 +1763,36 @@ fn and_conjuncts(e: &Expression, out: &mut Vec<Expression>) {
     }
 }
 
+/// AND a WHERE into the block it belongs to: `post_with_where_clause` after a
+/// `WITH`, else `where_clause`. A WHERE that follows an OPTIONAL MATCH is also
+/// recorded against that pattern, conjunct by conjunct (#1231).
+fn merge_where(query: &mut Query, parsed: WhereClause, after_optional: Option<Pattern>) {
+    if let Some(pattern) = after_optional {
+        let mut conjuncts = Vec::new();
+        and_conjuncts(&parsed.predicate, &mut conjuncts);
+        for c in conjuncts {
+            query.optional_where.push((pattern.clone(), c));
+        }
+    }
+    let target = if query.with_split_index.is_some() {
+        &mut query.post_with_where_clause
+    } else {
+        &mut query.where_clause
+    };
+    match target.take() {
+        Some(existing) => {
+            *target = Some(WhereClause {
+                predicate: Expression::Binary {
+                    left: Box::new(existing.predicate),
+                    op: BinaryOp::And,
+                    right: Box::new(parsed.predicate),
+                },
+            });
+        }
+        None => *target = Some(parsed),
+    }
+}
+
 fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -> ParseResult<()> {
     // The pattern of the OPTIONAL MATCH the next clause follows, if it is one:
     // its WHERE belongs to it (#1231).
@@ -1654,30 +1803,31 @@ fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -
             after_optional = None;
         }
         match rule {
-            Rule::match_clause => {
+            Rule::match_clause | Rule::optional_match_clause => {
+                let optional = rule == Rule::optional_match_clause;
+                let mut as_of = None;
                 for mc_inner in inner.into_inner() {
                     if mc_inner.as_rule() == Rule::pattern {
                         query.match_clauses.push(MatchClause {
                             pattern: parse_pattern(mc_inner)?,
-                            optional: false,
+                            optional,
                         });
+                    } else if mc_inner.as_rule() == Rule::as_of_clause {
+                        as_of = Some(parse_as_of_clause(mc_inner)?);
                     } else if mc_inner.as_rule() == Rule::using_hint {
                         query.hints.push(parse_using_hint(mc_inner)?);
                     }
                 }
-            }
-            Rule::optional_match_clause => {
-                for mc_inner in inner.into_inner() {
-                    if mc_inner.as_rule() == Rule::pattern {
-                        query.match_clauses.push(MatchClause {
-                            pattern: parse_pattern(mc_inner)?,
-                            optional: true,
-                        });
-                    } else if mc_inner.as_rule() == Rule::using_hint {
-                        query.hints.push(parse_using_hint(mc_inner)?);
-                    }
+                let pattern = query.match_clauses.last().map(|m| m.pattern.clone());
+                if let (Some(at), Some(pattern)) = (as_of, pattern.as_ref()) {
+                    // Exactly as if the user had written the WHERE: an
+                    // OPTIONAL MATCH keeps its row and nulls what fails.
+                    let predicate = as_of_predicate(pattern, &at)?;
+                    merge_where(query, WhereClause { predicate }, optional.then(|| pattern.clone()));
                 }
-                after_optional = query.match_clauses.last().map(|m| m.pattern.clone());
+                if optional {
+                    after_optional = pattern;
+                }
             }
             Rule::where_clause => {
                 // Cypher permits a `WHERE` after each `MATCH`. The planner
@@ -1688,30 +1838,7 @@ fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -
                 // predicate. Dropping the first WHERE was behind OM27's
                 // timeout + wrong-semantics on the v1.0 mega benchmark.
                 let parsed = parse_where_clause(inner)?;
-                if let Some(pattern) = after_optional.take() {
-                    let mut conjuncts = Vec::new();
-                    and_conjuncts(&parsed.predicate, &mut conjuncts);
-                    for c in conjuncts {
-                        query.optional_where.push((pattern.clone(), c));
-                    }
-                }
-                let target = if query.with_split_index.is_some() {
-                    &mut query.post_with_where_clause
-                } else {
-                    &mut query.where_clause
-                };
-                match target.take() {
-                    Some(existing) => {
-                        *target = Some(WhereClause {
-                            predicate: Expression::Binary {
-                                left: Box::new(existing.predicate),
-                                op: BinaryOp::And,
-                                right: Box::new(parsed.predicate),
-                            },
-                        });
-                    }
-                    None => *target = Some(parsed),
-                }
+                merge_where(query, parsed, after_optional.take());
             }
             Rule::with_clause => {
                 if query.with_clause.is_some() {
@@ -2730,6 +2857,78 @@ fn parse_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<PropertyValue> 
     }
 
     Ok(PropertyValue::Null)
+}
+
+/// The property that opens an entity's valid-time period, read by `AS OF`.
+pub const VALID_FROM: &str = "valid_from";
+/// The property that closes an entity's valid-time period, read by `AS OF`.
+pub const VALID_TO: &str = "valid_to";
+
+fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
+    match pair.into_inner().find(|p| p.as_rule() == Rule::expression) {
+        Some(e) => parse_expression(e),
+        None => Err(ParseError::SemanticError("AS OF needs a point in time".to_string())),
+    }
+}
+
+/// `MATCH <pattern> AS OF <at>` as a predicate (NDS-03, #1663).
+///
+/// Every node and relationship the pattern names must be valid at `<at>`:
+/// its period is `[valid_from, valid_to)`, so it holds `<at>` when
+/// `valid_from <= <at> < valid_to`. A missing bound is open, so an entity
+/// with neither property is valid at every time -- data written before
+/// anyone thought about time does not vanish from an `AS OF` query.
+///
+/// This is valid time (when a fact holds in the world), which is spec 04's H1
+/// for NDS-03. Transaction time -- the graph as the database held it at a past
+/// moment -- is H2/H3 and is not what this reads.
+///
+/// A variable-length relationship binds a list, not one relationship, so it
+/// is not filtered; the nodes either side of it are. Anonymous elements have
+/// no name to filter on, so a pattern naming nothing is refused rather than
+/// running as though `AS OF` were not there.
+fn as_of_predicate(pattern: &Pattern, at: &Expression) -> ParseResult<Expression> {
+    let mut names: Vec<&str> = Vec::new();
+    fn add<'a>(names: &mut Vec<&'a str>, v: &'a Option<String>) {
+        if let Some(v) = v {
+            if !names.contains(&v.as_str()) {
+                names.push(v.as_str());
+            }
+        }
+    }
+    for path in &pattern.paths {
+        add(&mut names, &path.start.variable);
+        for seg in &path.segments {
+            if seg.edge.length.is_none() {
+                add(&mut names, &seg.edge.variable);
+            }
+            add(&mut names, &seg.node.variable);
+        }
+    }
+    let prop = |v: &str, p: &str| Expression::Property { variable: v.to_string(), property: p.to_string() };
+    let bin = |l: Expression, op: BinaryOp, r: Expression| Expression::Binary {
+        left: Box::new(l),
+        op,
+        right: Box::new(r),
+    };
+    let open_or = |v: &str, p: &str, op: BinaryOp| {
+        bin(
+            Expression::Unary { op: UnaryOp::IsNull, expr: Box::new(prop(v, p)) },
+            BinaryOp::Or,
+            bin(prop(v, p), op, at.clone()),
+        )
+    };
+    names
+        .into_iter()
+        .flat_map(|v| [open_or(v, VALID_FROM, BinaryOp::Le), open_or(v, VALID_TO, BinaryOp::Gt)])
+        .reduce(|l, r| bin(l, BinaryOp::And, r))
+        .ok_or_else(|| {
+            ParseError::SemanticError(
+                "AS OF filters the nodes and relationships the pattern names; \
+                 this pattern names none -- give one a variable, e.g. `MATCH (n:N) AS OF ...`"
+                    .to_string(),
+            )
+        })
 }
 
 fn parse_where_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<WhereClause> {

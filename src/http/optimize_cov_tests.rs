@@ -119,10 +119,10 @@ async fn the_algorithm_catalogue_lists_every_solver_once() {
     let (status, json) = get_json(app(), "/optimize/algorithms").await;
     assert_eq!(status, StatusCode::OK);
     let algos = json.as_array().unwrap();
-    assert_eq!(algos.len(), 24);
+    assert_eq!(algos.len(), 27);
     let ids: std::collections::HashSet<&str> =
         algos.iter().map(|a| a["id"].as_str().unwrap()).collect();
-    assert_eq!(ids.len(), 24, "duplicate ids");
+    assert_eq!(ids.len(), 27, "duplicate ids");
     let nsga2 = algos.iter().find(|a| a["id"] == "nsga2").unwrap();
     assert_eq!(nsga2["multi_objective"], true);
     assert_eq!(nsga2["family"], "multi-objective");
@@ -401,6 +401,7 @@ fn every_single_objective_solver_runs_on_every_single_objective_benchmark() {
         "pso",
         "de",
         "lshade",
+        "cmaes",
         "ga",
     ];
     for algo in algos {
@@ -550,7 +551,7 @@ fn no_uc2_front_point_is_infeasible_when_reported_feasible() {
 
 #[test]
 fn every_multi_objective_solver_runs_on_every_multi_objective_benchmark() {
-    let algos = ["mo_bmr", "mo_bwr", "mo_bmwr", "mo_rao_de", "nsga2"];
+    let algos = ["mo_bmr", "mo_bwr", "mo_bmwr", "mo_rao_de", "nsga2", "spea2", "moead"];
     for bench in multi_objective_benchmarks() {
         for algo in algos {
             let out = run_solver(algo, true, bench, 2, 0, cfg(), Some(5))
@@ -848,8 +849,8 @@ async fn a_heavier_solve_reports_a_longer_time_than_a_tiny_one() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn total_time_ms_excludes_time_spent_waiting_for_the_stream_reader() {
     // 257 iterations exceed the 256-slot channel, so the emitter blocks
-    // until the stream is read. Keep the solve small enough to finish before
-    // the deliberate reader delay on slower CI platforms.
+    // until the stream is read. Keep the deliberate reader delay well above
+    // the solve time so the test can distinguish the two on slower CI hosts.
     let app = app();
     let wall_started = std::time::Instant::now();
     let job = start_job(
@@ -857,7 +858,7 @@ async fn total_time_ms_excludes_time_spent_waiting_for_the_stream_reader() {
         r#"{"algorithm":"jaya","benchmark":"sphere","population_size":2,"iterations":257,"dim":1,"seed":5}"#,
     )
     .await;
-    let delay_ms = 1_500.0;
+    let delay_ms = 10_000.0;
     tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
     let (_, events) = stream_events(app, &job).await;
     let wall_ms = wall_started.elapsed().as_secs_f64() * 1_000.0;
@@ -907,7 +908,7 @@ async fn error_and_cancel_events_carry_no_time() {
 async fn every_algorithm_reports_a_measured_time_over_http() {
     let (_, algos) = get_json(app(), "/optimize/algorithms").await;
     let algos = algos.as_array().unwrap();
-    assert_eq!(algos.len(), 24);
+    assert_eq!(algos.len(), 27);
     for a in algos {
         let id = a["id"].as_str().unwrap();
         let bench = if a["multi_objective"].as_bool().unwrap() {
@@ -1052,6 +1053,7 @@ fn checking_the_answer_is_not_billed_to_the_budget() {
         cfg(),
         Some(3),
         Budget::default(),
+        None,
     )
     .unwrap();
     let population = cfg().population_size as u64;
@@ -1062,4 +1064,38 @@ fn checking_the_answer_is_not_billed_to_the_budget() {
         "Jaya: one population, then one per iteration"
     );
     assert_eq!(out.stopped_by, StopReason::Iterations);
+}
+
+/// A fixed-size benchmark refuses a `dim` it cannot honour (OPT-11, #1798).
+/// `uc2_dosing` is 6 variables whatever is asked; a request for 10000 used to
+/// run 6 and answer 200, so the caller could not tell it was not scaled.
+#[tokio::test]
+async fn a_fixed_size_benchmark_refuses_a_dim_it_cannot_honour() {
+    for (algorithm, benchmark, size) in
+        [("nsga2", "uc2_dosing", 6), ("nsga2", "zdt1", 30), ("nsga2", "dtlz1", 7)]
+    {
+        let body = format!(
+            r#"{{"algorithm":"{algorithm}","benchmark":"{benchmark}","population_size":4,"iterations":1,"dim":10000}}"#
+        );
+        let (s, m) = post(app(), "/optimize/solve", &body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{benchmark}: {m}");
+        assert!(
+            m.contains(&format!("fixed size of {size} variables")) && m.contains("10000"),
+            "{benchmark}: {m}"
+        );
+        // Its own size is not a change, so it is still accepted.
+        let body = format!(
+            r#"{{"algorithm":"{algorithm}","benchmark":"{benchmark}","population_size":4,"iterations":1,"dim":{size}}}"#
+        );
+        let (s, m) = post(app(), "/optimize/solve", &body).await;
+        assert_eq!(s, StatusCode::OK, "{benchmark} at its own size: {m}");
+    }
+    // A single-objective benchmark is defined at any size and still takes one.
+    let (s, m) = post(
+        app(),
+        "/optimize/solve",
+        r#"{"algorithm":"jaya","benchmark":"sphere","population_size":4,"iterations":1,"dim":10000}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{m}");
 }

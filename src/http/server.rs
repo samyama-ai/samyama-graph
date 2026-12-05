@@ -18,10 +18,10 @@ use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 use super::handler::{
-    query_handler, export_handler, import_parquet_handler, status_handler, memory_handler, metrics_handler, schema_handler, sample_handler,
+    query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
-    set_enrich_policy_handler, enrich_handler, verify_handler,
+    set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
     nlq_handler, algorithm_catalog_handler,
 };
 use super::vector::{list_indexes_handler, create_index_handler, search_handler};
@@ -197,20 +197,30 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::auth::Role {
     use crate::auth::Role;
     use axum::http::Method;
+    // The slow-query log holds query text from every tenant, literals
+    // included, so reading it is an operator's view, not a reader's (#2079).
     if path.starts_with("/api/tenants")
         || path == "/api/snapshot/import"
         || path == "/api/enrich/policy"
+        || path == "/api/retract"
+        || path == "/api/slowlog"
     {
         return Role::Admin;
     }
     if *method == Method::POST
         && (path.starts_with("/api/import/")
             || path == "/api/enrich"
+            || path == "/api/verify"
             || path == "/api/vector/indexes")
     {
         return Role::Write;
     }
     if *method == Method::PUT && path == "/api/structure" {
+        return Role::Write;
+    }
+    // Defining or dropping a named subgraph changes the tenant graph's
+    // catalog (#337).
+    if (*method == Method::POST || *method == Method::DELETE) && path.starts_with("/api/subgraphs") {
         return Role::Write;
     }
     Role::Read
@@ -385,6 +395,38 @@ async fn serve_tls(
 #[derive(Clone, Debug)]
 pub struct Subject(pub crate::auth::Credential);
 
+/// What `POST /api/query` tells the audit layer about the statement it ran
+/// (#2081): the layer never reads the body, so it cannot work these out.
+#[derive(Clone, Debug)]
+pub struct AuditedQuery {
+    pub tenant: String,
+    pub is_write: bool,
+    pub query_hash: String,
+}
+
+/// Entity-level details supplied by a handler that can describe an agent
+/// mutation without teaching the outer audit middleware to parse bodies.
+#[derive(Clone, Debug)]
+pub struct AuditedChange {
+    pub statement: String,
+    pub node_ids: Vec<u64>,
+    pub edge_ids: Vec<u64>,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
+
+/// Request marker present only when the server has an audit log configured.
+#[derive(Clone, Copy, Debug)]
+pub struct AuditEnabled;
+
+/// SHA-256 of a statement, hex. Enough to tell two writes apart or to match one
+/// against a known query, without the text, which carries the data. One
+/// function for both protocols, so the same statement hashes the same on each.
+pub fn query_hash(query: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(query.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Append-only record of every request that can change state (REL-08).
 ///
 /// One JSON object per line, flushed on every write. An audit log buffered in
@@ -414,16 +456,40 @@ impl AuditLog {
     /// Record one entry. Failures are reported and do not fail the request:
     /// a full disk must not become a denial of service on the API, and the
     /// warning is what says the log has a hole.
-    fn record(&self, subject: &str, method: &str, path: &str, status: u16) {
-        let line = format!(
-            "{{\"at\":\"{}\",\"protocol\":\"http\",\"subject\":{},\"method\":\"{}\",\"path\":{},\"status\":{}}}\n",
-            chrono::Utc::now().to_rfc3339(),
-            serde_json::to_string(subject).unwrap_or_else(|_| "\"?\"".into()),
-            method,
-            serde_json::to_string(path).unwrap_or_else(|_| "\"?\"".into()),
-            status,
-        );
-        self.append(&line);
+    /// `query` is what the query handler reported about the statement, or
+    /// `None` for a route that runs no statement or a request refused before
+    /// the handler ran. Its three fields are then `null`: unknown, which is not
+    /// the same as "not a write", and the entry is kept either way.
+    fn record(
+        &self,
+        subject: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        query: Option<&AuditedQuery>,
+        change: Option<&AuditedChange>,
+    ) {
+        let mut entry = serde_json::json!({
+            "at": chrono::Utc::now().to_rfc3339(),
+            "protocol": "http",
+            "subject": subject,
+            "method": method,
+            "path": path,
+            "status": status,
+            "tenant": query.map(|q| q.tenant.as_str()),
+            "is_write": query.map(|q| q.is_write),
+            "query_hash": query.map(|q| q.query_hash.as_str()),
+        });
+        if let Some(change) = change {
+            // Details are present only for handlers that can supply an
+            // entity-level diff. Ordinary Cypher literals remain out of logs.
+            entry["statement"] = serde_json::json!(&change.statement);
+            entry["node_ids"] = serde_json::json!(&change.node_ids);
+            entry["edge_ids"] = serde_json::json!(&change.edge_ids);
+            entry["before"] = change.before.clone();
+            entry["after"] = change.after.clone();
+        }
+        self.append(&format!("{entry}\n"));
     }
 
     /// Record one RESP write (#2081). `query_hash` is the SHA-256 of the
@@ -471,9 +537,11 @@ impl AuditLog {
 /// is added rather than the day someone remembers.
 ///
 /// The consequence, stated rather than hidden: a **read** submitted as
-/// `POST /api/query` is recorded too. Telling it apart means parsing Cypher in
-/// a middleware, and an audit log that occasionally over-records is worth more
-/// than one that occasionally misses a write.
+/// `POST /api/query` is recorded too, since an audit log that occasionally
+/// over-records is worth more than one that occasionally misses a write. It is
+/// recorded with `is_write: false`, which the query handler reports on the
+/// response along with the graph and the statement's hash (#2081), so a reader
+/// can filter the writes without this layer parsing Cypher.
 ///
 /// The body is never recorded. It carries the query, which carries the data.
 async fn audit(
@@ -489,6 +557,8 @@ async fn audit(
     }
     let path = req.uri().path().to_string();
 
+    let mut req = req;
+    req.extensions_mut().insert(AuditEnabled);
     let res = next.run(req).await;
     // Read off the *response*: this layer is outermost, so the credential layer
     // has not run yet when the request passes through it on the way in.
@@ -499,7 +569,9 @@ async fn audit(
         .get::<Subject>()
         .map(|s| s.0.name.clone())
         .unwrap_or_else(|| "unauthenticated".to_string());
-    log.record(&subject, method.as_str(), &path, res.status().as_u16());
+    let query = res.extensions().get::<AuditedQuery>();
+    let change = res.extensions().get::<AuditedChange>();
+    log.record(&subject, method.as_str(), &path, res.status().as_u16(), query, change);
     res
 }
 
@@ -518,6 +590,49 @@ fn is_loopback(host: &str) -> bool {
 /// the default. `CorsLayer::permissive()` was the previous behaviour and it
 /// accepts any origin with credentials-free requests — enough for a page on the
 /// open web to drive `/api/query`, which executes arbitrary Cypher (#1328).
+/// The request's id, as `request_context` settled it, for anything inside
+/// that wants to name the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestId(pub String);
+
+/// Give every request an id and run it inside a `request` span (#2076).
+///
+/// The caller's `X-Request-Id` is kept when it is a plausible id, else one is
+/// made; either way it is returned in `X-Request-Id` on the response, so a
+/// caller can quote it, and every log event the request causes -- the
+/// slow-query warning included -- carries it.
+pub async fn request_context(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use crate::logging::{accept_request_id, new_request_id, request_span, REQUEST_ID_HEADER};
+    use tracing::Instrument;
+
+    let id = req
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(accept_request_id)
+        .map(str::to_string)
+        .unwrap_or_else(new_request_id);
+    let span = request_span(&id, "http");
+    // A caller's W3C `traceparent` makes this span part of its trace (#2077).
+    #[cfg(feature = "otel")]
+    crate::otel::continue_trace(&span, req.headers());
+    span.record("method", req.method().as_str());
+    span.record("path", req.uri().path());
+    req.extensions_mut().insert(RequestId(id.clone()));
+
+    let mut res = next.run(req).instrument(span).await;
+    // Accepted ids are ASCII letters, digits and four punctuation marks, and
+    // made ones are hex, so this cannot fail; if it ever did, the response
+    // goes out without the header rather than not at all.
+    if let Ok(v) = axum::http::HeaderValue::from_str(&id) {
+        res.headers_mut().insert(REQUEST_ID_HEADER, v);
+    }
+    res
+}
+
 fn cors_layer(origins: &[String]) -> CorsLayer {
     if origins.is_empty() {
         return CorsLayer::new();
@@ -536,6 +651,68 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
         .allow_origin(parsed)
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any)
+        // A browser hides response headers from script unless they are
+        // exposed; the request id is for the caller to read (#2076).
+        .expose_headers([axum::http::HeaderName::from_static(
+            crate::logging::REQUEST_ID_HEADER,
+        )])
+}
+
+/// The largest plain-text error body `json_error_body` reads. A framework
+/// rejection is a sentence; anything longer is left as it is.
+const PLAIN_ERROR_LIMIT: usize = 64 * 1024;
+
+/// An error answered as `text/plain`, re-answered as `{"error": "<the text>"}`
+/// (API-01, #1723).
+///
+/// The handlers answer every error as JSON. The ones that did not came from
+/// axum's extractors, which refuse a request before the handler runs -- broken
+/// JSON, a missing field, a body that is not JSON, a multipart body with no
+/// boundary, a query string missing a parameter -- and say so in plain text.
+/// A client generated from the OpenAPI document parses `{"error": ...}` and
+/// failed on exactly the answer meant to tell it what it got wrong.
+///
+/// The status of those rejections is made **400**, the one handlers already
+/// use for a request they cannot act on: axum used 400, 415 or 422 depending on
+/// which extractor refused, so a missing `query` was 422 while a missing
+/// `nodes` was 400. The message still says which it was. Other statuses keep
+/// theirs: 413 is a size limit, not a malformed request, and a 5xx is ours.
+///
+/// Only `text/plain` error answers are touched. A JSON error, any success, and
+/// `/metrics` (a 200 in Prometheus's text format) pass through unchanged.
+async fn json_error_body(resp: axum::response::Response) -> axum::response::Response {
+    use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+    let status = resp.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let plain = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/plain"));
+    if !plain {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, PLAIN_ERROR_LIMIT).await else {
+        return (status, axum::Json(serde_json::json!({ "error": status.to_string() })))
+            .into_response();
+    };
+    let message = String::from_utf8_lossy(&bytes).trim().to_string();
+    let message = if message.is_empty() { status.to_string() } else { message };
+    parts.status = match status {
+        axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE | axum::http::StatusCode::UNPROCESSABLE_ENTITY => axum::http::StatusCode::BAD_REQUEST,
+        other => other,
+    };
+    parts.headers.remove(CONTENT_TYPE);
+    parts.headers.remove(CONTENT_LENGTH);
+    let json = axum::Json(serde_json::json!({ "error": message })).into_response();
+    let (json_parts, json_body) = json.into_parts();
+    for (k, v) in json_parts.headers.iter() {
+        parts.headers.insert(k.clone(), v.clone());
+    }
+    axum::response::Response::from_parts(parts, json_body)
 }
 
 /// Shared application state for HTTP routes
@@ -632,7 +809,12 @@ impl AppState {
         graph: &str,
         body: impl FnOnce(&mut GraphStore) -> T,
     ) -> T {
-        let mut store = self.store.write().await;
+        use tracing::Instrument;
+        // Stages of the request's trace (#2077): the wait for the writer's
+        // lock is where contention shows.
+        let mut store = crate::store_lock::write(&self.store)
+            .instrument(tracing::debug_span!("samyama.lock.acquire", mode = "write"))
+            .await;
         if let Some(pm) = &self.persistence {
             store.enable_write_log();
             // The quota, resolved before the body runs. Checked here it is
@@ -644,8 +826,13 @@ impl AppState {
         let out = body(&mut store);
         if let Some(pm) = &self.persistence {
             let mutations = store.take_write_log();
+            let _persist =
+                tracing::debug_span!("samyama.storage.persist", mutations = mutations.len() as i64, entities = tracing::field::Empty).entered();
             match pm.apply_mutations(graph, &store, &mutations) {
-                Ok(n) => tracing::debug!("persisted {n} entities from {} mutations", mutations.len()),
+                Ok(n) => {
+                    _persist.record("entities", n as i64);
+                    tracing::debug!("persisted {n} entities from {} mutations", mutations.len())
+                }
                 Err(e) => {
                     // `mutate` returns the body's own value and has no channel
                     // for an error, so the handler cannot be told here. What it
@@ -918,11 +1105,25 @@ impl HttpServer {
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
             .route("/api/enrich", post(enrich_handler))
             .route("/api/verify", post(verify_handler))
+            .route("/api/retract", post(retract_handler))
             .route("/api/nlq", post(nlq_handler))
             .route("/api/status", get(status_handler))
+            .route("/api/sparql", post(super::sparql::sparql_handler))
+            .route("/api/changes", get(changes_handler))
             .route("/api/memory", get(memory_handler))
             .route("/metrics", get(metrics_handler))
+            .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
+            .route(
+                "/api/subgraphs",
+                get(super::subgraphs::list_subgraphs_handler)
+                    .post(super::subgraphs::create_subgraph_handler),
+            )
+            .route(
+                "/api/subgraphs/:name",
+                get(super::subgraphs::get_subgraph_handler)
+                    .delete(super::subgraphs::delete_subgraph_handler),
+            )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
             .route("/api/sample", post(sample_handler))
             .route(
@@ -951,6 +1152,11 @@ impl HttpServer {
         if let Some(tm) = self.tenants.as_ref() {
             app = app.merge(super::tenants::router(Arc::clone(tm), Arc::clone(&embed_cache)));
         }
+
+        // Every error answer is the JSON `{"error": ...}` the OpenAPI document
+        // declares (API-01, #1723). Innermost of the cross-cutting layers, so
+        // it sees every route's answer, the merged routers' included.
+        app = app.layer(axum::middleware::map_response(json_error_body));
 
         // Authentication goes on *before* CORS, which makes it the inner layer:
         // layers apply outermost-last, so the last `.layer()` call runs first.
@@ -1007,7 +1213,9 @@ impl HttpServer {
             }));
         }
 
-        app
+        // Outside everything, the audit layer included, so a request refused
+        // for its credential still has an id and its log lines still carry it.
+        app.layer(axum::middleware::from_fn(request_context))
     }
 }
 
@@ -1130,7 +1338,7 @@ mod tests {
 
         // Write through the state
         {
-            let mut store = state.store.write().await;
+            let mut store = crate::store_lock::write(&state.store).await;
             let n = store.create_node("Test");
             store.get_node_mut(n).unwrap().set_property("key", "value");
         }
@@ -1138,7 +1346,7 @@ mod tests {
         // Read through a clone
         let cloned = state.clone();
         {
-            let store = cloned.store.read().await;
+            let store = crate::store_lock::read(&cloned.store).await;
             assert_eq!(store.node_count(), 1);
         }
     }

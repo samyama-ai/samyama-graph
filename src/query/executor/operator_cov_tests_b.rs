@@ -1092,6 +1092,28 @@ fn unknown_algorithms_get_a_hint_and_the_catalogue() {
 }
 
 #[test]
+fn unknown_algorithm_lists_every_catalogued_name() {
+    // #2013: the list was typed by hand and named 11 of the algorithms that dispatch.
+    let (mut store, _) = path4();
+    let e = algo_err(&mut store, "algo.zzz", vec![]);
+    // Names, with any `(args)` signature split off: `shortestPath(source, target)`.
+    let listed: std::collections::HashSet<&str> = e
+        .split("Available: ")
+        .nth(1)
+        .and_then(|rest| rest.split(" (arguments").next())
+        .unwrap_or_else(|| panic!("no Available list: {e}"))
+        .split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_'))
+        .collect();
+    let missing: Vec<&str> = super::super::algorithm_catalog::ALGORITHM_CATALOG
+        .iter()
+        .map(|entry| entry.name.trim_start_matches("algo."))
+        .filter(|name| !listed.contains(name))
+        .collect();
+    assert!(missing.is_empty(), "not in the Available list: {missing:?}");
+    assert!(e.contains("GET /api/algorithms/catalog"), "{e}");
+}
+
+#[test]
 fn mutating_algorithms_are_refused_on_the_read_path() {
     let (store, _) = path4();
     for name in ["algo.or.solve", "algo.fastRP", "algo.node2vec"] {
@@ -1167,7 +1189,8 @@ fn unknown_config_keys_are_refused_naming_the_rest() {
         "{e}"
     );
     assert!(
-        e.contains("This algorithm reads: damping, iterations"),
+        // `incremental` since ALGO-14 (#1697).
+        e.contains("This algorithm reads: damping, incremental, iterations"),
         "{e}"
     );
     let e = algo_err(&mut store, "algo.wcc", vec![lmap(&[("bogus", pint(1))])]);
@@ -2082,7 +2105,7 @@ fn fastrp_writes_embeddings_and_validates_config() {
         other => panic!("{other:?}"),
     }
     match store.node_property(NodeId::new(ids[0] as u64), "emb") {
-        Some(PropertyValue::Array(v)) => assert_eq!(v.len(), 4),
+        Some(PropertyValue::Vector(v)) => assert_eq!(v.len(), 4),
         other => panic!("{other:?}"),
     }
     for (cfg, want) in [
@@ -2127,7 +2150,7 @@ fn node2vec_writes_embeddings_and_validates_config() {
     .unwrap();
     assert_eq!(rows.len(), 3);
     match store.node_property(NodeId::new(ids[1] as u64), "n2v") {
-        Some(PropertyValue::Array(v)) => assert_eq!(v.len(), 3),
+        Some(PropertyValue::Vector(v)) => assert_eq!(v.len(), 3),
         other => panic!("{other:?}"),
     }
     let rows = run_algo_mut(
@@ -2223,7 +2246,7 @@ fn or_solve_every_single_objective_solver_dispatches() {
     for name in [
         "Rao1", "Rao2", "Rao3", "QORao", "TLBO", "ITLBO", "GOTLBO", "SAMPJaya", "QOJaya",
         "EHRJaya", "BMR", "BWR", "BMWR", "PSO", "DE", "GA", "SA", "ABC", "GSA", "HS", "FPA",
-        "Firefly", "Cuckoo", "GWO", "Bat", "SAPHR", "LSHADE",
+        "Firefly", "Cuckoo", "GWO", "Bat", "SAPHR", "LSHADE", "CMAES",
     ] {
         let mut store = solve_store();
         let rows = run_algo_mut(
@@ -2271,7 +2294,7 @@ fn or_solve_multi_objective_without_cost_properties_is_refused() {
 
 #[test]
 fn or_solve_multi_objective_reports_a_front() {
-    for name in ["NSGA2", "MOTLBO", "MOBMWR", "MORaoDE"] {
+    for name in ["NSGA2", "MOTLBO", "MOBMWR", "MORaoDE", "SPEA2", "MOEAD"] {
         let mut store = solve_store();
         let rows = run_algo_mut(
             &mut store,
@@ -2339,7 +2362,7 @@ fn or_solve_same_seed_gives_the_same_result() {
     let mut names = vec![
         "Jaya", "Rao1", "Rao2", "Rao3", "QORao", "TLBO", "ITLBO", "GOTLBO", "SAMPJaya",
         "QOJaya", "EHRJaya", "BMR", "BWR", "BMWR", "PSO", "DE", "GA", "SA", "ABC", "GSA", "HS",
-        "FPA", "Firefly", "Cuckoo", "GWO", "Bat", "SAPHR", "LSHADE",
+        "FPA", "Firefly", "Cuckoo", "GWO", "Bat", "SAPHR", "LSHADE", "CMAES",
     ];
     names.extend_from_slice(AlgorithmOperator::MULTI_OBJECTIVE_SOLVERS);
     for name in names {
@@ -6670,6 +6693,20 @@ fn call_writes_reads_the_config_as_well_as_the_name() {
     ));
     // A procedure that always writes still does, config or not.
     assert!(AlgorithmOperator::call_writes("algo.fastRP", &[]));
+    // ...unless it is asked to stream (#1736), and still does with a
+    // `writeProperty`, which the write path then refuses as contradictory.
+    let stream = vec![lmap(&[("write", PropertyValue::Boolean(false))])];
+    assert!(!AlgorithmOperator::call_writes("algo.fastRP", &stream));
+    assert!(!AlgorithmOperator::call_writes("node2vec", &stream));
+    assert!(AlgorithmOperator::call_writes("algo.or.solve", &stream));
+    assert!(AlgorithmOperator::call_writes(
+        "algo.fastRP",
+        &[lmap(&[("write", PropertyValue::Boolean(false)), ("writeProperty", pstr("v"))])]
+    ));
+    assert!(AlgorithmOperator::call_writes(
+        "algo.fastRP",
+        &[lmap(&[("write", pstr("no"))])]
+    ));
 }
 
 #[test]
@@ -6762,6 +6799,17 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
         "symptomexplanation" => vec![pairs(40)],
         "modularity" => vec![pairs(0)],
         "fastrp" | "node2vec" => vec![lmap(&[("embeddingDimension", pint(4))])],
+        "sample.neighbors" => vec![node(0), lmap(&[("fanout", PropertyValue::Array(vec![pint(-1)]))])],
+        "sample.forestfire" | "sample.randomwalk" => vec![node(0), lmap(&[("size", pint(2))])],
+        "sample.snowball" | "sample.egonetwork" => vec![node(0)],
+        "sample.stratified" => vec![lmap(&[("fraction", PropertyValue::Float(0.5))])],
+        // A source, a target and a limit on a second relationship property;
+        // every relationship here carries `w`.
+        "or.constrainedshortestpath" => vec![
+            node(0),
+            node(3),
+            lmap(&[("resourceProperty", pstr("w")), ("maxResource", PropertyValue::Float(10.0))]),
+        ],
         // A path has no cycle and pairs it cannot reach; a triangle has both.
         "wienerindex" | "cycledetection" => return (triangle().0, vec![]),
         // The smallest graph with a non-empty 3-truss.
@@ -6779,6 +6827,28 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
                     ("maxIterations", pint(3)),
                 ])],
             )
+        }
+        "split" => vec![lmap(&[("strategy", pstr("random"))])],
+        // A stored split with the path cut in half: an entity leak across it.
+        "splitleakage" => {
+            let mut store = path;
+            for (k, &id) in ids.iter().enumerate() {
+                let side = if k < 2 { "train" } else { "test" };
+                store.set_node_property(TENANT, NodeId::new(id as u64), "split", side).unwrap();
+            }
+            let args = vec![lmap(&[("strategy", pstr("entity")), ("edgeType", pstr("E"))])];
+            return (store, args);
+        }
+        // A corpus text that quotes the benchmark item: one contaminated pair.
+        "contamination" => {
+            let mut store = GraphStore::new();
+            let q = "which river flows through the city of paris on its way to the sea";
+            for (label, text) in [("Doc", format!("an article that says {q} in passing")), ("Q", q.to_string())] {
+                let n = store.create_node(label);
+                store.set_node_property(TENANT, n, "text", text).unwrap();
+            }
+            let args = vec![lmap(&[("corpusLabel", pstr("Doc")), ("benchmarkLabel", pstr("Q"))])];
+            return (store, args);
         }
         _ => vec![],
     };
@@ -6847,6 +6917,80 @@ fn every_catalogued_algorithm_yields_its_listed_columns() {
     for c in listed {
         assert!(multi.iter().any(|m| m == c) || single.iter().any(|s| s == c), "{c} is never yielded");
     }
+}
+
+#[test]
+fn every_algorithm_has_a_description() {
+    use super::super::algorithm_catalog::{ALGORITHM_CATALOG, DESCRIPTIONS};
+    for e in ALGORITHM_CATALOG {
+        let d = e.description();
+        assert!(d.len() > 20 && d.ends_with('.'), "{}: no description ({d:?})", e.name);
+    }
+    let mut names: Vec<&str> = DESCRIPTIONS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names.len(), ALGORITHM_CATALOG.len(), "one description per algorithm");
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), ALGORITHM_CATALOG.len(), "a duplicated description");
+}
+
+/// A bound in the catalogue is one the engine enforces (#2013): called just
+/// below its minimum, an algorithm whose bound says `refused` fails, and one
+/// that says `clamped` or `replaced` runs. A bound nobody enforces would tell
+/// a client to validate a rule the engine does not have.
+#[test]
+fn every_listed_bound_is_enforced() {
+    use super::super::algorithm_catalog::{BelowMin, ParamKind, ParamType, ALGORITHM_CATALOG};
+    let mut checked = 0;
+    for e in ALGORITHM_CATALOG {
+        let params = e.parameters();
+        for (i, p) in params.iter().enumerate() {
+            let Some(b) = p.bound else { continue };
+            let below = match p.ty {
+                ParamType::Integer => PropertyValue::Integer(b.min as i64 - if b.inclusive { 1 } else { 0 }),
+                ParamType::Float => PropertyValue::Float(if b.inclusive { b.min - 1.0 } else { b.min }),
+                other => panic!("{}: {} is {other:?}, and only numbers have bounds", e.name, p.name),
+            };
+            let (mut store, mut args) = catalogue_call(&AlgorithmOperator::canonical_name(e.name));
+            match p.kind {
+                ParamKind::Positional => {
+                    let slot = params[..i].iter().filter(|q| q.kind == ParamKind::Positional).count();
+                    while args.len() <= slot {
+                        args.push(Expression::Literal(PropertyValue::Null));
+                    }
+                    args[slot] = Expression::Literal(below.clone());
+                }
+                ParamKind::Config => match args.last_mut() {
+                    Some(Expression::Literal(PropertyValue::Map(m))) => {
+                        m.insert(p.name.to_string(), below.clone());
+                    }
+                    _ => args.push(lmap(&[(p.name, below.clone())])),
+                },
+            }
+            let out = if e.writes {
+                run_algo_mut(&mut store, e.name, args)
+            } else {
+                run_algo(&store, e.name, args)
+            };
+            match b.below {
+                BelowMin::Refused => assert!(out.is_err(), "{} {}={below:?}: listed as refused, but it ran", e.name, p.name),
+                BelowMin::Clamped | BelowMin::Replaced => {
+                    // A clamped iteration count can make an iterative
+                    // algorithm stop short (Katz at 1 iteration); that error
+                    // names the clamped value, which is the evidence.
+                    let ran_at_min = |e: &ExecutionError| {
+                        e.to_string().contains(&format!("in {} iterations", b.min as i64))
+                    };
+                    assert!(
+                        out.as_ref().map_or_else(ran_at_min, |_| true),
+                        "{} {}={below:?}: listed as {:?}, but it failed: {:?}",
+                        e.name, p.name, b.below, out.err()
+                    )
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 30, "only {checked} bounds were exercised");
 }
 
 #[test]
@@ -6943,3 +7087,178 @@ fn config_map_filters_are_read_and_accepted() {
         assert!(e.contains(&format!("unknown config key `{key}`")), "{e}");
     }
 }
+
+#[test]
+fn every_algorithm_has_a_parameter_row() {
+    use super::super::algorithm_catalog::{ALGORITHM_CATALOG, PARAMETERS};
+    let catalogued: Vec<&str> = ALGORITHM_CATALOG.iter().map(|e| e.name).collect();
+    let mut rows: Vec<&str> = PARAMETERS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(rows.len(), catalogued.len(), "one row per algorithm");
+    rows.sort();
+    rows.dedup();
+    assert_eq!(rows.len(), catalogued.len(), "a duplicated row");
+    for name in catalogued {
+        assert!(rows.contains(&name), "{name} has no PARAMETERS row");
+    }
+    for (name, params) in PARAMETERS {
+        let mut seen = std::collections::HashSet::new();
+        for p in *params {
+            assert!(seen.insert((p.name, p.kind)), "{name}: {} listed twice", p.name);
+            assert!(!(p.required && p.default.is_some()), "{name}: {} is required and has a default", p.name);
+        }
+    }
+}
+
+/// Where an algorithm checks its config keys, the catalogue lists exactly
+/// those keys: the refusal for an unknown key names the ones it reads, and
+/// that list is compared with the catalogue's.
+#[test]
+fn config_keys_match_what_each_algorithm_reads() {
+    use super::super::algorithm_catalog::{ParamKind, ALGORITHM_CATALOG};
+    const PROBE: &str = "__catalogue_probe__";
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for entry in ALGORITHM_CATALOG {
+        let (mut store, mut args) = catalogue_call(&AlgorithmOperator::canonical_name(entry.name));
+        match args.iter_mut().find_map(|a| match a {
+            Expression::Literal(PropertyValue::Map(m)) => Some(m),
+            _ => None,
+        }) {
+            Some(m) => {
+                m.insert(PROBE.to_string(), pint(1));
+            }
+            None => args.push(lmap(&[(PROBE, pint(1))])),
+        }
+        let result = if entry.writes {
+            run_algo_mut(&mut store, entry.name, args)
+        } else {
+            run_algo(&store, entry.name, args)
+        };
+        let Err(e) = result else { continue };
+        let e = e.to_string();
+        if !e.contains(&format!("unknown config key `{PROBE}`")) {
+            continue;
+        }
+        let reads = e
+            .split("This algorithm reads: ")
+            .nth(1)
+            .and_then(|rest| rest.split(". Keys").next())
+            .unwrap_or_else(|| panic!("{}: unparsed refusal {e}", entry.name));
+        let mut engine: Vec<&str> = reads.split(", ").collect();
+        engine.sort();
+        let mut listed: Vec<&str> = entry
+            .parameters()
+            .iter()
+            .filter(|p| p.kind == ParamKind::Config)
+            .flat_map(|p| std::iter::once(p.name).chain(p.also))
+            .collect();
+        listed.sort();
+        listed.dedup();
+        if engine != listed {
+            wrong.push(format!("{}: engine reads {engine:?}, catalogue lists {listed:?}", entry.name));
+        }
+        checked += 1;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Fifteen dispatch functions check their keys and serve 28 names. Fewer
+    // would mean the probe stopped reaching a check, and the comparison above
+    // silently covering less.
+    assert!(checked >= 28, "only {checked} algorithms reported their keys");
+}
+
+/// Each listed default is the value the algorithm uses: passing it explicitly
+/// returns exactly what leaving it out does.
+#[test]
+fn listed_defaults_are_the_values_used() {
+    use super::super::algorithm_catalog::{ParamDefault, ParamKind, ALGORITHM_CATALOG};
+    let as_value = |d: ParamDefault| match d {
+        ParamDefault::Integer(i) => pint(i),
+        ParamDefault::Float(f) => PropertyValue::Float(f),
+        ParamDefault::Boolean(b) => PropertyValue::Boolean(b),
+        ParamDefault::String(s) => pstr(s),
+        ParamDefault::FloatList(l) => {
+            PropertyValue::Array(l.iter().map(|f| PropertyValue::Float(*f)).collect())
+        }
+    };
+    // Rows as text, without the columns that measure the run rather than
+    // describe the answer. A node is its id: each run builds a fresh graph,
+    // and the node record carries the millisecond it was created.
+    let render = |rows: ExecutionResult<Vec<Record>>| -> String {
+        match rows {
+            Err(e) => format!("error: {e}"),
+            Ok(rows) => rows
+                .iter()
+                .map(|r| {
+                    let mut cols: Vec<String> = r
+                        .bound_variables()
+                        .into_iter()
+                        .filter(|c| !c.contains("time"))
+                        .map(|c| match r.get(&c) {
+                            Some(Value::Node(id, _)) | Some(Value::NodeRef(id)) => {
+                                format!("{c}=node {}", id.as_u64())
+                            }
+                            other => format!("{c}={other:?}"),
+                        })
+                        .collect();
+                    cols.sort();
+                    cols.join(",")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    };
+    let mut wrong = Vec::new();
+    let mut compared = 0;
+    // or.solve draws a fresh random population on every call -- a seed is
+    // opt-in in the solver crate and `CALL` passes none -- so two identical
+    // calls already differ and its defaults cannot be checked this way.
+    for entry in ALGORITHM_CATALOG.iter().filter(|e| e.name != "algo.or.solve") {
+        let canonical = AlgorithmOperator::canonical_name(entry.name);
+        let run = |extra: Option<(&str, PropertyValue)>| {
+            let (mut store, mut args) = catalogue_call(&canonical);
+            if let Some((k, v)) = extra {
+                match args.iter_mut().find_map(|a| match a {
+                    Expression::Literal(PropertyValue::Map(m)) => Some(m),
+                    _ => None,
+                }) {
+                    Some(m) => {
+                        m.insert(k.to_string(), v);
+                    }
+                    None => args.push(lmap(&[(k, v)])),
+                }
+            }
+            if entry.writes {
+                render(run_algo_mut(&mut store, entry.name, args))
+            } else {
+                render(run_algo(&store, entry.name, args))
+            }
+        };
+        let plain = run(None);
+        // A key the test's own call already sets to something else (fastRP's
+        // small embedding, or.solve's short run) has no default to compare.
+        let preset: Vec<String> = catalogue_call(&canonical)
+            .1
+            .iter()
+            .filter_map(|a| match a {
+                Expression::Literal(PropertyValue::Map(m)) => Some(m.keys().cloned().collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for p in entry.parameters().iter().filter(|p| p.kind == ParamKind::Config) {
+            let Some(default) = p.default else { continue };
+            if preset.iter().any(|k| k == p.name || Some(k.as_str()) == p.also) {
+                continue;
+            }
+            let explicit = run(Some((p.name, as_value(default))));
+            if explicit != plain {
+                wrong.push(format!("{} {}: default {default:?} changes the result", entry.name, p.name));
+            }
+            compared += 1;
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(compared > 40, "compared only {compared} defaults");
+}
+
+
