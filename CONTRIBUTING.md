@@ -230,7 +230,7 @@ Among those suites, `semver` (cargo-semver-checks on the library crates) and
 breaks a public API; an intended break is acknowledged with the
 `breaking-change` label. Three more jobs only **report**, in their job summary:
 diff coverage of the changed lines, mutation testing of the changed code, and
-SonarCloud's New-Code analysis. [docs/CI-QUALITY-GATES.md](docs/CI-QUALITY-GATES.md)
+SonarQube analysis. [docs/CI-QUALITY-GATES.md](docs/CI-QUALITY-GATES.md)
 lists which job blocks and which reports, and why.
 
 The `test` matrix runs on **x86-64 Linux** (`ubuntu-latest`) and **ARM64 Linux**

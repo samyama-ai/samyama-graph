@@ -6944,6 +6944,22 @@ NodeDeleted { id, .. } => {
                 predicates: d.predicates.iter().map(|(l, p)| (l.clone(), p.clone())).collect(),
             }
         }));
+        // Hierarchy indexes (ADR-035), which until #2254 were the one structure
+        // the index contract names that a restart forgot.
+        definitions.extend(self.hierarchy_index.specs().into_iter().map(|spec| {
+            let (measure_label, measure_property) = match spec.measure {
+                Some(m) => (m.label.map(|l| l.as_str().to_string()), Some(m.property)),
+                None => (None, None),
+            };
+            IndexDefinition::Hierarchy {
+                name: spec.name,
+                edge_types: spec.edge_types.iter().map(|t| t.as_str().to_string()).collect(),
+                reverse: spec.reverse,
+                measure_label,
+                measure_property,
+                ops: spec.ops.iter().map(|o| o.name().to_string()).collect(),
+            }
+        }));
         // Sorted so two runs of the same DDL produce byte-identical records and
         // a diff of the catalog is a diff of the indexes, not of hash order.
         definitions.sort_by_key(|d| match d {
@@ -6976,6 +6992,9 @@ NodeDeleted { id, .. } => {
             }
             IndexDefinition::Subgraph { name, .. } => {
                 (8u8, name.clone(), String::new(), String::new())
+            }
+            IndexDefinition::Hierarchy { name, .. } => {
+                (9u8, name.clone(), String::new(), String::new())
             }
         });
         IndexCatalog { definitions }
@@ -7157,6 +7176,10 @@ NodeDeleted { id, .. } => {
         let mut vector_params = Vec::new();
         // And its kind (#1975).
         let mut vector_kinds = Vec::new();
+        // Built after the loop: a hierarchy reads edges and the measure, never
+        // another index, but building it last keeps the order independent of
+        // where its record sorts (#2254).
+        let mut hierarchies = Vec::new();
 
         for def in &catalog.definitions {
             match def {
@@ -7218,6 +7241,31 @@ NodeDeleted { id, .. } => {
                             report.failed += 1;
                         }
                     }
+                }
+                IndexDefinition::Hierarchy {
+                    name,
+                    edge_types,
+                    reverse,
+                    measure_label,
+                    measure_property,
+                    ops,
+                } => {
+                    let mut spec = crate::index::hierarchy::HierarchySpec::new(
+                        name.clone(),
+                        edge_types.iter().map(|t| EdgeType::new(t.as_str())).collect(),
+                    );
+                    spec.reverse = *reverse;
+                    spec.ops = ops
+                        .iter()
+                        .filter_map(|o| crate::index::hierarchy::RollupOp::parse(o))
+                        .collect();
+                    if let Some(property) = measure_property {
+                        spec.measure = Some(crate::index::hierarchy::MeasureSpec {
+                            label: measure_label.as_deref().map(Label::new),
+                            property: property.clone(),
+                        });
+                    }
+                    hierarchies.push(spec);
                 }
                 IndexDefinition::VectorParams { label, property, m, ef_construction, ef } => {
                     vector_params.push((
@@ -7287,6 +7335,28 @@ NodeDeleted { id, .. } => {
         // definition would walk them once per index.
         if any_vector {
             self.rebuild_vector_index();
+        }
+
+        // Hierarchies, built from the recovered edges (#2254). Re-declaring one
+        // that exists (a snapshot import into a store that has it) is skipped,
+        // not rebuilt: the target's index is the one that matches its data.
+        if !hierarchies.is_empty() {
+            let mgr = Arc::clone(&self.hierarchy_index);
+            for spec in hierarchies {
+                if mgr.get(&spec.name).is_some() {
+                    continue;
+                }
+                let name = spec.name.clone();
+                match mgr.create(self, spec) {
+                    Ok(_) => report.hierarchy += 1,
+                    Err(e) => {
+                        // A cycle in the covering relation: a data error the
+                        // build refuses, as `CREATE HIERARCHY INDEX` would.
+                        tracing::warn!("could not restore hierarchy index '{name}': {e}");
+                        report.failed += 1;
+                    }
+                }
+            }
         }
 
         // Restoring is not a change to persist. Leaving the flag set would make
