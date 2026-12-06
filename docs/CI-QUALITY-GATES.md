@@ -14,7 +14,7 @@ fall behind `ci.yml` in that respect.
 | `openapi-breaking` | `oasdiff breaking` on `openapi/openapi.yaml` against the base commit's copy | **blocks**, unless the PR has the `breaking-change` label |
 | `coverage` | Diff coverage: the share of changed lines any test executes (`cargo llvm-cov nextest` + diff-cover) | reports, in the job summary |
 | `mutants` | `cargo-mutants --in-diff`: mutants in the changed code that no unit test catches | reports, in the job summary |
-| `sonarcloud` | SonarCloud's New-Code analysis (coverage, clippy findings, duplication) | reports; skipped without a `SONAR_TOKEN` |
+| `sonarqube` | SonarQube analysis on the organisation's own server (coverage, clippy findings, duplication) | reports; on a push only, never a pull request; skipped without `SONAR_TOKEN` and `SONAR_HOST_URL` |
 | nightly `stress` | The whole suite repeated for two hours under nextest, no retries (#2120) | nightly only; never on a PR |
 
 ## The test runner: cargo-nextest
@@ -64,27 +64,48 @@ a verdict:
   the ~550 integration-test binaries. A "missed" mutant may be caught by an
   integration test.
 
-**SonarCloud** adds clippy findings and duplication on new code, judged by a
-quality gate configured in SonarCloud, not in this repository.
+**SonarQube** adds clippy findings and duplication, judged by a quality gate
+configured on the server, not in this repository.
+
+It does **not** judge new code on a pull request, and cannot be made to. The
+server is a **Community Build**, which has no pull-request and no branch
+analysis: `GET /api/features/list` returns an empty list and the edition reads
+`community`. Two things follow, and they are the reason the job runs on a push
+only (#2454):
+
+- the scanner auto-detects a pull request from the Actions environment and sets
+  `sonar.pullrequest.*`, which a Community Build refuses;
+- were it not refused, each scan would overwrite the project's one analysed
+  branch, so the dashboard would show whichever pull request scanned last.
+
+So the new-code-on-a-pull-request gate #2205 set out to add is not available
+here. What is available is a periodic measurement of one branch. Getting the
+pull-request gate back means either SonarQube Cloud or an edition above
+Community, both of which are purchasing decisions rather than configuration.
 
 ## Maintainer setup
 
-None of this needs anything to pass today. To turn SonarCloud on:
+None of this needs anything to pass today. To turn SonarQube on:
 
-1. Import `samyama-ai/samyama-graph` at sonarcloud.io under the `samyama-ai`
-   organisation. If the project key it proposes is not
-   `samyama-ai_samyama-graph`, change `sonar.projectKey` (and
-   `sonar.organization`) in `sonar-project.properties`.
-2. In the project's settings, **turn off Automatic Analysis**: the `sonarcloud`
-   job is CI-based analysis, and SonarCloud refuses to run both.
-3. Add a repository secret **`SONAR_TOKEN`** (a SonarCloud token for the
-   project). Until it exists the job is skipped, as it is on every pull request
-   from a fork.
-4. Set the **New Code** definition to "previous version" or "reference branch:
-   dev", and a quality gate on new code — the intended one is: coverage ≥ 80%,
-   duplication < 3%, no new blocker or critical issues.
-5. Optionally, require SonarCloud's own check in branch protection. `ci-ok`
-   does not wait for it.
+1. Add a repository secret **`SONAR_HOST_URL`** holding the server's address.
+   It lives in a secret rather than in `sonar-project.properties` because this
+   repository is public.
+2. Add a repository secret **`SONAR_TOKEN`** for that server. Until **both**
+   exist the job is skipped, as it is on every pull request from a fork. A
+   token for SonarQube Cloud is not a token for this server and the reverse
+   also holds: the mismatch is a 403 on the scanner's first call.
+3. Make sure `sonar.projectKey` in `sonar-project.properties` matches the
+   project on the server. The first scan creates a key that does not exist,
+   but only with a token that may create projects; an analysis-only token
+   cannot, and an analysis-only token cannot tell you whether the project
+   exists either -- it gets the same answer for "no such project" and "no
+   permission to see it".
+4. Set `sonar.projectVersion` from the newest release tag if the "previous
+   version" new-code period is wanted. Nothing sets it today, so "new code"
+   means everything since the first analysis.
+5. Do **not** add the quality gate to branch protection. On a Community Build
+   there is no pull-request check to require, and `ci-ok` does not wait for
+   this job by design.
 
 And for the breaking-change gates: create a **`breaking-change`** label.
 
