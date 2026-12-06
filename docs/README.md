@@ -53,6 +53,7 @@ eight of eighteen documents (#1450).
 
 - **[ACID-GUARANTEES.md](./ACID-GUARANTEES.md)** — the transaction model: MVCC, the logical WAL, what durability `SAMYAMA_FSYNC` does and does not buy, and why there is no Raft replication to rely on.
 - **[FAILURE-MODES.md](./FAILURE-MODES.md)** — how the engine behaves when things go wrong.
+- **[FAULT-INJECTION.md](./FAULT-INJECTION.md)** — the fault suites: failpoints at the WAL, RocksDB and snapshot boundaries, corrupted files, a seeded network simulation of the HTTP write path and LazyFS power loss; what runs on a PR and what nightly, and how to replay a seed.
 - **[QUERY-MEMORY.md](./QUERY-MEMORY.md)** — heap a Cypher query uses while it runs: peak per workload, what is released after success, failure and timeout, behaviour under concurrency, and the CI regression gate.
 - **[SOC2-CONTROL-SET.md](./SOC2-CONTROL-SET.md)** — SOC 2 gap analysis (documented, not certified): access control, audit, change management, backup and incident response, each control with its evidence and its gap.
 - **[BI-CONNECTIVITY.md](./BI-CONNECTIVITY.md)** — connecting BI tools.
@@ -72,7 +73,7 @@ eight of eighteen documents (#1450).
 - **[SDK-API-CLI-ARCHITECTURE.md](./SDK-API-CLI-ARCHITECTURE.md)** — how the Python / TypeScript SDKs, the CLI, and the HTTP / RESP surfaces connect.
 - **[AGENT-CONTRACT.md](./AGENT-CONTRACT.md)** — the versioned MCP tool contract: schemas, error format, pagination, result envelopes, idempotency.
 - **[VERSIONING.md](./VERSIONING.md)** — what a version number promises: semver for the HTTP API, RESP and the SDKs, the N-1 SDK guarantee and the CI job that checks it, and two minor releases of notice before anything is removed.
-- **[CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md)** — which CI jobs block a merge and which only report: the nextest runner and its no-retry policy, the semver and OpenAPI breaking-change gates, diff coverage, mutation testing, SonarCloud, and the maintainer setup SonarCloud needs.
+- **[CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md)** — which CI jobs block a merge and which only report: the nextest runner and its no-retry policy, the semver and OpenAPI breaking-change gates, diff coverage, mutation testing, SonarQube on the organisation's own server, and why a Community Build cannot gate a pull request.
 - **[deprecations.json](./deprecations.json)** — every deprecation: when it was announced, what replaces it, and when it was removed; checked by `tests/deprecations_follow_the_policy.rs`.
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
