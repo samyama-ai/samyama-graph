@@ -24,6 +24,11 @@ COPY src ./src
 COPY crates ./crates
 COPY benches ./benches
 COPY examples ./examples
+# `[[test]]` entries in the root Cargo.toml name files under tests/, and cargo
+# refuses to parse the manifest when a declared target is missing -- before it
+# compiles anything. Copying the whole directory rather than the two files
+# #2432 added, because the next `[[test]]` would break the image again (#2478).
+COPY tests ./tests
 
 # Build the application — cache mounts keep the Cargo registry and build
 # artifacts across rebuilds so only changed crates recompile (~2 min vs ~15 min).
