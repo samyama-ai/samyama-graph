@@ -99,23 +99,27 @@ jobs:
       # pull request has a diff to restrict the mutants to, so a push never
       # runs that job (#2205).
       mutants: ${{ steps.filter.outputs.mutants }}
-      # Is a SonarCloud token configured? A job-level `if:` cannot read
+      # Is the SonarQube server configured? A job-level `if:` cannot read
       # `secrets`, so the question is asked here and the job conditions on the
-      # answer. Unset -- which includes every pull request from a fork -- the
-      # SonarCloud job is skipped rather than failed (#2205).
+      # answer. With either secret unset -- which includes every pull request
+      # from a fork -- the SonarQube job is skipped rather than failed (#2205,
+      # #2454).
       sonar: ${{ steps.sonar.outputs.enabled }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Is SonarCloud configured
+      - name: Is SonarQube configured
         id: sonar
         env:
-          HAS_SONAR_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+          # Both, not just the token. With only SONAR_TOKEN the scanner
+          # defaults to SonarQube Cloud and a self-hosted token gets a 403
+          # there, which is what #2454 was.
+          HAS_SONAR: ${{ secrets.SONAR_TOKEN != '' && secrets.SONAR_HOST_URL != '' }}
         run: |
-          echo "SONAR_TOKEN present: $HAS_SONAR_TOKEN"
-          echo "enabled=$HAS_SONAR_TOKEN" >> "$GITHUB_OUTPUT"
+          echo "SONAR_TOKEN and SONAR_HOST_URL both present: $HAS_SONAR"
+          echo "enabled=$HAS_SONAR" >> "$GITHUB_OUTPUT"
 
       - name: Decide whether the code suites need to run
         id: filter
@@ -927,6 +931,38 @@ jobs:
           path: target/release/samyama
           retention-days: 1
           if-no-files-found: warn
+
+  # PERF-18 (#2207): retired-instruction counts of five hot loops under
+  # Valgrind, which -- unlike wall-clock time on a shared runner -- repeat to
+  # within ~0.3%. Fails on growth over 3% against benches/instruction_counts.json.
+  # The toolchain is pinned because a new rustc moves the counts on its own;
+  # bumping it means re-running scripts/check_instruction_counts.py --update.
+  instruction-counts:
+    name: instruction-counts (hot loops under Valgrind)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: instruction-counts
+
+      - name: Valgrind and gungraun-runner (same version as the gungraun crate)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind >/dev/null
+          cargo install gungraun-runner --version 0.20.0 --locked
+
+      - name: PERF-18
+        run: |
+          cargo bench --locked --bench instruction_counts -- --save-summary=json
+          python3 scripts/check_instruction_counts.py
+
 
   # The two release platforms the `test` matrix does not cover (HW-16, #1696).
   #
@@ -1948,7 +1984,7 @@ jobs:
   # the changed lines are the ones a reviewer can do something about.
   #
   # `cargo llvm-cov nextest` runs the same suite as `test`, instrumented, in the
-  # dev profile. The lcov report also feeds the SonarCloud job; the Cobertura
+  # dev profile. The lcov report also feeds the SonarQube job; the Cobertura
   # one feeds diff-cover, which writes the per-file table into the job summary.
   coverage:
     name: coverage (changed lines, report-only)
@@ -2163,25 +2199,37 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # SonarCloud New-Code analysis: clippy findings and the coverage above,
-  # judged on new code only, alongside the lint ratchet rather than instead of
-  # it (#487).
+  # SonarQube analysis on the organisation's own server: clippy findings and the
+  # coverage above, alongside the lint ratchet rather than instead of it (#487).
   #
-  # SKIPPED unless a SONAR_TOKEN secret exists (the `changes` job reports
-  # whether it does), which includes every pull request from a fork. Nothing
-  # here waits for the quality gate, so this job cannot block a merge; the gate
-  # appears as SonarCloud's own check on the pull request, and requiring it is a
-  # branch-protection decision. Configuration is in sonar-project.properties.
-  sonarcloud:
-    name: sonarcloud (new-code analysis, report-only)
+  # NOT on pull requests (#2454). That server is a Community Build, which has
+  # no pull-request and no branch analysis: the scanner auto-detects a pull
+  # request from the Actions environment and sets `sonar.pullrequest.*`, which
+  # a Community Build refuses, and were it not refused every scan would
+  # overwrite the project's one analysed branch with whichever pull request
+  # scanned last. So this runs on a push and reports on that one branch.
+  #
+  # SKIPPED unless both SONAR_TOKEN and SONAR_HOST_URL exist (the `changes` job
+  # reports whether they do), which includes every pull request from a fork.
+  #
+  # `continue-on-error` is load-bearing, not tidiness. This job is report-only
+  # and is deliberately absent from `ci-ok`'s `needs`, so it cannot gate a
+  # merge -- but a failed job still marks the whole workflow run red, which is
+  # how #2454 made a passing #2413 read as broken for days. A job that cannot
+  # block a merge must not be able to fail a run either.
+  #
+  # Configuration is in sonar-project.properties.
+  sonarqube:
+    name: sonarqube (report-only)
     needs: [changes, coverage]
-    if: ${{ !cancelled() && needs.changes.outputs.sonar == 'true' && needs.coverage.result == 'success' }}
+    continue-on-error: true
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.sonar == 'true' && needs.coverage.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          # SonarCloud attributes new code by blame; a shallow clone has none.
+          # SonarQube attributes code by blame; a shallow clone has none.
           fetch-depth: 0
 
       - name: Install system dependencies
@@ -2204,14 +2252,18 @@ jobs:
           name: coverage
 
       - name: Clippy findings as JSON
-        # SonarCloud imports a report; it does not run clippy itself. The
-        # findings are not a verdict here -- LINT-RATCHET gives that.
+        # SonarQube imports a report; `sonar.rust.clippy.enabled=false` stops
+        # the scanner running clippy again. The findings are not a verdict
+        # here -- LINT-RATCHET gives that.
         run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json || true
 
-      - name: SonarCloud scan
+      - name: SonarQube scan
         uses: SonarSource/sonarqube-scan-action@v8.4.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          # Without this the action targets SonarQube Cloud regardless of the
+          # token, which is what #2454 was.
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
 
   # Folded in from `kg-catalogs.yml` and `sort-measurement.yml`, which were the
   # only other workflows a pull request triggered. Called rather than copied, so
@@ -2245,6 +2297,7 @@ jobs:
     if: always()
     needs:
       - changes
+      - instruction-counts
       - bpftrace
       - triage-sla-contract
       - supply-chain
