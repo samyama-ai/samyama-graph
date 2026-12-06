@@ -10406,7 +10406,7 @@ impl VarLengthExpandOperator {
         edge_properties: &std::collections::HashMap<String, PropertyValue>,
         subgraph: Option<&SubgraphScopeRef>,
         store: &GraphStore,
-        visit: &mut impl FnMut(NodeId),
+        visit: &mut impl FnMut(NodeId, crate::graph::EdgeId),
     ) {
         // The reachability BFS has to honour the same constraint as the
         // forward walk, or a pinned target is reported reachable by a path the
@@ -10421,7 +10421,7 @@ impl VarLengthExpandOperator {
                     .iter()
                     .all(|(k, v)| store.edge_property(e, k).as_ref() == Some(v))
             {
-                visit(nb)
+                visit(nb, e)
             }
         };
         let mut side = |outgoing: bool, index: Option<&crate::graph::TypeAdjacency>| match index {
@@ -10466,6 +10466,38 @@ impl VarLengthExpandOperator {
                 self.walk_side(node, type_ids, false, store, &mut visit);
             }
         }
+    }
+
+    /// The per-type indexes one parallel BFS level reads, resolved here
+    /// because `type_index` keeps its cache in a `RefCell` and cannot be
+    /// reached from a rayon worker (#479).
+    ///
+    /// The serial level asks `type_index` once per frontier node and
+    /// direction, and that count is what decides when the operator builds an
+    /// index for itself. The level is charged the same count, so going
+    /// parallel does not change when the index gets built -- only that it is
+    /// asked for at the start of the level rather than part-way through.
+    #[allow(clippy::type_complexity)]
+    fn level_indexes(
+        &self,
+        type_ids: Option<&[u16]>,
+        walks: usize,
+        store: &GraphStore,
+    ) -> (
+        Option<std::sync::Arc<crate::graph::TypeAdjacency>>,
+        Option<std::sync::Arc<crate::graph::TypeAdjacency>>,
+    ) {
+        let (out, inc) = match self.direction {
+            Direction::Outgoing => (true, false),
+            Direction::Incoming => (false, true),
+            Direction::Both => (true, true),
+        };
+        let sides = usize::from(out) + usize::from(inc);
+        self.type_walks
+            .set(self.type_walks.get() + walks.saturating_sub(1) * sides);
+        let out_index = if out { self.type_index(type_ids, true, store) } else { None };
+        let in_index = if inc { self.type_index(type_ids, false, store) } else { None };
+        (out_index, in_index)
     }
 
     /// Walks before this operator builds a type index for itself. One
@@ -10677,18 +10709,40 @@ impl VarLengthExpandOperator {
             }
             let mut frontier = vec![target];
             let mut depth = 0usize;
+            let (edge_properties, subgraph) = (&self.edge_properties, self.subgraph.as_ref());
+            let walk = |cur: NodeId, visit: &mut dyn FnMut(NodeId, crate::graph::EdgeId)| {
+                Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), edge_properties, subgraph, store, &mut |nb, eid| visit(nb, eid));
+            };
             while !frontier.is_empty() && depth < self.max_hops {
                 depth += 1;
                 let mut next = Vec::new();
-                for &cur in &frontier {
-                    Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), &self.edge_properties, self.subgraph.as_ref(), store, &mut |nb| {
-                        if visited.insert(nb) {
-                            next.push(nb);
-                            if depth >= self.min_hops {
-                                reach.insert(nb);
+                // Same discoveries in the same order either way (#479): see
+                // `gather_level`. The set is only membership, but `next` is the
+                // next level's frontier and its order is kept regardless.
+                if varlen_level_is_parallel(frontier.len()) {
+                    for window in frontier.chunks(VARLEN_GATHER_WINDOW) {
+                        for part in gather_level(window, &visited, &walk) {
+                            for (_, nb, _) in part {
+                                if visited.insert(nb) {
+                                    next.push(nb);
+                                    if depth >= self.min_hops {
+                                        reach.insert(nb);
+                                    }
+                                }
                             }
                         }
-                    });
+                    }
+                } else {
+                    for &cur in &frontier {
+                        walk(cur, &mut |nb, _| {
+                            if visited.insert(nb) {
+                                next.push(nb);
+                                if depth >= self.min_hops {
+                                    reach.insert(nb);
+                                }
+                            }
+                        });
+                    }
                 }
                 frontier = next;
             }
@@ -11135,22 +11189,53 @@ impl VarLengthExpandOperator {
         while !frontier.is_empty() && depth < self.max_hops {
             depth += 1;
             let mut next = Vec::new();
-            for &cur in &frontier {
-                // The closure borrows the BFS state; buffering an output
-                // record needs `&mut self`, so discovery and emission are
-                // separated. The emission order is unchanged: `next` is filled
-                // in exactly the order the old code emitted in.
-                self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
-                    // An edge an earlier segment of this clause already walked
-                    // is not available to this one (#710).
-                    if inherited.contains(&eid) {
-                        return;
+            // A wide level reads its neighbours across the rayon pool and
+            // records them here, on this thread, in frontier order (#479). The
+            // first discoverer of a node is therefore the same node it is on
+            // the serial path, so `parent`, `next` and every emitted row are
+            // identical; only the adjacency reads moved.
+            if varlen_level_is_parallel(frontier.len()) {
+                let (out_index, in_index) = self.level_indexes(type_filter, frontier.len(), store);
+                let (direction, edge_properties, subgraph) =
+                    (&self.direction, &self.edge_properties, self.subgraph.as_ref());
+                let inherited = &inherited;
+                let walk = |cur: NodeId, visit: &mut dyn FnMut(NodeId, crate::graph::EdgeId)| {
+                    Self::neighbors_in(cur, type_filter, direction, out_index.as_deref(), in_index.as_deref(), edge_properties, subgraph, store, &mut |nb, eid| {
+                        // As on the serial path: an edge an earlier segment of
+                        // this clause walked is not available (#710).
+                        if !inherited.contains(&eid) {
+                            visit(nb, eid);
+                        }
+                    });
+                };
+                for window in frontier.chunks(VARLEN_GATHER_WINDOW) {
+                    for part in gather_level(window, &visited, &walk) {
+                        for (cur, nb, eid) in part {
+                            if visited.insert(nb) {
+                                parent.insert(nb, (cur, eid));
+                                next.push(nb);
+                            }
+                        }
                     }
-                    if visited.insert(nb) {
-                        parent.insert(nb, (cur, eid));
-                        next.push(nb);
-                    }
-                });
+                }
+            } else {
+                for &cur in &frontier {
+                    // The closure borrows the BFS state; buffering an output
+                    // record needs `&mut self`, so discovery and emission are
+                    // separated. The emission order is unchanged: `next` is filled
+                    // in exactly the order the old code emitted in.
+                    self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
+                        // An edge an earlier segment of this clause already walked
+                        // is not available to this one (#710).
+                        if inherited.contains(&eid) {
+                            return;
+                        }
+                        if visited.insert(nb) {
+                            parent.insert(nb, (cur, eid));
+                            next.push(nb);
+                        }
+                    });
+                }
             }
             if depth >= self.min_hops {
                 for &nb in &next {
@@ -11409,6 +11494,134 @@ fn walk_to(
     nodes.reverse();
     edges.reverse();
     (nodes, edges)
+}
+
+/// Frontier size from which a variable-length BFS level reads its
+/// neighbours across the rayon pool (#479, PERF-06).
+///
+/// **Not measured.** It is chosen so a point read never pays for dispatch:
+/// one anchor's `KNOWS*1..2` on LDBC reaches a few hundred nodes and stays
+/// serial, while a level the size of IC1's third hop goes parallel. Whether
+/// that level is actually faster in parallel depends on what the walk costs
+/// per edge -- a single-type walk served from the type index is a slice read,
+/// which leaves little to win against the serial merge -- and has to be
+/// settled with `benches/traversal_parallelism.rs` before the default is
+/// trusted. `SAMYAMA_VARLEN_PARALLEL_FRONTIER` moves it.
+pub const VARLEN_PARALLEL_FRONTIER: usize = 1024;
+
+/// Frontier nodes gathered per round of one parallel level. Bounds the
+/// gathered `(from, to, edge)` buffer whatever the size of the level, so the
+/// parallel path holds no more than a window of the level's edges at once on
+/// top of the frontier the serial path already holds (PERF-05's hazard).
+const VARLEN_GATHER_WINDOW: usize = 64 * 1024;
+
+thread_local! {
+    /// A per-thread override of the threshold. See
+    /// [`with_varlen_parallel_frontier`].
+    static VARLEN_PARALLEL_OVERRIDE: std::cell::Cell<Option<Option<usize>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The frontier threshold in force on this thread: `None` means a level
+/// never goes parallel.
+///
+/// `SAMYAMA_VARLEN_PARALLEL_FRONTIER` sets it for the process, read once:
+/// a number is the threshold (`0` makes every level parallel), `off` turns
+/// the parallel path off. Unset, it is [`VARLEN_PARALLEL_FRONTIER`].
+pub fn varlen_parallel_frontier() -> Option<usize> {
+    if let Some(local) = VARLEN_PARALLEL_OVERRIDE.with(|c| c.get()) {
+        return local;
+    }
+    static FROM_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| match std::env::var("SAMYAMA_VARLEN_PARALLEL_FRONTIER") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+        Ok(v) => Some(v.trim().parse().unwrap_or(VARLEN_PARALLEL_FRONTIER)),
+        Err(_) => Some(VARLEN_PARALLEL_FRONTIER),
+    })
+}
+
+/// Run `f` with the variable-length frontier threshold overridden on the
+/// calling thread: `Some(n)` is a threshold, `None` forces the serial path.
+///
+/// Per thread rather than per process so tests running side by side cannot
+/// change each other's path, and so a bench can run both sides interleaved in
+/// one process (#529). The decision is taken on the thread that drives the
+/// operator, so the override must be set on that thread -- inside
+/// `ThreadPool::install` when the query runs there.
+pub fn with_varlen_parallel_frontier<R>(threshold: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Option<usize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VARLEN_PARALLEL_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(VARLEN_PARALLEL_OVERRIDE.with(|c| c.replace(Some(threshold))));
+    f()
+}
+
+thread_local! {
+    static VARLEN_PARALLEL_LEVELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// BFS levels this thread has run on the parallel path so far.
+///
+/// For tests: a suite that compares the serial and parallel paths proves
+/// nothing if the parallel one never ran, so it checks this moved.
+#[doc(hidden)]
+pub fn varlen_parallel_levels() -> u64 {
+    VARLEN_PARALLEL_LEVELS.with(|c| c.get())
+}
+
+fn varlen_level_is_parallel(frontier: usize) -> bool {
+    let parallel = varlen_parallel_frontier().is_some_and(|t| frontier >= t);
+    if parallel {
+        VARLEN_PARALLEL_LEVELS.with(|c| c.set(c.get() + 1));
+    }
+    parallel
+}
+
+/// One BFS level's candidate discoveries, `(from, to, edge)`, read across the
+/// rayon pool and returned in exactly the order the serial loop visits them:
+/// frontier order, then each node's neighbour order (#479).
+///
+/// Only the reads are parallel. The caller still applies `seen.insert` to the
+/// result on its own thread, in this order, so whichever node first discovers
+/// a neighbour is the same one it is serially -- which is what makes the
+/// parent map, the next frontier and every emitted row identical, not merely
+/// the same set. `par_chunks(..).collect()` is indexed and keeps chunk order;
+/// nodes inside a chunk are walked in sequence.
+///
+/// `seen` is read, never written, while the pool runs. A neighbour already in
+/// it would fail the caller's `insert` anyway, so dropping it here changes
+/// nothing but the size of what comes back -- and on a dense graph past the
+/// first hop or two, most neighbours are already seen.
+///
+/// One buffer per chunk, not per frontier node: a per-node `Vec` on a
+/// degree-one walk is an allocation per edge, the mistake #520 removed.
+#[allow(clippy::type_complexity)]
+fn gather_level<W>(
+    window: &[NodeId],
+    seen: &std::collections::HashSet<NodeId>,
+    walk: &W,
+) -> Vec<Vec<(NodeId, NodeId, crate::graph::EdgeId)>>
+where
+    W: Fn(NodeId, &mut dyn FnMut(NodeId, crate::graph::EdgeId)) + Sync,
+{
+    let chunk = window.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+    window
+        .par_chunks(chunk)
+        .map(|nodes| {
+            let mut part = Vec::new();
+            for &cur in nodes {
+                walk(cur, &mut |nb, eid| {
+                    if !seen.contains(&nb) {
+                        part.push((cur, nb, eid));
+                    }
+                });
+            }
+            part
+        })
+        .collect()
 }
 
 /// Reconstruct the BFS path source→target from a parent map.
