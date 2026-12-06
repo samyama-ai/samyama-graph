@@ -36,7 +36,8 @@
 //! listed by `SHOW GRAPH PROJECTIONS` and in the store's index memory report.
 //! The bytes are **reported, not capped**: a memory budget is a later
 //! requirement (ALGO-12). Projections live in memory only and are not written
-//! to disk, so a restart forgets them, as it forgets hierarchy indexes.
+//! to disk, so a restart forgets them. (Hierarchy indexes, which this line
+//! used to name alongside them, are in the persisted index catalog since #2254.)
 
 use std::collections::BTreeMap;
 use std::fmt;
