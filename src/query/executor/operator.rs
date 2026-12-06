@@ -113,8 +113,16 @@ pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
     QUERY_DEADLINE.with(|d| d.set(deadline));
 }
 
-/// Check if the query deadline has been exceeded; returns Err if so
+/// Check if the query deadline has been exceeded; returns Err if so.
+///
+/// Also stops an algorithm call that was cancelled (`POST
+/// /api/algorithms/running/{id}/cancel`, #1693): every loop that already
+/// checks the deadline then honours a cancel too, with no second check to
+/// forget. Outside an algorithm call nothing is ever cancelled.
 fn check_deadline() -> ExecutionResult<()> {
+    if crate::query::running::cancelled() {
+        return Err(ExecutionError::RuntimeError(CANCELLED.to_string()));
+    }
     QUERY_DEADLINE.with(|d| {
         if let Some(deadline) = d.get() {
             if std::time::Instant::now() > deadline {
@@ -125,27 +133,54 @@ fn check_deadline() -> ExecutionResult<()> {
     })
 }
 
-/// Stops a long algorithm at the query deadline (ALGO-12, #1693).
+/// The message a cancelled algorithm call fails with, ahead of how far it got.
+const CANCELLED: &str = "Query cancelled";
+
+/// Reports a long algorithm's progress and stops it at the query deadline or
+/// on a cancel request (ALGO-12, #1693).
 ///
 /// An algorithm runs inside one call, so without this the deadline was only
 /// looked at once that call returned: `algo.pageRank` on a large graph ran
 /// every iteration however long they took, and the query reported
-/// `Query timed out` only afterwards, if at all. Checked between iterations, on
-/// the executor's thread, which is where the deadline is set.
-struct DeadlineProgress;
+/// `Query timed out` only afterwards, if at all. Checked between steps, on the
+/// executor's thread, which is where the deadline is set and where the call is
+/// registered in `query::running` -- so each step is also what
+/// `GET /api/algorithms/running` shows, and where a cancel takes effect.
+struct QueryProgress(&'static str);
 
-impl crate::algo::Progress for DeadlineProgress {
-    fn step(&self, _done: usize, _total: usize) -> bool {
+/// Reading the store into the algorithm's view; counts nodes.
+const VIEW_PROGRESS: QueryProgress = QueryProgress(crate::query::running::phase::BUILDING_VIEW);
+/// The algorithm's own loop; counts its iterations or sweeps.
+const RUN_PROGRESS: QueryProgress = QueryProgress(crate::query::running::phase::RUNNING);
+
+impl crate::algo::Progress for QueryProgress {
+    fn step(&self, done: usize, total: usize) -> bool {
+        if crate::query::running::report(self.0, done, total) {
+            return false;
+        }
         check_deadline().is_ok()
     }
 }
 
-/// The error for an algorithm the deadline stopped: still `Query timed out`,
-/// the deadline's message everywhere else, and how far it got.
-fn algorithm_timed_out(call: &str, stopped: crate::algo::Stopped) -> ExecutionError {
+/// Why an algorithm stopped early, as its error says: cancelled when a cancel
+/// was requested, otherwise the deadline.
+fn stop_reason() -> &'static str {
+    if crate::query::running::cancelled() {
+        CANCELLED
+    } else {
+        "Query timed out"
+    }
+}
+
+/// The error for an algorithm the deadline or a cancel stopped: `Query timed
+/// out` (the deadline's message everywhere else) or `Query cancelled`, and how
+/// far it got, in the algorithm's own `unit`.
+fn algorithm_stopped(call: &str, unit: &str, stopped: crate::algo::Stopped) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
-        "Query timed out: {call} stopped after {} of {} iterations",
-        stopped.done, stopped.total
+        "{}: {call} stopped after {} of {} {unit}",
+        stop_reason(),
+        stopped.done,
+        stopped.total
     ))
 }
 
@@ -914,7 +949,8 @@ fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<V
         // query text -- an error that names no token can only be pointed at by
         // guessing (LANG-12).
         _ => return Err(ExecutionError::TypeError(format!(
-            "`{}` needs a value on the left, and got a node, relationship or path",
+            "`{}` needs a value on the left, and got a node, relationship or path. Use \
+             one of its properties instead, e.g. `x.name`.",
             op.symbol()
         ))),
     };
@@ -922,7 +958,8 @@ fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<V
         Value::Property(p) => p,
         Value::Null => PropertyValue::Null,
         _ => return Err(ExecutionError::TypeError(format!(
-            "`{}` needs a value on the right, and got a node, relationship or path",
+            "`{}` needs a value on the right, and got a node, relationship or path. Use \
+             one of its properties instead, e.g. `x.name`.",
             op.symbol()
         ))),
     };
@@ -1319,17 +1356,9 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
         // another, and reporting one for the other sends the reader to the
         // wrong operand.
         (Value::Property(p), _) if p.as_list_items().is_some() => {
-            Err(ExecutionError::TypeError(format!(
-                "a list index must be an integer, not {}. Convert it with \
-                 toInteger(), e.g. `list[toInteger(i)]`.",
-                type_name_of(&index)
-            )))
+            Err(list_index_error(&index))
         }
-        (Value::List(_), _) => Err(ExecutionError::TypeError(format!(
-            "a list index must be an integer, not {}. Convert it with \
-             toInteger(), e.g. `list[toInteger(i)]`.",
-            type_name_of(&index)
-        ))),
+        (Value::List(_), _) => Err(list_index_error(&index)),
         (Value::Property(PropertyValue::Map(_)) | Value::Map(_), _) => {
             Err(ExecutionError::TypeError(format!(
                 "a map key must be a string, not {}",
@@ -1344,8 +1373,12 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
         (Value::Property(p), Value::Property(PropertyValue::String(component))) => {
             match crate::query::executor::record::temporal_property(p, component) {
                 Some(v) => Ok(Value::Property(v)),
+                // Names the field, so the span points at `.first` in
+                // `n.name.first` rather than nowhere (DX-06).
                 None => Err(ExecutionError::TypeError(format!(
-                    "cannot index {}: it is not a list or a map",
+                    "cannot index {} with `{component}`: it is not a node, relationship, map \
+                     or temporal value, so it has no fields. Use the value itself instead, \
+                     without `.{component}`.",
                     type_name_of(&collection)
                 ))),
             }
@@ -1355,6 +1388,23 @@ fn eval_index(collection: Value, index: Value, store: &GraphStore) -> ExecutionR
             type_name_of(&collection)
         ))),
     }
+}
+
+/// The refusal for a list indexed by something other than an integer. A string
+/// index is quoted the way a query writes it: when it was a literal, the
+/// error's span finds it and points there; when it came from a variable, the
+/// value is still shown and no span is attached, since that text is not in the
+/// query (DX-06).
+fn list_index_error(index: &Value) -> ExecutionError {
+    let shown = match index {
+        Value::Property(PropertyValue::String(s)) if !s.contains('\'') => format!(" (`'{s}'`)"),
+        _ => String::new(),
+    };
+    ExecutionError::TypeError(format!(
+        "a list index must be an integer, not {}{shown}. Use toInteger() to convert \
+         it, e.g. `list[toInteger(i)]`.",
+        type_name_of(index)
+    ))
 }
 
 /// A value's type, for an error message that names the operand rather than
@@ -1380,7 +1430,7 @@ fn operand_error(
 /// (DX-06).
 fn by_zero_error(what: &str, op: &str) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
-        "{what} by zero: `{op}` with a divisor of 0. Guard it, e.g. \
+        "{what} by zero: `{op}` with a divisor of 0. Use a guard instead, e.g. \
          `CASE WHEN d = 0 THEN null ELSE n {op} d END`."
     ))
 }
@@ -1394,7 +1444,7 @@ pub(crate) fn unresolved_parameter(name: &str) -> ExecutionError {
     ExecutionError::RuntimeError(format!(
         "Unresolved parameter: `${name}`. Supply it with the request: as key \
          `{name}` in the `params` object over HTTP, or as `{name} <value>` after the \
-         query in GRAPH.QUERY over RESP."
+         query in GRAPH.QUERY over RESP. Or replace `${name}` with a literal value."
     ))
 }
 
@@ -3357,7 +3407,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
     if let Some(min) = min_arity(name) {
         if args.len() < min {
             return Err(ExecutionError::bad_argument(format!(
-                "`{name}()` takes at least {min} argument{}; got {}. Call it as `{name}({})`.",
+                "`{name}()` takes at least {min} argument{}; got {}. Use it as `{name}({})`.",
                 if min == 1 { "" } else { "s" },
                 args.len(),
                 ARGUMENT_PLACEHOLDERS[..min.min(ARGUMENT_PLACEHOLDERS.len())].join(", ")
@@ -10356,7 +10406,7 @@ impl VarLengthExpandOperator {
         edge_properties: &std::collections::HashMap<String, PropertyValue>,
         subgraph: Option<&SubgraphScopeRef>,
         store: &GraphStore,
-        visit: &mut impl FnMut(NodeId),
+        visit: &mut impl FnMut(NodeId, crate::graph::EdgeId),
     ) {
         // The reachability BFS has to honour the same constraint as the
         // forward walk, or a pinned target is reported reachable by a path the
@@ -10371,7 +10421,7 @@ impl VarLengthExpandOperator {
                     .iter()
                     .all(|(k, v)| store.edge_property(e, k).as_ref() == Some(v))
             {
-                visit(nb)
+                visit(nb, e)
             }
         };
         let mut side = |outgoing: bool, index: Option<&crate::graph::TypeAdjacency>| match index {
@@ -10416,6 +10466,38 @@ impl VarLengthExpandOperator {
                 self.walk_side(node, type_ids, false, store, &mut visit);
             }
         }
+    }
+
+    /// The per-type indexes one parallel BFS level reads, resolved here
+    /// because `type_index` keeps its cache in a `RefCell` and cannot be
+    /// reached from a rayon worker (#479).
+    ///
+    /// The serial level asks `type_index` once per frontier node and
+    /// direction, and that count is what decides when the operator builds an
+    /// index for itself. The level is charged the same count, so going
+    /// parallel does not change when the index gets built -- only that it is
+    /// asked for at the start of the level rather than part-way through.
+    #[allow(clippy::type_complexity)]
+    fn level_indexes(
+        &self,
+        type_ids: Option<&[u16]>,
+        walks: usize,
+        store: &GraphStore,
+    ) -> (
+        Option<std::sync::Arc<crate::graph::TypeAdjacency>>,
+        Option<std::sync::Arc<crate::graph::TypeAdjacency>>,
+    ) {
+        let (out, inc) = match self.direction {
+            Direction::Outgoing => (true, false),
+            Direction::Incoming => (false, true),
+            Direction::Both => (true, true),
+        };
+        let sides = usize::from(out) + usize::from(inc);
+        self.type_walks
+            .set(self.type_walks.get() + walks.saturating_sub(1) * sides);
+        let out_index = if out { self.type_index(type_ids, true, store) } else { None };
+        let in_index = if inc { self.type_index(type_ids, false, store) } else { None };
+        (out_index, in_index)
     }
 
     /// Walks before this operator builds a type index for itself. One
@@ -10627,18 +10709,40 @@ impl VarLengthExpandOperator {
             }
             let mut frontier = vec![target];
             let mut depth = 0usize;
+            let (edge_properties, subgraph) = (&self.edge_properties, self.subgraph.as_ref());
+            let walk = |cur: NodeId, visit: &mut dyn FnMut(NodeId, crate::graph::EdgeId)| {
+                Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), edge_properties, subgraph, store, &mut |nb, eid| visit(nb, eid));
+            };
             while !frontier.is_empty() && depth < self.max_hops {
                 depth += 1;
                 let mut next = Vec::new();
-                for &cur in &frontier {
-                    Self::neighbors_in(cur, type_filter, &reversed, out_index.as_deref(), in_index.as_deref(), &self.edge_properties, self.subgraph.as_ref(), store, &mut |nb| {
-                        if visited.insert(nb) {
-                            next.push(nb);
-                            if depth >= self.min_hops {
-                                reach.insert(nb);
+                // Same discoveries in the same order either way (#479): see
+                // `gather_level`. The set is only membership, but `next` is the
+                // next level's frontier and its order is kept regardless.
+                if varlen_level_is_parallel(frontier.len()) {
+                    for window in frontier.chunks(VARLEN_GATHER_WINDOW) {
+                        for part in gather_level(window, &visited, &walk) {
+                            for (_, nb, _) in part {
+                                if visited.insert(nb) {
+                                    next.push(nb);
+                                    if depth >= self.min_hops {
+                                        reach.insert(nb);
+                                    }
+                                }
                             }
                         }
-                    });
+                    }
+                } else {
+                    for &cur in &frontier {
+                        walk(cur, &mut |nb, _| {
+                            if visited.insert(nb) {
+                                next.push(nb);
+                                if depth >= self.min_hops {
+                                    reach.insert(nb);
+                                }
+                            }
+                        });
+                    }
                 }
                 frontier = next;
             }
@@ -11085,22 +11189,53 @@ impl VarLengthExpandOperator {
         while !frontier.is_empty() && depth < self.max_hops {
             depth += 1;
             let mut next = Vec::new();
-            for &cur in &frontier {
-                // The closure borrows the BFS state; buffering an output
-                // record needs `&mut self`, so discovery and emission are
-                // separated. The emission order is unchanged: `next` is filled
-                // in exactly the order the old code emitted in.
-                self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
-                    // An edge an earlier segment of this clause already walked
-                    // is not available to this one (#710).
-                    if inherited.contains(&eid) {
-                        return;
+            // A wide level reads its neighbours across the rayon pool and
+            // records them here, on this thread, in frontier order (#479). The
+            // first discoverer of a node is therefore the same node it is on
+            // the serial path, so `parent`, `next` and every emitted row are
+            // identical; only the adjacency reads moved.
+            if varlen_level_is_parallel(frontier.len()) {
+                let (out_index, in_index) = self.level_indexes(type_filter, frontier.len(), store);
+                let (direction, edge_properties, subgraph) =
+                    (&self.direction, &self.edge_properties, self.subgraph.as_ref());
+                let inherited = &inherited;
+                let walk = |cur: NodeId, visit: &mut dyn FnMut(NodeId, crate::graph::EdgeId)| {
+                    Self::neighbors_in(cur, type_filter, direction, out_index.as_deref(), in_index.as_deref(), edge_properties, subgraph, store, &mut |nb, eid| {
+                        // As on the serial path: an edge an earlier segment of
+                        // this clause walked is not available (#710).
+                        if !inherited.contains(&eid) {
+                            visit(nb, eid);
+                        }
+                    });
+                };
+                for window in frontier.chunks(VARLEN_GATHER_WINDOW) {
+                    for part in gather_level(window, &visited, &walk) {
+                        for (cur, nb, eid) in part {
+                            if visited.insert(nb) {
+                                parent.insert(nb, (cur, eid));
+                                next.push(nb);
+                            }
+                        }
                     }
-                    if visited.insert(nb) {
-                        parent.insert(nb, (cur, eid));
-                        next.push(nb);
-                    }
-                });
+                }
+            } else {
+                for &cur in &frontier {
+                    // The closure borrows the BFS state; buffering an output
+                    // record needs `&mut self`, so discovery and emission are
+                    // separated. The emission order is unchanged: `next` is filled
+                    // in exactly the order the old code emitted in.
+                    self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
+                        // An edge an earlier segment of this clause already walked
+                        // is not available to this one (#710).
+                        if inherited.contains(&eid) {
+                            return;
+                        }
+                        if visited.insert(nb) {
+                            parent.insert(nb, (cur, eid));
+                            next.push(nb);
+                        }
+                    });
+                }
             }
             if depth >= self.min_hops {
                 for &nb in &next {
@@ -11359,6 +11494,134 @@ fn walk_to(
     nodes.reverse();
     edges.reverse();
     (nodes, edges)
+}
+
+/// Frontier size from which a variable-length BFS level reads its
+/// neighbours across the rayon pool (#479, PERF-06).
+///
+/// **Not measured.** It is chosen so a point read never pays for dispatch:
+/// one anchor's `KNOWS*1..2` on LDBC reaches a few hundred nodes and stays
+/// serial, while a level the size of IC1's third hop goes parallel. Whether
+/// that level is actually faster in parallel depends on what the walk costs
+/// per edge -- a single-type walk served from the type index is a slice read,
+/// which leaves little to win against the serial merge -- and has to be
+/// settled with `benches/traversal_parallelism.rs` before the default is
+/// trusted. `SAMYAMA_VARLEN_PARALLEL_FRONTIER` moves it.
+pub const VARLEN_PARALLEL_FRONTIER: usize = 1024;
+
+/// Frontier nodes gathered per round of one parallel level. Bounds the
+/// gathered `(from, to, edge)` buffer whatever the size of the level, so the
+/// parallel path holds no more than a window of the level's edges at once on
+/// top of the frontier the serial path already holds (PERF-05's hazard).
+const VARLEN_GATHER_WINDOW: usize = 64 * 1024;
+
+thread_local! {
+    /// A per-thread override of the threshold. See
+    /// [`with_varlen_parallel_frontier`].
+    static VARLEN_PARALLEL_OVERRIDE: std::cell::Cell<Option<Option<usize>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The frontier threshold in force on this thread: `None` means a level
+/// never goes parallel.
+///
+/// `SAMYAMA_VARLEN_PARALLEL_FRONTIER` sets it for the process, read once:
+/// a number is the threshold (`0` makes every level parallel), `off` turns
+/// the parallel path off. Unset, it is [`VARLEN_PARALLEL_FRONTIER`].
+pub fn varlen_parallel_frontier() -> Option<usize> {
+    if let Some(local) = VARLEN_PARALLEL_OVERRIDE.with(|c| c.get()) {
+        return local;
+    }
+    static FROM_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| match std::env::var("SAMYAMA_VARLEN_PARALLEL_FRONTIER") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("off") => None,
+        Ok(v) => Some(v.trim().parse().unwrap_or(VARLEN_PARALLEL_FRONTIER)),
+        Err(_) => Some(VARLEN_PARALLEL_FRONTIER),
+    })
+}
+
+/// Run `f` with the variable-length frontier threshold overridden on the
+/// calling thread: `Some(n)` is a threshold, `None` forces the serial path.
+///
+/// Per thread rather than per process so tests running side by side cannot
+/// change each other's path, and so a bench can run both sides interleaved in
+/// one process (#529). The decision is taken on the thread that drives the
+/// operator, so the override must be set on that thread -- inside
+/// `ThreadPool::install` when the query runs there.
+pub fn with_varlen_parallel_frontier<R>(threshold: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Option<usize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VARLEN_PARALLEL_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(VARLEN_PARALLEL_OVERRIDE.with(|c| c.replace(Some(threshold))));
+    f()
+}
+
+thread_local! {
+    static VARLEN_PARALLEL_LEVELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// BFS levels this thread has run on the parallel path so far.
+///
+/// For tests: a suite that compares the serial and parallel paths proves
+/// nothing if the parallel one never ran, so it checks this moved.
+#[doc(hidden)]
+pub fn varlen_parallel_levels() -> u64 {
+    VARLEN_PARALLEL_LEVELS.with(|c| c.get())
+}
+
+fn varlen_level_is_parallel(frontier: usize) -> bool {
+    let parallel = varlen_parallel_frontier().is_some_and(|t| frontier >= t);
+    if parallel {
+        VARLEN_PARALLEL_LEVELS.with(|c| c.set(c.get() + 1));
+    }
+    parallel
+}
+
+/// One BFS level's candidate discoveries, `(from, to, edge)`, read across the
+/// rayon pool and returned in exactly the order the serial loop visits them:
+/// frontier order, then each node's neighbour order (#479).
+///
+/// Only the reads are parallel. The caller still applies `seen.insert` to the
+/// result on its own thread, in this order, so whichever node first discovers
+/// a neighbour is the same one it is serially -- which is what makes the
+/// parent map, the next frontier and every emitted row identical, not merely
+/// the same set. `par_chunks(..).collect()` is indexed and keeps chunk order;
+/// nodes inside a chunk are walked in sequence.
+///
+/// `seen` is read, never written, while the pool runs. A neighbour already in
+/// it would fail the caller's `insert` anyway, so dropping it here changes
+/// nothing but the size of what comes back -- and on a dense graph past the
+/// first hop or two, most neighbours are already seen.
+///
+/// One buffer per chunk, not per frontier node: a per-node `Vec` on a
+/// degree-one walk is an allocation per edge, the mistake #520 removed.
+#[allow(clippy::type_complexity)]
+fn gather_level<W>(
+    window: &[NodeId],
+    seen: &std::collections::HashSet<NodeId>,
+    walk: &W,
+) -> Vec<Vec<(NodeId, NodeId, crate::graph::EdgeId)>>
+where
+    W: Fn(NodeId, &mut dyn FnMut(NodeId, crate::graph::EdgeId)) + Sync,
+{
+    let chunk = window.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+    window
+        .par_chunks(chunk)
+        .map(|nodes| {
+            let mut part = Vec::new();
+            for &cur in nodes {
+                walk(cur, &mut |nb, eid| {
+                    if !seen.contains(&nb) {
+                        part.push((cur, nb, eid));
+                    }
+                });
+            }
+            part
+        })
+        .collect()
 }
 
 /// Reconstruct the BFS path source→target from a parent map.
@@ -17011,7 +17274,7 @@ impl PhysicalOperator for DropIndexOperator {
         // that only cleared memory came back on the next restart (#1477).
         if !store.drop_property_index(&self.label, &self.property) {
             return Err(ExecutionError::RuntimeError(format!(
-                "Index on `:{}({})` does not exist. SHOW INDEXES lists the ones that do.",
+                "Index on `:{}({})` does not exist. Use SHOW INDEXES to see the ones that do.",
                 self.label.as_str(),
                 self.property
             )));
@@ -19078,12 +19341,16 @@ impl AlgorithmOperator {
     fn incremental_failed(&self, e: crate::algo::incremental::IncrementalError) -> ExecutionError {
         use crate::algo::incremental::IncrementalError as E;
         match e {
+            // `Query cancelled` or `Query timed out`, as every other
+            // algorithm stop is worded (ALGO-12, #1693).
             E::ViewStopped(s) => ExecutionError::RuntimeError(format!(
-                "Query timed out: {} stopped building its graph view after {} of {} nodes",
+                "{}: {} stopped building its graph view after {} of {} nodes",
+                stop_reason(),
                 self.name, s.done, s.total
             )),
             E::RunStopped(s) => ExecutionError::RuntimeError(format!(
-                "Query timed out: {} stopped after {} of {} sweeps",
+                "{}: {} stopped after {} of {} sweeps",
+                stop_reason(),
                 self.name, s.done, s.total
             )),
             E::Damping(d) => ExecutionError::bad_argument(format!(
@@ -19197,10 +19464,10 @@ impl AlgorithmOperator {
         weight_property: Option<&str>,
     ) -> ExecutionResult<AlgoView> {
         let Some(projection) = self.requested_projection(store)? else {
-            let view = crate::algo::build_view_with(store, label, edge_type, weight_property, &DeadlineProgress)
+            let view = crate::algo::build_view_with(store, label, edge_type, weight_property, &VIEW_PROGRESS)
                 .map_err(|stopped| ExecutionError::RuntimeError(format!(
-                    "Query timed out: {} stopped building its graph view after {} of {} nodes",
-                    self.name, stopped.done, stopped.total
+                    "{}: {} stopped building its graph view after {} of {} nodes",
+                    stop_reason(), self.name, stopped.done, stopped.total
                 )))?;
             return Ok(AlgoView::Built(view));
         };
@@ -19542,8 +19809,8 @@ impl AlgorithmOperator {
                 label.as_deref(),
                 edge_type.as_deref(),
                 config.damping_factor,
-                &DeadlineProgress,
-                &DeadlineProgress,
+                &VIEW_PROGRESS,
+                &RUN_PROGRESS,
             )
             .map_err(|e| self.incremental_failed(e))?;
             return self.push_pagerank_rows(store, scores);
@@ -19551,8 +19818,8 @@ impl AlgorithmOperator {
 
         // Build view and run
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
-        let scores = crate::algo::page_rank_with(&view, config, &DeadlineProgress)
-            .map_err(|stopped| algorithm_timed_out("algo.pageRank", stopped))?;
+        let scores = crate::algo::page_rank_with(&view, config, &RUN_PROGRESS)
+            .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?;
         self.push_pagerank_rows(store, scores)
     }
 
@@ -19675,7 +19942,7 @@ impl AlgorithmOperator {
 
         if self.incremental_requested()? {
             let (components, _) =
-                crate::algo::incremental::wcc(store, label.as_deref(), edge_type.as_deref(), &DeadlineProgress)
+                crate::algo::incremental::wcc(store, label.as_deref(), edge_type.as_deref(), &VIEW_PROGRESS)
                     .map_err(|e| self.incremental_failed(e))?;
             return self.push_component_rows(store, components);
         }
@@ -20018,7 +20285,7 @@ impl AlgorithmOperator {
             // `undirected` is accepted and, as in the plain call, changes
             // nothing: degree is in plus out either way.
             let (mut scores, _) =
-                crate::algo::incremental::degree(store, label.as_deref(), edge_type.as_deref(), &DeadlineProgress)
+                crate::algo::incremental::degree(store, label.as_deref(), edge_type.as_deref(), &VIEW_PROGRESS)
                     .map_err(|e| self.incremental_failed(e))?;
             // `ranked`'s order: score descending, then node id.
             scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
@@ -20954,7 +21221,8 @@ impl AlgorithmOperator {
     /// `algo.louvain()` -- community per node, ids renumbered from zero.
     fn execute_louvain(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         let view = self.structural_view(store)?;
-        let comms = crate::algo::louvain(&view, 20);
+        let comms = crate::algo::louvain_with(&view, 20, &RUN_PROGRESS)
+            .map_err(|stopped| algorithm_stopped("algo.louvain", "sweeps", stopped))?;
         // Modularity of the partition just found, on every row. A community
         // id alone tells a caller nothing about whether the partition is any
         // good, and the score is what says so.
@@ -23655,6 +23923,9 @@ impl AlgorithmOperator {
 impl PhysicalOperator for AlgorithmOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if !self.executed {
+            // Listed by `GET /api/algorithms/running`, and cancellable, until
+            // the call returns (#1693).
+            let _running = crate::query::running::enter(&self.name);
             // A mutating procedure cannot run here. Reaching this point means the
             // router sent it to the read executor, which is the bug #1468 fixed in
             // `Query::is_write()`; the message stays for a caller who builds a read
@@ -23790,6 +24061,7 @@ impl PhysicalOperator for AlgorithmOperator {
 
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
          if !self.executed {
+            let _running = crate::query::running::enter(&self.name);
             // Refused before the algorithm runs, so a request that cannot be
             // honoured costs nothing.
             let write_back = self.write_back_plan()?;
@@ -30371,3 +30643,43 @@ mod cov_tests_a;
 #[cfg(test)]
 #[path = "operator_cov_tests_b.rs"]
 mod cov_tests_b;
+
+/// The progress hook an algorithm calls between steps (#1693): it continues
+/// only while there is no cancel and the deadline has not passed, and the
+/// error says which of the two stopped it.
+#[cfg(test)]
+mod progress_tests {
+    use super::{set_query_deadline, stop_reason, CANCELLED, RUN_PROGRESS, VIEW_PROGRESS};
+    use crate::algo::Progress;
+    use crate::query::running;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_step_continues_with_no_deadline_and_no_cancel() {
+        set_query_deadline(None);
+        let _call = running::enter("algo.test");
+        assert!(VIEW_PROGRESS.step(1, 10));
+        assert!(RUN_PROGRESS.step(2, 10));
+        assert_eq!(stop_reason(), "Query timed out");
+    }
+
+    #[test]
+    fn a_step_stops_once_the_deadline_has_passed() {
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        set_query_deadline(Some(past));
+        let stopped = !RUN_PROGRESS.step(3, 10);
+        set_query_deadline(None);
+        assert!(stopped, "a step past the deadline continued");
+        assert_eq!(stop_reason(), "Query timed out", "no cancel was requested");
+    }
+
+    #[test]
+    fn a_step_stops_on_a_cancel_and_says_so() {
+        set_query_deadline(None);
+        let call = running::enter("algo.test");
+        assert!(RUN_PROGRESS.step(1, 10));
+        assert!(running::cancel(call.id()));
+        assert!(!RUN_PROGRESS.step(2, 10), "a cancelled call continued");
+        assert_eq!(stop_reason(), CANCELLED);
+    }
+}
