@@ -7032,6 +7032,22 @@ NodeDeleted { id, .. } => {
                 predicates: d.predicates.iter().map(|(l, p)| (l.clone(), p.clone())).collect(),
             }
         }));
+        // Hierarchy indexes (ADR-035), which until #2254 were the one structure
+        // the index contract names that a restart forgot.
+        definitions.extend(self.hierarchy_index.specs().into_iter().map(|spec| {
+            let (measure_label, measure_property) = match spec.measure {
+                Some(m) => (m.label.map(|l| l.as_str().to_string()), Some(m.property)),
+                None => (None, None),
+            };
+            IndexDefinition::Hierarchy {
+                name: spec.name,
+                edge_types: spec.edge_types.iter().map(|t| t.as_str().to_string()).collect(),
+                reverse: spec.reverse,
+                measure_label,
+                measure_property,
+                ops: spec.ops.iter().map(|o| o.name().to_string()).collect(),
+            }
+        }));
         // Sorted so two runs of the same DDL produce byte-identical records and
         // a diff of the catalog is a diff of the indexes, not of hash order.
         definitions.sort_by_key(|d| match d {
@@ -7064,6 +7080,9 @@ NodeDeleted { id, .. } => {
             }
             IndexDefinition::Subgraph { name, .. } => {
                 (8u8, name.clone(), String::new(), String::new())
+            }
+            IndexDefinition::Hierarchy { name, .. } => {
+                (9u8, name.clone(), String::new(), String::new())
             }
         });
         IndexCatalog { definitions }
@@ -7245,6 +7264,10 @@ NodeDeleted { id, .. } => {
         let mut vector_params = Vec::new();
         // And its kind (#1975).
         let mut vector_kinds = Vec::new();
+        // Built after the loop: a hierarchy reads edges and the measure, never
+        // another index, but building it last keeps the order independent of
+        // where its record sorts (#2254).
+        let mut hierarchies = Vec::new();
 
         for def in &catalog.definitions {
             match def {
@@ -7306,6 +7329,31 @@ NodeDeleted { id, .. } => {
                             report.failed += 1;
                         }
                     }
+                }
+                IndexDefinition::Hierarchy {
+                    name,
+                    edge_types,
+                    reverse,
+                    measure_label,
+                    measure_property,
+                    ops,
+                } => {
+                    let mut spec = crate::index::hierarchy::HierarchySpec::new(
+                        name.clone(),
+                        edge_types.iter().map(|t| EdgeType::new(t.as_str())).collect(),
+                    );
+                    spec.reverse = *reverse;
+                    spec.ops = ops
+                        .iter()
+                        .filter_map(|o| crate::index::hierarchy::RollupOp::parse(o))
+                        .collect();
+                    if let Some(property) = measure_property {
+                        spec.measure = Some(crate::index::hierarchy::MeasureSpec {
+                            label: measure_label.as_deref().map(Label::new),
+                            property: property.clone(),
+                        });
+                    }
+                    hierarchies.push(spec);
                 }
                 IndexDefinition::VectorParams { label, property, m, ef_construction, ef } => {
                     vector_params.push((
@@ -7375,6 +7423,28 @@ NodeDeleted { id, .. } => {
         // definition would walk them once per index.
         if any_vector {
             self.rebuild_vector_index();
+        }
+
+        // Hierarchies, built from the recovered edges (#2254). Re-declaring one
+        // that exists (a snapshot import into a store that has it) is skipped,
+        // not rebuilt: the target's index is the one that matches its data.
+        if !hierarchies.is_empty() {
+            let mgr = Arc::clone(&self.hierarchy_index);
+            for spec in hierarchies {
+                if mgr.get(&spec.name).is_some() {
+                    continue;
+                }
+                let name = spec.name.clone();
+                match mgr.create(self, spec) {
+                    Ok(_) => report.hierarchy += 1,
+                    Err(e) => {
+                        // A cycle in the covering relation: a data error the
+                        // build refuses, as `CREATE HIERARCHY INDEX` would.
+                        tracing::warn!("could not restore hierarchy index '{name}': {e}");
+                        report.failed += 1;
+                    }
+                }
+            }
         }
 
         // Restoring is not a change to persist. Leaving the flag set would make
@@ -7632,36 +7702,77 @@ NodeDeleted { id, .. } => {
         strategy: Option<crate::vector::strategy::FilterStrategy>,
         keep: impl Fn(NodeId) -> bool,
     ) -> VectorResult<Vec<(NodeId, f32)>> {
-        if strategy == Some(crate::vector::strategy::FilterStrategy::Exact) {
+        // An int8 index answers from its codes (#1974). Take more candidates
+        // than asked for and rerank them with the f32 vector on the node.
+        let (factor, metric) = match self.vector_index.get_index(label, property_key) {
+            Some(index) => {
+                let index = index.read().unwrap();
+                (index.quantization().rerank_factor(), index.metric())
+            }
+            None => (1, crate::vector::DistanceMetric::Cosine),
+        };
+        let fetch = k.saturating_mul(factor);
+        let hits = if strategy == Some(crate::vector::strategy::FilterStrategy::Exact) {
             let index = self.vector_index.get_index(label, property_key).ok_or_else(|| {
                 crate::vector::VectorError::IndexError(format!("no vector index on :{label}({property_key})"))
             })?;
             let label_key = Label::new(label);
-            let result = index.read().unwrap().search_exact_where(query, k, &|id| {
+            let result = index.read().unwrap().search_exact_where(query, fetch, &|id| {
                 self.get_node(id).is_some_and(|n| n.labels.contains(&label_key)) && keep(id)
             });
-            return result;
-        }
-        // Only nodes that still carry the label: the HNSW graph cannot drop a
-        // node, so one that lost the label, or was deleted, is still in it and
-        // must not be returned (#1605).
-        let label_key = Label::new(label);
-        if strategy == Some(crate::vector::strategy::FilterStrategy::Inline) {
-            // The predicate inside the walk (#1999): one search, no widening.
-            return self
-                .vector_index
-                .search_inline_ef(label, property_key, query, k, ef, |id| {
-                    self.get_node(id)
-                        .is_some_and(|n| n.labels.contains(&label_key))
-                        && keep(id)
-                });
-        }
-        self.vector_index
-            .search_filtered_ef(label, property_key, query, k, ef, |id| {
+            result?
+        } else {
+            // Only nodes that still carry the label: the HNSW graph cannot drop a
+            // node, so one that lost the label, or was deleted, is still in it and
+            // must not be returned (#1605).
+            let label_key = Label::new(label);
+            let live = |id| {
                 self.get_node(id)
                     .is_some_and(|n| n.labels.contains(&label_key))
                     && keep(id)
-            })
+            };
+            if strategy == Some(crate::vector::strategy::FilterStrategy::Inline) {
+                // The predicate inside the walk (#1999): one search, no widening.
+                self.vector_index
+                    .search_inline_ef(label, property_key, query, fetch, ef, live)?
+            } else {
+                self.vector_index
+                    .search_filtered_ef(label, property_key, query, fetch, ef, live)?
+            }
+        };
+        if factor > 1 {
+            Ok(self.rerank_vector_hits(property_key, metric, query, hits, k))
+        } else {
+            Ok(hits)
+        }
+    }
+
+    /// The `k` nearest of `hits` by the f32 vector each node holds in
+    /// `property_key` (#1974), at the distance an unquantized index would
+    /// report. A node whose property is not a vector of the query's length
+    /// keeps the index's own distance.
+    fn rerank_vector_hits(
+        &self,
+        property_key: &str,
+        metric: crate::vector::DistanceMetric,
+        query: &[f32],
+        mut hits: Vec<(NodeId, f32)>,
+        k: usize,
+    ) -> Vec<(NodeId, f32)> {
+        for (id, d) in &mut hits {
+            // Column first, row as fallback (#1187): a node's properties
+            // live in the column store, so its row copy may not hold them.
+            let exact = self
+                .node_property(*id, property_key)
+                .and_then(|p| p.to_vector())
+                .filter(|v| v.len() == query.len());
+            if let Some(v) = exact {
+                *d = metric.distance(query, &v);
+            }
+        }
+        hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(k);
+        hits
     }
 
     /// The `k` nearest among `candidates` that still carry the label and pass
