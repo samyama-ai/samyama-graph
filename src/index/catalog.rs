@@ -84,6 +84,38 @@ pub enum IndexDefinition {
         max_age_ms: Option<u64>,
         max_records: Option<u64>,
     },
+    /// A named subgraph: a persisted, virtual view over this tenant's graph
+    /// (#337). Not an index -- it holds no data -- but a declaration that must
+    /// survive a restart and travel in a snapshot exactly as one does.
+    ///
+    /// `predicates` pairs a label with the source text of a Cypher boolean
+    /// expression over `n`, compiled again when the catalog is restored.
+    /// Last, for the reasons `VectorParams` is.
+    Subgraph {
+        name: String,
+        labels: Vec<String>,
+        edge_types: Vec<String>,
+        predicates: Vec<(String, String)>,
+    },
+    /// `CREATE HIERARCHY INDEX name ON ()-[:T]->() [MEASURE p] [AGGREGATE ops]`
+    /// (ADR-035, #2254). The declaration `HierarchySpec` holds, in plain
+    /// strings so the record does not depend on how the index encodes itself.
+    /// Rebuilt from the rows and edges on restore, so it comes back fresh even
+    /// if it was stale when the process stopped. A declaration the probe
+    /// declined is kept too: the decline is a property of the data, and the
+    /// data may have changed by the next boot.
+    ///
+    /// Not written into a snapshot's catalog line: `.sgsnap` carries
+    /// hierarchies in their own `"t":"h"` lines, which older importers read.
+    /// Last, for the reasons `VectorParams` is.
+    Hierarchy {
+        name: String,
+        edge_types: Vec<String>,
+        reverse: bool,
+        measure_label: Option<String>,
+        measure_property: Option<String>,
+        ops: Vec<String>,
+    },
 }
 
 /// Every index declaration a tenant has, as one record.
@@ -119,6 +151,8 @@ pub struct RestoredIndexes {
     pub fulltext: usize,
     pub vector: usize,
     pub point: usize,
+    /// Hierarchy (OEH) indexes rebuilt (#2254), declined ones included.
+    pub hierarchy: usize,
     /// Definitions that could not be rebuilt — a vector index whose registry
     /// refused the declaration, for instance. Counted so a partial restore is
     /// visible instead of being read as a smaller catalog.
@@ -127,7 +161,7 @@ pub struct RestoredIndexes {
 
 impl RestoredIndexes {
     pub fn total(&self) -> usize {
-        self.property + self.unique + self.fulltext + self.vector + self.point
+        self.property + self.unique + self.fulltext + self.vector + self.point + self.hierarchy
     }
 }
 
@@ -156,8 +190,9 @@ mod tests {
             fulltext: 3,
             vector: 4,
             point: 0,
+            hierarchy: 6,
             failed: 5,
         };
-        assert_eq!(r.total(), 10);
+        assert_eq!(r.total(), 16);
     }
 }

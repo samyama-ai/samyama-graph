@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 use super::handler::{
-    query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, schema_handler, sample_handler,
+    query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
     set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
@@ -199,11 +199,14 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     use axum::http::Method;
     // The slow-query log holds query text from every tenant, literals
     // included, so reading it is an operator's view, not a reader's (#2079).
+    // Likewise the running algorithms: every tenant's calls are listed, and a
+    // cancel stops one whoever started it (#1693).
     if path.starts_with("/api/tenants")
         || path == "/api/snapshot/import"
         || path == "/api/enrich/policy"
         || path == "/api/retract"
         || path == "/api/slowlog"
+        || path.starts_with("/api/algorithms/running")
     {
         return Role::Admin;
     }
@@ -216,6 +219,11 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         return Role::Write;
     }
     if *method == Method::PUT && path == "/api/structure" {
+        return Role::Write;
+    }
+    // Defining or dropping a named subgraph changes the tenant graph's
+    // catalog (#337).
+    if (*method == Method::POST || *method == Method::DELETE) && path.starts_with("/api/subgraphs") {
         return Role::Write;
     }
     Role::Read
@@ -1109,7 +1117,19 @@ impl HttpServer {
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
+            .route(
+                "/api/subgraphs",
+                get(super::subgraphs::list_subgraphs_handler)
+                    .post(super::subgraphs::create_subgraph_handler),
+            )
+            .route(
+                "/api/subgraphs/:name",
+                get(super::subgraphs::get_subgraph_handler)
+                    .delete(super::subgraphs::delete_subgraph_handler),
+            )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            .route("/api/algorithms/running", get(running_algorithms_handler))
+            .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))
             .route(
                 "/api/import/csv",
@@ -1412,3 +1432,33 @@ mod tests {
 #[cfg(test)]
 #[path = "server_cov_tests.rs"]
 mod cov_tests;
+
+/// Who may call what (#1693, #2079): the running-algorithms routes list every
+/// tenant's calls and can stop any of them, so they are an operator's, as the
+/// other admin routes are.
+#[cfg(test)]
+mod role_tests {
+    use super::required_role;
+    use crate::auth::Role;
+    use axum::http::Method;
+
+    #[test]
+    fn each_admin_route_needs_admin_and_a_read_route_does_not() {
+        for (method, path) in [
+            (Method::GET, "/api/tenants"),
+            (Method::POST, "/api/snapshot/import"),
+            (Method::PUT, "/api/enrich/policy"),
+            (Method::POST, "/api/retract"),
+            (Method::GET, "/api/slowlog"),
+            (Method::GET, "/api/algorithms/running"),
+            (Method::POST, "/api/algorithms/running/7/cancel"),
+        ] {
+            assert_eq!(required_role(&method, path), Role::Admin, "{method} {path}");
+        }
+        assert_eq!(
+            required_role(&Method::GET, "/api/algorithms/catalog"),
+            Role::Read
+        );
+        assert_eq!(required_role(&Method::GET, "/api/status"), Role::Read);
+    }
+}

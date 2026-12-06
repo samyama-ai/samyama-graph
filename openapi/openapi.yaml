@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Samyama Graph Database API
-  version: 1.16.0
+  version: 1.17.0
   description: |
     HTTP API for the Samyama high-performance distributed graph database.
     Supports OpenCypher queries, graph status, and CRUD operations.
@@ -193,6 +193,17 @@ paths:
         Returns the full schema of the graph database including node types with
         property keys/types, edge types with source/target labels, indexes,
         constraints, and basic statistics.
+
+        With `subgraph`, the same response restricted to that named subgraph:
+        only its labels and relationship types are named, counts are of its
+        members, and `subgraph` is set to its name.
+      parameters:
+        - name: subgraph
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Describe this named subgraph instead of the whole graph
       responses:
         '200':
           description: Graph schema
@@ -200,6 +211,150 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SchemaResponse'
+        '404':
+          description: No named subgraph has that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/subgraphs:
+    get:
+      operationId: listSubgraphs
+      summary: List the named subgraphs of the tenant graph
+      description: |
+        Every named subgraph, with its definition and the number of nodes and
+        relationships in its view now.
+      responses:
+        '200':
+          description: The named subgraphs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subgraphs, count]
+                properties:
+                  subgraphs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Subgraph'
+                  count:
+                    type: integer
+        '403':
+          description: The subject may not read the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createSubgraph
+      summary: Define a named subgraph
+      description: |
+        A named subgraph is a persisted, read-only view of the tenant graph: the
+        nodes carrying one of `labels` (and, for a label with a `where`
+        predicate, satisfying it) and the relationships of `edge_types` whose
+        two endpoints are both in the view. Query it by passing its name as
+        `graph` to `POST /api/query`. The definition is stored in the graph's
+        index catalog, so it survives a restart and travels in a snapshot.
+        Requires write access to the tenant graph.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubgraphDefinition'
+      responses:
+        '201':
+          description: The subgraph was defined
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subgraph'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: The subject may not write to the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: A subgraph with that name already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Writes are refused because an earlier one did not reach disk
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/subgraphs/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      operationId: getSubgraph
+      summary: One named subgraph
+      responses:
+        '200':
+          description: The subgraph's definition and the size of its view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subgraph'
+        '403':
+          description: The subject may not read the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No named subgraph has that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteSubgraph
+      summary: Drop a named subgraph
+      description: |
+        Removes the definition. The nodes and relationships it showed are not
+        touched. Requires write access to the tenant graph.
+      responses:
+        '200':
+          description: The subgraph was dropped
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dropped]
+                properties:
+                  dropped:
+                    type: string
+        '403':
+          description: The subject may not write to the tenant graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No named subgraph has that name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Writes are refused because an earlier one did not reach disk
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/algorithms/catalog:
     get:
@@ -243,7 +398,8 @@ paths:
                         category:
                           type: string
                           enum: [centrality, community, path, link_prediction, similarity,
-                                 structure, graph_metric, temporal, embedding, optimization]
+                                 structure, graph_metric, temporal, embedding, sampling,
+                                 optimization, dataset]
                         description:
                           type: string
                           description: What the algorithm computes, in one sentence.
@@ -305,6 +461,99 @@ paths:
                           nullable: true
                           example: score
 
+  /api/algorithms/running:
+    get:
+      operationId: listRunningAlgorithms
+      summary: Graph algorithms running now, and how far each has got
+      description: |
+        Every `CALL algo.*` in progress, oldest first (ALGO-12). `phase` says what
+        `done` of `total` counts: `building graph view` counts nodes read into the
+        algorithm's view, `running` counts its own iterations (PageRank) or sweeps
+        (Louvain), and `starting` is before the first report. A call is listed for
+        exactly as long as it runs. Admin role when credentials are configured:
+        every tenant's calls are listed.
+      responses:
+        '200':
+          description: The running algorithm calls
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [running]
+                properties:
+                  running:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, algorithm, started_ms, elapsed_ms, phase, done, total, cancel_requested]
+                      properties:
+                        id:
+                          type: integer
+                          description: Monotonic per process; never reused.
+                        algorithm:
+                          type: string
+                          example: algo.pageRank
+                        started_ms:
+                          type: integer
+                          description: When it started, ms since the Unix epoch.
+                        elapsed_ms:
+                          type: integer
+                        phase:
+                          type: string
+                          enum: [starting, building graph view, running]
+                        done:
+                          type: integer
+                        total:
+                          type: integer
+                        cancel_requested:
+                          type: boolean
+              example:
+                running:
+                  - id: 7
+                    algorithm: algo.louvain
+                    started_ms: 1795000000000
+                    elapsed_ms: 4210
+                    phase: running
+                    done: 3
+                    total: 200
+                    cancel_requested: false
+  /api/algorithms/running/{id}/cancel:
+    post:
+      operationId: cancelRunningAlgorithm
+      summary: Stop one running algorithm call
+      description: |
+        The call stops at its next progress report -- within one view-building
+        batch of 4,096 nodes, one iteration, or 1,024 nodes of a Louvain sweep --
+        and its query fails with `Query cancelled: <algorithm> stopped ...`. The
+        server, the store and every other query carry on. Admin role when
+        credentials are configured.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: An `id` from `GET /api/algorithms/running`.
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '202':
+          description: Cancel requested
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, cancel_requested]
+                properties:
+                  id:
+                    type: integer
+                  cancel_requested:
+                    type: boolean
+        '404':
+          description: No algorithm call with that id is running (it never existed, has ended, or the id is not one a call can have)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/import/csv:
     post:
       operationId: importCsv
@@ -838,7 +1087,7 @@ paths:
                 $ref: '#/components/schemas/StatusResponse'
               example:
                 status: healthy
-                version: 1.16.0
+                version: 1.17.0
                 storage:
                   nodes: 2000
                   edges: 11000
@@ -2091,7 +2340,7 @@ components:
           type: string
           description: Server version
           examples:
-            - 1.16.0
+            - 1.17.0
         storage:
           type: object
           properties:
@@ -2248,6 +2497,49 @@ components:
             What the engine will use: the explicit conventions plus those
             detected from the data.
 
+    SubgraphDefinition:
+      type: object
+      required: [name, labels]
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          description: >-
+            Letters, digits, `_` and `-`, starting with a letter or `_`. Not
+            `default`.
+        labels:
+          type: array
+          minItems: 1
+          items:
+            type: string
+          description: Node labels in the view
+        edge_types:
+          type: array
+          items:
+            type: string
+          description: >-
+            Relationship types in the view. A relationship is in the view when
+            its type is listed and both its endpoints are in the view. Empty
+            means the view has no relationships.
+        where:
+          type: object
+          additionalProperties:
+            type: string
+          description: >-
+            Label -> predicate a node must satisfy to be in the view through
+            that label, over its properties by bare name, e.g.
+            `{"Trial": "status = 'Recruiting'"}`.
+    Subgraph:
+      allOf:
+        - $ref: '#/components/schemas/SubgraphDefinition'
+        - type: object
+          properties:
+            nodes:
+              type: integer
+              description: Nodes in the view now
+            relationships:
+              type: integer
+              description: Relationships in the view now
     ErrorResponse:
       type: object
       properties:

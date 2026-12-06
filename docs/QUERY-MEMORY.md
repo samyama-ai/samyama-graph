@@ -61,14 +61,17 @@ heap grew **0 bytes** in each case.
 The regression test (`tests/query_memory_released.rs`, below) adds three
 results on a 2,000-node graph. A query that fails part way, by division by
 zero per row, retains nothing. A query stopped by its deadline retains
-nothing. And the first run of a new statement keeps about 170 KB, its
+nothing. A streamed query whose client goes away after two chunks of 100 rows
+(of 60), the one running query the server stops on request, retains nothing
+(0 B; peak 58 KB) and is stopped at the next batch. And the first run of a new statement keeps about 170 KB, its
 parse-cache entry, which is kept on purpose; every later run keeps 0.
 
 ## Findings
 
 1. **No leaks found.** Every workload gives back what it allocated, whether
-   it succeeds, fails part way or runs out of time, and the heap does not
-   creep over 100 repetitions. The one allocation a query keeps is its
+   it succeeds, fails part way, runs out of time or is cancelled (a streamed
+   read whose client goes away), and the heap does not creep over 100
+   repetitions. The one allocation a query keeps is its
    parse-cache entry, the first time a statement is seen.
 
 2. **A time limit does not limit memory.** A query given 1 ms reaches exactly
@@ -83,10 +86,25 @@ parse-cache entry, which is kept on purpose; every later run keeps 0.
    for each of the 300,000 edges it counts. A streaming count needs a few
    bytes. The same pattern holds at 2 and 3 hops.
 
+   *Cause and change (#2274).* The peak was one input batch, not the whole
+   expansion: the aggregate pulled 65,536 rows at a time, and 13.9 MB is
+   65,536 records at about 212 bytes (the 3-hop count folds 2.7 million rows
+   and peaks at 25 MB, so it cannot have been holding them all). The
+   aggregate now pulls 4,096 rows at a time (`AGGREGATE_BATCH_ROWS`), which
+   bounds that batch at roughly 0.9 MB for the 1-hop count whatever the row
+   count. `tests/an_aggregate_over_an_expansion_streams.rs` asserts that ten
+   times the rows peak at under three times the memory. The baseline table
+   above is the figure before the change; rerun the benchmark for the after.
+
 4. **`ORDER BY … LIMIT 10` costs 60% of a full sort.** Top-10 peaks at
    35.4 MB against 59.2 MB for sorting all 100,000 rows. A bounded top-k needs
    memory for k rows; most of the 35 MB is the projected input, held before
-   the top-k sees it.
+   the top-k sees it. **Addressed by #2275**: the bounded sort now feeds rows
+   into the top-k as they arrive and pulls its input in batches no larger
+   than its working buffer, so it holds thousands of rows, not 65,536.
+   `tests/topk_memory.rs` gates the ratio (top-10 below a fifth of the full
+   sort's peak); the table above is the pre-change baseline until the
+   benchmark is re-run.
 
 5. **A result row is large.** 300,000 rows of two integers peak at 112.5 MB,
    374 bytes per row and 1.55 times the graph itself. Each `Value` in a
@@ -125,9 +143,14 @@ asserts, in bytes rather than time:
 * six query shapes give back what they allocated (at most 16 KB retained);
 * a query failing part way, and one stopped by its deadline, give back what
   they allocated;
+* a streamed query cancelled by its client going away stops at the next
+  batch and gives back what it allocated, including over 100 cancellations
+  (#2084);
 * 100 runs of three shapes do not grow the heap.
 
-A 64 KB leak injected into the read path fails all four tests. Peaks are
+A 64 KB leak injected into the read path fails all four original tests. For
+the cancelled case, rows the sink keeps instead of freeing (67 KB) fail it, and
+so does an executor that ignores the sink's error and keeps pulling. Peaks are
 reported by the benchmark and not asserted, because a peak moves with every
 legitimate change to an operator. Compare runs of the benchmark instead
 (`--json`).
