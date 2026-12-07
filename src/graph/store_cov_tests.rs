@@ -1585,7 +1585,8 @@ fn index_catalog_lists_every_kind_in_a_stable_order() {
             IndexDefinition::VectorKind { .. } => 6,
             IndexDefinition::Retention { .. } => 7,
             IndexDefinition::Subgraph { .. } => 8,
-            IndexDefinition::ReferenceLabel { .. } => 9,
+            IndexDefinition::Hierarchy { .. } => 9,
+            IndexDefinition::ReferenceLabel { .. } => 10,
         })
         .collect();
     let mut sorted = kinds.clone();

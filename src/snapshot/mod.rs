@@ -160,6 +160,9 @@ pub fn write_file_if(
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         let stats = export_tenant_with_compression(store, &mut out, opts.compression_level)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
+        failpoint!(crate::failpoints::SNAPSHOT_FILE_SYNC, |arg: Option<String>| {
+            Err(Box::new(crate::failpoints::io_error(arg.as_deref())) as Box<dyn std::error::Error>)
+        });
         file.sync_all()?;
         Ok(stats)
     })();
@@ -370,7 +373,15 @@ pub fn export_tenant_with_compression(
     // store with no vector index does not get one invented by rediscovery.
     let catalog = SnapshotIndexCatalog {
         t: "i".to_string(),
-        definitions: store.index_catalog().definitions,
+        // Hierarchies travel in their own `"t":"h"` lines below, which every
+        // importer reads; a `Hierarchy` record here would be a variant an older
+        // importer cannot decode, failing the whole line (#2254).
+        definitions: store
+            .index_catalog()
+            .definitions
+            .into_iter()
+            .filter(|d| !matches!(d, crate::index::catalog::IndexDefinition::Hierarchy { .. }))
+            .collect(),
     };
     let json = serde_json::to_string(&catalog)?;
     gz.write_all(json.as_bytes())?;
@@ -380,15 +391,22 @@ pub fn export_tenant_with_compression(
     // rebuild on import. Declined hierarchies are exported too: the probe is a property of
     // the data, so a hierarchy that declines here may be in regime after the import that
     // reshapes it, and dropping the declaration would silently lose the user's intent.
-    for info in store.hierarchy_index.list() {
+    // From the declarations, not `list()`: `HierarchyInfo` has neither the
+    // direction nor the measure's label, which were exported as `false` and
+    // `None` whatever the index was declared with (#2254).
+    for spec in store.hierarchy_index.specs() {
+        let (measure_label, measure_property) = match &spec.measure {
+            Some(m) => (m.label.as_ref().map(|l| l.as_str().to_string()), Some(m.property.clone())),
+            None => (None, None),
+        };
         let record = SnapshotHierarchyIndex {
             t: "h".to_string(),
-            name: info.name.clone(),
-            edge_types: info.edge_types.clone(),
-            reverse: false,
-            measure_label: None,
-            measure_property: info.measure.clone(),
-            ops: info.ops.iter().map(|o| o.to_string()).collect(),
+            name: spec.name.clone(),
+            edge_types: spec.edge_types.iter().map(|t| t.as_str().to_string()).collect(),
+            reverse: spec.reverse,
+            measure_label,
+            measure_property,
+            ops: spec.ops.iter().map(|o| o.name().to_string()).collect(),
         };
         let json = serde_json::to_string(&record)?;
         gz.write_all(json.as_bytes())?;
@@ -516,6 +534,11 @@ impl<W> CountingWriter<W> {
 
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // The export's destination failing a write: a full disk, a dead
+        // volume (#2208).
+        failpoint!(crate::failpoints::SNAPSHOT_EXPORT_WRITE, |arg: Option<String>| {
+            Err(crate::failpoints::io_error(arg.as_deref()))
+        });
         let n = self.inner.write(buf)?;
         self.count += n as u64;
         Ok(n)
@@ -1195,6 +1218,10 @@ fn import_tenant_inner(
         if line.is_empty() {
             continue;
         }
+        // A read that fails part-way through the body (#2208).
+        failpoint!(crate::failpoints::SNAPSHOT_IMPORT_RECORD, |arg: Option<String>| {
+            Err(Box::new(crate::failpoints::io_error(arg.as_deref())) as Box<dyn std::error::Error>)
+        });
 
         // Peek at the type discriminator
         if line.contains("\"t\":\"n\"") {
@@ -1759,6 +1786,10 @@ fn import_tenant_inner(
                 ),
             }
         }
+        // New to this data directory, so persisted with the next write (#2254).
+        if hierarchy_count > 0 {
+            store.mark_index_catalog_changed();
+        }
     }
 
     // Re-declare the snapshot's indexes (#1506), after the rows so each one is
@@ -2118,6 +2149,39 @@ mod tests {
             .expect("the root subsumes all five nodes");
         assert_eq!(idx.rollup(root_idx, RollupOp::Sum), Some(RollupValue::Int(10)));
         assert_eq!(idx.rollup(root_idx, RollupOp::Count), Some(RollupValue::Int(5)));
+    }
+
+    /// The direction and the measure's label cross an export and import (#2254).
+    /// Both used to be written as `false` and `None` whatever was declared, so a
+    /// `()<-[:HAS_CHILD]-()` hierarchy came back covering the inverted relation.
+    #[test]
+    fn a_reversed_hierarchy_keeps_its_direction_and_measure_label() {
+        use crate::graph::types::{EdgeType, Label};
+        use crate::index::hierarchy::{HierarchySpec, RollupOp};
+
+        let mut store = GraphStore::new();
+        let root = store.create_node("Class");
+        let kid = store.create_node("Class");
+        store.create_edge(root, kid, "HAS_CHILD").unwrap();
+        let mut spec = HierarchySpec::new("h", vec![EdgeType::new("HAS_CHILD")]).with_measure(
+            Some(Label::new("Class")),
+            "units",
+            vec![RollupOp::Sum],
+        );
+        spec.reverse = true;
+        let mgr = std::sync::Arc::clone(&store.hierarchy_index);
+        mgr.create(&store, spec.clone()).unwrap();
+
+        let mut buf = Vec::new();
+        export_tenant(&store, &mut buf).unwrap();
+        let mut restored = GraphStore::new();
+        let stats = import_tenant(&mut restored, Cursor::new(buf)).unwrap();
+        assert_eq!(stats.hierarchy_count, 1);
+        assert_eq!(restored.hierarchy_index.specs(), vec![spec]);
+        assert!(
+            restored.index_catalog_is_dirty(),
+            "an imported hierarchy is new to this data directory and must be persisted"
+        );
     }
 
     #[test]

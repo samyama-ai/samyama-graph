@@ -182,6 +182,10 @@ reqwest = { version = "0.13.1", features = ["json"] }
 # GPU acceleration (optional; pulls the wgpu/cudarc dep tree only under --features gpu)
 samyama-gpu = { path = "crates/samyama-gpu", version = "1.17.0", optional = true }
 probe = "0.5.2"
+# Fault injection (#2208). Optional and off by default: without the
+# `failpoints` feature this crate is not compiled and every `failpoint!` in the
+# engine expands to nothing, so a release build carries no trace of it.
+fail = { version = "0.5", optional = true }
 
 [features]
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
@@ -197,6 +201,10 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", 
 gpu = ["dep:samyama-gpu", "samyama-graph-algorithms/gpu"]
 # NVIDIA CUDA fast path (implies gpu). Requires a CUDA toolkit at build time.
 cuda = ["gpu", "samyama-gpu/cuda"]
+# Named fault-injection points at WAL append and sync, the RocksDB batch write,
+# and `.sgsnap` export and import (#2208). For the fault suites only; see
+# docs/FAULT-INJECTION.md. Never in a release build.
+failpoints = ["dep:fail", "fail/failpoints"]
 
 [dependencies.mimalloc]
 version = "0.1"
@@ -230,6 +238,22 @@ quick-xml = "0.37"
 # than telling the client to skip verification. A test that disabled
 # verification would pass against a server offering no TLS at all.
 rcgen = "0.14"
+# Deterministic network simulation of the HTTP client-server path (#2208):
+# partitions, held links and server crashes on a schedule fixed by one seed.
+turmoil = "0.7.2"
+# The simulated client speaks HTTP/1 over turmoil's TCP, which reqwest cannot.
+hyper = { version = "1", features = ["client", "server", "http1"] }
+
+# The fault suites (#2208). They need the `failpoints` feature, so a plain
+# `cargo test --workspace` does not build them; CI's `fault-injection` job and
+# the nightly run them with `--features failpoints`.
+[[test]]
+name = "failpoint_recovery"
+required-features = ["failpoints"]
+
+[[test]]
+name = "net_fault_simulation"
+required-features = ["failpoints"]
 
 # These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
 # `test = false`, so without this the tests inside them compile and never run —
@@ -276,6 +300,16 @@ test = true
 [[example]]
 name = "supply_chain_demo"
 test = true
+
+# Instruction counts under Valgrind for the PR gate (#2207). Linux only, as
+# Valgrind is; the runner binary must be the same version (CI installs
+# gungraun-runner 0.20.0).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gungraun = "=0.20.0"
+
+[[bench]]
+name = "instruction_counts"
+harness = false
 
 [[bench]]
 name = "aggregate_throughput"
