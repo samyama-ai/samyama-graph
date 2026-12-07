@@ -376,9 +376,9 @@ async fn remote_client_without_timeouts_keeps_its_config() {
         pool_max_idle_per_host: 1,
         max_retries: 0,
         retry_base_delay: Duration::from_millis(1),
-        idempotency_keys: false,
     };
-    let r = RemoteClient::with_config("http://127.0.0.1:1/", cfg);
+    let r = RemoteClient::with_config("http://127.0.0.1:1/", cfg).with_idempotency_keys(false);
+    assert!(!r.idempotency_keys());
     assert!(r.config().timeout.is_none());
     assert_eq!(r.config().max_retries, 0);
     assert_eq!(r.list_graphs().await.unwrap(), vec!["default"]);

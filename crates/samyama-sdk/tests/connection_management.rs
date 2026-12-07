@@ -156,10 +156,10 @@ async fn a_timed_out_write_without_a_key_is_sent_once() {
             timeout: Some(Duration::from_millis(150)),
             max_retries: 2,
             retry_base_delay: Duration::from_millis(10),
-            idempotency_keys: false,
             ..Default::default()
         },
-    );
+    )
+    .with_idempotency_keys(false);
 
     let err = client
         .query("default", "CREATE (:Order {id: 1})")

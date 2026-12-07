@@ -36,7 +36,7 @@ pub struct ConnectionConfig {
     /// A connection failure is retryable for every request. A timeout is
     /// retryable for requests that cannot write (`query_readonly`, streaming
     /// reads, `nlq`, `status`) and for a write that carries an idempotency key
-    /// (see [`idempotency_keys`](Self::idempotency_keys)): the server answers
+    /// (see [`RemoteClient::with_idempotency_keys`]): the server answers
     /// a repeated key with the first reply, so the retry cannot apply the
     /// write twice (#2176). A write without a key that timed out may already
     /// have been applied, so it is reported as [`SamyamaError::Timeout`]
@@ -48,16 +48,6 @@ pub struct ConnectionConfig {
     /// turns one slow server into a thundering herd of clients all waking at
     /// the same moment.
     pub retry_base_delay: Duration,
-    /// Send every write with an `Idempotency-Key` of its own (#2176), made
-    /// once per call and reused on each retry of it, so that a write whose
-    /// reply timed out can be sent again and still be applied once.
-    ///
-    /// On by default. Turn it off for a server older than #2176: such a
-    /// server ignores the header, so a retried write would run twice. With it
-    /// off, writes carry no key and a write that times out is sent once and
-    /// reported as [`SamyamaError::Timeout`] (#2175).
-    /// [`RemoteClient::query_with_idempotency_key`] sends its key either way.
-    pub idempotency_keys: bool,
 }
 
 impl Default for ConnectionConfig {
@@ -69,7 +59,6 @@ impl Default for ConnectionConfig {
             pool_max_idle_per_host: 8,
             max_retries: 2,
             retry_base_delay: Duration::from_millis(100),
-            idempotency_keys: true,
         }
     }
 }
@@ -81,6 +70,9 @@ pub struct RemoteClient {
     http_base_url: String,
     http_client: Client,
     config: ConnectionConfig,
+    // On the client rather than in `ConnectionConfig`: a new public field
+    // there would break every caller that builds the struct with a literal.
+    idempotency_keys: bool,
 }
 
 impl RemoteClient {
@@ -130,7 +122,33 @@ impl RemoteClient {
             http_base_url: http_base_url.trim_end_matches('/').to_string(),
             http_client,
             config,
+            idempotency_keys: true,
         }
+    }
+
+    /// Send every write with an `Idempotency-Key` of its own (#2176), made
+    /// once per call and reused on each retry of it, so that a write whose
+    /// reply timed out can be sent again and still be applied once.
+    ///
+    /// On by default. Turn it off for a server older than #2176: such a
+    /// server ignores the header, so a retried write would run twice. With it
+    /// off, writes carry no key and a write that times out is sent once and
+    /// reported as [`SamyamaError::Timeout`] (#2175).
+    /// [`RemoteClient::query_with_idempotency_key`] sends its key either way.
+    ///
+    /// ```no_run
+    /// # use samyama_sdk::RemoteClient;
+    /// let client = RemoteClient::new("http://localhost:8080").with_idempotency_keys(false);
+    /// ```
+    pub fn with_idempotency_keys(mut self, on: bool) -> Self {
+        self.idempotency_keys = on;
+        self
+    }
+
+    /// Whether writes carry an idempotency key; see
+    /// [`with_idempotency_keys`](Self::with_idempotency_keys).
+    pub fn idempotency_keys(&self) -> bool {
+        self.idempotency_keys
     }
 
     /// `GET path` on the server: the status code and the body as text, whatever
@@ -501,8 +519,8 @@ impl RemoteClient {
         // attempt, so a retry of a write the server already applied is
         // answered with the first reply instead of running again (#2176). A
         // server older than the key ignores the header, which is what
-        // `idempotency_keys: false` is for.
-        let key = (!read_only && self.config.idempotency_keys).then(new_idempotency_key);
+        // `with_idempotency_keys(false)` is for.
+        let key = (!read_only && self.idempotency_keys).then(new_idempotency_key);
         self.post_query_keyed(graph, cypher, params, read_only, key)
             .await
     }
