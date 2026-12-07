@@ -566,11 +566,11 @@ impl SamyamaClient {
             retry_base_delay: std::time::Duration::from_millis(retry_base_delay_ms),
             pool_max_idle_per_host,
             pool_idle_timeout: secs(pool_idle_timeout_seconds)?,
-            idempotency_keys,
             ..Default::default()
         };
+        let client = RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
         Ok(SamyamaClient {
-            inner: Arc::new(ClientInner::Remote(RemoteClient::with_config(url, config))),
+            inner: Arc::new(ClientInner::Remote(client)),
         })
     }
 

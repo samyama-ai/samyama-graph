@@ -119,8 +119,9 @@ async fn keys_can_be_turned_off() {
     let (url, _store, seen) = serve(Duration::ZERO).await;
     let c = RemoteClient::with_config(
         &url,
-        ConnectionConfig { max_retries: 0, idempotency_keys: false, ..Default::default() },
-    );
+        ConnectionConfig { max_retries: 0, ..Default::default() },
+    )
+    .with_idempotency_keys(false);
     c.query("default", "CREATE (:Plain)").await.unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![None], "a write carried a key with keys off");
 }

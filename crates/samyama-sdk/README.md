@@ -52,7 +52,7 @@ A refused connection is retried for any request. A timeout is retried for
 requests that cannot write (`query_readonly`, `query_stream`, `nlq`, `status`)
 and for writes, which carry an `Idempotency-Key` by default: the server applies
 a keyed write once however often it is sent (#2176). A write without a key
-(`idempotency_keys: false`, for a server older than #2176) that times out is
+(`RemoteClient::with_idempotency_keys(false)`, for a server older than #2176) that times out is
 sent once and returns `SamyamaError::Timeout`, because the server may already
 have applied it:
 
