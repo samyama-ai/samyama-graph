@@ -355,3 +355,24 @@ async fn over_http_a_local_write_is_refused_and_the_rule_survives_a_restart() {
         Some(PropertyValue::String("north".into()))
     );
 }
+
+/// The read-only rule belongs to the store a replace fed, not to its data. An
+/// export of that store, imported plainly elsewhere, is ordinary local data
+/// there: a plain import does not make anything read-only, and only a replace
+/// says which labels are reference labels. The catalog line is also read by
+/// older importers, which cannot decode a variant they do not know.
+#[test]
+fn an_export_of_an_edge_is_ordinary_data_after_a_plain_import() {
+    let s = edge();
+    assert_eq!(s.reference_labels(), vec![Label::new("Asset")]);
+    let mut bytes = Vec::new();
+    samyama::snapshot::export_tenant(&s, &mut bytes).unwrap();
+
+    let mut other = GraphStore::new();
+    samyama::snapshot::import_tenant(&mut other, &bytes[..]).unwrap();
+    assert!(other.reference_labels().is_empty(), "{:?}", other.reference_labels());
+    QueryEngine::new()
+        .execute_mut("MATCH (a:Asset {id: 'A'}) SET a.site = 'south'", &mut other, T)
+        .expect("a plain import leaves the data writable");
+    assert_eq!(site_of_a(&other), Some(PropertyValue::String("south".into())));
+}

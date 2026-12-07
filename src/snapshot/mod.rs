@@ -376,11 +376,22 @@ pub fn export_tenant_with_compression(
         // Hierarchies travel in their own `"t":"h"` lines below, which every
         // importer reads; a `Hierarchy` record here would be a variant an older
         // importer cannot decode, failing the whole line (#2254).
+        //
+        // Reference labels stay home for the same decoding reason, and because
+        // the read-only rule belongs to the store a replace fed, not to its
+        // data: carried here, a plain import elsewhere would lock those labels
+        // with nothing but a replace to unlock them (#2217).
         definitions: store
             .index_catalog()
             .definitions
             .into_iter()
-            .filter(|d| !matches!(d, crate::index::catalog::IndexDefinition::Hierarchy { .. }))
+            .filter(|d| {
+                !matches!(
+                    d,
+                    crate::index::catalog::IndexDefinition::Hierarchy { .. }
+                        | crate::index::catalog::IndexDefinition::ReferenceLabel { .. }
+                )
+            })
             .collect(),
     };
     let json = serde_json::to_string(&catalog)?;
