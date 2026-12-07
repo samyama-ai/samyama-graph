@@ -35,7 +35,7 @@
 //! | `Integer` | `Int64` |
 //! | `Float` | `Float64` (NaN and the infinities included) |
 //! | `Boolean` | `Boolean` |
-//! | `Date` | `Date32` |
+//! | `Date` | `Date32` (a column with a date outside i32 days falls back to the codec column below) |
 //! | `DateTime` | `Timestamp(ms, UTC)` |
 //! | `LocalTime` | `Time64(ns)` |
 //! | `Vector` | `List<Float32>` |
@@ -397,7 +397,10 @@ impl ColKind {
             PropertyValue::Integer(_) => ColKind::Integer,
             PropertyValue::Float(_) => ColKind::Float,
             PropertyValue::Boolean(_) => ColKind::Boolean,
-            PropertyValue::Date(_) => ColKind::Date,
+            // `Date` holds i64 days since #1009; Arrow's `Date32` holds i32.
+            // A date outside that range makes its column `Json`, which keeps
+            // it whole, so a `Date` column only ever holds values that fit.
+            PropertyValue::Date(d) if i32::try_from(*d).is_ok() => ColKind::Date,
             PropertyValue::DateTime(_) => ColKind::DateTime,
             PropertyValue::LocalTime(_) => ColKind::LocalTime,
             PropertyValue::Vector(_) => ColKind::Vector,
@@ -535,7 +538,7 @@ impl ColBuilder {
             (ColBuilder::Int(b), Some(PropertyValue::Integer(i))) => b.append_value(*i),
             (ColBuilder::Float(b), Some(PropertyValue::Float(f))) => b.append_value(*f),
             (ColBuilder::Bool(b), Some(PropertyValue::Boolean(x))) => b.append_value(*x),
-            (ColBuilder::Date(b), Some(PropertyValue::Date(d))) => b.append_value(*d),
+            (ColBuilder::Date(b), Some(PropertyValue::Date(d))) => b.append_value(*d as i32),
             (ColBuilder::DateTime(b), Some(PropertyValue::DateTime(ms))) => b.append_value(*ms),
             (ColBuilder::LocalTime(b), Some(PropertyValue::LocalTime(n))) => b.append_value(*n),
             (ColBuilder::Vector(b), Some(PropertyValue::Vector(v))) => {
@@ -1197,7 +1200,7 @@ impl Decoder {
                         PropertyValue::Float(a.as_primitive::<Float64Type>().value(row))
                     }
                     ColKind::Boolean => PropertyValue::Boolean(a.as_boolean().value(row)),
-                    ColKind::Date => PropertyValue::Date(a.as_primitive::<Date32Type>().value(row)),
+                    ColKind::Date => PropertyValue::Date(i64::from(a.as_primitive::<Date32Type>().value(row))),
                     ColKind::DateTime => PropertyValue::DateTime(
                         a.as_primitive::<TimestampMillisecondType>().value(row),
                     ),
