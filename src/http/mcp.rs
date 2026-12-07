@@ -263,12 +263,19 @@ pub async fn mcp_handler(
                 return http_error(StatusCode::NOT_FOUND, "unknown or ended MCP session; initialize again")
             }
         },
-        None if is_initialize => (Session::default(), Some(uuid::Uuid::new_v4().simple().to_string())),
+        None if is_initialize => (Session::persistent(), Some(uuid::Uuid::new_v4().simple().to_string())),
         None => (Session::default(), None),
     };
 
     let mut server = server().clone();
     server.config.time_limit = state.query_time_limit(GRAPH).or(server.config.time_limit);
+    // The slow-query log is every tenant's query text: an operator's view, as
+    // `/api/slowlog` is. With no credentials configured, anyone who can reach
+    // the server already reads `/api/slowlog`.
+    server.config.diagnostics = match &subject {
+        Some(Extension(Subject(user))) => user.has_role(crate::auth::Role::Admin),
+        None => true,
+    };
     let outcome = {
         let store = crate::store_lock::read(&state.store).await;
         server.handle_text_in(&body, &mut session, &store, &state.engine)

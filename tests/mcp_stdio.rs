@@ -70,8 +70,8 @@ fn a_client_session_over_stdio_gets_only_protocol_messages_on_stdout() {
     // One label and one relationship type: `auto` serves it eager, the seven
     // meta-tools and a tool for each.
     let tools: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tools.len(), 9, "{tools:?}");
-    assert_eq!(&tools[7..], ["expand_INTERACTS_WITH", "find_Drug"]);
+    assert_eq!(tools.len(), 10, "{tools:?}");
+    assert_eq!(&tools[8..], ["expand_INTERACTS_WITH", "find_Drug"]);
     let found = &replies[2]["result"]["structuredContent"];
     assert_eq!(found["row_count"], 1, "{found}");
     assert_eq!(found["rows"][0]["n"]["properties"]["name"], "warfarin");
@@ -109,10 +109,10 @@ fn tool_mode_lazy_lists_one_tool_and_announces_what_a_search_adds() {
         v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(lines.len(), 4, "three replies and one notification: {lines:?}");
-    assert_eq!(names(&lines[0]), ["samyama_search_tools"]);
+    assert_eq!(names(&lines[0]), ["samyama_search_tools", "samyama_read_resource"]);
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[2]["method"], "notifications/tools/list_changed");
-    assert_eq!(names(&lines[3]), ["samyama_search_tools", "graph_lookup_entity"]);
+    assert_eq!(names(&lines[3]), ["samyama_search_tools", "graph_lookup_entity", "samyama_read_resource"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("lazy tools"));
 }
 
@@ -207,4 +207,42 @@ fn the_limits_on_the_command_line_are_the_ones_the_tools_use() {
     assert_eq!(r["row_count"], 2, "{r}");
     assert_eq!(r["returned"], 1, "--max-rows 1: {r}");
     assert_eq!(r["truncated"], true, "{r}");
+}
+
+#[test]
+fn over_stdio_a_cut_answer_pages_and_prompts_and_the_slow_log_are_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = samyama::query::QueryEngine::new();
+    let mut store = samyama::GraphStore::new();
+    engine.execute_mut("UNWIND range(1, 30) AS i CREATE (:Item {n: i})", &mut store, "default").unwrap();
+    let snap = dir.path().join("items.sgsnap");
+    samyama::snapshot::export_tenant(&store, std::fs::File::create(&snap).unwrap()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_samyama"))
+        .args(["mcp", "--snapshot", snap.to_str().unwrap(), "--max-rows", "10"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let cut = ask(1, "tools/call", json!({"name": "graph_query_readonly", "arguments": {"cypher": "MATCH (i:Item) RETURN i.n AS n ORDER BY n"}}));
+    let uri = cut["result"]["structuredContent"]["resource_uri"].as_str().expect("stdio is one session").to_string();
+    let page = ask(2, "resources/read", json!({"uri": format!("{uri}?offset=25")}));
+    let page: Value = serde_json::from_str(page["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(page["rows"], json!([{"n": 26}, {"n": 27}, {"n": 28}, {"n": 29}, {"n": 30}]));
+    let prompts = ask(3, "prompts/list", json!({}));
+    assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 4);
+    let list = ask(4, "resources/list", json!({}));
+    assert!(list.to_string().contains("diagnostics/slowlog"), "the process is the caller's own: {list}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }

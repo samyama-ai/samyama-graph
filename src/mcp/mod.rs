@@ -57,6 +57,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
+pub mod prompts;
+pub mod resources;
+
 /// Protocol revisions this server speaks, newest first. A client asking for
 /// one of them gets it; any other gets the newest, as the specification says.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -74,6 +77,10 @@ pub struct McpConfig {
     pub catalog: Option<QueryCatalog>,
     /// Which tools a client sees; `None` picks by the graph's size.
     pub tool_mode: Option<ToolMode>,
+    /// Whether `samyama://default/diagnostics/slowlog` is served. The log
+    /// holds every tenant's query text, so over HTTP only an operator (Admin)
+    /// may read it; over stdio the process is the caller's own.
+    pub diagnostics: bool,
 }
 
 /// Rows a tool returns at most, unless configured (`--max-rows`).
@@ -120,6 +127,7 @@ impl Default for McpConfig {
             max_rows: DEFAULT_MAX_ROWS,
             inline_budget_bytes: DEFAULT_INLINE_BUDGET_BYTES,
             time_limit: Some(DEFAULT_TIME_LIMIT),
+            diagnostics: false,
             catalog: None,
             tool_mode: None,
         }
@@ -174,6 +182,10 @@ pub fn auto_mode(store: &GraphStore) -> ToolMode {
 /// The lazy entry point.
 pub const LAZY_SEARCH: &str = "samyama_search_tools";
 
+/// The tool that reads a `samyama://` resource, for clients that do not read
+/// MCP resources themselves; how a cut answer's further pages are reached.
+pub const READ_RESOURCE: &str = "samyama_read_resource";
+
 /// What one client has been shown. Over stdio there is one per process; over
 /// HTTP one per `Mcp-Session-Id`. The mode is fixed at the first message, so
 /// the list a client was given does not change shape under it, and in `lazy`
@@ -182,9 +194,30 @@ pub const LAZY_SEARCH: &str = "samyama_search_tools";
 pub struct Session {
     mode: Option<ToolMode>,
     active: BTreeSet<String>,
+    /// Whether the session outlives this message, so a cut answer can leave
+    /// a cursor in it to page through (#2220). True over stdio and for an
+    /// HTTP request with an `Mcp-Session-Id`.
+    persistent: bool,
+    resources: resources::ResourceState,
 }
 
 impl Session {
+    /// A session that lasts across messages: it keeps result cursors and
+    /// schema subscriptions.
+    pub fn persistent() -> Session {
+        Session { persistent: true, ..Session::default() }
+    }
+
+    /// Whether this session keeps cursors across messages.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    /// The result cursors this session holds, by id.
+    pub fn cursor_ids(&self) -> impl Iterator<Item = &str> {
+        self.resources.cursors.keys().map(String::as_str)
+    }
+
     /// The mode, once a message has fixed it.
     pub fn mode(&self) -> Option<ToolMode> {
         self.mode
@@ -201,6 +234,8 @@ impl Session {
     pub fn absorb(&mut self, other: &Session) {
         self.mode = self.mode.or(other.mode);
         self.active.extend(other.active.iter().cloned());
+        self.persistent |= other.persistent;
+        self.resources.absorb(&other.resources);
     }
 }
 
@@ -286,6 +321,14 @@ fn rpc_error(id: J, code: i64, message: impl Into<String>) -> J {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
 }
 
+/// A result or a JSON-RPC error, as one reply.
+fn answer(id: J, result: Result<J, (i64, String)>) -> J {
+    match result {
+        Ok(r) => rpc_result(id, r),
+        Err((code, message)) => rpc_error(id, code, message),
+    }
+}
+
 fn rpc_result(id: J, result: J) -> J {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -343,6 +386,9 @@ impl McpServer {
     pub fn handle_in(&self, msg: &J, session: &mut Session, store: &GraphStore, engine: &QueryEngine) -> Outcome {
         let mut notifications = Vec::new();
         let reply = self.dispatch(msg, session, store, engine, &mut notifications);
+        // A subscribed schema that changed is announced with whatever message
+        // the client sent next.
+        notifications.extend(self.schema_updates(session, store));
         Outcome { reply, notifications }
     }
 
@@ -392,6 +438,13 @@ impl McpServer {
                 }
                 Err((code, message)) => rpc_error(id, code, message),
             },
+            "resources/list" => rpc_result(id, self.list_resources(session)),
+            "resources/templates/list" => rpc_result(id, self.resource_templates()),
+            "resources/read" => answer(id, self.read_resource(&params, session, store, engine)),
+            "resources/subscribe" => answer(id, self.subscribe(&params, session, store, true)),
+            "resources/unsubscribe" => answer(id, self.subscribe(&params, session, store, false)),
+            "prompts/list" => rpc_result(id, prompts::list()),
+            "prompts/get" => answer(id, prompts::get(&params)),
             other => rpc_error(id, METHOD_NOT_FOUND, format!("method not found: {other}")),
         })
     }
@@ -414,7 +467,11 @@ impl McpServer {
         json!({
             "protocolVersion": version,
             // Only a lazy session's list changes, so only it promises to say so.
-            "capabilities": {"tools": {"listChanged": mode == ToolMode::Lazy}},
+            "capabilities": {
+                "tools": {"listChanged": mode == ToolMode::Lazy},
+                "resources": {"subscribe": true, "listChanged": false},
+                "prompts": {"listChanged": false},
+            },
             "serverInfo": {"name": "samyama", "version": env!("CARGO_PKG_VERSION")},
             "instructions": instructions,
         })
@@ -478,6 +535,10 @@ impl McpServer {
                     "algorithm": {"type": "string", "description": "e.g. algo.pageRank, algo.wcc, algo.louvain"},
                     "config": {"type": "object", "description": "the algorithm's settings, for one that takes a map"},
                     "args": {"type": "array", "description": "positional arguments, for one that takes them; not with config"}}})),
+            tool(READ_RESOURCE, "Read a resource",
+                "Read a samyama:// resource: the next page of a cut answer (its resource_uri with ?offset=N), a node (samyama://default/node/{id}), its provenance (.../provenance), or one label's schema (samyama://default/schema/{label}).",
+                json!({"type": "object", "required": ["uri"], "properties": {
+                    "uri": {"type": "string", "description": "a samyama:// URI, e.g. a resource_uri from a cut answer"}}})),
         ];
         if self.config.catalog.is_some() {
             tools.push(tool("graph_invoke_catalog_query", "Catalogued question",
@@ -537,12 +598,12 @@ impl McpServer {
                 tools
             }
             ToolMode::Lazy => {
+                // The entry points, always: search, and reading a resource,
+                // which is how a cut answer's further pages are reached.
                 let mut tools = vec![Self::lazy_search_definition()];
-                tools.extend(
-                    self.tool_definitions()
-                        .into_iter()
-                        .filter(|t| t["name"].as_str().is_some_and(|n| session.active.contains(n))),
-                );
+                tools.extend(self.tool_definitions().into_iter().filter(|t| {
+                    t["name"].as_str().is_some_and(|n| n == READ_RESOURCE || session.active.contains(n))
+                }));
                 tools
             }
         }
@@ -573,7 +634,7 @@ impl McpServer {
         // `samyama_search_tools` is no meta-tool and no generated name
         // (those start `find_`/`expand_`), so other modes refuse it below.
         let generated = match mode {
-            ToolMode::Lazy if name == LAZY_SEARCH => None,
+            ToolMode::Lazy if name == LAZY_SEARCH || name == READ_RESOURCE => None,
             ToolMode::Lazy if meta => {
                 changed |= session.active.insert(name.to_string());
                 None
@@ -596,6 +657,8 @@ impl McpServer {
             }
             None => self.call_meta(name, &args, mode, session, store, engine, &mut changed),
         };
+        // A cut answer's rows go into a cursor the client can page through.
+        let outcome = outcome.map(|answer| self.attach_cursor(answer, name, session));
         Ok((tool_result(outcome), changed))
     }
 
@@ -629,6 +692,7 @@ impl McpServer {
             "graph_traverse" => self.traverse(args, store, engine),
             "graph_hybrid_search" => self.hybrid_search(args, store, engine),
             "graph_run_algorithm" => self.run_algorithm(args, store, engine),
+            READ_RESOURCE => self.read_resource_tool(args, session, store, engine),
             "graph_invoke_catalog_query" if self.config.catalog.is_some() => {
                 self.invoke_catalog_query(args, store)
             }
@@ -943,6 +1007,11 @@ impl McpServer {
         });
         if let Some(reason) = cut {
             out["truncated_by"] = json!(reason);
+            // Every row, for `call_tool` to keep in a cursor (#2220); the
+            // key is removed before the answer is sent.
+            let (all, complete) = resources::all_rows(batch, store, nodes);
+            out[resources::ALL_ROWS] = J::Array(all);
+            out[resources::ALL_ROWS_COMPLETE] = json!(complete);
         }
         out
     }
@@ -1165,7 +1234,8 @@ pub fn serve_stdio(
     input: impl BufRead,
     mut output: impl Write,
 ) -> std::io::Result<()> {
-    let mut session = Session::default();
+    // One client per process, for as long as stdin is open.
+    let mut session = Session::persistent();
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {

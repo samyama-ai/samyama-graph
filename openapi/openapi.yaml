@@ -1352,12 +1352,16 @@ paths:
       summary: Model Context Protocol server (Streamable HTTP)
       description: |
         The engine's MCP server (#2215): one JSON-RPC 2.0 message per request,
-        answered with one JSON-RPC message. `initialize`, `ping`, `tools/list`
-        and `tools/call` are served; every tool is read-only, every value is
+        answered with one JSON-RPC message. `initialize`, `ping`, `tools/list`,
+        `tools/call`, `resources/list`, `resources/templates/list`,
+        `resources/read`, `resources/subscribe`, `resources/unsubscribe`,
+        `prompts/list` and `prompts/get` are served (resources and prompts:
+        #2220); a cut answer in a session carries a `samyama://` resource URI
+        to page through the rest. Every tool is read-only, every value is
         bound as a parameter, and each answer is cut to a bounded number of
         rows and bytes. Which tools are listed is the tool mode
-        (`SAMYAMA_MCP_TOOL_MODE`: `lazy` lists only `samyama_search_tools`
-        and adds what a session finds; `progressive` lists the seven
+        (`SAMYAMA_MCP_TOOL_MODE`: `lazy` lists only `samyama_search_tools` and `samyama_read_resource`
+        and adds what a session finds; `progressive` lists the eight
         meta-tools; `eager` adds `find_<Label>` and `expand_<TYPE>` per label
         and relationship type; `auto`, the default, is `eager` up to 12
         labels and types and `progressive` above).

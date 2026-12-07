@@ -76,7 +76,7 @@ async fn a_lazy_session_keeps_what_it_found_across_requests_and_a_new_one_does_n
     let id = initialize(&app).await;
 
     let before = send(&app, "POST", Some(&list), Some(&id), false).await;
-    assert_eq!(tool_names(&before), ["samyama_search_tools"]);
+    assert_eq!(tool_names(&before), ["samyama_search_tools", "samyama_read_resource"]);
     assert!(before.session.is_none(), "only initialize hands out an id");
 
     // Found in one request, listed in the next.
@@ -84,14 +84,14 @@ async fn a_lazy_session_keeps_what_it_found_across_requests_and_a_new_one_does_n
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.content_type.as_deref(), Some("application/json"), "no stream asked for, so plain JSON");
     let after = send(&app, "POST", Some(&list), Some(&id), false).await;
-    assert_eq!(tool_names(&after), ["samyama_search_tools", "graph_discover_schema"]);
+    assert_eq!(tool_names(&after), ["samyama_search_tools", "graph_discover_schema", "samyama_read_resource"]);
 
     // A second session starts from one tool, and a request with no session
     // is served on its own.
     let other = initialize(&app).await;
     assert_ne!(other, id);
-    assert_eq!(tool_names(&send(&app, "POST", Some(&list), Some(&other), false).await), ["samyama_search_tools"]);
-    assert_eq!(tool_names(&send(&app, "POST", Some(&list), None, false).await), ["samyama_search_tools"]);
+    assert_eq!(tool_names(&send(&app, "POST", Some(&list), Some(&other), false).await), ["samyama_search_tools", "samyama_read_resource"]);
+    assert_eq!(tool_names(&send(&app, "POST", Some(&list), None, false).await), ["samyama_search_tools", "samyama_read_resource"]);
 }
 
 #[tokio::test]

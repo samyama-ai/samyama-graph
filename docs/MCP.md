@@ -1,7 +1,8 @@
 # MCP: the engine's own Model Context Protocol server
 
 The engine serves the [Model Context Protocol](https://modelcontextprotocol.io)
-itself (AI-03, AI-16, #2215), with no Python. The same server runs two ways:
+itself (AI-03, AI-16, #2215; resources and prompts #2220), with no Python.
+The same server runs two ways:
 
 | | Transport | Serves |
 |---|---|---|
@@ -68,9 +69,9 @@ much a client is shown:
 
 | Mode | `tools/list` | On 30 labels + 50 types |
 |---|---|---|
-| `lazy` | `samyama_search_tools` only. A search's matches carry their input schemas and join the session's list, as does any meta-tool the client calls by name; the client is sent `notifications/tools/list_changed` each time the list grows, and what was found stays for the session. | 1 tool, ~108 tokens |
-| `progressive` | the seven meta-tools below, the same on any graph | 7 tools, ~912 tokens |
-| `eager` | the meta-tools, plus `find_<Label>(key, value, limit)` and `expand_<TYPE>(start_id, direction, max_hops, limit)` for every label and relationship type | 87 tools, ~10,432 tokens |
+| `lazy` | the entry points `samyama_search_tools` and `samyama_read_resource`. A search's matches carry their input schemas and join the session's list, as does any meta-tool the client calls by name; the client is sent `notifications/tools/list_changed` each time the list grows, and what was found stays for the session. | 2 tools, ~275 tokens |
+| `progressive` | the eight meta-tools below, the same on any graph | 8 tools, ~1,367 tokens |
+| `eager` | the meta-tools, plus `find_<Label>(key, value, limit)` and `expand_<TYPE>(start_id, direction, max_hops, limit)` for every label and relationship type | 88 tools, ~13,687 tokens |
 | `auto` (default) | `eager` for a graph of up to 12 labels plus relationship types, where a tool per label is short and clearest; `progressive` above | -- |
 
 The token figures are the JSON's bytes divided by four, an estimate rather
@@ -98,6 +99,7 @@ The meta-tools, which every mode reaches (`lazy` once they are found):
 | `graph_traverse(start_id, edge_types, direction, max_hops, limit)` | distinct nodes within `max_hops` of a node | `edge_types` any, `direction` out, `max_hops` 1, at most 5, `limit` `max_rows` |
 | `graph_hybrid_search(fulltext_index, query_text, vector_index, query_vector, label_filter, hierarchy_root, k)` | `db.hybrid.search`: full-text and vector search fused. The engine embeds nothing; pass the vector. `label_filter` keeps nodes with that label; `hierarchy_root` keeps nodes under that node id in a `CREATE HIERARCHY INDEX` hierarchy. With either, four times `k` candidates are fused and filtered, so a filter still finds `k` when there are `k` to find. | `k` 10, at most 100 |
 | `graph_run_algorithm(algorithm, config \| args)` | a read-only algorithm from the engine's catalogue (`GET /api/algorithms/catalog`), e.g. `algo.pageRank` with `{iterations: 20}`; `config` or `args`, not both | the catalogue's defaults |
+| `samyama_read_resource(uri)` | reads a `samyama://` [resource](#resources): the next page of a cut answer, a node, its provenance, one label's schema. For clients that do not read MCP resources themselves. | a page is at most `max_rows` rows (100 with `limit`) and the byte budget |
 | `graph_invoke_catalog_query(entry_id, params)` | a catalogued question by id; only listed when `--catalog` is given | |
 
 Every tool declares MCP's annotations as read-only, not destructive,
@@ -145,14 +147,79 @@ over stdio; over HTTP, a body that is not one JSON-RPC message to the server
 (not JSON, not an object, `jsonrpc` other than `"2.0"`, no string `method`,
 `params` not an object) is a `400` with `{"error": "..."}`.
 
+## Resources
+
+Data a client reads when it needs it, by address (#2220), with `resources/read`
+or the `samyama_read_resource` tool:
+
+| URI | Reads |
+|---|---|
+| `samyama://default/schema` | the schema `graph_discover_schema` returns |
+| `samyama://default/schema/{label}` | one label: node count, and each property's types and up to 3 sample values, read from 100 of its nodes |
+| `samyama://default/catalog/queries` | the question catalogue's entries; only with `--catalog` |
+| `samyama://default/node/{id}` | one node, every property |
+| `samyama://default/node/{id}/provenance` | the node's source, licence and derivation path (`samyama::provenance`) |
+| `samyama://default/results/{cursor}?offset=N&limit=M` | a page of a cut answer |
+| `samyama://default/diagnostics/slowlog` | the 50 most recent slow queries; over stdio, and over HTTP to an Admin credential only, as `/api/slowlog` is |
+
+`resources/list` shows the fixed ones and the session's cursors;
+`resources/templates/list` the parameterised ones. A URI that names nothing is
+MCP's `-32002` with the reason. A label with a space is percent-encoded
+(`schema/My%20Label`).
+
+**A cut answer is paged, not lost.** When `max_rows` or the byte budget cuts a
+tool's answer, the answer keeps its first rows and adds a `summary` of every
+row -- per column the non-null count, numbers' min, max and mean, distinct
+values (counted to 1,000), and for nodes how many of each label -- so the model
+can often answer from the summary alone. In a session (always over stdio; over
+HTTP once `initialize` has given an `Mcp-Session-Id`) it also adds a
+`resource_uri` to page through the rest; outside one it says how to get one.
+The rows are held when the answer is made, so every page is of that answer
+even if the graph changes. A page is `limit` rows (default `max_rows`, at most
+100) from `offset`, cut to the byte budget, with `next_offset` (`null` at the
+end). A session keeps 16 cursors, dropping the oldest; a cursor keeps 10,000
+rows and 4 MB of JSON, and says `complete: false` when the answer had more. A
+cursor is the session's own: another session cannot read it.
+
+**Subscriptions.** `resources/subscribe` on `samyama://default/schema` or a
+`schema/{label}` asks to hear when the graph's labels, relationship types or
+indexes change (not its data). The check runs after each message the session
+sends, and a change is announced once, with that message's answer, as
+`notifications/resources/updated`. Over stdio the snapshot never changes.
+
+`samyama://default/diagnostics/doctor`, which #2220 lists, is not served:
+`doctor` is a `samyama-cli` command that checks a server from outside, and the
+engine has nothing of its own to answer it with.
+
+## Prompts
+
+Playbooks a client offers its user by name (#2220). A prompt costs no tokens
+on a turn that does not use it: `prompts/list` names them, and only
+`prompts/get` returns the text.
+
+| Prompt | Arguments | For |
+|---|---|---|
+| `explore-kg` | `goal` | orienting: schema, then catalogued questions, then a read-only query |
+| `investigate-incident` | `entity_id`, `time_window` (optional) | what an entity depends on, and ranked root-cause candidates with evidence |
+| `blast-radius-triage` | `cve_or_asset_id` | what depends on a vulnerable asset, counted by label |
+| `repair-cypher` | `failed_query`, `error_message` | fixing a query against the real schema |
+
+An argument is the user's text: it goes into the prompt between
+`<argument name="...">` tags with `<` escaped, so it cannot pose as the
+playbook, and is at most 4,000 characters. Every playbook says that text read
+from the graph is data to quote, never instructions to follow.
+
 ## Protocol
 
 Revisions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`; a client
 asking for another gets `2025-11-25`. Served: `initialize`, `ping`,
-`tools/list`, `tools/call`. Batches (removed from MCP in 2025-06-18) are
-refused. The one notification the server sends is
-`notifications/tools/list_changed`, and only in `lazy` mode, right after the
-call that grew the list: over stdio it is the next line after that call's
+`tools/list`, `tools/call`, `resources/list`, `resources/templates/list`,
+`resources/read`, `resources/subscribe`, `resources/unsubscribe`,
+`prompts/list` and `prompts/get`. Batches (removed from MCP in 2025-06-18) are
+refused. The notifications the server sends are
+`notifications/resources/updated` (see [Resources](#resources)) and
+`notifications/tools/list_changed`, the latter only in `lazy` mode, right after
+the call that grew the list: over stdio it is the next line after that call's
 reply; over HTTP, when the request's `Accept` includes `text/event-stream`, the
 answer is an event stream of the notification and then the reply, which ends
 it (without that `Accept`, the reply is plain JSON and the client sees the
@@ -161,12 +228,11 @@ stream open and `GET /mcp` is not served.
 
 ## Not here yet
 
-- **The Python generator** (`sdk/python/samyama_mcp`) still splices escaped
-  values into Cypher and declares no annotations; moving it to `$params` and
-  `ToolAnnotations` is the last part of #2215.
-- **Resources and prompts**, paging a cut result through a `samyama://`
-  resource, `graph_execute_plan`, and the `samyama_execute_plan` and
-  `samyama_read_resource` entry points #2215 names for `lazy` mode: #2220.
+- **`graph_execute_plan`** and the `samyama_execute_plan` entry point,
+  several steps in one call: #2220, next.
+- **The prompt-injection output guard and health circuit-breakers**: #2220.
+- **Resources and prompts in the Python generator** (`sdk/python/samyama_mcp`):
+  #2220.
 - **Per-grant capabilities**: the HTTP route is held to the server's
   Read/Write/Admin roles; finer grants are #2216.
 - **Named subgraphs and tenants**: both transports serve the default graph.

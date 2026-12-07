@@ -138,7 +138,8 @@ fn cmd_mcp(argv: &[String]) -> i32 {
     const EX_IOERR: i32 = 74;
     const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
         [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]";
-    let mut config = samyama::mcp::McpConfig::default();
+    // The process is the caller's own, so its slow-query log is too.
+    let mut config = samyama::mcp::McpConfig { diagnostics: true, ..samyama::mcp::McpConfig::default() };
     let mut snapshot: Option<String> = None;
     let mut it = argv.iter().skip(2);
     while let Some(a) = it.next() {
