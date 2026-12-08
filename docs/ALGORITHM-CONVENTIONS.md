@@ -271,13 +271,47 @@ What it refuses, before anything is written:
   `SET`;
 - a `writeProperty` that is not a non-empty string;
 - `gds.<name>.stream({writeProperty: ...})`: stream mode does not write;
-- `mutate` / `mutateProperty`: it writes into a graph projection, and a
-  projection cannot hold a written property yet. Projections themselves exist
-  (see "Graph projections" below); `writeProperty` works on one.
+- `writeProperty` together with `mutateProperty`: they are two modes, so the
+  call picks one (see "Mutate mode" below).
 
 Config is read from a literal map. A config map passed as a parameter
 (`$config`) is not read by any algorithm here, so a `writeProperty` inside one
 is not honoured either.
+
+## Mutate mode
+
+`mutateProperty` keeps the result **in the graph projection the algorithm ran
+on**, and nowhere else (ALGO-06, #2263). It is GDS's mutate mode:
+
+```cypher
+CREATE GRAPH PROJECTION social NODES :Person RELATIONSHIPS :KNOWS
+```
+
+```cypher
+CALL algo.pageRank({graph: 'social', mutateProperty: 'rank'}) YIELD node, score
+```
+
+```cypher
+CALL algo.graph.nodeProperty('social', 'rank') YIELD node, value
+```
+
+- **The same algorithms as `writeProperty`**, and the same column: one value
+  per node. The call streams its rows as well, as a write does.
+- **The store is not touched.** `MATCH (n) RETURN n.rank` finds nothing; that
+  is the difference from `writeProperty`.
+- **`graph` is required**: mutate is projection-only, so without one there is
+  nowhere to keep the result.
+- **It describes the view it was computed on.** `REFRESH` and `DROP` discard
+  it with that view, and `SHOW GRAPH PROJECTIONS` lists what a projection
+  holds in `node_properties`. Mutating the same name again replaces it.
+- **GDS's spelling** `gds.pageRank.mutate('social', {mutateProperty: 'rank'})`
+  answers as GDS does, with one summary row (`nodePropertiesWritten`,
+  `mutateMillis`) instead of the per-node rows.
+- **Not yet:** no algorithm reads a projection's node property as an input,
+  so mutate does not yet chain one algorithm into the next, as it does in GDS.
+  The value is read back with `algo.graph.nodeProperty`.
+- Refused: `fastRP`, `node2vec` and `or.solve`, which write the store by
+  design; `writeProperty` and `mutateProperty` together; a `gds.*.stream` call.
 
 ## Graph projections
 
@@ -436,8 +470,8 @@ returns exactly what a write would have stored. A list literal stays 64-bit
 
 Running the call again overwrites the stored vectors, which is how they are
 refreshed. Nothing records which run, config or seed produced a stored vector:
-versioning (ML-06's "versioned") is not built. `mutate` mode is not built either,
-because a projection cannot hold a property yet (ALGO-05).
+versioning (ML-06's "versioned") is not built. `mutate` mode is refused for both:
+they write their embedding to the nodes in the store, not into a projection.
 
 **node2vec here runs the real biased 2nd-order random walks (`returnFactor` =
 p, `inOutFactor` = q) but embeds them with a random-projection of the walks'
@@ -497,6 +531,53 @@ RETURN count(DISTINCT benchmark) AS seenQuestions;
 
 Exact overlap only: a paraphrase shares no long n-grams and is not found, and
 a small `n` (2 or 3) reports common phrases rather than copying.
+
+## Structure-aware (positions in space)
+
+For graphs whose nodes have 3D or geographic positions, declared with
+`CREATE STRUCTURE INDEX` or detected (#2037):
+
+```cypher
+CREATE STRUCTURE INDEX pdb ON :Residue(x, y, z) CONTACT_RADIUS 8.0
+```
+
+```cypher
+CALL algo.structural.astar(1, 42, {structure: 'pdb', cost: 'length'}) YIELD path, hops, length, direct, stretch, expanded, expandedUnguided
+```
+
+```cypher
+CALL algo.structural.stress({structure: 'pdb', radius: 8.0}) YIELD source, target, distance, pathLength, hops, stretch
+```
+
+- **`algo.structural.astar(source, target, {...})`** is the shortest path, guided
+  by the straight line to the target. `cost: 'length'` (the default) minimises
+  total distance, each relationship as long as the straight line between its
+  ends; `cost: 'hops'` minimises relationships, guided by the straight-line
+  distance over the longest relationship. Either way the path is a shortest
+  one: the guide only decides the order nodes are looked at. `expanded` is the
+  number of nodes the guided search looked at, and `expandedUnguided` the
+  number the same search looked at without a guide, on the same call.
+- **`algo.structural.stress({...})`** returns every pair of nodes within
+  `radius` of each other that no relationship joins, with the shortest path
+  between them through the graph. `stretch` is that path's length over the
+  straight line: 1 means the graph goes straight there, 10 means a ten-times
+  detour. Pairs no path joins come first, with `pathLength`, `hops` and
+  `stretch` null -- a close pair the graph cannot connect at all is the
+  strongest sign of a missing link.
+
+Both walk **only nodes with a position** under the structure, over relationships
+between two such nodes (`edgeType` narrows them further). A node without a
+position could be a shortcut the guide cannot measure, which would make a path
+that is not shortest look shortest. Distances are the structure's own:
+Euclidean in its units for 3D, great-circle metres plus elevation for
+geographic positions. Hierarchy and space-time structures have no such
+distance and are refused. `structure` may be left out when the graph has
+exactly one 3D or geographic structure.
+
+| Algorithm | Cypher name | Directedness | Weights | Self-loops | Disconnected | Tie-breaking | Normalisation |
+|---|---|---|---|---|---|---|---|
+| Structure-guided shortest path | structural.astar | Undirected by default; `undirected: false` follows relationships as stored | The straight-line length between a relationship's ends (`cost: 'length'`), or 1 per relationship (`cost: 'hops'`); property weights are not read | Walked at length 0; never on a shortest path | No row when no path joins source and target | Equal routes: the one reached by the lower-priority, longer-so-far entry, then the lower node index, the same on every run | `stretch` = path length / straight-line distance, null when source and target coincide |
+| Structural stress | structural.stress | Undirected: closeness in space is symmetric | Straight-line lengths, as above | Ignored: a node is never paired with itself; coincident nodes are skipped | Pairs no path joins are returned first, with null `pathLength`, `hops`, `stretch` | Unreachable first, then highest stretch, then node ids | `stretch` = shortest path length / straight-line distance, at least 1 |
 
 ## Not a graph algorithm
 
