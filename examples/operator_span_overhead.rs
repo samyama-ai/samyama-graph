@@ -11,6 +11,11 @@
 //! the spans, not sending them.
 //!
 //!     cargo run --release --example operator_span_overhead -- [nodes] [rounds]
+
+// Timed on the allocator that ships, as every measuring example is.
+#[global_allocator]
+static GLOBAL: samyama::allocator::Shipped = samyama::allocator::SHIPPED;
+
 #[cfg(feature = "otel")]
 fn main() {
     use opentelemetry_sdk::error::OTelSdkResult;

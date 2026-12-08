@@ -44,7 +44,7 @@ pub fn every_from(get: impl Fn(&str) -> Option<String>) -> u64 {
     let Some(fraction) = get(SAMPLE_VAR).and_then(|v| v.trim().parse::<f64>().ok()) else {
         return 0;
     };
-    if !(fraction > 0.0) {
+    if fraction.is_nan() || fraction <= 0.0 {
         return 0;
     }
     (1.0 / fraction.min(1.0)).round().max(1.0) as u64
@@ -60,7 +60,7 @@ pub fn set_sample_every(every: u64) {
 #[inline]
 pub fn sample() -> bool {
     let every = EVERY.load(Ordering::Relaxed);
-    every != 0 && SEEN.fetch_add(1, Ordering::Relaxed) % every == 0
+    every != 0 && SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(every)
 }
 
 /// A span per step of the plan that just ran, under the current span.

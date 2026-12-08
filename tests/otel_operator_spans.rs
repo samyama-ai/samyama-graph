@@ -77,13 +77,14 @@ async fn run(app: axum::Router, q: &str) {
 
 /// The rate is process-wide and `cargo test` runs these on threads of one
 /// process; each holds this while it sets the rate and runs.
-static RATE: Mutex<()> = Mutex::new(());
+// tokio's Mutex: the guard is held across the test's awaits.
+static RATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const Q: &str = "MATCH (a:Person)-[:KNOWS]->(b) RETURN count(b)";
 
 #[tokio::test]
 async fn a_sampled_query_has_a_span_per_operator_nested_as_its_plan() {
-    let _rate = RATE.lock().unwrap_or_else(|e| e.into_inner());
+    let _rate = RATE.lock().await;
     let (out, _sub) = traced();
     operator_trace::set_sample_every(1);
     run(app(), Q).await;
@@ -126,7 +127,7 @@ async fn a_sampled_query_has_a_span_per_operator_nested_as_its_plan() {
 
 #[tokio::test]
 async fn an_unsampled_query_has_no_operator_spans() {
-    let _rate = RATE.lock().unwrap_or_else(|e| e.into_inner());
+    let _rate = RATE.lock().await;
     let (out, _sub) = traced();
     operator_trace::set_sample_every(0);
     run(app(), Q).await;
