@@ -6,6 +6,9 @@
     "ST103",
     "ST202"
   ],
+  "GET /api/icons": [
+    "ST202"
+  ],
   "GET /api/structure": [
     "ST103",
     "ST202"
@@ -75,6 +78,9 @@
     "ST202"
   ],
   "POST /optimize/solve": [
+    "ST202"
+  ],
+  "PUT /api/icons": [
     "ST202"
   ],
   "PUT /api/structure": [
