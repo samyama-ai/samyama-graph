@@ -784,6 +784,87 @@ pub fn router() -> Router<Arc<OptimizeState>> {
         .route("/optimize/solve/:id/stream", get(stream_solve))
         .route("/optimize/solve/:id/cancel", post(cancel_solve))
         .route("/optimize/lp", post(solve_lp))
+        .route("/optimize/lp/export", post(export_lp))
+        .route("/optimize/lp/verify", post(verify_lp))
+}
+
+/// `POST /optimize/lp/export`'s body: a program, in `/optimize/lp`'s form,
+/// and the file format to write it in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportReq {
+    program: samyama_optimization::linear::LinearProgramSpec,
+    /// `mps` or `lp`.
+    format: String,
+}
+
+/// `POST /optimize/lp/verify`'s body: a program and a point to check, as a
+/// solution file's text or as a map of values -- exactly one of the two.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyReq {
+    program: samyama_optimization::linear::LinearProgramSpec,
+    #[serde(default)]
+    solution: Option<String>,
+    #[serde(default)]
+    values: Option<std::collections::BTreeMap<String, f64>>,
+}
+
+fn bad_request(what: &str) -> impl Fn(String) -> (StatusCode, String) + '_ {
+    move |detail| (StatusCode::BAD_REQUEST, format!("{what}: {detail}"))
+}
+
+/// `POST /optimize/lp/export`: the program as an MPS or LP file, for Gurobi,
+/// CPLEX, HiGHS or any solver that reads them (OPT-14, #1379). The file is
+/// returned as text in `content`; `renamed` lists every variable or
+/// constraint whose name the format could not carry and what it is written as.
+async fn export_lp(
+    body: Result<Json<ExportReq>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use samyama_optimization::interop;
+    let invalid = bad_request("invalid export request");
+    let Json(req) = body.map_err(|e| invalid(rejection_detail(&e)))?;
+    let (model, _) = req.program.to_model().map_err(|e| invalid(e.to_string()))?;
+    let content = match req.format.to_ascii_lowercase().as_str() {
+        "mps" => interop::to_mps(&model),
+        "lp" => interop::to_lp(&model),
+        other => return Err(invalid(format!("`format` must be `mps` or `lp`, got `{other}`"))),
+    }
+    .map_err(|e| invalid(e.to_string()))?;
+    let names = interop::exported_names(&model);
+    Ok(Json(serde_json::json!({
+        "format": req.format.to_ascii_lowercase(),
+        "content": content,
+        "variables": model.variables.len(),
+        "constraints": model.constraints.len(),
+        "renamed": names.renamed(&model),
+    })))
+}
+
+/// `POST /optimize/lp/verify`: check a point against the program -- bounds,
+/// constraints, integrality -- and compute its objective (OPT-14, #1379). The
+/// point is a solution file (Gurobi `.sol`, or a HiGHS solution file) or a
+/// map of values; names may be the program's or the exported file's.
+async fn verify_lp(
+    body: Result<Json<VerifyReq>, JsonRejection>,
+) -> Result<Json<samyama_optimization::interop::Verification>, (StatusCode, String)> {
+    use samyama_optimization::interop;
+    let invalid = bad_request("invalid verification request");
+    let Json(req) = body.map_err(|e| invalid(rejection_detail(&e)))?;
+    let (model, _) = req.program.to_model().map_err(|e| invalid(e.to_string()))?;
+    let values: Vec<(String, f64)> = match (req.solution, req.values) {
+        (Some(text), None) => interop::parse_solution(&text).map_err(|e| invalid(e.to_string()))?,
+        (None, Some(map)) => map.into_iter().collect(),
+        _ => {
+            return Err(invalid(
+                "give exactly one of `solution` (a solution file's text) and `values` (a map)"
+                    .to_string(),
+            ))
+        }
+    };
+    let checked = interop::verify(&model, &values, interop::Tolerances::default())
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(Json(checked))
 }
 
 /// `POST /optimize/lp`: solve a user-supplied linear or mixed-integer program

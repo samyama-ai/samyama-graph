@@ -4392,12 +4392,14 @@ version = "1.17.0"
 dependencies = [
  "criterion",
  "highs",
+ "highs-sys",
  "ndarray",
  "rand 0.8.8",
  "rand_distr 0.4.3",
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
 ]
 

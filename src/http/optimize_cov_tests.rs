@@ -1186,3 +1186,93 @@ async fn optimize_solve_refuses_the_exact_solver_and_names_the_route() {
     assert_eq!(s, StatusCode::BAD_REQUEST, "{m}");
     assert!(m.contains("/optimize/lp") && m.contains("algo.or.lp"), "{m}");
 }
+
+// ---------- OPT-14 (#1379): export and verification over HTTP ----------
+
+const LP_PROGRAM: &str = r#"{"sense":"max","objective":{"x":3,"Person 2":2},
+    "constraints":[{"name":"cap","terms":{"x":1,"Person 2":1},"op":"<=","rhs":4},
+                   {"terms":{"x":1,"Person 2":3},"op":"<=","rhs":6}],
+    "integer":["x"]}"#;
+
+#[tokio::test]
+async fn optimize_lp_export_writes_mps_and_lp_and_lists_renames() {
+    for (format, marks) in [
+        ("mps", ["NAME samyama", "OBJSENSE", "'INTORG'"]),
+        ("lp", ["Maximize", "Subject To", "General"]),
+    ] {
+        let body = format!(r#"{{"program":{LP_PROGRAM},"format":"{format}"}}"#);
+        let (s, m) = post(app(), "/optimize/lp/export", &body).await;
+        assert_eq!(s, StatusCode::OK, "{format}: {m}");
+        let j: serde_json::Value = serde_json::from_str(&m).unwrap();
+        assert_eq!(j["format"], format);
+        assert_eq!((j["variables"].as_u64(), j["constraints"].as_u64()), (Some(2), Some(2)));
+        let content = j["content"].as_str().unwrap();
+        for mark in marks {
+            assert!(content.contains(mark), "{format} lacks {mark}:\n{content}");
+        }
+        // `Person 2` has a space, so it is renamed, and the rename is reported.
+        assert_eq!(j["renamed"][0]["name"], "Person 2", "{j}");
+        assert_eq!(j["renamed"][0]["kind"], "variable");
+        let exported = j["renamed"][0]["exported"].as_str().unwrap();
+        assert!(content.contains(exported) && !content.contains("Person 2 "), "{content}");
+    }
+}
+
+#[tokio::test]
+async fn optimize_lp_verify_confirms_the_solvers_own_answer() {
+    let (s, solved) = post(app(), "/optimize/lp", LP_PROGRAM).await;
+    assert_eq!(s, StatusCode::OK, "{solved}");
+    let solved: serde_json::Value = serde_json::from_str(&solved).unwrap();
+    let body = format!(r#"{{"program":{LP_PROGRAM},"values":{}}}"#, solved["values"]);
+    let (s, m) = post(app(), "/optimize/lp/verify", &body).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let j: serde_json::Value = serde_json::from_str(&m).unwrap();
+    assert_eq!(j["feasible"], true, "{j}");
+    assert_eq!(j["violations"], serde_json::json!([]));
+    assert!((j["objective"].as_f64().unwrap() - solved["objective"].as_f64().unwrap()).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn optimize_lp_verify_reads_a_solution_file_and_names_what_fails() {
+    // Gurobi .sol text, naming `Person 2` by its exported name `_v0`: x = 2.5
+    // is not an integer, and x + y = 6.5 breaks `cap`.
+    let sol = r##"# Objective value = 15.5\nx 2.5\n_v0 4\n"##;
+    let body = format!(r#"{{"program":{LP_PROGRAM},"solution":"{sol}"}}"#);
+    let (s, m) = post(app(), "/optimize/lp/verify", &body).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let j: serde_json::Value = serde_json::from_str(&m).unwrap();
+    assert_eq!(j["feasible"], false, "{j}");
+    assert_eq!(j["values"]["Person 2"], 4.0, "{j}");
+    let kinds: Vec<(&str, &str)> = j["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["kind"].as_str().unwrap(), v["name"].as_str().unwrap()))
+        .collect();
+    assert!(kinds.contains(&("constraint", "cap")), "{kinds:?}");
+    assert!(kinds.contains(&("integrality", "x")), "{kinds:?}");
+    assert!((j["objective"].as_f64().unwrap() - 15.5).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn optimize_lp_export_and_verify_refuse_bad_requests_with_the_reason() {
+    for (uri, body, says) in [
+        ("/optimize/lp/export", format!(r#"{{"program":{LP_PROGRAM},"format":"xlsx"}}"#), "`mps` or `lp`"),
+        ("/optimize/lp/export", format!(r#"{{"program":{LP_PROGRAM}}}"#), "format"),
+        ("/optimize/lp/export", r#"{"program":{},"format":"mps"}"#.to_string(), "no variables"),
+        ("/optimize/lp/export", "not json".to_string(), "invalid export request"),
+        ("/optimize/lp/verify", format!(r#"{{"program":{LP_PROGRAM}}}"#), "exactly one"),
+        (
+            "/optimize/lp/verify",
+            format!(r#"{{"program":{LP_PROGRAM},"solution":"x 1","values":{{"x":1}}}}"#),
+            "exactly one",
+        ),
+        ("/optimize/lp/verify", format!(r#"{{"program":{LP_PROGRAM},"values":{{"z":1}}}}"#), "does not have"),
+        ("/optimize/lp/verify", format!(r#"{{"program":{LP_PROGRAM},"solution":"x"}}"#), "line 1"),
+        ("/optimize/lp/verify", format!(r#"{{"program":{LP_PROGRAM},"extra":1}}"#), "extra"),
+    ] {
+        let (s, m) = post(app(), uri, &body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{uri} {body}: {m}");
+        assert!(m.contains(says), "{uri} {body}: {m}");
+    }
+}

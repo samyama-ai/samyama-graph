@@ -946,53 +946,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              properties:
-                sense:
-                  type: string
-                  enum: [min, max, minimize, maximize, minimise, maximise]
-                  description: Default `min`.
-                objective:
-                  type: object
-                  additionalProperties: {type: number}
-                  description: Variable name to objective coefficient.
-                constraints:
-                  type: array
-                  items:
-                    type: object
-                    additionalProperties: false
-                    required: [terms, op, rhs]
-                    properties:
-                      name: {type: string}
-                      terms:
-                        type: object
-                        additionalProperties: {type: number}
-                      op:
-                        type: string
-                        enum: ['<=', '>=', '=', '==']
-                      rhs: {type: number}
-                bounds:
-                  type: object
-                  description: >
-                    Variable name to `[lower, upper]`; `null` leaves that side
-                    unbounded.
-                  additionalProperties:
-                    type: array
-                    minItems: 2
-                    maxItems: 2
-                    items:
-                      type: [number, 'null']
-                integer:
-                  type: array
-                  items: {type: string}
-                  description: Variables that must take integer values.
-                timeLimitMs:
-                  type: integer
-                  minimum: 1
-                  description: >
-                    Stop after this long. The status is then `time_limit` and
-                    the values, if any, are the best found, not proven optimal.
+              $ref: '#/components/schemas/LinearProgram'
       responses:
         '200':
           description: >
@@ -1023,6 +977,125 @@ paths:
             an unknown `sense` or `op`, an inverted bound, a coefficient that is
             not a finite number, no variables, or `timeLimitMs` of 0. The
             message names the problem.
+  /optimize/lp/export:
+    post:
+      operationId: exportLinearProgram
+      summary: Write a linear program as an MPS or LP file
+      description: >
+        Writes the program as free-format MPS or CPLEX LP text, for Gurobi,
+        CPLEX, HiGHS, SCIP or CBC (OPT-14). A variable or constraint name the
+        formats cannot carry -- a space, a leading digit, an LP keyword -- is
+        written as `_v<i>` or `_c<i>`; `renamed` lists each one, and the file's
+        header comments say the same.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [program, format]
+              properties:
+                program:
+                  $ref: '#/components/schemas/LinearProgram'
+                format:
+                  type: string
+                  enum: [mps, lp]
+      responses:
+        '200':
+          description: The file, as text in `content`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  format: {type: string}
+                  content: {type: string}
+                  variables: {type: integer}
+                  constraints: {type: integer}
+                  renamed:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind: {type: string, enum: [variable, constraint]}
+                        name: {type: string}
+                        exported: {type: string}
+        '400':
+          description: >
+            A body that is not an export request: a program `/optimize/lp`
+            would refuse, a field it does not declare, or a `format` other than
+            `mps` or `lp`. The message names the problem.
+  /optimize/lp/verify:
+    post:
+      operationId: verifyLinearProgramSolution
+      summary: Check a solution against a linear program
+      description: >
+        Checks a point against the program -- bounds, constraints and
+        integrality, within tolerances of 1e-6 (scaled by the size of the
+        bound or right-hand side) and 1e-5 -- and computes its objective
+        (OPT-14). The point is either `solution`, a solution file's text
+        (Gurobi `.sol`, or a HiGHS solution file), or `values`, a map; exactly
+        one. Variables may be named as in the program or as in the exported
+        file. A variable the point leaves out is taken as 0 and listed in
+        `missing`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [program]
+              properties:
+                program:
+                  $ref: '#/components/schemas/LinearProgram'
+                solution:
+                  type: string
+                  description: A solution file's text.
+                values:
+                  type: object
+                  additionalProperties: {type: number}
+      responses:
+        '200':
+          description: >
+            The check. `feasible` is true when nothing is violated;
+            `violations` lists each failure, largest first, with its `kind`
+            (`bound`, `constraint` or `integrality`), `name` and `amount`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  feasible: {type: boolean}
+                  objective: {type: number}
+                  max_violation: {type: number}
+                  violations:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind: {type: string, enum: [bound, constraint, integrality]}
+                        name: {type: string}
+                        amount: {type: number}
+                        detail: {type: string}
+                  missing:
+                    type: array
+                    items: {type: string}
+                  values:
+                    type: object
+                    additionalProperties: {type: number}
+                  tolerances:
+                    type: object
+                    properties:
+                      feasibility: {type: number}
+                      integrality: {type: number}
+        '400':
+          description: >
+            A body that is not a verification request: a program
+            `/optimize/lp` would refuse, both or neither of `solution` and
+            `values`, a solution line that is not `name value`, or a name the
+            program does not have. The message names the problem.
   /optimize/solve/{id}/stream:
     get:
       operationId: streamSolve
@@ -2219,6 +2292,58 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
   schemas:
+    LinearProgram:
+      description: >
+        A linear or mixed-integer program (OPT-05). Every name in `objective`,
+        a constraint's `terms`, `bounds` or `integer` is a variable; a
+        variable with no entry in `bounds` is non-negative.
+      type: object
+      additionalProperties: false
+      properties:
+        sense:
+          type: string
+          enum: [min, max, minimize, maximize, minimise, maximise]
+          description: Default `min`.
+        objective:
+          type: object
+          additionalProperties: {type: number}
+          description: Variable name to objective coefficient.
+        constraints:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [terms, op, rhs]
+            properties:
+              name: {type: string}
+              terms:
+                type: object
+                additionalProperties: {type: number}
+              op:
+                type: string
+                enum: ['<=', '>=', '=', '==']
+              rhs: {type: number}
+        bounds:
+          type: object
+          description: >
+            Variable name to `[lower, upper]`; `null` leaves that side
+            unbounded.
+          additionalProperties:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: [number, 'null']
+        integer:
+          type: array
+          items: {type: string}
+          description: Variables that must take integer values.
+        timeLimitMs:
+          type: integer
+          minimum: 1
+          description: >
+            Stop after this long. The status is then `time_limit` and
+            the values, if any, are the best found, not proven optimal.
     QueryRequest:
       type: object
       required:
