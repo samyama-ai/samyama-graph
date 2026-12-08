@@ -133,9 +133,9 @@ const CASES: &[Case] = &[
     Case { name: "wcc", frontier: true, uses_rayon: false, small: false,
            run: |v| { weakly_connected_components(v); } },
     // O(n*m): a graph big enough for the others would run for hours.
-    Case { name: "betweenness", frontier: true, uses_rayon: false, small: true,
+    Case { name: "betweenness", frontier: true, uses_rayon: true, small: true,
            run: |v| { betweenness_centrality(v, false); } },
-    Case { name: "closeness", frontier: true, uses_rayon: false, small: true,
+    Case { name: "closeness", frontier: true, uses_rayon: true, small: true,
            run: |v| { closeness_centrality(v, false); } },
 ];
 
