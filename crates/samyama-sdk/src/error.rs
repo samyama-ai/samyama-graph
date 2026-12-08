@@ -52,11 +52,24 @@ pub enum SamyamaError {
     /// Persistence error
     #[error("Persistence error: {0}")]
     PersistenceError(String),
+}
 
-    /// A rollback refused because another writer committed changes since the
-    /// checkpoint; carries the entities and the diff (#2093)
+/// Why [`EmbeddedClient::rollback_to`](crate::EmbeddedClient::rollback_to)
+/// failed (#2093).
+///
+/// A type of its own rather than a variant of [`SamyamaError`]: that enum is
+/// exhaustive, so a new variant would break every caller that matches on it.
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum RollbackError {
+    /// Refused, changing nothing, because another writer committed changes
+    /// since the checkpoint; carries the entities and the diff.
     #[error("{0}")]
-    RollbackConflict(Box<samyama::graph::RollbackConflict>),
+    Conflict(Box<samyama::graph::RollbackConflict>),
+
+    /// Any other failure, such as an unknown checkpoint.
+    #[error(transparent)]
+    Other(#[from] SamyamaError),
 }
 
 impl From<reqwest::Error> for SamyamaError {

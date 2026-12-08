@@ -11,7 +11,7 @@ use samyama::graph::GraphStore;
 use samyama::query::{QueryEngine, Value, RecordBatch};
 
 use crate::client::SamyamaClient;
-use crate::error::{SamyamaError, SamyamaResult};
+use crate::error::{RollbackError, SamyamaError, SamyamaResult};
 use crate::models::{ExportFormat, QueryResult, SdkNode, SdkEdge, ServerStatus, StorageStats};
 
 /// The NLQ settings for one [`EmbeddedClient::nlq_with`] call (#2092).
@@ -376,7 +376,7 @@ impl EmbeddedClient {
     ///
     /// ```
     /// # use samyama_sdk::{EmbeddedClient, SamyamaClient};
-    /// # #[tokio::main] async fn main() -> samyama_sdk::SamyamaResult<()> {
+    /// # #[tokio::main] async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let client = EmbeddedClient::new();
     /// let v = client.checkpoint().await?;
     /// client.query("default", "CREATE (:Scratch)").await?;
@@ -401,16 +401,19 @@ impl EmbeddedClient {
     }
 
     /// Put the graph back as it was at checkpoint `version`, and release it
-    /// (#2093). Refused with [`SamyamaError::RollbackConflict`], changing
+    /// (#2093). Refused with [`RollbackError::Conflict`], changing
     /// nothing, if another writer's committed transaction changed an entity
     /// the rollback would undo.
     ///
     /// The embedded store is in memory, so this persists nothing; a server
     /// with persistence goes through `PersistenceManager::rollback_to`.
-    pub async fn rollback_to(&self, version: u64) -> SamyamaResult<samyama::graph::RollbackStats> {
+    pub async fn rollback_to(
+        &self,
+        version: u64,
+    ) -> Result<samyama::graph::RollbackStats, RollbackError> {
         self.store.write().await.rollback_to(version).map_err(|e| match e {
-            samyama::graph::GraphError::RollbackConflict(c) => SamyamaError::RollbackConflict(c),
-            e => SamyamaError::QueryError(e.to_string()),
+            samyama::graph::GraphError::RollbackConflict(c) => RollbackError::Conflict(c),
+            e => RollbackError::Other(SamyamaError::QueryError(e.to_string())),
         })
     }
 }

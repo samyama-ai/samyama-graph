@@ -58,7 +58,7 @@ pub mod vector_ext;
 pub use client::SamyamaClient;
 pub use embedded::{EmbeddedClient, NlqSettings};
 pub use remote::{ConnectionConfig, RemoteClient, RowStream};
-pub use error::{SamyamaError, SamyamaResult};
+pub use error::{RollbackError, SamyamaError, SamyamaResult};
 pub use models::{ExportFormat, QueryResult, SdkNode, SdkEdge, ServerStatus, StorageStats};
 
 // ============================================================

@@ -137,7 +137,7 @@ fn diff_since_py(py: Python<'_>, client: &EmbeddedClient, version: u64) -> PyRes
 fn rollback_to_py(py: Python<'_>, client: &EmbeddedClient, version: u64) -> PyResult<Py<PyAny>> {
     match wait(py, None, client.rollback_to(version))? {
         Ok(stats) => json_to_py(py, &rollback_stats_json(&stats)),
-        Err(samyama_sdk::SamyamaError::RollbackConflict(conflict)) => {
+        Err(samyama_sdk::RollbackError::Conflict(conflict)) => {
             let err = RollbackConflict::new_err(conflict.to_string());
             let value = err.value(py);
             value.setattr("checkpoint", conflict.checkpoint)?;
