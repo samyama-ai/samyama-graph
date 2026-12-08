@@ -942,7 +942,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
 /// Named procedures outside `db.*`, offered as "did you mean" beside
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
-pub const KNOWN_OTHER_PROCEDURES: &[&str] = &["ai.rag.retrieve"];
+pub const KNOWN_OTHER_PROCEDURES: &[&str] = &["ai.rag.retrieve", "eval.verifyClaim"];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
@@ -4239,6 +4239,40 @@ impl QueryPlanner {
                 procedure,
                 call_clause.arguments.clone(),
                 &yields,
+            )?));
+        }
+
+        if call_clause.procedure_name == super::claim_ops::NAME {
+            // (claims, options) (EVAL-07, #1731), read once here so a
+            // malformed claim is refused before anything runs.
+            let args = &call_clause.arguments;
+            if args.is_empty() || args.len() > 2 {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: takes a claim (or a list of claims) and an optional map of options, \
+                     e.g. `{{subject: {{name: 'Alice'}}, predicate: 'WORKS_AT', object: {{name: 'Acme'}}}}, {{functional: true}}`",
+                    super::claim_ops::NAME
+                )));
+            }
+            let none = super::Record::new();
+            let read = |arg| match super::operator::eval_expression(arg, &none, store)? {
+                super::Value::Property(p) => Ok(p),
+                _ => Err(ExecutionError::bad_argument(format!(
+                    "{}: takes maps, not nodes or relationships",
+                    super::claim_ops::NAME
+                ))),
+            };
+            let claims = super::claim_ops::Claim::many_from_value(&read(&args[0])?)?;
+            let options = match args.get(1) {
+                Some(arg) => super::claim_ops::Options::from_value(&read(arg)?)?,
+                None => super::claim_ops::Options::default(),
+            };
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::claim_ops::VerifyClaimOperator::new(
+                claims, options, &yields,
             )?));
         }
 
