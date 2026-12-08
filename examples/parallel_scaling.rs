@@ -130,7 +130,7 @@ const CASES: &[Case] = &[
            run: |v| { local_clustering_coefficient(v); } },
     Case { name: "triangleCount", frontier: true, uses_rayon: true, small: false,
            run: |v| { count_triangles(v); } },
-    Case { name: "wcc", frontier: true, uses_rayon: false, small: false,
+    Case { name: "wcc", frontier: true, uses_rayon: true, small: false,
            run: |v| { weakly_connected_components(v); } },
     // O(n*m): a graph big enough for the others would run for hours.
     Case { name: "betweenness", frontier: true, uses_rayon: false, small: true,

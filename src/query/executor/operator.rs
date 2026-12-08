@@ -20154,8 +20154,11 @@ impl AlgorithmOperator {
 
         // Build view and run WCC
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
-        let result = crate::algo::weakly_connected_components(&view);
-        self.push_component_rows(store, result.node_component)
+        // Labels by dense index: the rows are built straight from them, so
+        // the two maps `weakly_connected_components` returns are not built.
+        let labels = crate::algo::weakly_connected_component_labels(&view);
+        let rows = labels.into_iter().enumerate().map(|(i, c)| (view.index_to_node[i], c));
+        self.push_component_rows(store, rows)
     }
 
     /// One `(node, componentId)` row per node, by component then node id.
