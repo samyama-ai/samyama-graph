@@ -19080,6 +19080,9 @@ pub struct AlgorithmOperator {
     /// for is refused instead of silently ignored. A `Cell` because the view
     /// is handed out from `&self`.
     projection_used: std::cell::Cell<bool>,
+    /// Called as `gds.<name>.mutate`: answer with GDS's one summary row
+    /// rather than the per-node rows (ALGO-06, #2263).
+    gds_mutate_summary: bool,
 }
 
 /// The graph an algorithm runs on: built for this call, or a named projection's.
@@ -19169,7 +19172,14 @@ impl AlgorithmOperator {
 
     pub fn new(name: String, args: Vec<crate::query::ast::Expression>) -> Self {
         Self { name, args, results: Vec::new(), current: 0, executed: false,
-               aliases: Vec::new(), projection_used: std::cell::Cell::new(false) }
+               aliases: Vec::new(), projection_used: std::cell::Cell::new(false),
+               gds_mutate_summary: false }
+    }
+
+    /// Answer as `gds.<name>.mutate` does: one summary row (ALGO-06, #2263).
+    pub fn with_gds_mutate_summary(mut self) -> Self {
+        self.gds_mutate_summary = true;
+        self
     }
 
     /// Record the `YIELD` aliases so the produced records carry them.
@@ -19188,6 +19198,13 @@ impl AlgorithmOperator {
     /// they all bind their own column names and every one of them would have to
     /// remember. A rename at the single point they converge on cannot be
     /// forgotten by the next algorithm added.
+    /// The next result row, if any, moving past it.
+    fn next_result(&mut self) -> Option<Record> {
+        let record = self.results.get(self.current).cloned()?;
+        self.current += 1;
+        Some(record)
+    }
+
     fn apply_yield_aliases(&mut self) {
         if self.aliases.is_empty() {
             return;
@@ -19293,6 +19310,16 @@ impl AlgorithmOperator {
     /// `CALL algo.pageRank({graph: 'social'})`.
     pub const GRAPH_KEY: &'static str = "graph";
 
+    /// The config key that asks an algorithm to keep its result in the graph
+    /// projection it ran on, and nowhere else: GDS's mutate mode (ALGO-06,
+    /// #2263). `CALL algo.pageRank({graph: 'social', mutateProperty: 'rank'})`.
+    pub const MUTATE_PROPERTY_KEY: &'static str = "mutateProperty";
+
+    /// The procedure that reads a mutated property back out of a projection:
+    /// `CALL algo.graph.nodeProperty('social', 'rank') YIELD node, value`.
+    /// Not an algorithm, so it is not in the catalogue; matched on the
+    /// canonical name before dispatch.
+    const PROJECTION_NODE_PROPERTY: &'static str = "graph.nodeproperty";
     /// The config key that keeps an algorithm's state with the graph between
     /// calls and updates it from what was added (ALGO-14, #1697):
     /// `CALL algo.pageRank({incremental: true})`. Read by `algo.pageRank`,
@@ -19505,6 +19532,10 @@ impl AlgorithmOperator {
     pub fn call_writes(name: &str, args: &[Expression]) -> bool {
         (Self::procedure_is_mutating(name) && !Self::embedding_streams(name, args))
             || Self::config_has_key(args, Self::WRITE_PROPERTY_KEY)
+            // Mutate changes no data, but it changes a projection that later
+            // queries read, as `REFRESH GRAPH PROJECTION` does, and takes the
+            // same path.
+            || Self::config_has_key(args, Self::MUTATE_PROPERTY_KEY)
     }
 
     /// Whether any literal config map among `args` holds `key`.
@@ -19625,6 +19656,181 @@ impl AlgorithmOperator {
         }
     }
 
+    /// The projection, property and column for a mutate-mode call; `None`
+    /// when it is not one.
+    ///
+    /// Refused before anything runs when it cannot be honoured: a
+    /// `mutateProperty` that is not a non-empty string, no `graph` to keep it
+    /// in (mutate is projection-only, so without one there is nowhere for it
+    /// to go), `writeProperty` alongside it (two modes at once), a GDS
+    /// `.stream` call, and an algorithm with no one value per node.
+    fn mutate_plan(&self) -> ExecutionResult<Option<(String, String, &'static str)>> {
+        if Self::procedure_is_mutating(&self.name) {
+            // fastRP, node2vec and or.solve write the store by design. The key
+            // is allowed for every algorithm, so without this it would be
+            // accepted here and quietly ignored.
+            if Self::config_has_key(&self.args, Self::MUTATE_PROPERTY_KEY) {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{} does not support `{}`: it writes its result to the nodes in the store, \
+                     not into a projection",
+                    self.name,
+                    Self::MUTATE_PROPERTY_KEY
+                )));
+            }
+            return Ok(None);
+        }
+        let config_string = |key: &str| -> ExecutionResult<Option<String>> {
+            let mut found = None;
+            for arg in &self.args {
+                if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                    match m.get(key) {
+                        None => {}
+                        Some(PropertyValue::String(p)) if !p.trim().is_empty() => {
+                            found = Some(p.clone())
+                        }
+                        Some(other) => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "{}: `{key}` must be a non-empty name, got {other:?}",
+                                self.name
+                            )))
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        };
+        let Some(property) = config_string(Self::MUTATE_PROPERTY_KEY)? else {
+            return Ok(None);
+        };
+        let Some(graph) = config_string(Self::GRAPH_KEY)? else {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `{}` keeps the result in a graph projection, and no projection is named. \
+                 Add `{}: '<name>'` (CREATE GRAPH PROJECTION makes one), or use `{}` to store \
+                 it on the nodes instead.",
+                self.name,
+                Self::MUTATE_PROPERTY_KEY,
+                Self::GRAPH_KEY,
+                Self::WRITE_PROPERTY_KEY
+            )));
+        };
+        if Self::config_has_key(&self.args, Self::WRITE_PROPERTY_KEY) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `{}` and `{}` are two modes; pick one. `{}` stores the result on the nodes, \
+                 `{}` only in the projection.",
+                self.name,
+                Self::WRITE_PROPERTY_KEY,
+                Self::MUTATE_PROPERTY_KEY,
+                Self::WRITE_PROPERTY_KEY,
+                Self::MUTATE_PROPERTY_KEY
+            )));
+        }
+        let lower = self.name.to_lowercase();
+        if lower.starts_with("gds.") && lower.ends_with(&format!(".{}", Self::GDS_STREAMING_MODE)) {
+            return Err(ExecutionError::bad_argument(format!(
+                "`{}` is a stream call, and GDS's stream mode does not mutate. Call \
+                 `gds.{}.mutate` or `algo.{}` with `{}`.",
+                self.name,
+                Self::canonical_name(&self.name),
+                Self::canonical_name(&self.name),
+                Self::MUTATE_PROPERTY_KEY
+            )));
+        }
+        match Self::write_back_column(&Self::canonical_name(&self.name)) {
+            Some(column) => Ok(Some((graph, property, column))),
+            None => Err(ExecutionError::bad_argument(format!(
+                "{} does not support `{}`: it does not return one value per node, so there is \
+                 no value for each node of the projection to hold.",
+                self.name,
+                Self::MUTATE_PROPERTY_KEY
+            ))),
+        }
+    }
+
+    /// Keep each result row's `column` value in projection `graph` as its
+    /// node property `property`. The store is not touched.
+    ///
+    /// The same per-row checks as `write_back`: every row names a node, has
+    /// the column, holds a property value, and no node appears twice.
+    fn mutate(&self, store: &GraphStore, graph: &str, property: &str, column: &str) -> ExecutionResult<()> {
+        let mut values = std::collections::BTreeMap::new();
+        for record in &self.results {
+            let id = match record.get("node") {
+                Some(Value::Node(id, _)) | Some(Value::NodeRef(id)) => *id,
+                _ => {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "{}: a result row has no `node` to keep `{property}` for",
+                        self.name
+                    )))
+                }
+            };
+            let value = match record.get(column) {
+                Some(Value::Property(p)) => p.clone(),
+                Some(Value::Null) => PropertyValue::Null,
+                None => {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "{}: a result row has no `{column}` column to keep as `{property}`",
+                        self.name
+                    )))
+                }
+                Some(other) => {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "{}: `{column}` is not a property value ({other:?}), so it cannot be \
+                         kept as `{property}`",
+                        self.name
+                    )))
+                }
+            };
+            if values.insert(id.as_u64(), value).is_some() {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "{}: node {} appears in two result rows, so `{property}` has no single \
+                     value to hold",
+                    self.name,
+                    id.as_u64()
+                )));
+            }
+        }
+        store
+            .graph_projections
+            .mutate(graph, property, values)
+            .map(|_| ())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))
+    }
+
+    /// `algo.graph.nodeProperty(graph, property)`: a node property mutate mode
+    /// kept in a projection, one row per node, in node id order. A node
+    /// deleted from the store since has no row: there is nothing to bind.
+    fn execute_projection_node_property(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let call = "algo.graph.nodeProperty";
+        let names: Vec<String> = self
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                Expression::Literal(PropertyValue::String(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        if self.args.len() != 2 || names.len() != 2 {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call} takes (graph, property): the projection's name and the property a \
+                 `{}` call kept in it, both strings",
+                Self::MUTATE_PROPERTY_KEY
+            )));
+        }
+        let values = store
+            .graph_projections
+            .node_property(&names[0], &names[1])
+            .map_err(|e| ExecutionError::bad_argument(format!("{call}: {e}")))?;
+        for (&id, value) in values.iter() {
+            let nid = NodeId::new(id);
+            let Some(node) = store.get_node(nid) else { continue };
+            let mut rec = Record::new();
+            rec.bind("node".to_string(), Value::Node(nid, Box::new(node.clone())));
+            rec.bind("value".to_string(), Value::Property(value.clone()));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
     /// Store each result row's `column` value on its node as `property`.
     ///
     /// Runs after the algorithm has finished, so the result is computed from
@@ -19730,6 +19936,7 @@ impl AlgorithmOperator {
                     .keys()
                     .filter(|k| {
                         k.as_str() != Self::WRITE_PROPERTY_KEY
+                            && k.as_str() != Self::MUTATE_PROPERTY_KEY
                             && k.as_str() != Self::GRAPH_KEY
                             && !allowed.contains(&k.as_str())
                     })
@@ -19749,10 +19956,8 @@ impl AlgorithmOperator {
                         },
                         allowed.join(", "),
                         if unknown.iter().any(|k| k.starts_with("mutate")) {
-                            " `mutate` mode writes the result into a graph projection, and a \
-                             projection cannot hold a written property yet (ALGO-06); \
-                             `writeProperty` stores the result on the nodes instead, and \
-                             `graph` runs the algorithm on a projection."
+                            " Mutate mode's key is `mutateProperty`, with `graph` naming the \
+                             projection to keep the result in."
                         } else {
                             ""
                         },
@@ -21447,6 +21652,177 @@ impl AlgorithmOperator {
             let mut rec = Record::new();
             self.bind_node(store, &mut rec, "node", id);
             rec.bind("step".to_string(), Value::Property(PropertyValue::Integer(i as i64)));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// The config map of a structural call, merged, and its `structure`.
+    fn structural_config(
+        &self,
+        allowed: &[&str],
+    ) -> ExecutionResult<(std::collections::HashMap<String, PropertyValue>, Option<String>)> {
+        Self::reject_unknown_config_keys(&self.args, &self.name, allowed)?;
+        let mut config = std::collections::HashMap::new();
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                config.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let structure = match config.get("structure") {
+            None => None,
+            Some(PropertyValue::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `structure` must be a structure's name, got {other:?}",
+                    self.name
+                )))
+            }
+        };
+        Ok((config, structure))
+    }
+
+    /// A string config value, refused when it is not one.
+    fn structural_config_string(&self, config: &std::collections::HashMap<String, PropertyValue>, key: &str) -> ExecutionResult<Option<String>> {
+        match config.get(key) {
+            None => Ok(None),
+            Some(PropertyValue::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{}: `{key}` must be a non-empty string, got {other:?}",
+                self.name
+            ))),
+        }
+    }
+
+    /// `algo.structural.astar(source, target, {structure, cost, edgeType, undirected})`
+    /// -- the shortest path guided by the straight line to the target (#2037).
+    ///
+    /// One row: `path` (node ids), `hops`, `length` (the path's straight-line
+    /// length), `direct` (source to target), `stretch` (`length / direct`),
+    /// and `expanded` against `expandedUnguided` -- the work the guide saved,
+    /// measured on this call. No row when no path joins them. See
+    /// `crate::algo::structural` for why only positioned nodes are walked.
+    fn execute_structural_astar(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{astar, PathCost, Structure};
+        let (config, structure) = self.structural_config(&["cost", "edgeType", "structure", "undirected"])?;
+        let ids: Vec<NodeId> = self
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                Expression::Literal(PropertyValue::Integer(i)) if *i >= 0 => Some(NodeId::new(*i as u64)),
+                _ => None,
+            })
+            .collect();
+        let [source, target] = ids[..] else {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: takes a source and a target node id, then an optional config map, \
+                 e.g. {}(id(a), id(b), {{structure: 'pdb'}})",
+                self.name, self.name
+            )));
+        };
+        let cost_name = self.structural_config_string(&config, "cost")?.unwrap_or_else(|| PathCost::NAMES[1].to_string());
+        let cost = PathCost::parse(&cost_name).ok_or_else(|| {
+            ExecutionError::bad_argument(format!(
+                "{}: unknown cost `{cost_name}`; use `hops` (fewest relationships) or `length` \
+                 (shortest total distance)",
+                self.name
+            ))
+        })?;
+        let undirected = match config.get("undirected") {
+            None => true,
+            Some(PropertyValue::Boolean(b)) => *b,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `undirected` must be true or false, got {other:?}",
+                    self.name
+                )))
+            }
+        };
+        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let structure = Structure::resolve(store, structure.as_deref())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let route = astar(&structure, &view, source, target, cost, undirected)
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        if let Some(r) = route {
+            let mut rec = Record::new();
+            let float = |f: f64| Value::Property(PropertyValue::Float(f));
+            rec.bind(
+                "path".to_string(),
+                Value::Property(PropertyValue::Array(
+                    r.path.iter().map(|id| PropertyValue::Integer(id.as_u64() as i64)).collect(),
+                )),
+            );
+            rec.bind("hops".to_string(), Value::Property(PropertyValue::Integer(r.hops as i64)));
+            rec.bind("length".to_string(), float(r.length));
+            rec.bind("direct".to_string(), float(r.direct));
+            rec.bind("stretch".to_string(), r.stretch.map_or(Value::Property(PropertyValue::Null), float));
+            rec.bind("expanded".to_string(), Value::Property(PropertyValue::Integer(r.expanded as i64)));
+            rec.bind(
+                "expandedUnguided".to_string(),
+                Value::Property(PropertyValue::Integer(r.expanded_unguided as i64)),
+            );
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.structural.stress({structure, radius, edgeType, limit})` -- pairs
+    /// close in space but far apart in the graph (#2037).
+    ///
+    /// One row per pair of positioned nodes within `radius` (default: the
+    /// structure's declared contact radius) that no relationship joins:
+    /// `source, target, distance, pathLength, hops, stretch`, unreachable
+    /// pairs first (`pathLength`, `hops` and `stretch` null), then the highest
+    /// stretch.
+    fn execute_structural_stress(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{stress, Structure};
+        const DEFAULT_LIMIT: i64 = 100;
+        let (config, structure) = self.structural_config(&["edgeType", "limit", "radius", "structure"])?;
+        let limit = match config.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(PropertyValue::Integer(i)) if *i >= 1 => *i,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `limit` must be a positive integer, got {other:?}",
+                    self.name
+                )))
+            }
+        } as usize;
+        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let structure = Structure::resolve(store, structure.as_deref())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let radius = match config.get("radius") {
+            Some(PropertyValue::Float(f)) => *f,
+            Some(PropertyValue::Integer(i)) => *i as f64,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `radius` must be a number, got {other:?}",
+                    self.name
+                )))
+            }
+            None => structure.contact_radius().ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "{}: give a `radius`: structure `{}` was declared without a contact radius",
+                    self.name, structure.convention.name
+                ))
+            })?,
+        };
+        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let pairs = stress(&structure, &view, radius)
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        for p in pairs.into_iter().take(limit) {
+            let mut rec = Record::new();
+            let opt_float = |f: Option<f64>| Value::Property(f.map_or(PropertyValue::Null, PropertyValue::Float));
+            self.bind_node(store, &mut rec, "source", p.a.as_u64());
+            self.bind_node(store, &mut rec, "target", p.b.as_u64());
+            rec.bind("distance".to_string(), Value::Property(PropertyValue::Float(p.distance)));
+            rec.bind("pathLength".to_string(), opt_float(p.path_length));
+            rec.bind(
+                "hops".to_string(),
+                Value::Property(p.hops.map_or(PropertyValue::Null, |h| PropertyValue::Integer(h as i64))),
+            );
+            rec.bind("stretch".to_string(), opt_float(p.stretch));
             self.results.push(rec);
         }
         Ok(())
@@ -23935,6 +24311,22 @@ impl PhysicalOperator for AlgorithmOperator {
                     return Err(ExecutionError::RuntimeError(why.to_string()));
                 }
             }
+            // A mutate-mode call changes a projection later queries read, so
+            // it takes the write path too (ALGO-06, #2263).
+            if let Some((graph, property, _)) = self.mutate_plan()? {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "{} with `{}` requires write access (MutQueryExecutor): it keeps `{property}` \
+                     in graph projection `{graph}`",
+                    self.name,
+                    Self::MUTATE_PROPERTY_KEY
+                )));
+            }
+            if Self::canonical_name(&self.name) == Self::PROJECTION_NODE_PROPERTY {
+                self.execute_projection_node_property(store)?;
+                self.apply_yield_aliases();
+                self.executed = true;
+                return Ok(self.next_result());
+            }
             // Likewise a write-back call (ALGO-06), which `Query::is_write()`
             // routes to the write executor.
             if let Some((property, _)) = self.write_back_plan()? {
@@ -24008,6 +24400,8 @@ impl PhysicalOperator for AlgorithmOperator {
                     self.execute_subgraph_sampling(store, SubgraphMethod::Stratified)?
                 }
                 "negativesampling" | "negativesamples" => self.execute_negative_sampling(store)?,
+                "structural.astar" => self.execute_structural_astar(store)?,
+                "structural.stress" => self.execute_structural_stress(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -24065,6 +24459,13 @@ impl PhysicalOperator for AlgorithmOperator {
             // Refused before the algorithm runs, so a request that cannot be
             // honoured costs nothing.
             let write_back = self.write_back_plan()?;
+            let mutate = self.mutate_plan()?;
+            if Self::canonical_name(&self.name) == Self::PROJECTION_NODE_PROPERTY {
+                self.execute_projection_node_property(store)?;
+                self.apply_yield_aliases();
+                self.executed = true;
+                return Ok(self.next_result());
+            }
             self.check_projection_support()?;
             match Self::canonical_name(&self.name).as_str() {
                 "or.solve" => self.execute_or_solve(store, tenant_id)?,
@@ -24139,6 +24540,8 @@ impl PhysicalOperator for AlgorithmOperator {
                     self.execute_subgraph_sampling(store, SubgraphMethod::Stratified)?
                 }
                 "negativesampling" | "negativesamples" => self.execute_negative_sampling(store)?,
+                "structural.astar" => self.execute_structural_astar(store)?,
+                "structural.stress" => self.execute_structural_stress(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -24174,6 +24577,25 @@ impl PhysicalOperator for AlgorithmOperator {
             self.check_projection_used()?;
             if let Some((property, column)) = write_back {
                 self.write_back(store, tenant_id, &property, column)?;
+            }
+            if let Some((graph, property, column)) = mutate {
+                let started = std::time::Instant::now();
+                self.mutate(store, &graph, &property, column)?;
+                if self.gds_mutate_summary {
+                    // GDS's mutate answers with a summary, not the rows: how
+                    // many node properties it wrote and how long that took.
+                    let written = self.results.len() as i64;
+                    let mut summary = Record::new();
+                    summary.bind(
+                        "nodePropertiesWritten".to_string(),
+                        Value::Property(PropertyValue::Integer(written)),
+                    );
+                    summary.bind(
+                        "mutateMillis".to_string(),
+                        Value::Property(PropertyValue::Integer(started.elapsed().as_millis() as i64)),
+                    );
+                    self.results = vec![summary];
+                }
             }
             self.apply_yield_aliases();
             self.executed = true;
