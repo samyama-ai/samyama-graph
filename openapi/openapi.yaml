@@ -1459,6 +1459,11 @@ paths:
             between them are the snapshot's. Nodes with none of those labels
             are local data and are left alone. The file is checked whole before
             anything changes, and the replace lands whole or not at all.
+            Afterwards the snapshot's labels are reference labels: a local write
+            that would change a node carrying one, create one, or change a
+            relationship between two of them is refused with
+            `ReadOnlyReference`, until the next replace. Relationships from
+            local nodes to reference nodes stay writable.
           schema:
             type: string
       requestBody:
