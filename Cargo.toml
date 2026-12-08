@@ -238,6 +238,10 @@ quick-xml = "0.37"
 # than telling the client to skip verification. A test that disabled
 # verification would pass against a server offering no TLS at all.
 rcgen = "0.14"
+# The edge MQTT bridge (#2217, examples/edge_iot_bridge.rs). An example's
+# dependency only: the server binary does not speak MQTT. No TLS: the bridge
+# runs beside a broker on the same gateway.
+rumqttc = { version = "0.25.1", default-features = false }
 # Deterministic network simulation of the HTTP client-server path (#2208):
 # partitions, held links and server crashes on a schedule fixed by one seed.
 turmoil = "0.7.2"
@@ -268,6 +272,10 @@ test = true
 
 [[example]]
 name = "property_bridge"
+test = true
+
+[[example]]
+name = "edge_iot_bridge"
 test = true
 
 [[example]]
