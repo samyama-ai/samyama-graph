@@ -45,6 +45,7 @@
 
 use crate::common::{GraphView, NodeId};
 use crate::frontier::{self, Bfs, Direction, Visit};
+use rayon::prelude::*;
 
 /// A centrality score per node, in the view's dense index order.
 pub type Scores = Vec<f64>;
@@ -61,9 +62,32 @@ struct Sssp {
     preds: Vec<Vec<usize>>,
 }
 
-fn bfs_sssp(view: &GraphView, bfs: &mut Bfs, source: usize, bidirectional: bool) -> Sssp {
-    let n = view.node_count;
-    let mut s = Sssp { sigma: vec![0.0; n], preds: vec![Vec::new(); n] };
+impl Sssp {
+    fn new(n: usize) -> Self {
+        Sssp {
+            sigma: vec![0.0; n],
+            preds: vec![Vec::new(); n],
+        }
+    }
+
+    /// Back to all-zero, touching only the nodes the last walk reached.
+    ///
+    /// Reusing one `Sssp` per worker instead of allocating `n` vectors per
+    /// source is what lets betweenness scale (#1689): with a fresh allocation
+    /// per source the workers queue on the allocator, not on the graph. The
+    /// predecessor lists keep their capacity, so the next source pushes into
+    /// memory it already owns.
+    fn reset(&mut self, reached: &[usize]) {
+        for &v in reached {
+            self.sigma[v] = 0.0;
+            self.preds[v].clear();
+        }
+    }
+}
+
+/// Fill `s`, which must be all-zero (fresh, or [`Sssp::reset`] since its last
+/// use), with the shortest paths from `source`.
+fn bfs_sssp(view: &GraphView, bfs: &mut Bfs, s: &mut Sssp, source: usize, bidirectional: bool) {
     s.sigma[source] = 1.0;
     // An undirected reading walks both directions. The CSR stores each
     // undirected edge once, in whichever direction it was created, so
@@ -77,7 +101,6 @@ fn bfs_sssp(view: &GraphView, bfs: &mut Bfs, source: usize, bidirectional: bool)
         }
         Visit::Continue
     });
-    s
 }
 
 /// Degree centrality: neighbours divided by the most a node could have.
@@ -135,21 +158,28 @@ pub fn closeness_centrality(view: &GraphView, bidirectional: bool) -> Scores {
     }
     // Distances *into* v: the reversed traversal on a directed view.
     let dir = Direction::into_node_unless(bidirectional);
-    let mut bfs = frontier::Bfs::new(n);
-    for v in 0..n {
-        bfs.distances(view, v, dir);
-        let (mut total, mut reachable) = (0usize, 0usize);
-        for u in (0..n).filter(|&u| u != v) {
-            if let Some(d) = bfs.depth(u) {
-                total += d;
-                reachable += 1;
+    // Each node's score reads only its own BFS, so the nodes are independent
+    // and run on every core (ALGO-09, #1689). One `Bfs` per worker, reused
+    // across the nodes that worker takes, as the sequential loop reused one.
+    // Integer sums and a fixed formula per node: the answer is bit-for-bit the
+    // sequential one, whatever the thread count.
+    out.par_iter_mut().enumerate().for_each_init(
+        || frontier::Bfs::new(n),
+        |bfs, (v, slot)| {
+            bfs.distances(view, v, dir);
+            let (mut total, mut reachable) = (0usize, 0usize);
+            for u in (0..n).filter(|&u| u != v) {
+                if let Some(d) = bfs.depth(u) {
+                    total += d;
+                    reachable += 1;
+                }
             }
-        }
-        if total > 0 && reachable > 0 {
-            let closeness = reachable as f64 / total as f64;
-            out[v] = closeness * (reachable as f64 / (n - 1) as f64);
-        }
-    }
+            if total > 0 && reachable > 0 {
+                let closeness = reachable as f64 / total as f64;
+                *slot = closeness * (reachable as f64 / (n - 1) as f64);
+            }
+        },
+    );
     out
 }
 
@@ -179,27 +209,50 @@ pub fn closeness_centrality(view: &GraphView, bidirectional: bool) -> Scores {
 /// of any size, so "betweenness" without a stated convention is not comparable
 /// to anything.
 pub fn betweenness_centrality(view: &GraphView, bidirectional: bool) -> Scores {
+    betweenness_in_batches(view, bidirectional, sources_per_batch(view.node_count))
+}
+
+/// [`betweenness_centrality`] holding `batch` sources' vectors at a time.
+/// Separate so the tests can prove the batch size never reaches the answer.
+fn betweenness_in_batches(view: &GraphView, bidirectional: bool, batch: usize) -> Scores {
     let n = view.node_count;
     let mut bc = vec![0.0; n];
     if n <= 2 {
         return bc;
     }
 
-    let mut bfs = frontier::Bfs::new(n);
-    for s in 0..n {
-        let sssp = bfs_sssp(view, &mut bfs, s, bidirectional);
-        let mut delta = vec![0.0; n];
-        // Backwards through the BFS order: a node's dependency is complete
-        // only once every node further from the source has been settled.
-        for &w in bfs.reached().iter().rev() {
-            let coeff = (1.0 + delta[w]) / sssp.sigma[w];
-            for &v in &sssp.preds[w] {
-                delta[v] += sssp.sigma[v] * coeff;
+    // Parallel over sources, in batches (ALGO-09, #1689). Each source's
+    // dependency vector is independent of every other source's, so a batch of
+    // them is computed on every core at once.
+    //
+    // The sum is where parallelism usually costs exactness. `bc[w]` is a float
+    // total over sources, and adding the same terms in a different order gives
+    // a different last bit -- which `frontier_parity_tests` would catch, and a
+    // caller comparing two runs would see as a changed answer. So the terms are
+    // never reordered: the batch's vectors are kept, and each `bc[w]` adds its
+    // terms in source order, `s = 0, 1, 2, ...`, exactly as the sequential loop
+    // did. Parallelism there is over `w`, which no two workers share. The batch
+    // size changes only memory, never the answer.
+    //
+    // Every buffer is allocated once: the batch's dependency vectors here, and
+    // one BFS plus one `Sssp` per worker, reused for every source it takes.
+    let batch = batch.max(1).min(n);
+    let mut deltas: Vec<Vec<f64>> = vec![vec![0.0; n]; batch];
+    let mut start = 0;
+    while start < n {
+        let end = (start + batch).min(n);
+        let used = &mut deltas[..end - start];
+        used.par_iter_mut().zip(start..end).for_each_init(
+            || (frontier::Bfs::new(n), Sssp::new(n)),
+            |(bfs, sssp), (delta, s)| source_dependency(view, bfs, sssp, s, bidirectional, delta),
+        );
+        let used = &deltas[..end - start];
+        bc.par_iter_mut().enumerate().for_each(|(w, b)| {
+            for delta in used {
+                *b += delta[w];
             }
-            if w != s {
-                bc[w] += delta[w];
-            }
-        }
+        });
+        start = end;
     }
 
     let scale = 1.0 / ((n - 1) as f64 * (n - 2) as f64);
@@ -207,6 +260,49 @@ pub fn betweenness_centrality(view: &GraphView, bidirectional: bool) -> Scores {
         *b *= scale;
     }
     bc
+}
+
+/// Upper bound on the floats one betweenness batch holds: 32M, 256 MiB.
+const BATCH_FLOATS: usize = 32 * 1024 * 1024;
+
+/// How many sources' dependency vectors to hold at once.
+///
+/// Enough to keep every worker busy several times over, and no more than
+/// [`BATCH_FLOATS`] allows for a graph of `n` nodes. It only bounds memory:
+/// the answer does not depend on it (see [`betweenness_centrality`]).
+fn sources_per_batch(n: usize) -> usize {
+    let wanted = rayon::current_num_threads().max(1) * 4;
+    wanted.min(BATCH_FLOATS / n.max(1)).max(1)
+}
+
+/// One source's Brandes dependency on every node, written into `delta`:
+/// `delta[w]` is `delta_s(w)`, and the source's own entry is zero because a
+/// node lies on no path from itself.
+///
+/// A node the source does not reach gets `0.0`; adding it changes no sum,
+/// which is what lets the caller add whole vectors where the sequential loop
+/// added only reached nodes. `sssp` must be all-zero on entry and is left
+/// all-zero on return.
+fn source_dependency(
+    view: &GraphView,
+    bfs: &mut Bfs,
+    sssp: &mut Sssp,
+    s: usize,
+    bidirectional: bool,
+    delta: &mut [f64],
+) {
+    bfs_sssp(view, bfs, sssp, s, bidirectional);
+    delta.fill(0.0);
+    // Backwards through the BFS order: a node's dependency is complete only
+    // once every node further from the source has been settled.
+    for &w in bfs.reached().iter().rev() {
+        let coeff = (1.0 + delta[w]) / sssp.sigma[w];
+        for &v in &sssp.preds[w] {
+            delta[v] += sssp.sigma[v] * coeff;
+        }
+    }
+    delta[s] = 0.0;
+    sssp.reset(bfs.reached());
 }
 
 /// Pair a score vector with node ids, largest first.
@@ -382,4 +478,203 @@ pub fn eigenvector_centrality(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    //! ALGO-09 (#1689): closeness and betweenness now run on every core. These
+    //! prove the parallel versions give the *same bits* as the sequential loops
+    //! they replaced, whatever the thread count or batch size.
+    use super::*;
+    use std::collections::HashMap;
+
+    fn view(n: usize, edges: &[(usize, usize)]) -> GraphView {
+        let index_to_node: Vec<NodeId> = (0..n as NodeId).collect();
+        let node_to_index: HashMap<NodeId, usize> = (0..n).map(|i| (i as NodeId, i)).collect();
+        let (mut out, mut inc) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+        for &(a, b) in edges {
+            out[a].push(b);
+            inc[b].push(a);
+        }
+        GraphView::from_adjacency_list(n, index_to_node, node_to_index, out, inc, None)
+    }
+
+    /// Pseudo-random edges with repeats, self-loops and isolated nodes.
+    fn random_view(n: usize, m: usize, seed: u64) -> GraphView {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as usize
+        };
+        let edges: Vec<(usize, usize)> = (0..m).map(|_| (next() % n, next() % n)).collect();
+        view(n, &edges)
+    }
+
+    fn graphs() -> Vec<GraphView> {
+        vec![
+            random_view(40, 90, 3),
+            random_view(60, 70, 11), // sparse: several components
+            random_view(25, 200, 5), // dense, many parallel edges
+            view(5, &[(0, 1), (1, 2), (2, 3), (3, 4)]),
+            view(3, &[]),
+        ]
+    }
+
+    /// The sequential closeness loop as it was before #1689.
+    fn closeness_sequential(view: &GraphView, bidirectional: bool) -> Scores {
+        let n = view.node_count;
+        let mut out = vec![0.0; n];
+        if n <= 1 {
+            return out;
+        }
+        let dir = Direction::into_node_unless(bidirectional);
+        let mut bfs = frontier::Bfs::new(n);
+        for (v, slot) in out.iter_mut().enumerate() {
+            bfs.distances(view, v, dir);
+            let (mut total, mut reachable) = (0usize, 0usize);
+            for u in (0..n).filter(|&u| u != v) {
+                if let Some(d) = bfs.depth(u) {
+                    total += d;
+                    reachable += 1;
+                }
+            }
+            if total > 0 && reachable > 0 {
+                let closeness = reachable as f64 / total as f64;
+                *slot = closeness * (reachable as f64 / (n - 1) as f64);
+            }
+        }
+        out
+    }
+
+    /// The sequential Brandes loop as it was before #1689.
+    fn betweenness_sequential(view: &GraphView, bidirectional: bool) -> Scores {
+        let n = view.node_count;
+        let mut bc = vec![0.0; n];
+        if n <= 2 {
+            return bc;
+        }
+        let mut bfs = frontier::Bfs::new(n);
+        for s in 0..n {
+            let mut sssp = Sssp::new(n);
+            bfs_sssp(view, &mut bfs, &mut sssp, s, bidirectional);
+            let mut delta = vec![0.0; n];
+            for &w in bfs.reached().iter().rev() {
+                let coeff = (1.0 + delta[w]) / sssp.sigma[w];
+                for &v in &sssp.preds[w] {
+                    delta[v] += sssp.sigma[v] * coeff;
+                }
+                if w != s {
+                    bc[w] += delta[w];
+                }
+            }
+        }
+        let scale = 1.0 / ((n - 1) as f64 * (n - 2) as f64);
+        for b in bc.iter_mut() {
+            *b *= scale;
+        }
+        bc
+    }
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn closeness_is_bit_identical_to_the_sequential_loop_at_any_thread_count() {
+        for g in graphs() {
+            for b in [true, false] {
+                let want = bits(&closeness_sequential(&g, b));
+                for t in [1, 2, 3, 8] {
+                    let got = pool(t).install(|| closeness_centrality(&g, b));
+                    assert_eq!(bits(&got), want, "threads={t} bidirectional={b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn betweenness_is_bit_identical_to_the_sequential_loop_at_any_thread_count() {
+        for g in graphs() {
+            for b in [true, false] {
+                let want = bits(&betweenness_sequential(&g, b));
+                for t in [1, 2, 3, 8] {
+                    let got = pool(t).install(|| betweenness_centrality(&g, b));
+                    assert_eq!(bits(&got), want, "threads={t} bidirectional={b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn betweenness_batch_size_never_changes_the_answer() {
+        for g in graphs() {
+            let n = g.node_count;
+            for b in [true, false] {
+                let want = bits(&betweenness_sequential(&g, b));
+                // 0 is clamped to 1; n + 5 is one batch larger than the graph.
+                for batch in [0, 1, 2, 7, n, n + 5] {
+                    let got = betweenness_in_batches(&g, b, batch);
+                    assert_eq!(bits(&got), want, "batch={batch} bidirectional={b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn source_dependency_leaves_the_source_and_unreached_nodes_at_zero() {
+        // 0 -> 1 -> 2, and 3 unreachable from 0.
+        let g = view(4, &[(0, 1), (1, 2)]);
+        let mut bfs = frontier::Bfs::new(4);
+        let mut sssp = Sssp::new(4);
+        // A stale buffer: every entry must be overwritten, not added to.
+        let mut d = vec![9.0; 4];
+        source_dependency(&g, &mut bfs, &mut sssp, 0, false, &mut d);
+        assert_eq!(
+            d,
+            vec![0.0, 1.0, 0.0, 0.0],
+            "source, unreached and leaf are zero"
+        );
+    }
+
+    #[test]
+    fn a_reused_sssp_is_left_all_zero_so_the_next_source_starts_clean() {
+        let g = random_view(30, 80, 13);
+        let mut bfs = frontier::Bfs::new(30);
+        let mut sssp = Sssp::new(30);
+        let mut d = vec![0.0; 30];
+        for s in 0..30 {
+            source_dependency(&g, &mut bfs, &mut sssp, s, true, &mut d);
+            assert!(
+                sssp.sigma.iter().all(|&x| x == 0.0),
+                "sigma left dirty after {s}"
+            );
+            assert!(
+                sssp.preds.iter().all(Vec::is_empty),
+                "preds left dirty after {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_size_respects_the_memory_cap_and_is_never_zero() {
+        assert!(sources_per_batch(10) >= 1);
+        assert!(sources_per_batch(0) >= 1);
+        let huge = BATCH_FLOATS * 4;
+        assert_eq!(
+            sources_per_batch(huge),
+            1,
+            "past the cap, one source at a time"
+        );
+        let n = 1_000_000;
+        assert!(sources_per_batch(n) * n <= BATCH_FLOATS);
+    }
 }
