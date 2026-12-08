@@ -34,11 +34,15 @@ jobs:
     outputs:
       new: ${{ steps.check.outputs.new }}
       version: ${{ steps.check.outputs.version }}
+      # What this release passed, for `binaries` to sign over its files (#2513).
+      gate-predicate: ${{ steps.gate-predicate.outputs.predicate }}
     permissions:
       contents: write
       actions: write   # gh workflow run, for the four publish workflows
       id-token: write       # Sigstore, for the release SBOM attestation
       attestations: write
+      checks: read          # the release PR's ci-ok, for the release-gate predicate
+      pull-requests: read   # which PR produced this commit
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -92,11 +96,32 @@ jobs:
             exit 1
           fi
           git show FETCH_HEAD:RELEASE-GATE.json > RELEASE-GATE.json
+          git rev-parse FETCH_HEAD > release-gate.commit
           cat RELEASE-GATE.json
           # --commit: the pass must be about this build -- measured on it, or on
           # an ancestor with no engine change since. A green verdict from an
           # older main does not vouch for engine code merged after it.
           python3 scripts/check_release_gate.py RELEASE-GATE.json --commit "$GITHUB_SHA"
+
+      # The verdict above and the release PR's ci-ok, as one predicate that
+      # `binaries` signs over every file it attaches (#2513). Before the tag is
+      # pushed: no PR, or a ci-ok that is missing or not green, refuses the tag
+      # exactly as a red verdict does. The branch the verdict came from moves on
+      # with every nightly; this is the record of the one that let the tag out.
+      - name: Record what this release passed
+        id: gate-predicate
+        if: steps.check.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_gate_predicate.py --version "$VERSION" --commit "$GITHUB_SHA" \
+            --verdict RELEASE-GATE.json --gate-commit "$(cat release-gate.commit)" \
+            -o release-gate.predicate.json
+          echo "predicate=$(base64 -w0 release-gate.predicate.json)" >> "$GITHUB_OUTPUT"
+          { echo '### What this release passed'; echo; echo '```json'
+            cat release-gate.predicate.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Tag and publish the GitHub Release
         if: steps.check.outputs.new == 'true'
@@ -323,6 +348,30 @@ jobs:
             samyama-v${{ needs.tag.outputs.version }}-${{ matrix.target }}.tar.gz
             dist/*.deb
             dist/*.rpm
+
+      # The same files, with what the release passed before it was tagged: the
+      # CH-REGRESS verdict and the release PR's ci-ok, built by the tag job
+      # (#2513). `gh attestation verify <file> --predicate-type
+      # https://samyama.ai/attestations/release-gate/v1` checks it;
+      # scripts/verify_release.py also checks its content.
+      - name: The release-gate predicate
+        env:
+          PREDICATE: ${{ needs.tag.outputs.gate-predicate }}
+        run: |
+          set -euo pipefail
+          test -n "$PREDICATE" || { echo "::error::the tag job built no release-gate predicate"; exit 1; }
+          echo "$PREDICATE" | base64 -d > release-gate.predicate.json
+          python3 -c 'import json,sys; json.load(open(sys.argv[1]))' release-gate.predicate.json
+
+      - name: Attest what the release passed
+        uses: actions/attest@ce27ba3b4a9a139d9a20a4a07d69fabb52f1e5bc # v2.4.0
+        with:
+          subject-path: |
+            samyama-v${{ needs.tag.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/*.deb
+            dist/*.rpm
+          predicate-type: https://samyama.ai/attestations/release-gate/v1
+          predicate-path: release-gate.predicate.json
 
       - name: Attach to the release
         env:
