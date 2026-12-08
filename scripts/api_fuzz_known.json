@@ -13,6 +13,9 @@
   "PATCH /api/tenants/{id}": [
     "ST202"
   ],
+  "POST /api/auth/grants": [
+    "ST202"
+  ],
   "POST /api/enrich": [
     "ST202"
   ],
