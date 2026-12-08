@@ -6,7 +6,10 @@ ask: was this file built by this repository's release workflow, from the commit
 the tag names, on a GitHub-hosted runner? It runs `gh attestation verify` over
 
   release   the tarballs, .deb and .rpm on the GitHub Release
-            (signer tag-release.yml), and the attested source SBOM
+            (signer tag-release.yml): their build provenance and the
+            release-gate predicate (#2513), whose content must say the
+            CH-REGRESS verdict passed and ci-ok succeeded for this commit;
+            and the attested source SBOM
   image     the GHCR image: build provenance and its SBOM
             (signer publish-docker.yml)
   crates    every workspace crate that crates.io has at this version
@@ -51,6 +54,7 @@ REPO = "samyama-ai/samyama-graph"
 IMAGE = "ghcr.io/samyama-ai/samyama-graph"
 PROVENANCE = "https://slsa.dev/provenance/v1"
 SPDX = "https://spdx.dev/Document/v2.3"
+RELEASE_GATE = "https://samyama.ai/attestations/release-gate/v1"
 KINDS = ("release", "image", "crates")
 
 # A release asset is a subject if a user installs it. The .sha256 files are
@@ -106,8 +110,38 @@ def verify_command(check: Check, commit: str, repo: str = REPO) -> list[str]:
     ]
 
 
+def gate_problem(predicate: dict, commit: str) -> str:
+    """Why a release-gate predicate does not vouch for this commit; "" if it does.
+
+    The signature proves tag-release.yml wrote it; this checks what it says.
+    The tag job refuses to build one that is not passing, so a failure here
+    means a predicate from somewhere else, or a builder that changed.
+    """
+    try:
+        if predicate["release"]["commit"] != commit:
+            return f"release-gate predicate is for commit {predicate['release']['commit'][:12]}"
+        reg = predicate["regression"]
+        if reg["result"] != "pass" or reg["verdict"].get("status") != "pass":
+            return f"release-gate predicate records CH-REGRESS {reg['verdict'].get('status')!r}"
+        if predicate["ci"]["conclusion"] != "success":
+            return f"release-gate predicate records ci-ok {predicate['ci']['conclusion']!r}"
+    except (KeyError, TypeError, AttributeError) as e:
+        return f"release-gate predicate is malformed: missing {e}"
+    return ""
+
+
 def verify_subject(check: Check, commit: str, runner: Runner, repo: str = REPO) -> Result:
     rc, out = runner(verify_command(check, commit, repo))
+    if rc == 0 and check.predicate == RELEASE_GATE:
+        # The signature is good; one of the attestations must also say "passed".
+        try:
+            found = [a["verificationResult"]["statement"]["predicate"] for a in json.loads(out)]
+        except (ValueError, KeyError, TypeError):
+            return Result(check, "failed", "cannot read the verified attestations")
+        problems = [gate_problem(p, commit) for p in found]
+        if not found or all(problems):
+            return Result(check, "failed", problems[0] if problems else "no attestation returned")
+        return Result(check, "verified")
     if rc == 0:
         return Result(check, "verified")
     # gh's last line is the reason; the rest is progress text.
@@ -143,6 +177,8 @@ def release_checks(version: str, workdir: Path, runner: Runner, repo: str = REPO
         if rc != 0:
             raise RuntimeError(f"cannot download the assets of v{version}: {out}")
     checks = [Check("release", str(workdir / n), n, "tag-release.yml") for n in wanted]
+    checks += [Check("release", str(workdir / n), f"{n} (release gate)", "tag-release.yml", RELEASE_GATE)
+               for n in wanted]
     if has_sbom:
         checks.append(Check("release", str(workdir / "sbom-source.spdx.json"),
                             "sbom-source.spdx.json (SBOM)", "tag-release.yml", SPDX))
@@ -195,7 +231,7 @@ def summarize(version: str, commit: str, results: list[Result]) -> str:
              "GitHub-hosted runner.", "",
              "| | artifact | signer | predicate | detail |", "|---|---|---|---|---|"]
     for r in results:
-        pred = "SBOM" if r.check.predicate == SPDX else "provenance"
+        pred = {SPDX: "SBOM", RELEASE_GATE: "release gate"}.get(r.check.predicate, "provenance")
         lines.append(f"| {icon[r.status]} | `{r.check.label}` | `{r.check.workflow}` | {pred} | {r.detail} |")
     n = {s: sum(r.status == s for r in results) for s in icon}
     lines += ["", f"{n['verified']} verified, {n['failed']} failed, {n['not published']} not published"]

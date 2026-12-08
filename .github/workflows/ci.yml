@@ -841,6 +841,7 @@ jobs:
         run: |
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
+          python3 scripts/test_release_gate_predicate.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
