@@ -762,6 +762,14 @@ jobs:
         # nobody can rely on at the moment it matters.
         run: python3 scripts/test_check_release_gate.py
 
+      - name: The per-KG bug count neither drops an issue nor invents a 0
+        if: matrix.os == 'ubuntu-24.04'
+        # The weekly count itself lives in kg-bug-count.yml (KG-12, #1797),
+        # because how many issues a KG filed is a property of the tracker,
+        # not of a PR. Its rules are, so a change that breaks them fails here.
+        # Offline.
+        run: python3 scripts/test_kg_bug_count.py
+
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
         run: python3 -m unittest discover -s scripts -p test_falkordb_corpus_run.py

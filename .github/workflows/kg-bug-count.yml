@@ -1,0 +1,57 @@
+name: KG bug count
+
+# KG-12 (#1797): "every KG build files engine issues found; a per-KG bug count
+# is tracked". Issues filed with the KG-build form carry the `kg-build` label
+# and name their KG; scripts/kg_bug_count.py counts them per KG, open and
+# closed. This runs it every week and keeps the table on the run's summary
+# page and the JSON as an artifact.
+#
+# Weekly, not per-PR: the count depends on the issue tracker, not on the code
+# in a pull request. Exit 1 means the `kg-build` label does not exist, so the
+# count would be a 0 that measures nothing; exit 2 means GitHub could not be
+# read. Either fails the run rather than keep a number that is not one.
+#
+# Scheduled workflows run from the default branch only, so this starts once it
+# reaches main. Run it by hand with "Run workflow" on the Actions tab.
+
+on:
+  schedule:
+    - cron: "30 3 * * 1"   # 09:00 Asia/Kolkata every Monday
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  count:
+    name: engine issues per KG
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rules of the count
+        run: python3 scripts/test_kg_bug_count.py
+
+      - name: Count the issue tracker
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 scripts/kg_bug_count.py --repo "$GITHUB_REPOSITORY" \
+            --json out/kg-bug-count.json | tee out/kg-bug-count.txt
+          {
+            echo '```'
+            cat out/kg-bug-count.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kg-bug-count
+          path: |
+            out/kg-bug-count.json
+            out/kg-bug-count.txt
+          if-no-files-found: error
