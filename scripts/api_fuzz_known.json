@@ -74,6 +74,12 @@
   "POST /optimize/lp": [
     "ST202"
   ],
+  "POST /optimize/lp/export": [
+    "ST202"
+  ],
+  "POST /optimize/lp/verify": [
+    "ST202"
+  ],
   "POST /optimize/solve": [
     "ST202"
   ],
