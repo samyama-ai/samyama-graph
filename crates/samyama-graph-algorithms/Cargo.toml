@@ -44,3 +44,7 @@ required-features = ["gpu"]
 [[example]]
 name = "e3a_um_vs_copy"
 required-features = ["gpu"]
+
+[[example]]
+name = "gpu_spmv_speedup"
+required-features = ["gpu"]
