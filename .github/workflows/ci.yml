@@ -2038,9 +2038,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          cargo llvm-cov report --lcov --output-path lcov.info
-          cargo llvm-cov report --cobertura --output-path cobertura.xml
+          # `--workspace` here as well as on the run: without it `report`
+          # covers the root package only, and a change under `crates/` would
+          # never reach the diff coverage below.
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
+          cargo llvm-cov report --workspace --cobertura --output-path cobertura.xml
           ls -la lcov.info cobertura.xml
+          {
+            echo "## Workspace line coverage (report-only, does not gate)"
+            echo
+            echo '```'
+            cargo llvm-cov report --workspace --summary-only | tail -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Diff coverage of the changed lines (report-only)
         if: ${{ !cancelled() }}
