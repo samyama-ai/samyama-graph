@@ -11,6 +11,7 @@ pub mod pagerank;
 pub mod guided_path;
 pub mod incremental;
 pub mod frontier;
+pub mod graphrag;
 pub mod progress;
 pub mod community;
 pub mod pathfinding;
