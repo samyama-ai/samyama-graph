@@ -579,7 +579,9 @@ impl QueryEngine {
         dialect: crate::query::ast::Dialect,
         subgraph: Option<&executor::operator::SubgraphScopeRef>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, false);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, false)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let parse_started = std::time::Instant::now();
         let mut query = self.parse_to_run(query_str)?;
@@ -676,7 +678,9 @@ impl QueryEngine {
         sink: &mut dyn FnMut(&[String], Vec<executor::Record>) -> Result<(), String>,
         time_limit: Option<std::time::Duration>,
     ) -> Result<StreamedResult, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, false);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, false)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
 
@@ -940,7 +944,9 @@ impl QueryEngine {
         params: &BoundParams,
         time_limit: Option<std::time::Duration>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, true);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, true)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
         let deadline = self.deadline(time_limit);
