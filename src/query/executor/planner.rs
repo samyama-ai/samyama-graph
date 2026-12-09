@@ -2450,7 +2450,10 @@ impl QueryPlanner {
                     continue;
                 }
             }
-            if Self::can_pushdown_match(match_clause, &known_vars) && operator.is_some() {
+            if Self::can_pushdown_match(match_clause, &known_vars)
+                && !Self::prefers_anchored_join(match_clause, &known_vars)
+                && operator.is_some()
+            {
                 let upstream = operator.take().unwrap();
                 let (current_op, new_vars) = self.plan_pushed_down_match(
                     match_clause,
@@ -11383,6 +11386,45 @@ impl QueryPlanner {
             op = Box::new(FilterOperator::new(op, wc.predicate.clone()));
         }
         (op, new_vars)
+    }
+
+    /// A clause that hangs off one bound variable but has its own anchor at the
+    /// far end is cheaper planned on its own and hash-joined than chained.
+    ///
+    /// Chained, the walk from the bound end runs once per upstream row and
+    /// only meets the anchor's predicate at the last hop. SNB BI-9 at SF1:
+    /// `MATCH (f)-[:CONTAINER_OF]->(p2:Post)-[:HAS_TAG]->(t2:Tag {name: ...})`
+    /// after 4,058 upstream rows expanded 266,097 posts and checked 870,866
+    /// tags to keep 332 rows (95% of the query). From `t2` the same clause is
+    /// 328 posts, joined on `f` (#2248).
+    ///
+    /// Only for a plain path of two or more single hops whose far end is
+    /// labelled and pinned by a literal property map: one hop is an expand
+    /// either way, and a far end without its own predicate has nothing better
+    /// to start from than the bound end.
+    fn prefers_anchored_join(match_clause: &MatchClause, known_vars: &HashSet<String>) -> bool {
+        if match_clause.optional || match_clause.pattern.paths.len() != 1 {
+            return false;
+        }
+        let path = &match_clause.pattern.paths[0];
+        if path.path_variable.is_some()
+            || !matches!(path.path_type, PathType::Normal)
+            || path.segments.len() < 2
+            || path.segments.iter().any(|s| s.edge.length.is_some())
+        {
+            return false;
+        }
+        let bound = |n: &NodePattern| n.variable.as_ref().is_some_and(|v| known_vars.contains(v));
+        let anchored = |n: &NodePattern| {
+            !bound(n)
+                && !n.labels.is_empty()
+                && n.properties.as_ref().is_some_and(|p| !p.is_empty())
+        };
+        let last = &path.segments.last().unwrap().node;
+        // A bound variable anywhere else already sends the clause to a join:
+        // `can_pushdown_match` runs first and declines it.
+        let (near, far) = if bound(&path.start) { (&path.start, last) } else { (last, &path.start) };
+        bound(near) && anchored(far)
     }
 
     fn can_pushdown_match(match_clause: &MatchClause, known_vars: &HashSet<String>) -> bool {
