@@ -17,6 +17,11 @@ ndarray = { version = "0.15", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1"
 rand_distr = "0.4"
+highs = "2.4"
 
 [dev-dependencies]
 criterion = "0.5"
+serde_json = "1.0"
+# OPT-14: the export tests have HiGHS read the written MPS/LP files back.
+highs-sys = "1.16"
+tempfile = "3.8"
