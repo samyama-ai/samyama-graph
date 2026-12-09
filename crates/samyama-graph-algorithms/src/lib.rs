@@ -12,6 +12,7 @@ pub mod guided_path;
 pub mod spatial_louvain;
 pub mod incremental;
 pub mod frontier;
+pub mod graphrag;
 pub mod progress;
 pub mod community;
 pub mod pathfinding;
