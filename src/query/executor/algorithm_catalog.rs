@@ -221,6 +221,7 @@ pub const ALGORITHM_CATALOG: &[AlgorithmEntry] = &[
     // Structure-aware (#2037): graphs whose nodes have 3D or geographic positions.
     read("algo.structural.astar", &[], Path, &["path", "hops", "length", "direct", "stretch", "expanded", "expandedUnguided"]),
     read("algo.structural.stress", &[], Structure, &["source", "target", "distance", "pathLength", "hops", "stretch"]),
+    read("algo.structural.spatialLouvain", &[], Community, &["node", "communityId", "modularity"]),
 ];
 
 /// How an argument is passed: by position, or as a key of the config map.
@@ -565,6 +566,11 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
         EDGE_TYPE,
         key("undirected", T::Boolean, D::Boolean(true)),
     ]),
+    ("algo.structural.spatialLouvain", &[
+        opt("structure", T::String),
+        key("bins", T::Integer, D::Integer(20)),
+        EDGE_TYPE,
+    ]),
     ("algo.structural.stress", &[
         opt("structure", T::String),
         opt("radius", T::Float),
@@ -723,6 +729,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("algo.graphRag", "GraphRAG retrieval in one call: a vector search for the k nodes nearest the question, then the graph around them (local hops, their Louvain communities, or both)."),
     ("algo.structural.astar", "The shortest path between two positioned nodes, by length or by hops, searched in order of the straight-line distance to the target."),
     ("algo.structural.stress", "Pairs of positioned nodes within a radius that no relationship joins, with the shortest path between them and its stretch over the straight line."),
+    ("algo.structural.spatialLouvain", "Louvain communities against a gravity null model measured from the graph, so a community is more connected than its nodes' distances explain."),
     ("algo.sample.neighbors", "Samples up to fanout neighbours per node at each hop out from the seed nodes, in minibatches, as a GNN trainer draws them; seeded, so the same seed returns the same rows."),
     ("algo.sample.forestFire", "A sample of size nodes burnt outward from the seed nodes as a forest fire, each burning node igniting a geometric number of its unburnt neighbours; seeded."),
     ("algo.sample.snowball", "The seed nodes and their neighbourhood, wave by wave for hops waves, taking up to perNode new neighbours of each node."),
