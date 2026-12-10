@@ -17,11 +17,22 @@ pub struct PathResult {
     pub cost: f64,
 }
 
-/// Breadth-First Search (Unweighted Shortest Path)
+/// Breadth-First Search (Unweighted Shortest Path, directed outgoing edges)
 pub fn bfs(
     view: &GraphView,
     source: NodeId,
     target: NodeId,
+) -> Option<PathResult> {
+    bfs_with_direction(view, source, target, false)
+}
+
+/// Breadth-First Search with configurable direction (`undirected = true` walks
+/// both outgoing and incoming edges, #53).
+pub fn bfs_with_direction(
+    view: &GraphView,
+    source: NodeId,
+    target: NodeId,
+    undirected: bool,
 ) -> Option<PathResult> {
     let source_idx = *view.node_to_index.get(&source)?;
     let target_idx = *view.node_to_index.get(&target)?;
@@ -30,11 +41,13 @@ pub fn bfs(
         return Some(path_of(vec![source]));
     }
 
+    let dir = Direction::undirected_if(undirected);
+
     // Each node's parent is the node that reached it first; the walk stops
     // the moment the target is reached.
     let mut parent = vec![usize::MAX; view.node_count];
     let mut bfs = frontier::Bfs::new(view.node_count);
-    let found = bfs.walk(&[source_idx], |u, _| frontier::neighbours(view, u, Direction::Out), |e| {
+    let found = bfs.walk(&[source_idx], |u, _| frontier::neighbours(view, u, dir), |e| {
         if e.discovered {
             parent[e.to] = e.from;
         }
@@ -121,6 +134,17 @@ pub fn dijkstra(
     source: NodeId,
     target: NodeId,
 ) -> Result<Option<PathResult>, NegativeWeight> {
+    dijkstra_with_direction(view, source, target, false)
+}
+
+/// Dijkstra's Algorithm with configurable direction (`undirected = true` allows
+/// traversing stored edges in both directions with their stored weights, #53).
+pub fn dijkstra_with_direction(
+    view: &GraphView,
+    source: NodeId,
+    target: NodeId,
+    undirected: bool,
+) -> Result<Option<PathResult>, NegativeWeight> {
     // One scan of the weight array per call, not a test per edge: "can this
     // algorithm run on this graph" is a question about the graph, and asking
     // it per edge is how the old code ended up dropping edges one at a time.
@@ -130,16 +154,34 @@ pub fn dijkstra(
     if let Some(w) = view.first_negative_weight() {
         return Err(NegativeWeight { weight: w });
     }
-    Ok(dijkstra_non_negative(view, source, target))
+    Ok(dijkstra_non_negative(view, source, target, undirected))
 }
 
 fn dijkstra_non_negative(
     view: &GraphView,
     source: NodeId,
     target: NodeId,
+    undirected: bool,
 ) -> Option<PathResult> {
     let source_idx = *view.node_to_index.get(&source)?;
     let target_idx = *view.node_to_index.get(&target)?;
+
+    // When undirected, collect reverse `(source_idx, weight)` pairs once from
+    // `out_targets` / `weights` so incoming edges carry their exact weights.
+    let reverse_edges: Option<Vec<Vec<(usize, f64)>>> = if undirected {
+        let mut rev = vec![Vec::new(); view.node_count];
+        for u in 0..view.node_count {
+            let succs = view.successors(u);
+            let ws = view.weights(u);
+            for (i, &v) in succs.iter().enumerate() {
+                let w = ws.map_or(1.0, |slice| slice[i]);
+                rev[v].push((u, w));
+            }
+        }
+        Some(rev)
+    } else {
+        None
+    };
 
     let mut dist = HashMap::new();
     let mut parent = HashMap::new();
@@ -188,6 +230,18 @@ fn dijkstra_non_negative(
                 dist.insert(next_idx, next_cost);
                 parent.insert(next_idx, Some(node_idx));
                 heap.push(State { cost: next_cost, node_idx: next_idx });
+            }
+        }
+
+        if let Some(ref rev) = reverse_edges {
+            for &(prev_idx, weight) in &rev[node_idx] {
+                if weight < 0.0 { continue; }
+                let next_cost = cost + weight;
+                if next_cost < *dist.get(&prev_idx).unwrap_or(&f64::INFINITY) {
+                    dist.insert(prev_idx, next_cost);
+                    parent.insert(prev_idx, Some(node_idx));
+                    heap.push(State { cost: next_cost, node_idx: prev_idx });
+                }
             }
         }
     }

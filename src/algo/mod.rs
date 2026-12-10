@@ -14,13 +14,13 @@ use std::collections::{BTreeMap, HashMap};
 
 // Re-export algorithms
 pub use samyama_graph_algorithms::{
-    page_rank, page_rank_with, PageRankConfig,
+    page_rank, page_rank_undirected, page_rank_undirected_with, page_rank_with, PageRankConfig,
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
     Progress, NoProgress, Stopped,
     RESIDUAL_TOLERANCE,
     weakly_connected_components, WccResult,
     strongly_connected_components, SccResult,
-    bfs, dijkstra, bfs_all_shortest_paths, PathResult,
+    bfs, bfs_with_direction, dijkstra, dijkstra_with_direction, bfs_all_shortest_paths, PathResult,
     edmonds_karp, FlowResult,
     prim_mst, MSTResult,
     count_triangles,

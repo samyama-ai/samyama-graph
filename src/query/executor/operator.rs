@@ -20103,7 +20103,7 @@ impl AlgorithmOperator {
         Self::reject_unknown_config_keys(
             &self.args,
             "pageRank",
-            &["damping", "edgeType", "incremental", "iterations", "label"],
+            &["damping", "edgeType", "incremental", "iterations", "label", "undirected"],
         )?;
         let incremental = self.incremental_requested()?;
         if incremental && Self::config_has_key(&self.args, "iterations") {
@@ -20119,6 +20119,7 @@ impl AlgorithmOperator {
         let mut labels = self.args.first().and_then(Self::parse_positional_filter);
         let mut edge_types = self.args.get(1).and_then(Self::parse_positional_filter);
         let mut config = crate::algo::PageRankConfig::default();
+        let mut undirected = false;
 
         // Parse optional config map
         for arg in &self.args {
@@ -20135,10 +20136,27 @@ impl AlgorithmOperator {
                 if let Some(PropertyValue::Float(f)) = m.get("damping") {
                     config.damping_factor = *f;
                 }
+                if let Some(v) = m.get("undirected") {
+                    match v {
+                        PropertyValue::Boolean(b) => undirected = *b,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "algo.pageRank: `undirected` must be true or false, got {other:?}"
+                            )))
+                        }
+                    }
+                }
             }
         }
 
         if incremental {
+            if undirected {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `{}: true` is not supported with `undirected: true`",
+                    self.name,
+                    Self::INCREMENTAL_KEY
+                )));
+            }
             let (label, edge_type) =
                 self.ensure_incremental_single_filter(labels.as_deref(), edge_types.as_deref())?;
             let (scores, _) = crate::algo::incremental::page_rank(
@@ -20155,8 +20173,13 @@ impl AlgorithmOperator {
 
         // Build view and run
         let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
-        let scores = crate::algo::page_rank_with(&view, config, &RUN_PROGRESS)
-            .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?;
+        let scores = if undirected {
+            crate::algo::page_rank_undirected_with(&view, config, &RUN_PROGRESS)
+                .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?
+        } else {
+            crate::algo::page_rank_with(&view, config, &RUN_PROGRESS)
+                .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?
+        };
         self.push_pagerank_rows(store, scores)
     }
 
@@ -20190,7 +20213,12 @@ impl AlgorithmOperator {
     }
 
     fn execute_shortest_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        // Arguments: (source_node, target_node, config?)
+        // Arguments: (source_node, target_node, edge_type_or_config?, config?)
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "shortestPath",
+            &["edgeType", "label", "undirected", "weightProperties", "weightProperty", "weight_property"],
+        )?;
         if self.args.len() < 2 {
             return Err(ExecutionError::RuntimeError("shortestPath requires source and target".to_string()));
         }
@@ -20205,41 +20233,78 @@ impl AlgorithmOperator {
             _ => return Err(ExecutionError::TypeError("Target must be integer ID".to_string())),
         };
 
+        let mut labels = None;
+        let mut edge_types = self.args.get(2).and_then(Self::parse_positional_filter);
         let mut weight_prop = None;
-        if self.args.len() > 2 {
-            if let Expression::Literal(PropertyValue::Map(m)) = &self.args[2] {
-                if let Some(PropertyValue::String(s)) = m.get("weight_property") {
-                    weight_prop = Some(s.clone());
+        let mut weight_map = std::collections::BTreeMap::new();
+        let mut undirected = false;
+
+        for arg in self.args.iter().skip(2) {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.shortestPath", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.shortestPath", "edgeType", v)?);
+                }
+                if let Some(v) = m.get("undirected") {
+                    match v {
+                        PropertyValue::Boolean(b) => undirected = *b,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "algo.shortestPath: `undirected` must be true or false, got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                for key in ["weight_property", "weightProperty", "weightProperties"] {
+                    if let Some(v) = m.get(key) {
+                        let (w, wm) = Self::parse_weight_arg("algo.shortestPath", key, v)?;
+                        if let Some(w) = w {
+                            weight_prop = Some(w);
+                        }
+                        weight_map.extend(wm);
+                    }
                 }
             }
         }
-        
+
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight_prop.as_deref(),
+            }
+        } else if let Some(ref w) = weight_prop {
+            crate::algo::WeightSpec::Uniform(w.as_str())
+        } else {
+            crate::algo::WeightSpec::None
+        };
+
         // Build view
-        let view = self.view(store, None, None, weight_prop.as_deref())?;
-        
-        // Run Algorithm
-        let result = if let Some(prop) = weight_prop.as_deref() {
-            Self::refuse_negative_weights(&view, "shortestPath", prop)?;
-            // The library refuses too now, so the guard above is belt and
-            // braces rather than the only thing standing there (#1303).
-            crate::algo::dijkstra(&view, source_id, target_id)
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
+
+        // Run Algorithm (weighted Dijkstra when weights were requested or the projection carries weights)
+        let use_weights = !matches!(weight_spec, crate::algo::WeightSpec::None) || view.weights.is_some();
+        let result = if use_weights {
+            let prop_name = weight_prop.as_deref().unwrap_or("weight");
+            Self::refuse_negative_weights(&view, "shortestPath", prop_name)?;
+            crate::algo::dijkstra_with_direction(&view, source_id, target_id, undirected)
                 .map_err(|e| ExecutionError::RuntimeError(format!("shortestPath: {e}")))?
         } else {
-            crate::algo::bfs(&view, source_id, target_id)
+            crate::algo::bfs_with_direction(&view, source_id, target_id, undirected)
         };
 
         if let Some(result) = result {
-             let mut record = Record::new();
-             record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
-             
-             // Construct path list
-             let mut path_nodes = Vec::new();
-             for nid_u64 in result.path {
-                 path_nodes.push(PropertyValue::Integer(nid_u64 as i64));
-             }
-             record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
-             
-             self.results.push(record);
+            let mut record = Record::new();
+            record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
+
+            let mut path_nodes = Vec::new();
+            for nid_u64 in result.path {
+                path_nodes.push(PropertyValue::Integer(nid_u64 as i64));
+            }
+            record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
+
+            self.results.push(record);
         }
 
         Ok(())
@@ -23856,7 +23921,13 @@ impl AlgorithmOperator {
     }
 
     fn execute_weighted_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        // Arguments: (source_node_id, target_node_id, weight_property)
+        // Arguments: (source_node_id, target_node_id, weight_property, config?) or
+        //            (source_node_id, target_node_id, {weightProperty, label, edgeType, undirected, graph})
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "weightedPath",
+            &["edgeType", "label", "undirected", "weightProperties", "weightProperty", "weight_property"],
+        )?;
         if self.args.len() < 3 {
             return Err(ExecutionError::RuntimeError("weightedPath requires source, target, and weight property".to_string()));
         }
@@ -23870,32 +23941,84 @@ impl AlgorithmOperator {
             Expression::Literal(PropertyValue::Integer(id)) => *id as u64,
             _ => return Err(ExecutionError::TypeError("Target must be integer ID".to_string())),
         };
-        
-        let weight_prop = match &self.args[2] {
-            Expression::Literal(PropertyValue::String(s)) => s.clone(),
+
+        let mut weight_prop = match &self.args[2] {
+            Expression::Literal(PropertyValue::String(s)) => Some(s.clone()),
+            Expression::Literal(PropertyValue::Map(_)) => None,
             _ => return Err(ExecutionError::TypeError("Weight property must be a string".to_string())),
+        };
+        let mut weight_map = std::collections::BTreeMap::new();
+        let mut labels = None;
+        let mut edge_types = None;
+        let mut undirected = false;
+
+        for arg in self.args.iter().skip(2) {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.weightedPath", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.weightedPath", "edgeType", v)?);
+                }
+                if let Some(v) = m.get("undirected") {
+                    match v {
+                        PropertyValue::Boolean(b) => undirected = *b,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "algo.weightedPath: `undirected` must be true or false, got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                for key in ["weightProperty", "weight_property", "weightProperties"] {
+                    if let Some(v) = m.get(key) {
+                        let (w, wm) = Self::parse_weight_arg("algo.weightedPath", key, v)?;
+                        if let Some(w) = w {
+                            weight_prop = Some(w);
+                        }
+                        weight_map.extend(wm);
+                    }
+                }
+            }
+        }
+
+        let uses_projection = Self::config_has_key(&self.args, Self::GRAPH_KEY);
+        if weight_prop.is_none() && weight_map.is_empty() && !uses_projection {
+            return Err(ExecutionError::RuntimeError(
+                "weightedPath requires source, target, and weight property".to_string(),
+            ));
+        }
+
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight_prop.as_deref(),
+            }
+        } else if let Some(ref w) = weight_prop {
+            crate::algo::WeightSpec::Uniform(w.as_str())
+        } else {
+            crate::algo::WeightSpec::None
         };
 
         // Build view with weights
-        let view = self.view(store, None, None, Some(&weight_prop))?;
-        Self::refuse_negative_weights(&view, "weightedPath", &weight_prop)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
+        let prop_label = weight_prop.as_deref().unwrap_or("weightProperties");
+        Self::refuse_negative_weights(&view, "weightedPath", prop_label)?;
 
-        let shortest = crate::algo::dijkstra(&view, source_id, target_id)
+        let shortest = crate::algo::dijkstra_with_direction(&view, source_id, target_id, undirected)
             .map_err(|e| ExecutionError::RuntimeError(format!("weightedPath: {e}")))?;
         if let Some(result) = shortest {
-             let mut record = Record::new();
-             record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
-             
-             // Construct path list
-             let mut path_nodes = Vec::new();
-             for nid_u64 in result.path {
-                 let nid = NodeId::new(nid_u64);
-                 // We add just IDs for now, or could fetch full nodes if needed
-                 path_nodes.push(PropertyValue::Integer(nid.as_u64() as i64));
-             }
-             record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
-             
-             self.results.push(record);
+            let mut record = Record::new();
+            record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
+
+            let mut path_nodes = Vec::new();
+            for nid_u64 in result.path {
+                let nid = NodeId::new(nid_u64);
+                path_nodes.push(PropertyValue::Integer(nid.as_u64() as i64));
+            }
+            record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
+
+            self.results.push(record);
         }
 
         Ok(())

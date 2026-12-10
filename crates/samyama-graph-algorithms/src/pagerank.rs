@@ -200,6 +200,143 @@ pub fn page_rank_with(
     Ok(result)
 }
 
+/// Symmetrised undirected adjacency with reciprocal/parallel pairs collapsed once
+/// by `max` weight (matching `community_detect::adjacency`, #53) and self-loops dropped.
+fn undirected_adjacency(view: &GraphView) -> Vec<Vec<(usize, f64)>> {
+    let n = view.node_count;
+    let mut adj: Vec<HashMap<usize, f64>> = vec![HashMap::new(); n];
+    for u in 0..n {
+        let lo = view.out_offsets[u];
+        let hi = view.out_offsets[u + 1];
+        for slot in lo..hi {
+            let v = view.out_targets[slot];
+            if u == v {
+                continue;
+            }
+            let w = view.weights.as_ref().map_or(1.0, |ws| ws[slot]);
+            let e = adj[u].entry(v).or_insert(0.0);
+            *e = e.max(w);
+            let e = adj[v].entry(u).or_insert(0.0);
+            *e = e.max(w);
+        }
+    }
+    adj.into_iter()
+        .map(|m| {
+            let mut v: Vec<(usize, f64)> = m.into_iter().collect();
+            v.sort_unstable_by_key(|&(t, _)| t);
+            v
+        })
+        .collect()
+}
+
+/// Undirected PageRank (#53): treats each edge as bidirectional and collapses
+/// reciprocal pairs once using the `max` rule of `community_detect::adjacency`.
+pub fn page_rank_undirected(
+    view: &GraphView,
+    config: PageRankConfig,
+) -> HashMap<NodeId, f64> {
+    match page_rank_undirected_with(view, config, &NoProgress) {
+        Ok(scores) => scores,
+        Err(_) => unreachable!("NoProgress never stops a run"),
+    }
+}
+
+/// [`page_rank_undirected`], reporting progress after each iteration (#53).
+pub fn page_rank_undirected_with(
+    view: &GraphView,
+    config: PageRankConfig,
+    progress: &dyn Progress,
+) -> Result<HashMap<NodeId, f64>, Stopped> {
+    let n = view.node_count;
+    let total = config.iterations;
+    if n == 0 {
+        return Ok(HashMap::new());
+    }
+    if !progress.step(0, total) {
+        return Err(Stopped { done: 0, total });
+    }
+
+    let adj = undirected_adjacency(view);
+    let deg_weight: Vec<f64> = adj.iter().map(|nbrs| nbrs.iter().map(|&(_, w)| w).sum()).collect();
+
+    let initial_score = 1.0 / n as f64;
+    let mut scores = vec![initial_score; n];
+    let mut next_scores = vec![0.0; n];
+
+    let d = config.damping_factor;
+    let base_score = (1.0 - d) / n as f64;
+    let use_parallel = n >= 1000;
+
+    for iter in 0..config.iterations {
+        let dangling_contrib = if config.dangling_redistribution {
+            let dangling_sum: f64 = if use_parallel {
+                (0..n)
+                    .into_par_iter()
+                    .filter(|&i| deg_weight[i] == 0.0)
+                    .map(|i| scores[i])
+                    .sum()
+            } else {
+                (0..n)
+                    .filter(|&i| deg_weight[i] == 0.0)
+                    .map(|i| scores[i])
+                    .sum()
+            };
+            dangling_sum / n as f64
+        } else {
+            0.0
+        };
+
+        let total_diff = if use_parallel {
+            next_scores
+                .par_iter_mut()
+                .enumerate()
+                .map(|(i, next_score)| {
+                    let mut sum_incoming = 0.0;
+                    for &(nbr, w) in &adj[i] {
+                        let denom = deg_weight[nbr];
+                        if denom > 0.0 {
+                            sum_incoming += scores[nbr] * (w / denom);
+                        }
+                    }
+                    *next_score = base_score + d * (sum_incoming + dangling_contrib);
+                    (*next_score - scores[i]).abs()
+                })
+                .sum::<f64>()
+        } else {
+            let mut diff = 0.0;
+            for i in 0..n {
+                let mut sum_incoming = 0.0;
+                for &(nbr, w) in &adj[i] {
+                    let denom = deg_weight[nbr];
+                    if denom > 0.0 {
+                        sum_incoming += scores[nbr] * (w / denom);
+                    }
+                }
+                next_scores[i] = base_score + d * (sum_incoming + dangling_contrib);
+                diff += (next_scores[i] - scores[i]).abs();
+            }
+            diff
+        };
+
+        scores.copy_from_slice(&next_scores);
+
+        if total_diff < config.tolerance {
+            break;
+        }
+
+        let done = iter + 1;
+        if !progress.step(done, total) && done < total {
+            return Err(Stopped { done, total });
+        }
+    }
+
+    let mut result = HashMap::with_capacity(n);
+    for (idx, score) in scores.into_iter().enumerate() {
+        result.insert(view.index_to_node[idx], score);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
