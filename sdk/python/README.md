@@ -144,6 +144,34 @@ server imports and exports its own snapshots (`POST /api/snapshot/import` and
 `POST /api/snapshot/export`). A file that is missing
 or is not a snapshot raises `RuntimeError` and leaves the graph unchanged.
 
+## Evaluate an agent
+
+`SamyamaEnv` runs scored episodes over a pinned snapshot, in the shapes a
+Gymnasium-style rollout worker expects:
+
+```python
+from samyama import SamyamaEnv
+
+env = SamyamaEnv("cricket.sgsnap", "tasks.jsonl", seed=42)
+obs, info = env.reset()                    # obs["task_id"], obs["prompt"], obs["schema"]
+obs, reward, terminated, truncated, info = env.step("MATCH (p:Player) RETURN p.name LIMIT 5")
+obs, reward, terminated, truncated, info = env.step({"answer": ["V Kohli"]})
+print(reward)                              # F1 against the answer key, in [0, 1]
+```
+
+An action is a Cypher string, `{"query": "..."}`, or `{"answer": [...]}`; the
+answer ends the episode and is scored at once. A statement that fails comes
+back as `{"kind": "error", "message": ...}` with the graph unchanged, not as an
+exception. `verify(prediction)` scores an answer without ending the episode,
+and `env.trajectory` lists the episode's actions in the form `step` takes, so
+replaying them after `reset(task_id)` gives the same reward.
+
+The answer key is computed from a copy of the snapshot the agent never
+touches, so deleting nodes cannot change what it is scored against. An episode
+that wrote to the graph is undone at the next `reset` (`info["restores"]`
+counts these), and the same seed draws the same tasks. The tasks-file format
+is in [`crates/samyama-sdk/src/env.rs`](../../crates/samyama-sdk/src/env.rs).
+
 ## asyncio
 
 `samyama_aio` wraps the same client, running each call on a worker thread so
