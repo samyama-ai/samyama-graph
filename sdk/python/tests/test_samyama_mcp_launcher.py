@@ -194,6 +194,7 @@ def test_snapshot_mode_dispatches_to_inproc_pyo3_hook(monkeypatch, tmp_path):
 
 
 def test_convert_config_rewrites_yaml_custom_tools_to_bound_sgqueries(tmp_path):
+    pytest.importorskip("yaml")  # the `mcp-legacy` extra
     yaml_cfg = tmp_path / "config.yaml"
     yaml_cfg.write_text(
         """
@@ -247,13 +248,19 @@ custom_tools:
 
 
 def test_samyama_mcp_emits_deprecation_warning():
+    # SamyamaMCPServer imports FastMCP, which is the `mcp-legacy` extra: the
+    # PyPI wheel test installs only the wheel, and must skip rather than fail.
+    pytest.importorskip("fastmcp")
     import importlib
     import samyama_mcp
-    from samyama_mcp import cli as legacy_cli
 
     importlib.reload(samyama_mcp)
     with pytest.warns(DeprecationWarning, match="samyama_mcp is deprecated"):
         _ = samyama_mcp.SamyamaMCPServer
+
+
+def test_samyama_mcp_serve_warns_even_without_the_legacy_extra():
+    from samyama_mcp import cli as legacy_cli
 
     with pytest.warns(DeprecationWarning, match="samyama-mcp-serve is deprecated"):
         with pytest.raises(SystemExit):
@@ -276,3 +283,209 @@ def test_pyproject_decouples_fastmcp_and_server_json_matches_registry_contract()
     assert manifest["packages"][0]["runtimeHint"] == "uvx"
     assert manifest["packages"][0]["transport"]["type"] == "stdio"
     assert manifest["remotes"][0]["type"] == "streamable-http"
+
+
+# ── Review fixes (#2531) ──────────────────────────────────────────────
+
+
+def _run(argv, stdin_text=""):
+    out, err = io.StringIO(), io.StringIO()
+    rc = samyama_cli.run_cli(argv, stdin=io.StringIO(stdin_text), stdout=out, stderr=err)
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_server_json_passes_the_registry_limits_and_the_pypi_readme_proves_ownership():
+    doc = json.loads((REPO_ROOT / "server.json").read_text())
+    # The MCP Registry schema (2025-10-17 and 2025-12-11) caps both at 100.
+    assert 1 <= len(doc["description"]) <= 100, len(doc["description"])
+    assert 1 <= len(doc["title"]) <= 100
+    # The registry accepts a PyPI package only if its README names the server.
+    readme = (SDK_PYTHON_DIR / "README.md").read_text()
+    assert f"mcp-name: {doc['name']}" in readme
+
+
+def test_demo_snapshot_is_written_to_the_path_for_the_default_graph(monkeypatch):
+    calls = []
+
+    class FakeClient:
+        def query(self, cypher, graph="default"):
+            pass
+
+        def export_snapshot(self, path, graph="default"):
+            calls.append((path, graph))
+            Path(path).write_bytes(b"x")
+
+    fake = types.ModuleType("samyama")
+    fake.SamyamaClient = types.SimpleNamespace(embedded=FakeClient)
+    monkeypatch.setitem(sys.modules, "samyama", fake)
+    path = samyama_cli._build_demo_snapshot("social")
+    try:
+        assert calls == [(path, "default")], "export_snapshot takes (path, graph)"
+        assert path.endswith(".sgsnap") and Path(path).exists()
+    finally:
+        os.remove(path)
+
+
+def test_demo_snapshot_with_the_real_engine_holds_the_social_graph():
+    samyama = pytest.importorskip("samyama")
+    if not hasattr(getattr(samyama, "SamyamaClient", None), "embedded"):
+        pytest.skip("the compiled extension is not installed")
+    path = samyama_cli._build_demo_snapshot("social")
+    try:
+        client = samyama.SamyamaClient.embedded()
+        client.import_snapshot(path)
+        nodes = client.query("MATCH (n) RETURN count(n) AS c").records[0][0]
+        edges = client.query("MATCH ()-[r]->() RETURN count(r) AS c").records[0][0]
+        assert (nodes, edges) == (18, 33)
+    finally:
+        os.remove(path)
+
+
+class _ExpiringSessionHandler(BaseHTTPRequestHandler):
+    """Like the engine's POST /mcp: a request naming an unknown session is 404,
+    even an `initialize`; `initialize` without one starts a new session."""
+
+    live: set = set()
+    issued = 0
+    seen: list = []
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_POST(self) -> None:  # noqa: N802
+        msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        sid = self.headers.get("Mcp-Session-Id")
+        cls = self.__class__
+        cls.seen.append((msg.get("method"), sid))
+        if sid is not None and sid not in cls.live:
+            body = json.dumps({"error": "unknown or ended MCP session; initialize again"}).encode()
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        headers = {}
+        if msg.get("method") == "initialize":
+            cls.issued += 1
+            sid = f"sess-{cls.issued}"
+            cls.live.add(sid)
+            headers["Mcp-Session-Id"] = sid
+        if msg.get("method") == "expire":
+            cls.live.clear()  # the server forgets every session (idle timeout, restart)
+        body = json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_the_bridge_recovers_when_the_server_forgets_the_session():
+    _ExpiringSessionHandler.live, _ExpiringSessionHandler.issued, _ExpiringSessionHandler.seen = set(), 0, []
+    server = HTTPServer(("127.0.0.1", 0), _ExpiringSessionHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "expire"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},  # 404: session gone
+            {"jsonrpc": "2.0", "id": 4, "method": "initialize", "params": {}},  # must start a new one
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+        ]
+        rc, out, _ = _run(
+            ["mcp", "--url", f"http://127.0.0.1:{server.server_address[1]}"],
+            "".join(json.dumps(m) + "\n" for m in lines),
+        )
+        assert rc == 0
+        replies = [json.loads(l) for l in out.splitlines()]
+        assert [r["id"] for r in replies] == [1, 2, 3, 4, 5]
+        assert "error" in replies[2] and "404" in replies[2]["error"]["message"]
+        assert "error" not in replies[3] and "error" not in replies[4], replies
+        assert _ExpiringSessionHandler.seen[3:] == [("initialize", None), ("tools/list", "sess-2")]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    "url, token, says",
+    [
+        ("http://graph.example.org", "t0k", "only over https"),
+        ("graph.example.org:8080", "t0k", "only over https"),  # a bare host defaults to http
+        ("http://10.1.2.3:8080", "t0k", "only over https"),
+        ("https://user:pw@graph.example.org", None, "user name or password"),
+        ("ftp://graph.example.org", None, "http or https"),
+    ],
+)
+def test_the_bridge_refuses_a_url_that_would_leak_the_credential(url, token, says, monkeypatch):
+    monkeypatch.delenv("SAMYAMA_MCP_TOKEN", raising=False)
+    argv = ["mcp", "--url", url] + (["--token", token] if token else [])
+    rc, out, err = _run(argv, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n")
+    assert rc == samyama_cli.EX_USAGE
+    assert out == "" and says in err and (token is None or token not in err)
+
+
+def test_a_token_from_the_environment_is_held_to_the_same_rule(monkeypatch):
+    monkeypatch.setenv("SAMYAMA_MCP_TOKEN", "from-env")
+    rc, _, err = _run(["mcp", "--url", "http://graph.example.org"])
+    assert rc == samyama_cli.EX_USAGE and "only over https" in err
+
+
+def test_a_token_over_http_to_this_machine_and_no_token_over_http_are_fine():
+    assert samyama_cli.check_bridge_url("http://localhost:8080/mcp", True) is None
+    assert samyama_cli.check_bridge_url("http://127.0.0.1:8080/mcp", True) is None
+    assert samyama_cli.check_bridge_url("http://[::1]:8080/mcp", True) is None
+    assert samyama_cli.check_bridge_url("http://graph.example.org/mcp", False) is None
+    assert samyama_cli.check_bridge_url("https://graph.example.org/mcp", True) is None
+
+
+def _convert(template, params):
+    return samyama_cli.convert_custom_tools_dict_to_sgqueries(
+        {"custom_tools": [{"name": "t", "cypher_template": template, "parameters": params}]}
+    )["entries"][0]
+
+
+@pytest.mark.parametrize(
+    "template, says",
+    [
+        ("MATCH (p:Person) WHERE p.title = 'Dr. {name}' RETURN p", "inside a longer string"),
+        ('MATCH (p:Person) WHERE p.title = "{name} Jr" RETURN p', "inside a longer string"),
+        ("MATCH (n:`{name}`) RETURN count(n) AS c", "where a label or property name goes"),
+    ],
+)
+def test_a_placeholder_that_cannot_be_bound_is_refused_with_the_reason(template, says):
+    with pytest.raises(ValueError, match=says):
+        _convert(template, [{"name": "name", "type": "string", "default": "x"}])
+
+
+def test_whole_value_placeholders_still_convert():
+    e = _convert(
+        "MATCH (p:Person {name: '{name}'}) WHERE p.x = \"{name}\" OR p.y = {name} RETURN p",
+        [{"name": "name", "type": "string", "default": "Ann"}],
+    )
+    assert e["cypher"] == "MATCH (p:Person {name: $name}) WHERE p.x = $name OR p.y = $name RETURN p"
+    # A literal string that merely contains braces, not a parameter, is left alone.
+    e = _convert("RETURN '{not_a_param}' AS s", [])
+    assert e["cypher"] == "RETURN '{not_a_param}' AS s"
+
+
+@pytest.mark.parametrize("given, want", [("false", False), ("No", False), ("0", False), ("true", True), (True, True), (0, False)])
+def test_a_boolean_sample_is_read_as_the_word_says(given, want):
+    e = _convert("MATCH (p) WHERE p.active = {a} RETURN p", [{"name": "a", "type": "bool", "default": given}])
+    assert e["params"] == [{"name": "a", "type": "bool", "sample": want}]
+
+
+def test_convert_config_reports_an_unconvertible_tool_instead_of_writing_it(tmp_path):
+    pytest.importorskip("yaml")
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(
+        "custom_tools:\n  - name: bad\n    cypher_template: \"MATCH (n:`{l}`) RETURN n\"\n"
+        "    parameters:\n      - name: l\n        type: string\n"
+    )
+    out_file = tmp_path / "c.sgqueries"
+    rc, out, err = _run(["mcp", "convert-config", str(cfg), "-o", str(out_file)])
+    assert rc == samyama_cli.EX_DATAERR
+    assert "custom tool 'bad'" in err and not out_file.exists() and out == ""
+
