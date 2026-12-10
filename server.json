@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "ai.samyama/samyama-graph",
   "title": "Samyama Graph Database MCP Server",
-  "description": "Read-only graph discovery, parameterized OpenCypher, HNSW vector search, and graph algorithms powered by the native Rust Samyama engine.",
+  "description": "Read-only graph discovery, parameterized Cypher, vector search and graph algorithms.",
   "version": "1.17.0",
   "websiteUrl": "https://samyama.ai",
   "repository": {

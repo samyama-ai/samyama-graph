@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import BinaryIO, TextIO
+from urllib.parse import urlsplit
 
 EX_USAGE = 64
 EX_DATAERR = 65
@@ -56,6 +58,37 @@ def normalize_mcp_url(raw_url: str) -> str:
     return u
 
 
+def check_bridge_url(endpoint: str, has_token: bool) -> str | None:
+    """Why ``endpoint`` must not be used, or ``None`` when it is fine.
+
+    A user name or password in the URL would be sent to every hop and end up in
+    logs. A bearer token is sent only over ``https``, or over plain ``http`` to
+    this machine, where nothing else can read it on the way.
+    """
+    parts = urlsplit(endpoint)
+    if parts.scheme not in ("http", "https"):
+        return f"--url must be http or https, not {parts.scheme or 'nothing'}"
+    if parts.username or parts.password:
+        return "--url must not contain a user name or password; pass the token with --token or SAMYAMA_MCP_TOKEN"
+    if has_token and parts.scheme == "http" and not _is_loopback(parts.hostname):
+        return (
+            f"a token is sent only over https, or over http to this machine; "
+            f"{parts.hostname or 'the host'} is neither"
+        )
+    return None
+
+
+def _is_loopback(host: str | None) -> bool:
+    if host is None:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def serve_http_bridge(
     url: str,
     token: str | None = None,
@@ -75,6 +108,10 @@ def serve_http_bridge(
 
     endpoint = normalize_mcp_url(url)
     effective_token = token if token is not None else os.environ.get("SAMYAMA_MCP_TOKEN")
+    refusal = check_bridge_url(endpoint, bool(effective_token))
+    if refusal:
+        print(f"samyama mcp: {refusal}", file=err_stream)
+        return EX_USAGE
     timeout_sec = (timeout_ms / 1000.0) if timeout_ms and timeout_ms > 0 else 60.0
     session_id: str | None = None
 
@@ -130,6 +167,12 @@ def serve_http_bridge(
             returned_sid = exc.headers.get("Mcp-Session-Id") if exc.headers else None
             if returned_sid:
                 session_id = returned_sid
+            elif exc.code == 404 and session_id:
+                # The server no longer knows this session (idle timeout, restart,
+                # eviction) and answers 404 to anything that names it, even a new
+                # `initialize`. Forget it, so the client's next `initialize` can
+                # start a new one instead of failing for ever.
+                session_id = None
             err_body = ""
             try:
                 err_body = exc.read().decode("utf-8", errors="replace").strip()
@@ -236,7 +279,7 @@ def _build_demo_snapshot(demo_name: str, graph: str = "default") -> str:
     _build_social_demo(client, graph=graph)
     fd, tmp_path = tempfile.mkstemp(prefix="samyama_demo_social_", suffix=".sgsnap")
     os.close(fd)
-    client.export_snapshot(graph, tmp_path)
+    client.export_snapshot(tmp_path, graph)
     return tmp_path
 
 
@@ -284,6 +327,8 @@ def convert_custom_tools_dict_to_sgqueries(
             sample = _coerce_sample(ptype, sample)
             param_meta[pname] = (ptype, sample)
 
+        _refuse_unbindable_placeholders(tool_id, cypher, param_meta)
+
         # 1. Inline static integer bounds on LIMIT/SKIP `{param}` or `$param` (#1156).
         def _replace_limit_skip(match: re.Match[str]) -> str:
             kw = match.group(1)
@@ -301,14 +346,16 @@ def convert_custom_tools_dict_to_sgqueries(
             flags=re.IGNORECASE,
         )
 
-        # 2. Rewrite `'{{name}}'`, `'{name}'`, `"{name}"`, `{{name}}`, `${name}`, `{name}` -> `$name`.
-        cypher = re.sub(r"""['"]\{\{\s*(\w+)\s*\}\}['"]""", r"$\1", cypher)
-        cypher = re.sub(r"""['"]\{\s*(\w+)\s*\}['"]""", r"$\1", cypher)
-        cypher = re.sub(r"""\{\{\s*(\w+)\s*\}\}""", r"$\1", cypher)
-        cypher = re.sub(r"""\$\{\s*(\w+)\s*\}""", r"$\1", cypher)
-        # Replace single-brace `{ident}` only when `ident` is a declared parameter (so Cypher `{prop: $val}` maps stay intact!).
+        # 2. Rewrite `'{{name}}'`, `'{name}'`, `"{name}"`, `{{name}}`, `${name}`, `{name}` -> `$name`,
+        #    for declared parameters only: a literal such as `'{other}'` is text and stays text.
         for pname in param_meta:
-            cypher = re.sub(rf"\{{\s*{re.escape(pname)}\s*\}}", f"${pname}", cypher)
+            n = re.escape(pname)
+            cypher = re.sub(rf"""['"]\{{\{{\s*{n}\s*\}}\}}['"]""", f"${pname}", cypher)
+            cypher = re.sub(rf"""['"]\{{\s*{n}\s*\}}['"]""", f"${pname}", cypher)
+            cypher = re.sub(rf"\{{\{{\s*{n}\s*\}}\}}", f"${pname}", cypher)
+            cypher = re.sub(rf"\$\{{\s*{n}\s*\}}", f"${pname}", cypher)
+            # Single braces: Cypher `{prop: $val}` maps stay intact, since `prop:` is no bare name.
+            cypher = re.sub(rf"\{{\s*{n}\s*\}}", f"${pname}", cypher)
 
         referenced = _referenced_cypher_params(cypher)
         params_out: list[dict] = []
@@ -344,6 +391,40 @@ def convert_custom_tools_dict_to_sgqueries(
     return catalog
 
 
+_QUOTED = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`[^`]*`""")
+
+
+def _refuse_unbindable_placeholders(tool_id: str, cypher: str, params: dict) -> None:
+    """Raise ``ValueError`` for a placeholder that cannot become a bound ``$param``.
+
+    Only a whole value can be a parameter. A placeholder inside a longer string
+    (``'Dr. {name}'``) would become the literal text ``$name``, and one in
+    backticks (`` `{label}` ``) would name a label or property called ``$name``:
+    both silently wrong queries. Refused with the reason instead, as #2469's
+    ``bind_template`` refuses them in the legacy server.
+    """
+    for m in _QUOTED.finditer(cypher):
+        quote, body = m.group(0)[0], m.group(0)[1:-1]
+        for name in params:
+            if not re.search(rf"\{{\{{?\s*{re.escape(name)}\s*\}}\}}?", body):
+                continue
+            if quote == "`":
+                raise ValueError(
+                    f"custom tool {tool_id!r}: `{body}` puts parameter {name!r} where a label or "
+                    f"property name goes; only a value can be a parameter"
+                )
+            if not re.fullmatch(rf"\s*\{{\{{?\s*{re.escape(name)}\s*\}}\}}?\s*", body):
+                raise ValueError(
+                    f"custom tool {tool_id!r}: {quote}{body}{quote} puts parameter {name!r} inside a "
+                    f"longer string, which cannot be bound; build the string in Cypher instead "
+                    f"(e.g. 'Dr. ' + ${name})"
+                )
+
+
+_TRUE_WORDS = ("true", "yes", "1")
+_FALSE_WORDS = ("false", "no", "0")
+
+
 def _normalize_param_type(raw_type: str) -> str:
     t = raw_type.strip().lower()
     if t in ("int", "integer", "i64"):
@@ -368,6 +449,14 @@ def _coerce_sample(ptype: str, val: object) -> object:
         except (TypeError, ValueError):
             return 1.0
     if ptype == "bool":
+        # bool("false") is True: read the words YAML users write instead.
+        if isinstance(val, str):
+            word = val.strip().lower()
+            if word in _TRUE_WORDS:
+                return True
+            if word in _FALSE_WORDS:
+                return False
+            raise ValueError(f"{val!r} is not a boolean sample; use true or false")
         return bool(val)
     return str(val)
 
@@ -416,7 +505,11 @@ def _run_convert_config(argv: list[str], stdout: TextIO, stderr: TextIO) -> int:
         print(f"could not read {args.yaml_path}: {exc}", file=stderr)
         return EX_DATAERR
 
-    catalog = convert_custom_tools_dict_to_sgqueries(raw, tenant=args.tenant)
+    try:
+        catalog = convert_custom_tools_dict_to_sgqueries(raw, tenant=args.tenant)
+    except (KeyError, ValueError) as exc:
+        print(f"could not convert {args.yaml_path}: {exc}", file=stderr)
+        return EX_DATAERR
     rendered = json.dumps(catalog, indent=2) + "\n"
     if args.output:
         Path(args.output).write_text(rendered, encoding="utf-8")
