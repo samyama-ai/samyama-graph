@@ -18,6 +18,7 @@ This guide explains how to get set up and how to get a change merged.
 - [Opening a Pull Request](#opening-a-pull-request)
 - [Where to Start](#where-to-start)
 - [Project Layout](#project-layout)
+- [Canonical Remote, Mirrors, and Spec Version Pinning](#canonical-remote-mirrors-and-spec-version-pinning)
 - [Releasing](#releasing)
 
 ## Code of Conduct
@@ -343,6 +344,18 @@ scripts/           # CI gates, coverage, release checks, dataset downloads
 sdk/               # Python and TypeScript client SDKs (outside the cargo workspace)
 tests/             # Integration tests; fixtures/ holds their inputs (compat/ idiom corpora, migrate/ APOC exports, …)
 ```
+
+## Canonical Remote, Mirrors, and Spec Version Pinning
+
+- **Canonical repository & branches:** GitHub ([`github.com/samyama-ai/samyama-graph`](https://github.com/samyama-ai/samyama-graph)) is the single canonical source of truth.
+  - **`dev`** is the active integration branch for feature, bug-fix, and documentation pull requests.
+  - **`main`** is the release branch promoted from `dev` and tagged (`vX.Y.Z`) via `prepare-release.yml` + `tag-release.yml`.
+- **Downstream mirrors (`git.samyama.ai:Samyama.ai/samyama-graph`, `gitlab.com:samyama-ai/samyama-graph`):**
+  - Gitea and GitLab are **fast-forward mirrors** of GitHub `main` and `refs/tags/v*` release tags, synced by `samyama-cloud/scripts/mirror-sync.sh` and audited daily by `samyama-tools/posture/collectors/mirror_parity.py` (`samyama-posture.timer`).
+  - **Never merge or push commits directly to Gitea `main`:** `mirror-sync.sh` refuses non-fast-forward overwrites (`exit 2`) rather than force-pushing over Gitea-only history, which stalls mirror updates until those commits are merged back into GitHub first. Even when an engine issue is triaged on Gitea, open the code PR against GitHub `dev` and cross-link it on the Gitea issue.
+- **Pinning rule for domain-KG specs & benchmark manifests:**
+  - Domain-KG specifications (`samyama-graph-implementation`, clinical/finance/enterprise KGs) must pin a **released semver tag** (for example `v1.19.0`), **not** a bare commit SHA from one remote's `main`.
+  - Benchmark and ETL run manifests must record the running engine's reported version (`samyama --version` / `GET /api/health` / workspace `Cargo.toml` version) alongside the pinned release tag so every run is tied unambiguously to a published release.
 
 ## Releasing
 
