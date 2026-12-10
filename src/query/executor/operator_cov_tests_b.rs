@@ -6810,12 +6810,74 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
             node(3),
             lmap(&[("resourceProperty", pstr("w")), ("maxResource", PropertyValue::Float(10.0))]),
         ],
+        // The optimisation templates (OPT-06, #1770), each over the path's
+        // `V` nodes and their `w`-weighted relationships.
+        "or.facilitylocation" => vec![lmap(&[
+            ("facilityLabel", pstr("V")),
+            ("customerLabel", pstr("V")),
+            ("p", pint(1)),
+            ("distanceProperty", pstr("w")),
+        ])],
+        "or.setcover" => vec![lmap(&[("setLabel", pstr("V")), ("elementLabel", pstr("V"))])],
+        "or.maxcoverage" => {
+            vec![lmap(&[("setLabel", pstr("V")), ("elementLabel", pstr("V")), ("budget", pint(1))])]
+        }
+        "or.assignment" => vec![lmap(&[
+            ("workerLabel", pstr("V")),
+            ("taskLabel", pstr("V")),
+            ("costProperty", pstr("w")),
+        ])],
+        // One unit from the path's first node to its last.
+        "or.mincostflow" => {
+            let mut store = path;
+            store.set_node_property(TENANT, NodeId::new(ids[0] as u64), "supply", 1i64).unwrap();
+            store.set_node_property(TENANT, NodeId::new(ids[3] as u64), "supply", -1i64).unwrap();
+            return (store, vec![lmap(&[("supplyProperty", pstr("supply")), ("costProperty", pstr("w"))])]);
+        }
         // A path has no cycle and pairs it cannot reach; a triangle has both.
         "wienerindex" | "cycledetection" => return (triangle().0, vec![]),
         // The smallest graph with a non-empty 3-truss.
         "ktruss" => {
             let k4 = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
             return (algo_graph(4, &k4, None).0, vec![]);
+        }
+        // The path, with a 2-d vector index on its nodes for the seeds.
+        "graphrag" | "retrieve" => {
+            let (mut store, ids) = path4();
+            store
+                .create_vector_index("V", "v", 2, crate::vector::DistanceMetric::Cosine)
+                .unwrap();
+            for (i, &id) in ids.iter().enumerate() {
+                let v = PropertyValue::Vector(vec![1.0, i as f32]);
+                store.set_node_property(TENANT, NodeId::new(id as u64), "v", v).unwrap();
+            }
+            let query = PropertyValue::Array(vec![PropertyValue::Float(1.0), PropertyValue::Float(0.0)]);
+            return (store, vec![lmap(&[("query", query), ("label", pstr("V")), ("property", pstr("v"))])]);
+        }
+        // The path with positions (x, x^2, x) under a 3D structure, so
+        // every node can be routed and 0 - 2 is a close, unjoined pair.
+        "structural.astar" | "structural.stress" => {
+            use crate::index::structure::{ManifoldSpec, StructuralConvention};
+            path.structure_registry.upsert(StructuralConvention {
+                name: "pos".to_string(),
+                label: Some("V".to_string()),
+                manifold: ManifoldSpec::Euclidean3d {
+                    x_prop: "x".to_string(),
+                    y_prop: "y".to_string(),
+                    z_prop: "x".to_string(),
+                    unit: "unit".to_string(),
+                    sequence_prop: None,
+                    group_by_prop: None,
+                    contact_radius: Some(5.0),
+                },
+                visual_preset: None,
+                measure_prop: None,
+            });
+            if canonical == "structural.astar" {
+                vec![node(0), node(3)]
+            } else {
+                vec![]
+            }
         }
         "or.solve" => {
             return (
