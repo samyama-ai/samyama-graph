@@ -133,6 +133,7 @@ fn reinserting_a_key_charges_only_the_difference() {
         projections: 0,
         features: 0,
         udf: 0,
+        rag_policy: None,
     };
     let mut batch = RecordBatch::new(vec!["x".into()]);
     let mut r = executor::Record::new();
