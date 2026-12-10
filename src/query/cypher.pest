@@ -119,9 +119,13 @@ rebuild_structure_index_stmt = { ^"REBUILD" ~ ^"STRUCTURE" ~ ^"INDEX" ~ variable
 // one node label, one relationship type, one numeric weight property. Each is
 // optional; leaving one out takes all of it.
 create_graph_projection_stmt = { ^"CREATE" ~ ^"GRAPH" ~ ^"PROJECTION" ~ variable ~ if_not_exists? ~ projection_nodes? ~ projection_relationships? ~ projection_weight? }
-projection_nodes = { ^"NODES" ~ ":" ~ label }
-projection_relationships = { ^"RELATIONSHIPS" ~ ":" ~ label }
-projection_weight = { ^"WEIGHT" ~ property_key }
+projection_nodes = { ^"NODES" ~ ":" ~ projection_type_list }
+projection_relationships = { ^"RELATIONSHIPS" ~ ":" ~ projection_type_list }
+projection_type_list = { label ~ ("|" ~ ":"? ~ label)* }
+projection_weight = { ^"WEIGHT" ~ (projection_weight_map | property_key) }
+projection_weight_map = { "{" ~ projection_weight_entry ~ ("," ~ projection_weight_entry)* ~ ","? ~ "}" }
+projection_weight_entry = { (projection_wildcard | label | string) ~ ":" ~ (property_key | string) }
+projection_wildcard = { "*" }
 refresh_graph_projection_stmt = { ^"REFRESH" ~ ^"GRAPH" ~ ^"PROJECTION" ~ variable }
 drop_graph_projection_stmt = { ^"DROP" ~ ^"GRAPH" ~ ^"PROJECTION" ~ variable ~ if_exists? }
 show_graph_projections_stmt = { ^"SHOW" ~ ^"GRAPH" ~ (^"PROJECTIONS" | ^"PROJECTION") }

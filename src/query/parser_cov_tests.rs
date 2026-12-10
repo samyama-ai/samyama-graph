@@ -971,9 +971,37 @@ fn create_graph_projection_reads_every_filter() {
         GraphProjectionDdl::Create { name, spec, if_not_exists } => {
             assert_eq!(name, "social");
             assert!(if_not_exists);
-            assert_eq!(spec.node_label.as_deref(), Some("Person"));
-            assert_eq!(spec.edge_type.as_deref(), Some("KNOWS"));
+            assert_eq!(spec.node_labels.as_deref(), Some(&["Person".to_string()][..]));
+            assert_eq!(spec.edge_types.as_deref(), Some(&["KNOWS".to_string()][..]));
             assert_eq!(spec.weight_property.as_deref(), Some("cost"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn create_graph_projection_reads_multiple_labels_types_and_per_type_weights() {
+    match projection_ddl(
+        "CREATE GRAPH PROJECTION fcb NODES :Customer|:Beneficiary RELATIONSHIPS :OWNS|:BENEFICIAL_OWNER_OF|PLEDGED_TO WEIGHT {OWNS: pct, PLEDGED_TO: amount, *: fallback}",
+    ) {
+        GraphProjectionDdl::Create { name, spec, if_not_exists } => {
+            assert_eq!(name, "fcb");
+            assert!(!if_not_exists);
+            assert_eq!(
+                spec.node_labels.as_deref(),
+                Some(&["Customer".to_string(), "Beneficiary".to_string()][..])
+            );
+            assert_eq!(
+                spec.edge_types.as_deref(),
+                Some(&[
+                    "OWNS".to_string(),
+                    "BENEFICIAL_OWNER_OF".to_string(),
+                    "PLEDGED_TO".to_string()
+                ][..])
+            );
+            assert_eq!(spec.weight_property.as_deref(), Some("fallback"));
+            assert_eq!(spec.weight_properties.get("OWNS").map(String::as_str), Some("pct"));
+            assert_eq!(spec.weight_properties.get("PLEDGED_TO").map(String::as_str), Some("amount"));
         }
         other => panic!("{other:?}"),
     }
@@ -991,7 +1019,7 @@ fn create_graph_projection_filters_are_each_optional() {
     }
     match projection_ddl("CREATE GRAPH PROJECTION weighted WEIGHT cost") {
         GraphProjectionDdl::Create { spec, .. } => {
-            assert_eq!((spec.node_label, spec.edge_type), (None, None));
+            assert_eq!((spec.node_labels, spec.edge_types), (None, None));
             assert_eq!(spec.weight_property.as_deref(), Some("cost"));
         }
         other => panic!("{other:?}"),
@@ -1003,7 +1031,7 @@ fn graph_projection_names_and_filters_can_be_escaped() {
     match projection_ddl("CREATE GRAPH PROJECTION `my graph` NODES :`Odd Label` WEIGHT `the cost`") {
         GraphProjectionDdl::Create { name, spec, .. } => {
             assert_eq!(name, "my graph");
-            assert_eq!(spec.node_label.as_deref(), Some("Odd Label"));
+            assert_eq!(spec.node_labels.as_deref(), Some(&["Odd Label".to_string()][..]));
             assert_eq!(spec.weight_property.as_deref(), Some("the cost"));
         }
         other => panic!("{other:?}"),
@@ -1017,7 +1045,7 @@ fn a_keyword_can_be_a_projection_name() {
     match projection_ddl("CREATE GRAPH PROJECTION nodes NODES :Person") {
         GraphProjectionDdl::Create { name, spec, .. } => {
             assert_eq!(name, "nodes");
-            assert_eq!(spec.node_label.as_deref(), Some("Person"));
+            assert_eq!(spec.node_labels.as_deref(), Some(&["Person".to_string()][..]));
         }
         other => panic!("{other:?}"),
     }

@@ -1793,8 +1793,8 @@ impl GraphStore {
                 kind: "graph_projection",
                 entries: p.nodes,
                 superseded: None,
-                label: p.spec.node_label.unwrap_or_default(),
-                property: p.spec.edge_type.unwrap_or_default(),
+                label: p.spec.node_label_summary().unwrap_or_default(),
+                property: p.spec.edge_type_summary().unwrap_or_default(),
                 name: Some(p.name),
                 bytes: p.bytes,
             }

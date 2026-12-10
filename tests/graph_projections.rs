@@ -549,3 +549,181 @@ fn a_cached_answer_is_not_served_after_the_projection_changes() {
         "the answer from the old projection was served"
     );
 }
+
+// ---------- multi-type, multi-label, and per-type weights (#52) ----------
+
+#[test]
+fn multi_type_and_multi_label_views_match_hand_built_union_graph() {
+    let mut s = GraphStore::new();
+    let e = QueryEngine::new();
+    // Build a heterogeneous KG with Customer + Beneficiary nodes, three relationship
+    // types (OWNS, BENEFICIAL_OWNER_OF, MEMBER_OF) that should be included, and a
+    // shared Branch hub (HOME_BRANCH) that would collapse everyone into 1 component
+    // if edge filtering were absent. Also add a hand-built `:UNION_LINK` edge for
+    // every edge in {OWNS, BENEFICIAL_OWNER_OF, MEMBER_OF} and a `:UnionEntity` label
+    // on Customer + Beneficiary so we compare against the exact union graph.
+    ok(
+        &mut s,
+        &e,
+        "CREATE \
+         (c1:Customer:UnionEntity {name: 'c1'}), \
+         (c2:Customer:UnionEntity {name: 'c2'}), \
+         (c3:Customer:UnionEntity {name: 'c3'}), \
+         (b1:Beneficiary:UnionEntity {name: 'b1'}), \
+         (c4:Customer:UnionEntity {name: 'c4'}), \
+         (b2:Beneficiary:UnionEntity {name: 'b2'}), \
+         (br:Branch {name: 'main'}), \
+         (c1)-[:OWNS {pct: 50.0}]->(c2), \
+         (c1)-[:UNION_LINK {w: 50.0}]->(c2), \
+         (c2)-[:BENEFICIAL_OWNER_OF {stake: 25.0}]->(c3), \
+         (c2)-[:UNION_LINK {w: 25.0}]->(c3), \
+         (c3)-[:MEMBER_OF]->(b1), \
+         (c3)-[:UNION_LINK {w: 1.0}]->(b1), \
+         (c4)-[:OWNS {pct: 100.0}]->(b2), \
+         (c4)-[:UNION_LINK {w: 100.0}]->(b2), \
+         (c1)-[:HOME_BRANCH]->(br), \
+         (c4)-[:HOME_BRANCH]->(br)",
+    );
+
+    ok(
+        &mut s,
+        &e,
+        "CREATE GRAPH PROJECTION kg NODES :Customer|:Beneficiary \
+         RELATIONSHIPS :OWNS|:BENEFICIAL_OWNER_OF|:MEMBER_OF \
+         WEIGHT {OWNS: pct, BENEFICIAL_OWNER_OF: stake}",
+    );
+
+    ok(
+        &mut s,
+        &e,
+        "CREATE GRAPH PROJECTION kg_unweighted NODES :Customer|:Beneficiary \
+         RELATIONSHIPS :OWNS|:BENEFICIAL_OWNER_OF|:MEMBER_OF",
+    );
+    ok(
+        &mut s,
+        &e,
+        "CREATE GRAPH PROJECTION kg_union NODES :UnionEntity \
+         RELATIONSHIPS :UNION_LINK WEIGHT w",
+    );
+
+    let shown = ok(&mut s, &e, "SHOW GRAPH PROJECTIONS");
+    assert_eq!(shown.len(), 3);
+    assert_eq!(
+        cell(&shown[0], "node_label"),
+        PropertyValue::String("Customer|Beneficiary".into())
+    );
+    assert_eq!(
+        cell(&shown[0], "relationship_type"),
+        PropertyValue::String("OWNS|BENEFICIAL_OWNER_OF|MEMBER_OF".into())
+    );
+    assert_eq!(
+        cell(&shown[0], "weight_property"),
+        PropertyValue::String("BENEFICIAL_OWNER_OF:stake|OWNS:pct".into())
+    );
+    assert_eq!(
+        shown[0].get("node_labels"),
+        Some(&Value::List(vec![
+            Value::Property(PropertyValue::String("Customer".into())),
+            Value::Property(PropertyValue::String("Beneficiary".into())),
+        ]))
+    );
+    assert_eq!(
+        shown[0].get("relationship_types"),
+        Some(&Value::List(vec![
+            Value::Property(PropertyValue::String("OWNS".into())),
+            Value::Property(PropertyValue::String("BENEFICIAL_OWNER_OF".into())),
+            Value::Property(PropertyValue::String("MEMBER_OF".into())),
+        ]))
+    );
+
+    // WCC: two disjoint components ({c1,c2,c3,b1} and {c4,b2}); Branch hub excluded!
+    let wcc_union = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.wcc('UnionEntity', 'UNION_LINK') YIELD node, componentId RETURN node, componentId",
+    ));
+    let wcc_cfg = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.wcc({label: ['Customer', 'Beneficiary'], edgeType: ['OWNS', 'BENEFICIAL_OWNER_OF', 'MEMBER_OF']}) \
+         YIELD node, componentId RETURN node, componentId",
+    ));
+    let wcc_proj = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.wcc({graph: 'kg'}) YIELD node, componentId RETURN node, componentId",
+    ));
+    assert_eq!(wcc_cfg, wcc_union);
+    assert_eq!(wcc_proj, wcc_union);
+
+    // PageRank: multi-type config & named projection match the hand-built union graph.
+    let pr_union = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.pageRank('UnionEntity', 'UNION_LINK') YIELD node, score RETURN node, score",
+    ));
+    let pr_cfg = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.pageRank({label: ['Customer', 'Beneficiary'], edgeType: ['OWNS', 'BENEFICIAL_OWNER_OF', 'MEMBER_OF']}) \
+         YIELD node, score RETURN node, score",
+    ));
+    let pr_proj = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.pageRank({graph: 'kg'}) YIELD node, score RETURN node, score",
+    ));
+    assert_eq!(pr_cfg, pr_union);
+    assert_eq!(pr_proj, pr_union);
+
+    // Louvain: unweighted multi-type config & unweighted projection match unweighted union;
+    // weighted per-type projection matches weighted union (`UNION_LINK` with `WEIGHT w`).
+    let lv_union = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.louvain({label: 'UnionEntity', edgeType: 'UNION_LINK'}) \
+         YIELD node, communityId, modularity RETURN node, communityId, modularity",
+    ));
+    let lv_cfg = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.louvain({label: ['Customer', 'Beneficiary'], edgeType: ['OWNS', 'BENEFICIAL_OWNER_OF', 'MEMBER_OF']}) \
+         YIELD node, communityId, modularity RETURN node, communityId, modularity",
+    ));
+    let lv_proj_unweighted = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.louvain({graph: 'kg_unweighted'}) YIELD node, communityId, modularity RETURN node, communityId, modularity",
+    ));
+    assert_eq!(lv_cfg, lv_union);
+    assert_eq!(lv_proj_unweighted, lv_union);
+
+    let lv_weighted_union = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.louvain({graph: 'kg_union'}) YIELD node, communityId, modularity RETURN node, communityId, modularity",
+    ));
+    let lv_proj_weighted = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.louvain({graph: 'kg'}) YIELD node, communityId, modularity RETURN node, communityId, modularity",
+    ));
+    assert_eq!(lv_proj_weighted, lv_weighted_union);
+
+    // Per-type weight mapping: MST total weight = 50.0 + 25.0 + 1.0 + 100.0 = 176.0 (2 components),
+    // matching `UNION_LINK` with uniform weight `w`.
+    let mst_union = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.mst({label: 'UnionEntity', edgeType: 'UNION_LINK', weightProperty: 'w'})",
+    ));
+    let mst_cfg = rows_as_text(&ok(
+        &mut s,
+        &e,
+        "CALL algo.mst({label: ['Customer', 'Beneficiary'], edgeType: ['OWNS', 'BENEFICIAL_OWNER_OF', 'MEMBER_OF'], \
+         weightProperties: {OWNS: 'pct', BENEFICIAL_OWNER_OF: 'stake'}})",
+    ));
+    let mst_proj = rows_as_text(&ok(&mut s, &e, "CALL algo.mst({graph: 'kg'})"));
+    assert_eq!(mst_cfg, mst_union);
+    assert_eq!(mst_proj, mst_union);
+}
