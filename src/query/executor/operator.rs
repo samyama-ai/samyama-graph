@@ -9087,6 +9087,56 @@ impl ExpandOperator {
     /// it, decisively not. IC11 feeds this expand 13,306 rows.
     const TYPE_INDEX_AFTER_ROWS: usize = 512;
 
+    /// The type indexes this expand reads for edge type `t`, or `None` when
+    /// they cannot serve its walk.
+    ///
+    /// `build` asks the store to build a missing index; without it only an
+    /// index already built is returned.
+    ///
+    /// An undirected pattern walks both sides, so it needs both indexes or
+    /// neither -- half an index would mean half the walk takes the fast path
+    /// and the accounting for self-loops stops lining up.
+    ///
+    /// **The halves the walk needs and the halves the close needs are
+    /// different questions.** Asking only the first meant a cyclic close whose
+    /// direction wanted the other half found an empty list, skipped its test,
+    /// and did nothing -- an optimisation that compiles, looks implemented,
+    /// and never runs. FinBench CR-4's middle hop is `Outgoing` and its close
+    /// needs `a`'s *incoming* list, which is precisely that case (#1090). So
+    /// the request is the union.
+    fn type_index_pair(&self, t: u16, store: &GraphStore, build: bool) -> Option<TypeIndexPair> {
+        let (close_out, close_in) = match self.co_neighbour_var {
+            None => (false, false),
+            // The close runs `target -> co_var`, so an outgoing close is
+            // proved by `co_var`'s incoming list.
+            Some(_) => match self.co_neighbour_dir {
+                Direction::Outgoing => (false, true),
+                Direction::Incoming => (true, false),
+                Direction::Both => (true, true),
+            },
+        };
+        let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
+        let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
+        let fetch = |outgoing: bool| {
+            if build {
+                store.type_adjacency(t, outgoing)
+            } else {
+                store.type_adjacency_if_built(t, outgoing)
+            }
+        };
+        let out = if want_out { fetch(true) } else { None };
+        let inc = if want_in { fetch(false) } else { None };
+        // Usability is judged on what the *walk* needs: the close is an
+        // optimisation and its absence costs rows, never answers, so a
+        // missing close-half must not disable the walk's fast path.
+        let usable = match self.direction {
+            Direction::Outgoing => out.is_some(),
+            Direction::Incoming => inc.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        };
+        usable.then_some((out, inc))
+    }
+
     /// Enforce relationship isomorphism for this expand.
     ///
     /// `starts_clause` marks the first expand of a MATCH clause, which drops
@@ -9372,47 +9422,25 @@ impl ExpandOperator {
         self.rows_seen += 1;
         if self.type_index.is_none() && self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS {
             if let Some(t) = single_type {
-                // An undirected pattern walks both sides, so it needs both
-                // indexes or neither — half an index would mean half the walk
-                // takes the fast path and the accounting for self-loops below
-                // stops lining up.
-                //
-                // **The halves the walk needs and the halves the close needs
-                // are different questions.** This asked only the first, so a
-                // cyclic close whose direction wanted the other half found an
-                // empty list, skipped its test, and did nothing — an
-                // optimisation that compiles, looks implemented, and never
-                // runs. FinBench CR-4's middle hop is `Outgoing` and its close
-                // needs `a`'s *incoming* list, which is precisely that case
-                // (#1090). So the requirement is the union.
-                let (close_out, close_in) = match self.co_neighbour_var {
-                    None => (false, false),
-                    // The close runs `target -> co_var`, so an outgoing close
-                    // is proved by `co_var`'s incoming list.
-                    Some(_) => match self.co_neighbour_dir {
-                        Direction::Outgoing => (false, true),
-                        Direction::Incoming => (true, false),
-                        Direction::Both => (true, true),
-                    },
-                };
-                let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
-                let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
-                let out = if want_out { store.type_adjacency(t, true) } else { None };
-                let inc = if want_in { store.type_adjacency(t, false) } else { None };
-                // Usability is still judged on what the *walk* needs: the
-                // close is an optimisation and its absence costs rows, never
-                // answers, so a missing close-half must not disable the walk's
-                // fast path.
-                let usable = match self.direction {
-                    Direction::Outgoing => out.is_some(),
-                    Direction::Incoming => inc.is_some(),
-                    Direction::Both => out.is_some() && inc.is_some(),
-                };
-                self.type_index = Some(if usable { Some((out, inc)) } else { None });
+                self.type_index = Some(self.type_index_pair(t, store, true));
             }
         }
         let typed = match (&self.type_index, single_type) {
             (Some(Some(pair)), Some(_)) => Some(pair.clone()),
+            // Below the threshold this expand does not *build* an index, but it
+            // must not ignore one an earlier query already paid for. A
+            // single-anchor expand -- LDBC IS3's `(p {id})-[:KNOWS]-(friend)`
+            // -- otherwise never reaches row 512, so it type-checked every
+            // incident edge of `p`, all types and both directions, while the
+            // exact `KNOWS` lists sat in the store (#1066). The variable-length
+            // expand has read a built index from its first walk since #1197.
+            //
+            // Peeked per input row and not kept in `type_index`: the store
+            // drops its indexes on every write, and an `Arc` held across rows
+            // would go on serving the edges as they were. A peek is two
+            // read-locked hash lookups, and a row reaching it is about to walk
+            // a whole adjacency list.
+            (None, Some(t)) => self.type_index_pair(t, store, false),
             _ => None,
         };
         // Borrowed, not copied. These returned `Vec` and reached it with
@@ -9456,8 +9484,24 @@ impl ExpandOperator {
         // The half the *closing segment* requires, not the half this expand
         // walks. `(c)-[:R]->(a)` is proved by `a`'s incoming list; `(c)<-[:R]-(a)`
         // by its outgoing one; an undirected close by either.
+        //
+        // The index answers the close only when it holds *every* half the
+        // close reads. `usable` judged the walk's halves, not these (#1090).
+        // This used to test the halves the wrong way round -- an outgoing
+        // close asked for the outgoing index -- which never showed while the
+        // only index this expand saw was one it built itself, with the close
+        // halves included. An index peeked from the store (#1066) can hold
+        // the walk's half alone: the inverted test then took the close from
+        // an empty list and dropped every closing edge, and an undirected
+        // close with one half would have pruned on that half alone.
+        let close_dir = self.co_neighbour_dir.clone();
+        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| match close_dir {
+            Direction::Outgoing => inc.is_some(),
+            Direction::Incoming => out.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        });
         let co_lists: Vec<&[(NodeId, crate::graph::EdgeId)]> = match co_node {
-            Some(c) if typed.is_some() => {
+            Some(c) if close_via_index => {
                 let mut v: Vec<&[(NodeId, crate::graph::EdgeId)]> = Vec::new();
                 if !matches!(self.co_neighbour_dir, Direction::Outgoing) {
                     let l = out_of(&typed, c);
@@ -9575,13 +9619,7 @@ impl ExpandOperator {
         // other and relationship isomorphism applies to it. A self-loop on the
         // closing node sits in both of its lists and is taken once (#640).
         let fused = self.fused_close.is_some();
-        let close_dir = self.co_neighbour_dir.clone();
-        // The index answers the close only when it holds the half the close
-        // reads. `usable` above judged the walk's halves, not these (#1090).
-        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| {
-            (matches!(close_dir, Direction::Incoming) || out.is_some())
-                && (matches!(close_dir, Direction::Outgoing) || inc.is_some())
-        });
+        // `close_via_index` is resolved with `co_lists` above.
         let closing_edges = |target: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<crate::graph::EdgeId>| {
             out.clear();
             let Some(c) = co_node else { return };
