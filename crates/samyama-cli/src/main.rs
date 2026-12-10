@@ -9,6 +9,7 @@ use comfy_table::{Table, ContentArrangement};
 use samyama_sdk::{RemoteClient, SamyamaClient};
 
 mod doctor;
+mod eval_replay;
 mod load;
 mod snapshot_keys;
 
@@ -137,6 +138,24 @@ enum Commands {
         #[arg(long, default_value = load::DEFAULT_SOURCE, env = "SAMYAMA_KG_SOURCE")]
         source: String,
     },
+    /// Replay recorded agent episodes and check each earns its recorded reward
+    ///
+    /// Reads a trace file (one episode per line, as `SamyamaEnv::record` writes
+    /// it), replays every episode against the snapshot and tasks in this
+    /// process, and compares rewards. Exits 1 if any reward differs, an
+    /// episode was recorded on another snapshot, or one cannot be replayed.
+    /// No server is needed.
+    EvalReplay {
+        /// The `.sgsnap` the episodes ran on
+        #[arg(long)]
+        snapshot: std::path::PathBuf,
+        /// The tasks file (JSON lines) that scored them
+        #[arg(long)]
+        tasks: std::path::PathBuf,
+        /// The trace file: one recorded episode per line
+        #[arg(long)]
+        trace: std::path::PathBuf,
+    },
     /// Inspect snapshots without importing them into a graph store
     Snapshot {
         #[command(subcommand)]
@@ -228,6 +247,17 @@ async fn main() {
         Commands::Pull { kg, output, source } => {
             let json = matches!(&cli.format, OutputFormat::Json);
             load::run_pull(&kg, output.as_deref(), &cli.url, &source, json).await
+        }
+        Commands::EvalReplay {
+            snapshot,
+            tasks,
+            trace,
+        } => {
+            // Like `doctor`, it reports per episode and exits on its own code:
+            // a reward that differs is a finding, not a CLI error.
+            let json = matches!(&cli.format, OutputFormat::Json);
+            let code = eval_replay::run_eval_replay(&snapshot, &tasks, &trace, json);
+            std::process::exit(code);
         }
         Commands::Snapshot { command } => match command {
             SnapshotCommands::Keys { files, label, json } => {

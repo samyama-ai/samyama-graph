@@ -54,6 +54,17 @@
 //! - With both, the reward is the mean of the two.
 //! - `max_steps` (optional) overrides the environment's limit for that task.
 //!
+//! # Recording and replaying
+//!
+//! [`SamyamaEnv::record`] gives the current episode as a [`TraceEpisode`]: its
+//! task, its actions, its reward once it has ended, and the SHA-256 of the
+//! snapshot file. Written one per line, those make a trace file, and
+//! `samyama-cli eval-replay` (or [`SamyamaEnv::replay`]) runs each episode again
+//! and checks that it earns the same reward. A trace names its tasks, so a
+//! replay does not depend on the seed. It does depend on the snapshot **file**:
+//! two exports of the same graph are not byte-identical, so replay against the
+//! file the episodes ran on.
+//!
 //! # Not yet
 //!
 //! `reset` re-imports the snapshot, which costs time in proportion to the graph,
@@ -199,6 +210,60 @@ pub struct PostconditionResult {
     pub detail: Option<String>,
 }
 
+/// One recorded episode: a line of a trace file (`SamyamaEnv::record`,
+/// `samyama-cli eval-replay`).
+///
+/// ```text
+/// {"task_id": "q1", "actions": [{"query": "MATCH (p:Person) RETURN p.name"},
+///                               {"answer": ["Alice"]}],
+///  "reward": 1.0, "snapshot_sha256": "9f2c…"}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TraceEpisode {
+    pub task_id: String,
+    pub actions: Vec<Action>,
+    /// The reward the episode earned when it was recorded; absent for one
+    /// that had not ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward: Option<f64>,
+    /// The snapshot it ran on. A replay against another snapshot is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_sha256: Option<String>,
+}
+
+/// What replaying a [`TraceEpisode`] gave.
+#[derive(Debug, Clone, Serialize)]
+pub struct Replayed {
+    pub task_id: String,
+    pub steps: usize,
+    /// The actions ended the episode, by an answer or by its step limit.
+    pub finished: bool,
+    /// The episode's reward; `None` when the actions did not end it.
+    pub reward: Option<f64>,
+    /// The full score, when the episode ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<Score>,
+}
+
+/// Parse a trace file: one [`TraceEpisode`] per line; blank lines and lines
+/// starting with `#` are skipped. Returns each episode with its line number,
+/// or the first line that is not one, as `trace line N: ...`.
+pub fn parse_trace(text: &str) -> Result<Vec<(usize, TraceEpisode)>, String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .map(|(i, l)| {
+            serde_json::from_str(l)
+                .map(|e| (i + 1, e))
+                .map_err(|e| format!("trace line {}: {e}", i + 1))
+        })
+        .collect()
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
+
 /// Everything that can go wrong outside an episode's own actions. An action
 /// that fails is an [`Observation::Error`], not one of these.
 #[derive(Debug, thiserror::Error)]
@@ -246,6 +311,8 @@ struct Episode {
     steps: usize,
     over: bool,
     actions: Vec<Action>,
+    /// The episode's reward, once it is over.
+    reward: Option<f64>,
 }
 
 impl SamyamaEnv {
@@ -383,6 +450,70 @@ impl SamyamaEnv {
         self.episode.as_ref().map_or(&[], |e| &e.actions)
     }
 
+    /// The current episode as one line of a trace file: its task, its actions,
+    /// the snapshot it ran on, and its reward once it is over. `None` before
+    /// the first `reset`.
+    ///
+    /// Written one per line, these are what `samyama-cli eval-replay` reads.
+    pub fn record(&self) -> Option<TraceEpisode> {
+        let ep = self.episode.as_ref()?;
+        Some(TraceEpisode {
+            task_id: self.tasks[ep.task].id.clone(),
+            actions: ep.actions.clone(),
+            reward: ep.reward,
+            snapshot_sha256: Some(self.snapshot_sha256.clone()),
+        })
+    }
+
+    /// Run a recorded episode again: `reset` on its task, then its actions in
+    /// order.
+    ///
+    /// The trace names its task, so a replay does not depend on the seed that
+    /// drew it. A trace that names the snapshot it ran on is refused against
+    /// a different one, since its reward would then be a statement about
+    /// another graph. An action recorded after the episode had already ended
+    /// is refused too: the trace is not one this environment could have
+    /// written.
+    pub fn replay(&mut self, trace: &TraceEpisode) -> Result<Replayed, EnvError> {
+        let fail = |message: String| EnvError::Task {
+            task: trace.task_id.clone(),
+            message,
+        };
+        if let Some(recorded) = &trace.snapshot_sha256 {
+            if *recorded != self.snapshot_sha256 {
+                return Err(fail(format!(
+                    "recorded on snapshot {}, not this one ({})",
+                    short(recorded),
+                    short(&self.snapshot_sha256)
+                )));
+            }
+        }
+        self.reset(Some(&trace.task_id))?;
+        let mut last = None;
+        for (i, action) in trace.actions.iter().enumerate() {
+            if self.episode.as_ref().is_some_and(|e| e.over) {
+                return Err(fail(format!(
+                    "action {} of {} comes after the episode ended",
+                    i + 1,
+                    trace.actions.len()
+                )));
+            }
+            last = Some(self.step(action.clone())?);
+        }
+        let finished = last.as_ref().is_some_and(|r| r.terminated || r.truncated);
+        Ok(Replayed {
+            task_id: trace.task_id.clone(),
+            steps: trace.actions.len(),
+            finished,
+            reward: if finished {
+                last.as_ref().map(|r| r.reward)
+            } else {
+                None
+            },
+            score: last.and_then(|r| r.info.score),
+        })
+    }
+
     /// Start an episode: restore the graph if the last episode changed it, and
     /// hand out a task, the named one or the next one the seed draws.
     pub fn reset(&mut self, task_id: Option<&str>) -> Result<TaskObservation, EnvError> {
@@ -408,6 +539,7 @@ impl SamyamaEnv {
             steps: 0,
             over: false,
             actions: Vec::new(),
+            reward: None,
         });
         let t = &self.tasks[task];
         Ok(TaskObservation {
@@ -494,7 +626,11 @@ impl SamyamaEnv {
             None => (false, false, None),
         };
         let ep_over = terminated || truncated;
-        self.episode.as_mut().expect("checked above").over = ep_over;
+        let ep = self.episode.as_mut().expect("checked above");
+        ep.over = ep_over;
+        if ep_over {
+            ep.reward = score.as_ref().map(|s| s.reward);
+        }
         Ok(StepResult {
             observation: if ep_over && !terminated {
                 Observation::Done
