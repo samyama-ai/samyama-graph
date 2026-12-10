@@ -84,6 +84,7 @@ eight of eighteen documents (#1450).
 - **[ADR/](./ADR/)** — Architecture Decision Records. A record of why a decision was made *when it was made*; they are not refreshed, and old ones are not stale.
 - **[release-notes/](./release-notes/)** — per-release notes, current back to [1.7.0](./release-notes/1.7.0.md). Earlier tags (1.0.x, 1.1.0, 1.7.1) have none and are not back-filled.
 - **[demos/](./demos/)** — recordings used by the top-level README.
+- **[optimization/](./optimization/)** — [CEC2017.md](./optimization/CEC2017.md): every single-objective solver on CEC2017 at D10/D30/D50 with 30 seeds, the port's check against the organisers' code, and the generated results tables.
 
 ### Retired
 
