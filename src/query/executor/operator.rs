@@ -9141,6 +9141,56 @@ impl ExpandOperator {
     /// it, decisively not. IC11 feeds this expand 13,306 rows.
     const TYPE_INDEX_AFTER_ROWS: usize = 512;
 
+    /// The type indexes this expand reads for edge type `t`, or `None` when
+    /// they cannot serve its walk.
+    ///
+    /// `build` asks the store to build a missing index; without it only an
+    /// index already built is returned.
+    ///
+    /// An undirected pattern walks both sides, so it needs both indexes or
+    /// neither -- half an index would mean half the walk takes the fast path
+    /// and the accounting for self-loops stops lining up.
+    ///
+    /// **The halves the walk needs and the halves the close needs are
+    /// different questions.** Asking only the first meant a cyclic close whose
+    /// direction wanted the other half found an empty list, skipped its test,
+    /// and did nothing -- an optimisation that compiles, looks implemented,
+    /// and never runs. FinBench CR-4's middle hop is `Outgoing` and its close
+    /// needs `a`'s *incoming* list, which is precisely that case (#1090). So
+    /// the request is the union.
+    fn type_index_pair(&self, t: u16, store: &GraphStore, build: bool) -> Option<TypeIndexPair> {
+        let (close_out, close_in) = match self.co_neighbour_var {
+            None => (false, false),
+            // The close runs `target -> co_var`, so an outgoing close is
+            // proved by `co_var`'s incoming list.
+            Some(_) => match self.co_neighbour_dir {
+                Direction::Outgoing => (false, true),
+                Direction::Incoming => (true, false),
+                Direction::Both => (true, true),
+            },
+        };
+        let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
+        let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
+        let fetch = |outgoing: bool| {
+            if build {
+                store.type_adjacency(t, outgoing)
+            } else {
+                store.type_adjacency_if_built(t, outgoing)
+            }
+        };
+        let out = if want_out { fetch(true) } else { None };
+        let inc = if want_in { fetch(false) } else { None };
+        // Usability is judged on what the *walk* needs: the close is an
+        // optimisation and its absence costs rows, never answers, so a
+        // missing close-half must not disable the walk's fast path.
+        let usable = match self.direction {
+            Direction::Outgoing => out.is_some(),
+            Direction::Incoming => inc.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        };
+        usable.then_some((out, inc))
+    }
+
     /// Enforce relationship isomorphism for this expand.
     ///
     /// `starts_clause` marks the first expand of a MATCH clause, which drops
@@ -9426,47 +9476,25 @@ impl ExpandOperator {
         self.rows_seen += 1;
         if self.type_index.is_none() && self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS {
             if let Some(t) = single_type {
-                // An undirected pattern walks both sides, so it needs both
-                // indexes or neither — half an index would mean half the walk
-                // takes the fast path and the accounting for self-loops below
-                // stops lining up.
-                //
-                // **The halves the walk needs and the halves the close needs
-                // are different questions.** This asked only the first, so a
-                // cyclic close whose direction wanted the other half found an
-                // empty list, skipped its test, and did nothing — an
-                // optimisation that compiles, looks implemented, and never
-                // runs. FinBench CR-4's middle hop is `Outgoing` and its close
-                // needs `a`'s *incoming* list, which is precisely that case
-                // (#1090). So the requirement is the union.
-                let (close_out, close_in) = match self.co_neighbour_var {
-                    None => (false, false),
-                    // The close runs `target -> co_var`, so an outgoing close
-                    // is proved by `co_var`'s incoming list.
-                    Some(_) => match self.co_neighbour_dir {
-                        Direction::Outgoing => (false, true),
-                        Direction::Incoming => (true, false),
-                        Direction::Both => (true, true),
-                    },
-                };
-                let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
-                let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
-                let out = if want_out { store.type_adjacency(t, true) } else { None };
-                let inc = if want_in { store.type_adjacency(t, false) } else { None };
-                // Usability is still judged on what the *walk* needs: the
-                // close is an optimisation and its absence costs rows, never
-                // answers, so a missing close-half must not disable the walk's
-                // fast path.
-                let usable = match self.direction {
-                    Direction::Outgoing => out.is_some(),
-                    Direction::Incoming => inc.is_some(),
-                    Direction::Both => out.is_some() && inc.is_some(),
-                };
-                self.type_index = Some(if usable { Some((out, inc)) } else { None });
+                self.type_index = Some(self.type_index_pair(t, store, true));
             }
         }
         let typed = match (&self.type_index, single_type) {
             (Some(Some(pair)), Some(_)) => Some(pair.clone()),
+            // Below the threshold this expand does not *build* an index, but it
+            // must not ignore one an earlier query already paid for. A
+            // single-anchor expand -- LDBC IS3's `(p {id})-[:KNOWS]-(friend)`
+            // -- otherwise never reaches row 512, so it type-checked every
+            // incident edge of `p`, all types and both directions, while the
+            // exact `KNOWS` lists sat in the store (#1066). The variable-length
+            // expand has read a built index from its first walk since #1197.
+            //
+            // Peeked per input row and not kept in `type_index`: the store
+            // drops its indexes on every write, and an `Arc` held across rows
+            // would go on serving the edges as they were. A peek is two
+            // read-locked hash lookups, and a row reaching it is about to walk
+            // a whole adjacency list.
+            (None, Some(t)) => self.type_index_pair(t, store, false),
             _ => None,
         };
         // Borrowed, not copied. These returned `Vec` and reached it with
@@ -9510,8 +9538,24 @@ impl ExpandOperator {
         // The half the *closing segment* requires, not the half this expand
         // walks. `(c)-[:R]->(a)` is proved by `a`'s incoming list; `(c)<-[:R]-(a)`
         // by its outgoing one; an undirected close by either.
+        //
+        // The index answers the close only when it holds *every* half the
+        // close reads. `usable` judged the walk's halves, not these (#1090).
+        // This used to test the halves the wrong way round -- an outgoing
+        // close asked for the outgoing index -- which never showed while the
+        // only index this expand saw was one it built itself, with the close
+        // halves included. An index peeked from the store (#1066) can hold
+        // the walk's half alone: the inverted test then took the close from
+        // an empty list and dropped every closing edge, and an undirected
+        // close with one half would have pruned on that half alone.
+        let close_dir = self.co_neighbour_dir.clone();
+        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| match close_dir {
+            Direction::Outgoing => inc.is_some(),
+            Direction::Incoming => out.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        });
         let co_lists: Vec<&[(NodeId, crate::graph::EdgeId)]> = match co_node {
-            Some(c) if typed.is_some() => {
+            Some(c) if close_via_index => {
                 let mut v: Vec<&[(NodeId, crate::graph::EdgeId)]> = Vec::new();
                 if !matches!(self.co_neighbour_dir, Direction::Outgoing) {
                     let l = out_of(&typed, c);
@@ -9629,13 +9673,7 @@ impl ExpandOperator {
         // other and relationship isomorphism applies to it. A self-loop on the
         // closing node sits in both of its lists and is taken once (#640).
         let fused = self.fused_close.is_some();
-        let close_dir = self.co_neighbour_dir.clone();
-        // The index answers the close only when it holds the half the close
-        // reads. `usable` above judged the walk's halves, not these (#1090).
-        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| {
-            (matches!(close_dir, Direction::Incoming) || out.is_some())
-                && (matches!(close_dir, Direction::Outgoing) || inc.is_some())
-        });
+        // `close_via_index` is resolved with `co_lists` above.
         let closing_edges = |target: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<crate::graph::EdgeId>| {
             out.clear();
             let Some(c) = co_node else { return };
@@ -12709,9 +12747,16 @@ impl AggregatorState {
 /// 1.6 MB for the 3-hop, whatever the row count, and is still large enough
 /// that the per-batch costs -- a
 /// `Vec`, a call through the operator tree, the parallel record build in a
-/// scan, which starts at 1,024 rows -- stay amortised. The deadline is checked
-/// every ten batches, so it is now checked every 40,960 rows rather than every
-/// 655,360.
+/// scan, which starts at 1,024 rows -- stay amortised.
+///
+/// A sort and a `WITH` barrier hold their whole input too, and pull it in
+/// batches of this size as well (#2273). The deadline is checked after every
+/// batch -- it was every tenth in an aggregate and never in a sort -- because
+/// a batch is built in full before its consumer sees it: a query under a time
+/// limit built 65,536 expanded rows, most of a 59 MB sort, before anything
+/// could stop it. At 4,096 rows a batch is a few hundred microseconds of work
+/// in release, so an expired deadline stops the query with one batch built
+/// rather than its whole intermediate.
 const AGGREGATE_BATCH_ROWS: usize = 4096;
 
 /// Aggregate operator: GROUP BY + Aggregations
@@ -12875,7 +12920,8 @@ impl PhysicalOperator for AggregateOperator {
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         if !self.executed {
             let mut rows = Vec::new();
-            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, 65536)? {
+            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 rows.extend(batch.records);
             }
             self.input = Box::new(MaterializedOperator::new(rows));
@@ -13113,13 +13159,8 @@ impl AggregateOperator {
         let mut groups: rustc_hash::FxHashMap<IdentityKey, Vec<AggregatorState>> =
             rustc_hash::FxHashMap::default();
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 {
-                check_deadline()?;
-            }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 let key = IdentityKey::of(record.get(var));
                 let states = groups.entry(key).or_insert_with(|| {
@@ -13221,11 +13262,8 @@ impl AggregateOperator {
         // Probing first means the allocation happens once per group.
         let mut scratch: Vec<Value> = Vec::with_capacity(self.group_by.len());
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 scratch.clear();
                 for reader in key_readers.iter_mut() {
@@ -13284,11 +13322,8 @@ impl AggregateOperator {
 
         let all_simple_count = Self::all_simple_count(&self.aggregates);
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 let key = key_reader.read(&record, store)?;
 
@@ -13341,11 +13376,8 @@ impl AggregateOperator {
         let mut readers: Vec<RowReader> =
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
 
             if all_simple_count {
                 // Ultra-fast: just count rows
@@ -15094,7 +15126,7 @@ impl SortOperator {
         // row and sort the resulting keys, rather than re-evaluating both
         // sides inside the comparator on every one of the ~n·log₂(n)
         // comparisons (#518).
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let bound = self.limit_hint;
 
         // With a bound, the buffer is trimmed back to k whenever it grows
@@ -15147,6 +15179,7 @@ impl SortOperator {
             let mut keys: Vec<SortKey<'_>> = Vec::new();
             let mut rows: Vec<Record> = Vec::new();
             while let Some(batch) = self.input.next_batch(store, batch_size)? {
+                check_deadline()?;
                 keys.reserve(batch.records.len());
                 rows.reserve(batch.records.len());
                 let mut known = known_values(&mut self.input, batch.records.len());
@@ -15156,6 +15189,9 @@ impl SortOperator {
                     rows.push(record);
                 }
             }
+            // Once more before ordering: the sort and the reordered copy of the
+            // rows are the last allocations of this operator.
+            check_deadline()?;
             let sort_items = &self.sort_items;
             // With an early-stopping consumer above -- `DISTINCT ... ORDER BY ...
             // LIMIT k`, whose limit cannot pass the Distinct (#522) -- order only
@@ -15214,6 +15250,7 @@ impl SortOperator {
         let mut keyed: Vec<(SortKey<'_>, usize, Record)> = Vec::new();
         let mut seq = 0usize;
         while let Some(batch) = self.input.next_batch(store, pull)? {
+            check_deadline()?;
             let mut known = known_values(&mut self.input, batch.records.len());
             for record in batch.records {
                 let r = retained_key.zip(known.next().flatten());
@@ -27738,8 +27775,8 @@ impl WithBarrierOperator {
             // Aggregation path: group by non-aggregate items
             let mut groups: HashMap<Vec<Value>, Vec<AggregatorState>> = HashMap::new();
 
-            let batch_size = AGGREGATE_BATCH_ROWS;
-            while let Some(batch) = self.input.next_batch(store, batch_size)? {
+            while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 for record in batch.records {
                     let mut key = Vec::new();
                     for (expr, _) in &self.group_by {
@@ -27822,8 +27859,8 @@ impl WithBarrierOperator {
             };
 
             let mut records = Vec::new();
-            let batch_size = 65536;
-            'outer: while let Some(batch) = self.input.next_batch(store, batch_size)? {
+            'outer: while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 for record in batch.records {
                     let mut new_record = Record::new();
                     for (expr, alias) in &self.items {
@@ -27962,7 +27999,8 @@ impl PhysicalOperator for WithBarrierOperator {
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         if !self.executed {
             let mut rows = Vec::new();
-            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, 65536)? {
+            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 rows.extend(batch.records);
             }
             self.input = Box::new(MaterializedOperator::new(rows));
