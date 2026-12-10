@@ -73,6 +73,7 @@ Links to related ADRs
 | [042](./ADR-042-incremental-algorithms.md) | Incremental PageRank, WCC and Degree on a Live Graph | Accepted | 2026-11-18 |
 | [043](./ADR-043-named-subgraphs.md) | Named Subgraphs — Persisted Scoped Views Over One Tenant Graph | Accepted (first phase shipped) | 2026-11-25 |
 | [044](./ADR-044-sql-pgq-relational-graph-frontend.md) | Read-Only `SQL/PGQ`-Style Relational-Graph Frontend (`GRAPH_TABLE` & Virtual Graph Views) | Proposed | 2026-11-25 |
+| [045](./ADR-045-two-planner-policy-and-cost-default-exit-criteria.md) | Two-Planner Investment Policy and Exit Criteria for Cost-Based Default | Accepted | 2026-12-10 |
 
 > **† Renumbered from ADR-035.** `ADR-040-multi-hop-query-optimization.md` was filed
 > as ADR-035, the same number as `ADR-035-oeh-hierarchy-index.md`. The OEH record
@@ -80,8 +81,8 @@ Links to related ADRs
 > the multi-hop record took the next free number (#1515). Its content is unchanged
 > apart from a one-line renumbering note.
 
-> **Number gaps.** 018, 019, 031, 032 and 033 were never used. 041 is held for the structure index (SGI), which `structure_ops.rs` and the grammar already cite. The SQL/PGQ proposal from `main` is numbered 044 to avoid that collision. 38 records are on
-> disk, all 38 are indexed above, and no two share a number.
+> **Number gaps.** 018, 019, 031, 032 and 033 were never used. 041 is held for the structure index (SGI), which `structure_ops.rs` and the grammar already cite. The SQL/PGQ proposal from `main` is numbered 044 to avoid that collision. 39 records are on
+> disk, all 39 are indexed above, and no two share a number.
 
 ## Decision Process
 
@@ -93,4 +94,4 @@ Links to related ADRs
 ---
 
 **Maintained by**: Samyama Graph Database Team
-**Last Updated**: 2026-11-30
+**Last Updated**: 2026-12-10
