@@ -1,0 +1,85 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "ai.samyama/samyama-graph",
+  "title": "Samyama Graph Database MCP Server",
+  "description": "Read-only graph discovery, parameterized OpenCypher, HNSW vector search, and graph algorithms powered by the native Rust Samyama engine.",
+  "version": "1.17.0",
+  "websiteUrl": "https://samyama.ai",
+  "repository": {
+    "url": "https://github.com/samyama-ai/samyama-graph",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "samyama",
+      "version": "1.17.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Launch the Samyama MCP stdio server or Streamable-HTTP bridge."
+        },
+        {
+          "type": "named",
+          "name": "--snapshot",
+          "description": "Path to a local .sgsnap graph snapshot file (in-process Rust engine).",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--catalog",
+          "description": "Optional .sgqueries curated question catalog file.",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--tool-mode",
+          "description": "Tool surface mode: auto, lazy, progressive, or eager.",
+          "default": "auto",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--url",
+          "description": "Optional remote Samyama server URL to bridge stdio to POST /mcp.",
+          "isRequired": false
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SAMYAMA_MCP_TOKEN",
+          "description": "Optional Bearer token forwarded when bridging to a remote POST /mcp endpoint.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://{host}/mcp",
+      "variables": {
+        "host": {
+          "description": "Hostname (and optional port) of a running Samyama Graph HTTP server.",
+          "default": "localhost:8080",
+          "isRequired": true
+        }
+      },
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer token for authenticated Samyama tenants.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}
