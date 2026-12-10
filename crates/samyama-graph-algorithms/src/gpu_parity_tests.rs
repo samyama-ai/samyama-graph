@@ -490,11 +490,12 @@ fn gpu_pca_matches_the_cpu() {
 // ── ArticleRank, Katz, personalised PageRank, HITS (ALGO-10, #1691) ──
 //
 // Each kernel is called directly and held to the CPU function. The graph has
-// 900 nodes, below the 1,000-node floor under which nothing is sent to the GPU
-// whatever `SAMYAMA_GPU_MIN_NODES` says, so the CPU reference is the CPU even
-// while `cpu_gpu_parity_all_ops` has that variable lowered in this process.
+// 900 nodes: at or below every backend's default threshold (the lowest is
+// 1,000) and below the 1,000 `cpu_gpu_parity_all_ops` sets
+// `SAMYAMA_GPU_MIN_NODES` to, so the CPU function stays on the CPU even when
+// both tests share a process. An override below 900 would break that.
 
-/// Nodes below the dispatch floor; see the note above.
+/// Nodes below every dispatch threshold in play; see the note above.
 const SPMV_NODES: usize = 900;
 
 /// `build_graph`, with every seventh node's out-edges removed: sinks are where

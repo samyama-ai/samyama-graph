@@ -98,9 +98,82 @@ The backends are **not uniformly ranked**: CUDA wins PageRank and triangle count
 
 Where the GPU **loses**: one-shot batch vector cosine runs at **0.33–0.38× of CPU** — it re-uploads the whole candidate corpus per call and is transfer-bound. The corpus-resident `GpuVectorIndex` API turns this into 4.5–5.7×, but **it has no production caller today** — it is a benchmark result, not a shipped feature.
 
+### Every dispatching algorithm, one device (ALGO-10 #1691, HW-08 #1680)
+
+All eight algorithms with a GPU dispatch site, measured on one machine in one
+sitting by `crates/samyama-graph-algorithms/examples/gpu_speedup_table.rs`
+(2026-12-10). Reproduce with:
+
+```text
+cargo run --release -p samyama-graph-algorithms --features gpu \
+    --example gpu_speedup_table -- 250000 1000000 2000000
+```
+
+**Testbed** — MacBook Pro 2019: AMD Radeon Pro 560X (4 GiB, 2018 laptop part),
+wgpu 24 → Metal; CPU Intel Core i9-9880H, 8 cores / 16 threads. **Dataset** —
+deterministic random graph, average out-degree 10, every seventh node a sink
+(no out-edges). **CPU baseline** — the crate's own function as shipped, held
+on the CPU by setting `SAMYAMA_GPU_MIN_NODES` out of reach (the CPU functions
+dispatch to the GPU themselves above the threshold); the GPU column calls the
+`samyama_gpu` kernel directly. Median of five runs after one warm-up. Every
+row's two results were compared before it was printed (scores within 1e-6,
+labels and triangle counts exact).
+
+| Algorithm | Nodes | CPU baseline | CPU (ms) | wgpu (ms) | Speedup |
+|---|---:|---|---:|---:|---:|
+| PageRank (20 it.) | 250k | rayon, 16 threads | 91.8 | 148.8 | 0.62× |
+| CDLP (10 it.) | 250k | rayon, 16 threads | 517.7 | 1143.0 | 0.45× |
+| LCC | 250k | rayon, 16 threads | 344.3 | 487.1 | 0.71× |
+| Triangle count | 250k | rayon, 16 threads | 487.8 | 421.8 | 1.16× |
+| ArticleRank (20 it.) | 250k | 1 thread | 198.5 | 157.9 | 1.26× |
+| Katz (to 1e-6) | 250k | 1 thread | 178.3 | 171.9 | 1.04× |
+| Personalised PageRank | 250k | 1 thread | 193.9 | 208.9 | 0.93× |
+| HITS (to 1e-5) | 250k | 1 thread | 178.6 | 269.1 | 0.66× |
+| PageRank (20 it.) | 1M | rayon, 16 threads | 697.0 | 849.0 | 0.82× |
+| CDLP (10 it.) | 1M | rayon, 16 threads | 2564.2 | 7684.4 | 0.33× |
+| LCC | 1M | rayon, 16 threads | 1509.1 | 1891.1 | 0.80× |
+| Triangle count | 1M | rayon, 16 threads | 1857.3 | 1874.0 | 0.99× |
+| ArticleRank (20 it.) | 1M | 1 thread | 1726.7 | 868.1 | 1.99× |
+| Katz (to 1e-6) | 1M | 1 thread | 921.8 | 893.1 | 1.03× |
+| Personalised PageRank | 1M | 1 thread | 946.6 | 904.2 | 1.05× |
+| HITS (to 1e-5) | 1M | 1 thread | 914.4 | 1075.8 | 0.85× |
+| PageRank (20 it.) | 2M | rayon, 16 threads | 2677.1 | 1715.1 | 1.56× |
+| CDLP (10 it.) | 2M | rayon, 16 threads | 6527.2 | 16689.4 | 0.39× |
+| LCC | 2M | rayon, 16 threads | 2519.4 | 3610.5 | 0.70× |
+| Triangle count | 2M | rayon, 16 threads | — | — | *GPU refuses: over the dispatch limit, runs on the CPU* |
+| ArticleRank (20 it.) | 2M | 1 thread | 3390.9 | 1747.6 | 1.94× |
+| Katz (to 1e-6) | 2M | 1 thread | 2191.1 | 1800.2 | 1.22× |
+| Personalised PageRank | 2M | 1 thread | 2161.4 | 1463.6 | 1.48× |
+| HITS (to 1e-5) | 2M | 1 thread | 2364.7 | 2020.6 | 1.17× |
+
+What this table says, and does not:
+
+- **On this device the GPU mostly loses to 16 CPU threads.** It wins against
+  the multi-threaded baseline only for PageRank at 2M (1.56×) and triangle
+  count at 250k (1.16×). This is an entry-level 2018 laptop GPU; the RTX 4050
+  table above is the better guide to a current part. Metal's default dispatch
+  threshold (`MIN_GPU_NODES_METAL`, 1M nodes) keeps every row at or below 1M
+  on the CPU in the engine.
+- **The last four rows of each size are against one thread**, because those CPU
+  functions are single-threaded. Their speedups would shrink, likely below
+  1×, against a parallel CPU version, which does not exist yet.
+- **HITS is measured at tolerance 1e-5.** The engine's default, 1e-8, is
+  below what `f32` resolves (`HITS_MIN_TOLERANCE`, ~3.8e-6) and stays on the
+  CPU; sent to the GPU it ran 63 s at 1M nodes before this was gated.
+- **Triangle count launches one workgroup per edge**, so above
+  65,535 × 256 ≈ 16.7M edges the device cannot take the dispatch. Until this
+  change wgpu's error handler turned that into a panic: the process died
+  instead of falling back. Every kernel now checks the limit first
+  (`buffer::try_dispatch_compute`) and returns `DataTooLarge`, which the
+  dispatch sites turn into a CPU fallback. The per-node kernels hit the same
+  limit at ~16.7M nodes. Lifting it needs a 2-D dispatch in each shader; that
+  is not done.
+- Between two runs the 2M PageRank CPU time moved from 3,181 ms to 2,677 ms:
+  this laptop was not a quiet host, and single figures here are ±20%.
+
 ### Coverage and limits of these measurements
 
-- **One GPU, one vendor, one backend.** Everything above is NVIDIA/Vulkan on a single laptop part. Metal (Apple Silicon), AMD, and Intel are **unmeasured** — the cross-vendor property is a design guarantee, not a benchmarked one.
+- **Two GPUs, two vendors, two backends.** The RTX 4050 tables are NVIDIA/Vulkan; the eight-algorithm table is AMD/Metal on a 2018 laptop part. Apple Silicon and Intel GPUs are **unmeasured** — beyond these two, the cross-vendor property is a design guarantee, not a benchmarked one.
 - The only other GPU run in `results/` (`20260317-a10g/`, Enterprise) is a **correctness test run, not a benchmark** — its benchmarks were CPU-only by license, four wgpu tests hung >60 s, and it terminated on SIGTERM. It predates the July 2026 `adapter.limits()` and `triangles.wgsl` fixes and needs re-running.
 - Random graphs have uniform degree, which is unusually GPU-friendly (little warp divergence). Expect **lower** speedups on skewed real-world degree distributions. An LDBC Graphalytics run is outstanding.
 - Raw logs: `samyama-graph-enterprise/results/20260707-rtx4050/`; write-up: `samyama-graph-enterprise/docs/gpu-benchmark-rtx4050.md`.
