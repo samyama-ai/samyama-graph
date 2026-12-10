@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod client;
+pub mod ir;
 pub mod pricing;
 pub mod metrics;
 #[cfg(test)]
@@ -152,6 +153,144 @@ impl NLQPipeline {
                 "Generated query contains write operations or unsafe keywords".to_string(),
             ))
         }
+    }
+
+    /// Translate `question` via the structured [`ir::QueryIr`] (`"smriti.nlq_ir.v1"`)
+    /// and deterministic OpenCypher compiler, with controlled fallback to
+    /// direct Cypher ([`Self::translate`]) when the provider does not support
+    /// JSON response schemas, when the model flags `unsupported_reason`, or
+    /// when IR schema validation cannot compile the query.
+    pub async fn translate_via_ir(
+        &self,
+        question: &str,
+        schema_summary: &str,
+        policy: &ir::CompilePolicy,
+    ) -> NLQResult<ir::IrTranslationOutcome> {
+        let key = cache::CacheKey::new(question, schema_summary, &self.model);
+        if let Some(cypher) = self.cache.get(&key) {
+            return Ok(ir::IrTranslationOutcome {
+                cypher,
+                compiled: None,
+                used_fallback: false,
+                fallback_reason: None,
+                usage: client::TokenUsage::default(),
+                llm_latency: std::time::Duration::ZERO,
+                cached: true,
+            });
+        }
+
+        if !self.client.supports_response_schema() {
+            let direct = self.translate(question, schema_summary).await?;
+            return Ok(ir::IrTranslationOutcome {
+                cypher: direct.cypher,
+                compiled: None,
+                used_fallback: true,
+                fallback_reason: Some("provider_ lacks_response_schema".trim().replace(' ', "")),
+                usage: direct.usage,
+                llm_latency: direct.llm_latency,
+                cached: direct.cached,
+            });
+        }
+
+        let signature = crate::agent::signature::SignatureSpec {
+            id: ir::NLQ_IR_SIGNATURE_ID,
+            instruction: Self::build_ir_prompt(question, schema_summary),
+            input_schema: serde_json::json!({"type": "object"}),
+            output_schema: ir::QueryIr::json_schema(),
+            demos: vec![],
+            invariants: vec![],
+        };
+
+        let outcome = crate::agent::signature::SignatureRunner::default()
+            .invoke_without_store::<_, ir::QueryIr>(
+                &self.client,
+                &signature,
+                &serde_json::json!({"question": question, "schema_summary": schema_summary}),
+            )
+            .await;
+
+        let ir_schema = ir::IrSchema::from_summary(schema_summary);
+        match outcome {
+            Ok(ir_out) => match ir::compile_inline(&ir_out.output, Some(&ir_schema), policy) {
+                Ok(compiled) if self.is_safe_query(&compiled.cypher) => {
+                    self.cache.put(key, compiled.cypher.clone());
+                    Ok(ir::IrTranslationOutcome {
+                        cypher: compiled.cypher.clone(),
+                        compiled: Some(compiled),
+                        used_fallback: false,
+                        fallback_reason: None,
+                        usage: ir_out.usage,
+                        llm_latency: ir_out.latency,
+                        cached: false,
+                    })
+                }
+                Ok(_) => Err(NLQError::ValidationError(
+                    "Compiled IR failed read-only safety check".to_string(),
+                )),
+                Err(ir_err) => {
+                    let reason = ir_err.to_string();
+                    let direct = self.translate(question, schema_summary).await?;
+                    Ok(ir::IrTranslationOutcome {
+                        cypher: direct.cypher,
+                        compiled: None,
+                        used_fallback: true,
+                        fallback_reason: Some(reason),
+                        usage: client::TokenUsage {
+                            prompt_tokens: match (
+                                ir_out.usage.prompt_tokens,
+                                direct.usage.prompt_tokens,
+                            ) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (a, b) => a.or(b),
+                            },
+                            completion_tokens: match (
+                                ir_out.usage.completion_tokens,
+                                direct.usage.completion_tokens,
+                            ) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (a, b) => a.or(b),
+                            },
+                            total_tokens: match (
+                                ir_out.usage.total_tokens,
+                                direct.usage.total_tokens,
+                            ) {
+                                (Some(a), Some(b)) => Some(a + b),
+                                (a, b) => a.or(b),
+                            },
+                        },
+                        llm_latency: ir_out.latency + direct.llm_latency,
+                        cached: false,
+                    })
+                }
+            },
+            Err(crate::agent::AgentError::ExecutionError(msg)) => {
+                let direct = self.translate(question, schema_summary).await?;
+                Ok(ir::IrTranslationOutcome {
+                    cypher: direct.cypher,
+                    compiled: None,
+                    used_fallback: true,
+                    fallback_reason: Some(msg),
+                    usage: direct.usage,
+                    llm_latency: direct.llm_latency,
+                    cached: direct.cached,
+                })
+            }
+            Err(other) => Err(signature_error_to_nlq(other)),
+        }
+    }
+
+    /// Build the structured `QueryIr` prompt for `"smriti.nlq_ir.v1"`.
+    pub fn build_ir_prompt(question: &str, schema_summary: &str) -> String {
+        format!(
+            "You translate natural-language graph questions into a structured QueryIr v0 JSON object.\n\n\
+            Graph Schema:\n{schema_summary}\n\n\
+            Rules:\n\
+            - Declare every node variable in `nodes` using labels from Node Labels.\n\
+            - Connect variables in `edges` using exact Relationship Patterns (`direction`: `out`, `in`, or `undirected`).\n\
+            - Place pre-aggregation property filters in `filter` and post-aggregation filters over aggregate aliases in `having`.\n\
+            - If the question requires `CALL algo.*`, subqueries, or path `reduce(...)` outside IR v0, set `unsupported_reason`.\n\n\
+            Question: \"{question}\""
+        )
     }
 
     /// Ask a provider that can be held to a schema for the structured answer,
