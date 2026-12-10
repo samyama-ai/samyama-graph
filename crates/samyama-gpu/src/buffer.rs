@@ -181,7 +181,41 @@ pub fn download_u32(
     Ok(result)
 }
 
-/// Dispatch a compute pipeline and wait for completion
+/// [`dispatch_compute`], refusing a workgroup count the device cannot take.
+///
+/// Every kernel here dispatches one dimension, and a dimension is capped at
+/// `max_compute_workgroups_per_dimension` (65,535 on every wgpu backend this
+/// crate targets): 16.7M items at 256 per workgroup. Above it wgpu raises a
+/// validation error, which its default handler turns into a panic -- the
+/// process dies instead of falling back to the CPU. Measured: triangle count
+/// on a 2M-node, 17M-edge graph. This returns [`GpuError::DataTooLarge`]
+/// first, which every caller already turns into a CPU fallback.
+pub fn try_dispatch_compute(
+    ctx: &GpuContext,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    workgroup_count: u32,
+) -> Result<(), GpuError> {
+    check_workgroups(workgroup_count, ctx.device.limits().max_compute_workgroups_per_dimension)?;
+    dispatch_compute(ctx, pipeline, bind_group, workgroup_count);
+    Ok(())
+}
+
+/// `Err` when `workgroup_count` exceeds one dimension's `limit`.
+pub(crate) fn check_workgroups(workgroup_count: u32, limit: u32) -> Result<(), GpuError> {
+    if workgroup_count > limit {
+        return Err(GpuError::DataTooLarge {
+            requested: workgroup_count as usize,
+            available: limit as usize,
+        });
+    }
+    Ok(())
+}
+
+/// Dispatch a compute pipeline and wait for completion.
+///
+/// Panics (through wgpu's error handler) when `workgroup_count` exceeds the
+/// device's per-dimension limit; [`try_dispatch_compute`] checks first.
 pub fn dispatch_compute(
     ctx: &GpuContext,
     pipeline: &wgpu::ComputePipeline,
@@ -203,4 +237,20 @@ pub fn dispatch_compute(
         pass.dispatch_workgroups(workgroup_count, 1, 1);
     }
     ctx.queue.submit(Some(encoder.finish()));
+}
+
+#[cfg(test)]
+mod dispatch_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_workgroup_count_over_the_limit_is_an_error_not_a_panic() {
+        assert!(check_workgroups(65_535, 65_535).is_ok());
+        match check_workgroups(66_964, 65_535) {
+            Err(GpuError::DataTooLarge { requested, available }) => {
+                assert_eq!((requested, available), (66_964, 65_535));
+            }
+            other => panic!("expected DataTooLarge, got {other:?}"),
+        }
+    }
 }

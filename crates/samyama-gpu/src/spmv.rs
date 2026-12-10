@@ -23,8 +23,8 @@
 //! kernel without one.
 
 use crate::buffer::{
-    create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, dispatch_compute,
-    download_f32,
+    create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, download_f32,
+    try_dispatch_compute,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;
@@ -110,7 +110,7 @@ impl<'a> Pull<'a> {
         scale: f64,
         uniform_base: f64,
         base_coef: f64,
-    ) {
+    ) -> Result<(), GpuError> {
         let params = SpmvParams {
             node_count: self.node_count as u32,
             scale: scale as f32,
@@ -137,7 +137,7 @@ impl<'a> Pull<'a> {
                 ],
             });
         let workgroups = (self.node_count as u32).div_ceil(WORKGROUP_SIZE);
-        dispatch_compute(self.ctx, &self.pipeline, &bind_group, workgroups);
+        try_dispatch_compute(self.ctx, &self.pipeline, &bind_group, workgroups)
     }
 
     fn read(&self, v: &wgpu::Buffer) -> Result<Vec<f64>, GpuError> {
@@ -200,7 +200,7 @@ pub fn gpu_article_rank(
     let mut x = pull.vector("ar_a", &vec![(1.0 / n as f64) as f32; n]);
     let mut y = pull.vector("ar_b", &vec![0.0; n]);
     for _ in 0..iterations {
-        pull.step(&x, &y, damping, (1.0 - damping) / n as f64, 0.0);
+        pull.step(&x, &y, damping, (1.0 - damping) / n as f64, 0.0)?;
         std::mem::swap(&mut x, &mut y);
     }
     pull.read(&x)
@@ -228,7 +228,7 @@ pub fn gpu_katz(
     let mut x = pull.vector("katz_a", &vec![0.0; n]);
     let mut y = pull.vector("katz_b", &vec![0.0; n]);
     for step in 1..=max_iter {
-        pull.step(&x, &y, alpha, beta, 0.0);
+        pull.step(&x, &y, alpha, beta, 0.0)?;
         // The test is the CPU's, on two consecutive iterates, but only every
         // KATZ_CHECK_INTERVAL steps: a converged iterate keeps converging, so
         // stopping a few steps after the CPU would changes it by less than the
@@ -297,7 +297,7 @@ pub fn gpu_personalised_page_rank(
             damping,
             0.0,
             damping * dangling_mass + (1.0 - damping),
-        );
+        )?;
         let now = pull.read(&y)?;
         let converged = l1(&now, &last) < n as f64 * tol;
         last = now;
@@ -363,10 +363,10 @@ pub fn gpu_hits(
     let mut hubs: Vec<f64> = vec![f64::from(start); n];
     let mut hub_scale = inverse_sum(&hubs);
     for _ in 0..max_iter {
-        to_auth.step(&hub_raw, &auth_raw, hub_scale, 0.0, 0.0);
+        to_auth.step(&hub_raw, &auth_raw, hub_scale, 0.0, 0.0)?;
         let auth_now = to_auth.read(&auth_raw)?;
         let auth_scale = inverse_sum(&auth_now);
-        to_hub.step(&auth_raw, &hub_next, auth_scale, 0.0, 0.0);
+        to_hub.step(&auth_raw, &hub_next, auth_scale, 0.0, 0.0)?;
         let hub_now_raw = to_hub.read(&hub_next)?;
         hub_scale = inverse_sum(&hub_now_raw);
         let hub_now: Vec<f64> = hub_now_raw.iter().map(|h| h * hub_scale).collect();
