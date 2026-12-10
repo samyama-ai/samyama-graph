@@ -379,6 +379,10 @@ Every issue gets a first response within 2 business days
 ([SUPPORT.md](SUPPORT.md)); what is accepted for a date is in
 [ROADMAP.md](ROADMAP.md).
 
+## Canonical Repository & Release Pinning
+
+GitHub ([`samyama-ai/samyama-graph`](https://github.com/samyama-ai/samyama-graph)) is the canonical repository (`dev` for pull requests, `main` for tagged `vX.Y.Z` releases); `git.samyama.ai:Samyama.ai/samyama-graph` and `gitlab.com:samyama-ai/samyama-graph` are fast-forward mirrors. Domain knowledge-graph specs and benchmark manifests should pin a released semver tag (e.g. `v1.19.0`) rather than a remote-specific commit SHA and record the server's reported engine version — see [CONTRIBUTING.md](CONTRIBUTING.md#canonical-remote-mirrors-and-spec-version-pinning).
+
 ## License
 
 Apache License 2.0 — use it in production, contribute back if you'd like.
