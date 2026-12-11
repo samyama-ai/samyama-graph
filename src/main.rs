@@ -2587,6 +2587,30 @@ async fn start_server() {
         }
     }
 
+    // The agent_memory/ folder (#2244): a file a crash left without its
+    // `.committed` marker is removed before anything reads the folder. It is
+    // not created here -- only by the first file written to it -- and
+    // `--ephemeral` has no data path, so no folder at all.
+    let agent_memory_dir = samyama::agent::memory_dir::AgentMemoryDir::for_data_path(
+        config.data_path.as_deref().map(std::path::Path::new),
+    );
+    if let Some(dir) = &agent_memory_dir {
+        match dir.remove_uncommitted() {
+            Ok(c) if !c.uncommitted.is_empty() || !c.orphan_markers.is_empty() => println!(
+                "[agent-memory] Removed {} uncommitted file(s) and {} orphan marker(s) from {}",
+                c.uncommitted.len(),
+                c.orphan_markers.len(),
+                dir.root().display()
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "[agent-memory] Start-up cleanup of {} failed: {e}",
+                dir.root().display()
+            ),
+        }
+    }
+    samyama::agent::memory_dir::set_server_dir(agent_memory_dir.clone());
+
     println!("\nGraph Statistics:");
     println!("  Total nodes: {}", graph.node_count());
     println!("  Total edges: {}", graph.edge_count());
@@ -2754,6 +2778,65 @@ async fn start_server() {
             "default".to_string(),
             std::time::Duration::from_secs(retention_every),
         );
+    }
+
+    // Agent memory lifetime (#2244): every `--agent-memory-interval-mins`
+    // (or `SAMYAMA_AGENT_MEMORY_INTERVAL_MINS`) minutes, each tenant's memory
+    // is snapshotted to agent_memory/snapshots/ and its retention applied.
+    // Off unless set, because retention deletes idle episodes; it needs a
+    // data path, so `--ephemeral` never runs it.
+    let agent_memory_every: u64 = {
+        let args: Vec<String> = std::env::args().collect();
+        let raw = args
+            .iter()
+            .position(|a| a == "--agent-memory-interval-mins")
+            .map(|i| args.get(i + 1).cloned().unwrap_or_default())
+            .or_else(|| std::env::var("SAMYAMA_AGENT_MEMORY_INTERVAL_MINS").ok());
+        match raw {
+            None => 0,
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!("FATAL: --agent-memory-interval-mins expects a whole number of minutes, got {v:?}");
+                    std::process::exit(1);
+                }
+            },
+        }
+    };
+    if let (true, Some(dir)) = (agent_memory_every > 0, agent_memory_dir.clone()) {
+        let writer =
+            samyama::persistence::PersistedWriter::new(Arc::clone(&store), persistence.clone());
+        let tenants = Arc::clone(&shared_tenants);
+        tokio::spawn(async move {
+            let mut every =
+                tokio::time::interval(std::time::Duration::from_secs(agent_memory_every * 60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                for (tenant, result) in
+                    samyama::agent::lifetime::run_scheduled_pass(&writer, &dir, &tenants).await
+                {
+                    match result {
+                        Ok(r)
+                            if !r.retained.deleted.is_empty()
+                                || r.retained.archived.file.is_some() =>
+                        {
+                            tracing::info!(
+                                tenant = %tenant,
+                                archived = r.retained.archived.episodes.len(),
+                                deleted = r.retained.deleted.len(),
+                                pruned_files = r.pruned_files.len(),
+                                "agent memory lifetime pass"
+                            )
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(tenant = %tenant, "agent memory lifetime pass failed: {e}")
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // Start HTTP server for Visualizer API (port from --http-port, default 8080)

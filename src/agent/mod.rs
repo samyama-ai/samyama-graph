@@ -4,7 +4,9 @@
 
 pub mod enrich;
 pub mod executor;
+pub mod lifetime;
 pub mod memory;
+pub mod memory_dir;
 pub mod planner;
 pub mod signature;
 pub mod smriti;
@@ -391,6 +393,7 @@ mod tests {
         let sources = [
             ("enrich.rs", include_str!("enrich.rs")),
             ("executor.rs", include_str!("executor.rs")),
+            ("lifetime.rs", include_str!("lifetime.rs")),
             ("memory.rs", include_str!("memory.rs")),
             ("mod.rs", include_str!("mod.rs")),
             ("planner.rs", include_str!("planner.rs")),

@@ -41,6 +41,20 @@ pub enum TenantError {
     /// Permission denied
     #[error("Permission denied for tenant {0}")]
     PermissionDenied(String),
+
+    /// The tenant's files could not be changed on disk
+    #[error("Storage error for tenant {tenant}: {message}")]
+    Storage {
+        tenant: String,
+        message: String,
+    },
+
+    /// A setting the tenant cannot have
+    #[error("Invalid setting for tenant {tenant}: {message}")]
+    InvalidSetting {
+        tenant: String,
+        message: String,
+    },
 }
 
 pub type TenantResult<T> = Result<T, TenantError>;
@@ -413,12 +427,45 @@ impl AutoEmbedConfig {
     }
 }
 
+/// How long a tenant's agent memory lives (#2244, Smriti spec §13).
+///
+/// Kept beside the tenant rather than in [`Tenant`] or [`ResourceQuotas`] so
+/// that adding it changed no existing tenant literal or stored shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryLifetime {
+    /// An episode idle this long (by the later of `created_at` and
+    /// `last_used`) is deleted, archive stub included, unless it is still the
+    /// only support of an active fact or the evidence of a decision.
+    pub retention_days: u32,
+    /// A hot episode idle this long has its payload moved to
+    /// `agent_memory/archive/`, leaving a stub. `None` (the default) archives
+    /// nothing on age alone; consolidation (#2132) is what will decide.
+    pub archive_after_days: Option<u32>,
+    /// Memory snapshots kept per tenant; older ones are deleted.
+    pub keep_snapshots: usize,
+}
+
+impl Default for MemoryLifetime {
+    fn default() -> Self {
+        Self {
+            retention_days: 90,
+            archive_after_days: None,
+            keep_snapshots: 7,
+        }
+    }
+}
+
 /// Tenant manager - manages all tenants and their resources
 pub struct TenantManager {
     /// All tenants
     tenants: Arc<RwLock<HashMap<String, Tenant>>>,
     /// Resource usage per tenant
     usage: Arc<RwLock<HashMap<String, ResourceUsage>>>,
+    /// The `agent_memory/` folder whose tenant files go with the tenant
+    /// (#2244). `None` without a data path.
+    agent_memory: RwLock<Option<crate::agent::memory_dir::AgentMemoryDir>>,
+    /// Per-tenant memory lifetimes; a tenant not here has the default.
+    memory_lifetimes: RwLock<HashMap<String, MemoryLifetime>>,
 }
 
 /// A connection counted against its tenant's `max_connections`, given back
@@ -466,7 +513,44 @@ impl TenantManager {
         Self {
             tenants: Arc::new(RwLock::new(tenants)),
             usage: Arc::new(RwLock::new(usage)),
+            agent_memory: RwLock::new(None),
+            memory_lifetimes: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// The `agent_memory/` folder a deleted tenant's files are removed from.
+    /// The persistence manager sets it to the one under its data path.
+    pub fn set_agent_memory_dir(&self, dir: Option<crate::agent::memory_dir::AgentMemoryDir>) {
+        *self.agent_memory.write().unwrap() = dir;
+    }
+
+    /// The tenant's memory lifetime: the one set, or the default (90 days).
+    pub fn memory_lifetime(&self, id: &str) -> MemoryLifetime {
+        self.memory_lifetimes
+            .read()
+            .unwrap()
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Set the tenant's memory lifetime. A retention of 0 days would delete
+    /// every episode on the next pass, so it is refused.
+    pub fn set_memory_lifetime(&self, id: &str, lifetime: MemoryLifetime) -> TenantResult<()> {
+        if !self.tenants.read().unwrap().contains_key(id) {
+            return Err(TenantError::NotFound(id.to_string()));
+        }
+        if lifetime.retention_days == 0 {
+            return Err(TenantError::InvalidSetting {
+                tenant: id.to_string(),
+                message: "a memory retention of 0 days would delete all agent memory".into(),
+            });
+        }
+        self.memory_lifetimes
+            .write()
+            .unwrap()
+            .insert(id.to_string(), lifetime);
+        Ok(())
     }
 
     /// Create a new tenant
@@ -505,8 +589,19 @@ impl TenantManager {
             return Err(TenantError::NotFound(id.to_string()));
         }
 
+        // Its agent memory files go first (#2244): if they cannot be removed
+        // the tenant stays, so the delete can be retried rather than leaving
+        // its conversations on disk under a tenant that no longer exists.
+        if let Some(dir) = self.agent_memory.read().unwrap().as_ref() {
+            dir.remove_tenant(id).map_err(|e| TenantError::Storage {
+                tenant: id.to_string(),
+                message: format!("could not remove its agent_memory files: {e}"),
+            })?;
+        }
+
         tenants.remove(id);
         usage.remove(id);
+        self.memory_lifetimes.write().unwrap().remove(id);
 
         info!("Deleted tenant: {}", id);
 
@@ -886,6 +981,42 @@ mod tests {
 
         manager.delete_tenant("tenant1").unwrap();
         assert!(manager.get_tenant("tenant1").is_err());
+    }
+
+    #[test]
+    fn memory_lifetime_defaults_to_ninety_days_and_goes_with_the_tenant() {
+        let manager = TenantManager::new();
+        manager
+            .create_tenant("t1".to_string(), "T1".to_string(), None)
+            .unwrap();
+        assert_eq!(manager.memory_lifetime("t1").retention_days, 90);
+
+        let short = MemoryLifetime {
+            retention_days: 7,
+            ..MemoryLifetime::default()
+        };
+        manager.set_memory_lifetime("t1", short).unwrap();
+        assert_eq!(manager.memory_lifetime("t1"), short);
+        assert!(matches!(
+            manager.set_memory_lifetime(
+                "t1",
+                MemoryLifetime {
+                    retention_days: 0,
+                    ..short
+                }
+            ),
+            Err(TenantError::InvalidSetting { .. })
+        ));
+        assert!(matches!(
+            manager.set_memory_lifetime("missing", short),
+            Err(TenantError::NotFound(_))
+        ));
+
+        manager.delete_tenant("t1").unwrap();
+        manager
+            .create_tenant("t1".to_string(), "T1".to_string(), None)
+            .unwrap();
+        assert_eq!(manager.memory_lifetime("t1"), MemoryLifetime::default());
     }
 
     #[test]

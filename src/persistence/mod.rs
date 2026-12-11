@@ -63,6 +63,7 @@ pub use tenant::{
     ConnectionSlot, ResourceQuotas, ResourceUsage, Tenant, TenantError, TenantManager, TenantResult,
     AutoEmbedConfig, NLQConfig, AgentConfig, ToolConfig, LLMProvider,
 };
+pub use tenant::MemoryLifetime;
 pub use cdc::{ChangePage, ChangeReadError};
 pub use wal::{Wal, WalEntry, WalError, WalResult};
 pub use writer::{PersistedWriteError, PersistedWriter};
@@ -141,6 +142,9 @@ impl PersistenceManager {
 
         // Initialize tenant manager
         let tenants = TenantManager::new();
+        tenants.set_agent_memory_dir(crate::agent::memory_dir::AgentMemoryDir::for_data_path(
+            Some(&base_path),
+        ));
         info!("Tenant manager initialized");
 
         // Stamped only now, once both stores opened: a directory is marked as
