@@ -17,9 +17,10 @@ between the stub and the extension is worse than no stub: a caller omitting an
 argument gets one value and is told another.
 """
 
+import os
 from typing import Any, Final
 
-__all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError"]
+__all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError", "SamyamaEnv"]
 
 class RequestTimeoutError(RuntimeError):
     """The server did not answer in time (#2175).
@@ -261,4 +262,59 @@ class SamyamaClient:
     def vector_search(
         self, label: str, property: str, query_vector: list[float], k: int = 10
     ) -> list[tuple[int, float]]: ...
+    def __repr__(self) -> str: ...
+
+class SamyamaEnv:
+    """Scored agent episodes over a pinned `.sgsnap` (#2095).
+
+    `reset` hands out a task, `step` runs one Cypher statement or takes the
+    final answer, and the answer is scored with a reward in `[0, 1]`. Same
+    seed, same tasks. The answer key is computed on a copy of the snapshot
+    the agent never touches.
+    """
+
+    def __init__(
+        self,
+        snapshot_path: str | os.PathLike[str],
+        tasks_path: str | os.PathLike[str],
+        seed: int = 0,
+        turn_timeout_ms: int | None = None,
+        max_steps: int | None = None,
+    ) -> None:
+        """Open a snapshot and a JSON-lines tasks file.
+
+        Raises `FileNotFoundError` for a missing file and `ValueError` for a
+        file that is not a snapshot or a task that cannot be scored.
+        """
+        ...
+    def reset(self, task_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        """`(observation, info)`. The observation has `task_id`, `prompt` and
+        `schema`; info has `snapshot_sha256` and `restores`. An unknown
+        `task_id` raises `KeyError`."""
+        ...
+    def step(
+        self, action: str | dict[str, Any]
+    ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        """`(observation, reward, terminated, truncated, info)`.
+
+        `action` is a Cypher string, `{"query": "..."}` or `{"answer": [...]}`.
+        The observation's `kind` is `rows` (with `columns` and `rows`),
+        `error` (with `message`) or `done`.
+        """
+        ...
+    def verify(self, prediction: list[Any]) -> dict[str, Any]:
+        """Score `prediction` without ending the episode."""
+        ...
+    @property
+    def trajectory(self) -> list[dict[str, Any]]:
+        """This episode's actions, in the form `step` accepts."""
+        ...
+    @property
+    def tasks(self) -> list[dict[str, Any]]: ...
+    @property
+    def snapshot_sha256(self) -> str: ...
+    @property
+    def seed(self) -> int: ...
+    @property
+    def restores(self) -> int: ...
     def __repr__(self) -> str: ...

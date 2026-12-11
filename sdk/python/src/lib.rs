@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
+mod env;
+
 pyo3::create_exception!(
     samyama,
     RequestTimeoutError,
@@ -1158,6 +1160,7 @@ fn samyama(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ServerStatus>()?;
     m.add_class::<QueryStream>()?;
     m.add_class::<CancelToken>()?;
+    m.add_class::<env::PyEnv>()?;
     m.add("RequestCancelled", m.py().get_type::<RequestCancelled>())?;
     m.add(
         "RequestTimeoutError",

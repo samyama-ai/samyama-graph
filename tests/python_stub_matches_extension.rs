@@ -20,7 +20,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-const LIB: &str = include_str!("../sdk/python/src/lib.rs");
+/// Every Rust file of the extension, joined.
+///
+/// The classes are not all in `lib.rs`: `SamyamaEnv` has its own `env.rs`
+/// (#2095). Reading only `lib.rs`, this test saw none of its methods and
+/// reported the stub's correct entries as inventions. So the whole `src/`
+/// folder is read, and a class in a new file is checked without anyone
+/// remembering to list it here.
+fn extension_source() -> String {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/sdk/python/src");
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("cannot read {dir}: {e}"))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    assert!(
+        files.iter().any(|path| path.ends_with("lib.rs")),
+        "{dir} has no lib.rs; the extension moved and this test reads nothing"
+    );
+    files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("a readable source file"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 const STUB: &str = include_str!("../sdk/python/samyama-stubs/__init__.pyi");
 
 /// Methods PyO3 exposes, with the defaults declared in `#[pyo3(signature)]`.
@@ -33,7 +57,8 @@ fn rust_methods() -> BTreeMap<String, BTreeMap<String, String>> {
     let mut pending_new = false;
     let mut in_pymethods = false;
 
-    for line in LIB.lines() {
+    let source = extension_source();
+    for line in source.lines() {
         let t = line.trim();
         if t.starts_with("#[pymethods]") {
             in_pymethods = true;
@@ -91,7 +116,8 @@ fn rust_methods() -> BTreeMap<String, BTreeMap<String, String>> {
 fn rust_properties() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut pending = false;
-    for line in LIB.lines() {
+    let source = extension_source();
+    for line in source.lines() {
         let t = line.trim();
         if t.starts_with("#[pyo3(get)]") {
             pending = true;
