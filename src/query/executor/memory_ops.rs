@@ -11,6 +11,11 @@
 //!
 //! Arguments after the first may be left out or passed as `null`.
 //!
+//! An archived episode (#2244) is a stub in the graph. Where `inspect_trace`
+//! returns it as evidence, and where `recall` returns it as a
+//! `provenance_episode`, its payload is read back from the server's
+//! `agent_memory/archive/` and put on the returned node.
+//!
 //! - `episode` is the content as a string, or a map with `content` and any of
 //!   `agent_id`, `user_id`, `namespace`, `observed_at`.
 //! - `entities` is a list of names, or of maps with `name` and any of `kind`
@@ -29,6 +34,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::agent::lifetime::{self, ArchiveReader};
 use crate::agent::memory::{self, DecisionInput};
 use crate::agent::smriti::{
     self, EntityInput, EpisodeInput, RecallQuery, RelationInput, RememberInput,
@@ -139,6 +145,19 @@ fn node(store: &GraphStore, id: NodeId) -> Value {
     match store.get_node(id) {
         Some(n) => Value::Node(id, Box::new(n.clone())),
         None => Value::Null,
+    }
+}
+
+/// A node a trace or a provenance link points at, with an archived episode's
+/// payload read back from `agent_memory/archive/` (#2244). Without the
+/// server's folder, or for any other node, it is [`node`].
+fn hydrated(store: &GraphStore, id: NodeId, archive: &mut Option<ArchiveReader>) -> Value {
+    match archive {
+        Some(reader) if lifetime::is_archived(store, id) => match reader.hydrate(store, id) {
+            Some(n) => Value::Node(id, Box::new(n)),
+            None => Value::Null,
+        },
+        _ => node(store, id),
     }
 }
 
@@ -500,6 +519,7 @@ impl MemoryOperator {
             MemoryProcedure::Recall => {
                 let query = self.recall_query(store)?;
                 let found = smriti::recall(store, &query).map_err(refused)?;
+                let mut archive = ArchiveReader::for_server();
                 Ok(found
                     .into_iter()
                     .map(|r| {
@@ -510,7 +530,7 @@ impl MemoryOperator {
                             (
                                 "provenance_episode",
                                 r.provenance_episode
-                                    .map_or(Value::Null, |id| node(store, id)),
+                                    .map_or(Value::Null, |id| hydrated(store, id, &mut archive)),
                             ),
                         ])
                     })
@@ -519,6 +539,7 @@ impl MemoryOperator {
             MemoryProcedure::InspectTrace => {
                 let a = self.arguments(store, &["trace_id"])?;
                 let trace = memory::inspect_trace(store, &a[0].required_string()?);
+                let mut archive = ArchiveReader::for_server();
                 Ok(trace
                     .steps
                     .iter()
@@ -552,7 +573,7 @@ impl MemoryOperator {
                                 Value::List(
                                     step.evidence_node_ids
                                         .iter()
-                                        .map(|&id| node(store, id))
+                                        .map(|&id| hydrated(store, id, &mut archive))
                                         .collect(),
                                 ),
                             ),

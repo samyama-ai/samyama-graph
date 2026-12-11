@@ -14,10 +14,10 @@
 //! ```
 //!
 //! Every memory node carries `tier: 'hot'`, `created_at` and `last_used`
-//! (epoch milliseconds), and the episode's scope keys (`session_id`, and
-//! `agent_id`, `user_id`, `namespace` when given). The embedding is a node
-//! property, so it is persisted with the node and a vector index over it is
-//! rebuilt from it on recovery.
+//! (epoch milliseconds), the `tenant` that wrote it, and the episode's scope
+//! keys (`session_id`, and `agent_id`, `user_id`, `namespace` when given).
+//! The embedding is a node property, so it is persisted with the node and a
+//! vector index over it is rebuilt from it on recovery.
 //!
 //! A fact is a node rather than an edge so that it can carry its own history
 //! (`SUPERSEDED`) and provenance (`SUPPORTED_BY`): an edge cannot point at an
@@ -202,7 +202,11 @@ pub fn remember_in(
             scope.push((key, PropertyValue::String(value.clone())));
         }
     }
+    // `tenant` because every tenant's memory shares one in-memory store:
+    // without it, a per-tenant snapshot, archive or retention pass (#2244)
+    // could not tell whose memory a node is.
     let stamps = [
+        ("tenant", PropertyValue::String(tenant.to_owned())),
         ("tier", PropertyValue::String("hot".into())),
         ("created_at", PropertyValue::Integer(now)),
         ("last_used", PropertyValue::Integer(now)),
