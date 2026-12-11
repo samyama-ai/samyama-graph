@@ -237,6 +237,9 @@ struct ResultKey {
     /// `GraphStore::features`' generation: a `feature.get` answered before
     /// the latest materialization is not served after it (ML-07).
     features: u64,
+    /// The user-function registry's generation (LANG-10, #1674): an answer
+    /// computed before a function was replaced or removed is not served after.
+    udf: u64,
     /// The GraphRAG retrieval rules the answer was computed under (#2233), so
     /// one principal's retrieval is never served to another with fewer rules.
     rag_policy: Option<String>,
@@ -779,6 +782,7 @@ impl QueryEngine {
             epoch: store.epoch(),
             projections: store.graph_projections.generation(),
             features: store.features.generation(),
+            udf: crate::udf::generation(),
             rag_policy: executor::rag_policy::active_fingerprint(),
         };
 
@@ -808,6 +812,7 @@ impl QueryEngine {
         if store.epoch() == key.epoch
             && store.graph_projections.generation() == key.projections
             && store.features.generation() == key.features
+            && crate::udf::generation() == key.udf
         {
             self.insert_with_budget(key, batch.clone());
         }
