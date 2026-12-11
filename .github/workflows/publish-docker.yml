@@ -53,7 +53,7 @@ jobs:
       tags: ${{ steps.meta.outputs.tags }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref || github.ref }}
 
@@ -73,13 +73,13 @@ jobs:
           echo "major=${V%%.*}"                    >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -87,7 +87,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/samyama-ai/samyama-graph
           tags: |
@@ -101,7 +101,7 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -114,7 +114,7 @@ jobs:
       # What a user pulls is the image, so that is what has to carry provenance —
       # attesting a file in the repository would sign something nobody downloads.
       - name: Attest the image
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-name: ghcr.io/samyama-ai/samyama-graph
           subject-digest: ${{ steps.build.outputs.digest }}
@@ -122,14 +122,14 @@ jobs:
 
       # An SBOM of the image, beside the image, in the registry.
       - name: SBOM for the image
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           image: ghcr.io/samyama-ai/samyama-graph@${{ steps.build.outputs.digest }}
           format: spdx-json
           output-file: sbom-image.spdx.json
 
       - name: Attest the SBOM
-        uses: actions/attest-sbom@v2
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
         with:
           subject-name: ghcr.io/samyama-ai/samyama-graph
           subject-digest: ${{ steps.build.outputs.digest }}
@@ -200,7 +200,7 @@ jobs:
 
     steps:
       - name: Assume the publishing role
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           # A secret rather than a variable: `vars` are printed verbatim in
           # public run logs, and this string carries the AWS account id.
@@ -304,7 +304,7 @@ jobs:
       # GHCR packages default to private on first publish — flip to public in
       # GHCR package settings after the first release to skip needing this.
       - name: Login to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -347,3 +347,20 @@ jobs:
       - name: Dump container logs on failure
         if: failure()
         run: docker logs samyama
+
+  # The image that was pushed carries provenance and an SBOM that satisfy the
+  # release policy (#2198). Only for a tag: a dispatch that builds a branch
+  # with a stated version produces an image whose provenance names that
+  # branch's commit, not the tag's, and the policy would rightly refuse it.
+  verify:
+    name: Verify the image's attestations
+    needs: build-and-push
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    uses: ./.github/workflows/verify-release.yml
+    with:
+      version: ${{ needs.build-and-push.outputs.version }}
+      only: image
