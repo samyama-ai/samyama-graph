@@ -258,6 +258,19 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("a sample", "/api/sample", r#"{}"#),
             json("broken JSON", "/api/sample", BROKEN),
         ],
+        ("POST", "/mcp") => vec![
+            json("a ping", "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            json("tools/list", "/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#),
+            json(
+                "a tool call",
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"graph_query_readonly","arguments":{"cypher":"MATCH (n) RETURN count(n) AS c"}}}"#,
+            ),
+            json("a notification", "/mcp", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+            json("an unknown method", "/mcp", r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#),
+            json("broken JSON", "/mcp", BROKEN),
+        ],
+        ("DELETE", "/mcp") => vec![bare("no session header", "/mcp")],
         ("GET", "/api/vector/indexes") => vec![bare("list", "/api/vector/indexes")],
         ("POST", "/api/vector/indexes") => vec![
             json("no fields", "/api/vector/indexes", r#"{}"#),

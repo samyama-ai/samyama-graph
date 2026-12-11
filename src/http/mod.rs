@@ -12,6 +12,7 @@ pub mod vector;
 pub mod structure;
 pub mod subgraphs;
 pub mod sparql;
+pub mod mcp;
 
 pub use server::HttpServer;
 
