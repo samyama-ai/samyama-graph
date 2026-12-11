@@ -1127,6 +1127,9 @@ impl PersistenceManager {
                 warn!("edge recovery error for tenant {tenant}: {e}");
             }
         }
+        // Recovery fills the label bitmaps one id at a time; run-encode them
+        // once it is done (#2488). Size only: membership is unchanged.
+        store.optimize_label_index();
         let indexes = self.restore_index_catalog(tenant, store)?;
         Ok((node_count, edge_count, indexes))
     }

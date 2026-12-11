@@ -42,6 +42,7 @@ cargo bench --bench ldbc_benchmark -- --derive-params 50 # parameters valid for 
 cargo bench --bench ldbc_bi_benchmark          # LDBC SNB BI queries (needs data)
 cargo bench --bench finbench_benchmark         # LDBC FinBench queries (synthetic data)
 cargo bench --bench hierarchy_benchmark        # OEH index: build, order test, roll-up vs subtree size
+cargo bench --bench label_index_benchmark      # Label bitmaps: probe, scan, count, intersection, heap
 cargo bench --bench rocksdb_write_stalls       # Read latency while persisting writes stall RocksDB
 
 # Run examples

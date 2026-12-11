@@ -495,7 +495,6 @@ fn find_entity(store: &GraphStore, namespace: Option<&str>, key: &str) -> Option
     store
         .nodes_with_label(&Label::new(labels::ENTITY))?
         .iter()
-        .copied()
         .filter(|&id| string_property(store, id, "key").as_deref() == Some(key))
         .filter(|&id| string_property(store, id, "namespace").as_deref() == namespace)
         .min()
@@ -667,7 +666,7 @@ pub fn recall(store: &GraphStore, query: &RecallQuery) -> Result<Vec<Recalled>, 
         let Some(ids) = store.nodes_with_label(&Label::new(*label)) else {
             continue;
         };
-        for &id in ids {
+        for id in ids.iter() {
             if !view.visible(id) {
                 continue;
             }

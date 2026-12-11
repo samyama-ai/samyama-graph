@@ -7647,38 +7647,18 @@ impl NodeScanOperator {
         } else if self.labels.len() == 1 {
             self.node_ids = store.node_ids_by_label(&self.labels[0], self.early_limit);
         } else {
-            // Intersection, driven from the *smallest* label set: the answer
-            // is a subset of it, so every other label can only remove. That
-            // also makes this cheaper than the union it replaces, which always
-            // walked all of them.
+            // Intersection: the answer is a subset of the smallest label, so
+            // every other label can only remove. Done on the label bitmaps
+            // (#2488), smallest first, rather than by collecting each label
+            // into a `Vec` and all but one into a `HashSet`.
             //
-            // `early_limit` counts nodes that actually match. The union
-            // counted insertions, so with a LIMIT it could stop before finding
-            // any node carrying all the labels.
-            let mut sets: Vec<Vec<NodeId>> = self
-                .labels
-                .iter()
-                .map(|l| store.node_ids_by_label(l, None))
-                .collect();
-            sets.sort_unstable_by_key(|v| v.len());
-            let (smallest, rest) = sets.split_first().expect("labels.len() > 1");
-            // The driving set is whichever label is smallest, and with no limit
-            // the final sort below fixes the order anyway. With one, the prefix
-            // taken here is the answer, so it has to be a prefix of the same
-            // ascending order the unlimited scan produces (#1364).
-            let mut smallest = smallest.clone();
-            if self.early_limit.is_some() {
-                smallest.sort_unstable_by_key(|id| id.as_u64());
-            }
-            let rest: Vec<HashSet<NodeId>> =
-                rest.iter().map(|v| v.iter().copied().collect()).collect();
-            let cap = self.early_limit.unwrap_or(usize::MAX);
-            self.node_ids = smallest
-                .iter()
-                .copied()
-                .filter(|id| rest.iter().all(|s| s.contains(id)))
-                .take(cap)
-                .collect();
+            // `early_limit` counts nodes that actually match. The union this
+            // once was counted insertions, so with a LIMIT it could stop before
+            // finding any node carrying all the labels. And the prefix taken
+            // under a limit is the answer, so it is a prefix of the same
+            // ascending order the unlimited scan produces (#1364): the store
+            // returns ascending ids either way.
+            self.node_ids = store.node_ids_with_all_labels(&self.labels, self.early_limit);
         }
 
         // Sort only when no early_limit (preserves cache locality on full scans).
@@ -9420,14 +9400,18 @@ impl ExpandOperator {
         // label. Measured, that grows 10.2 -> 36.7 ns per candidate edge as the
         // label goes from 300k to 1.2M nodes — 35% of the whole traversal —
         // while the storage walk under it stays flat (#730).
-        let label_sets: Option<Vec<std::sync::Arc<Vec<u64>>>> =
+        //
+        // Since #2488 the set is the label index's own Roaring bitmap, borrowed
+        // rather than cloned into a derived bitset: no hash, and no rebuild
+        // after a label changes.
+        let label_sets: Option<Vec<&crate::graph::NodeIdSet>> =
             if self.target_labels.is_empty() {
                 None
             } else {
                 Some(
                     self.target_labels
                         .iter()
-                        .map(|l| store.label_bitset(l))
+                        .map(|l| store.nodes_with_label(l))
                         .collect::<Option<Vec<_>>>()
                         .unwrap_or_default(),
                 )
@@ -9614,7 +9598,7 @@ impl ExpandOperator {
                 Some(sets) if sets.len() < self.target_labels.len() => false,
                 Some(sets) => sets
                     .iter()
-                    .all(|s| GraphStore::bitset_contains(s, target)),
+                    .all(|s| s.contains(&target)),
             };
             if !label_ok {
                 return false;
@@ -13981,23 +13965,19 @@ impl AdjacencyCountAggregateOperator {
         // O(degree) rather than O(1), which is what a correct answer costs --
         // and still cheaper than materialising a row per edge.
         //
-        // The probe reads the **dense label bitset**, not the label's
-        // `HashSet<NodeId>` (#1812). It is one membership test per edge
-        // walked, so the probe's own cost is multiplied by the edge count:
-        // `label_index` is a `std::collections::HashSet`, whose hasher is
-        // SipHash, and at a billion edges that hash *is* the query. The bitset
-        // is a shift and a mask over a cached `Arc<Vec<u64>>`, it is the same
-        // structure the expand's membership test and `node_ids_by_label`
-        // already read, and it carries the same contract -- `None` means no
-        // node carries the label, which matches nothing, not "no label
-        // required" (#520). It is fetched once per grouped node, outside the
-        // walk, so the lock and the `Arc` clone are charged per node rather
-        // than per edge.
-        let Some(members) = store.label_bitset(label) else {
+        // The probe reads the label's **Roaring bitmap**, never a hash set
+        // (#1812, #2488). It is one membership test per edge walked, so the
+        // probe's own cost is multiplied by the edge count: a SipHash'd
+        // `HashSet` probe at a billion edges *is* the query. The bitmap is a
+        // container lookup and a bit test, it is the same structure the
+        // expand's membership test and `node_ids_by_label` read, and it
+        // carries the same contract -- `None` means no node carries the label,
+        // which matches nothing, not "no label required" (#520). It is fetched
+        // once per grouped node, outside the walk.
+        let Some(members) = store.nodes_with_label(label) else {
             // No node carries the label, so nothing matches.
             return 0;
         };
-        let members = members.as_slice();
         // `Some(&[])` matches no edge; a wildcard would be `None`, which is not
         // what an unknown edge type means (#520).
         let type_ids: Vec<u16> = store.edge_type_id(&self.edge_type).into_iter().collect();
@@ -14007,26 +13987,26 @@ impl AdjacencyCountAggregateOperator {
         match self.direction {
             Direction::Outgoing => {
                 store.for_each_outgoing_neighbor(node_id, filter, |target, _| {
-                    if GraphStore::bitset_contains(members, target) {
+                    if members.contains(&target) {
                         count += 1;
                     }
                 });
             }
             Direction::Incoming => {
                 store.for_each_incoming_neighbor(node_id, filter, |source, _| {
-                    if GraphStore::bitset_contains(members, source) {
+                    if members.contains(&source) {
                         count += 1;
                     }
                 });
             }
             Direction::Both => {
                 store.for_each_outgoing_neighbor(node_id, filter, |target, _| {
-                    if GraphStore::bitset_contains(members, target) {
+                    if members.contains(&target) {
                         count += 1;
                     }
                 });
                 store.for_each_incoming_neighbor(node_id, filter, |source, _| {
-                    if GraphStore::bitset_contains(members, source) {
+                    if members.contains(&source) {
                         count += 1;
                     }
                 });

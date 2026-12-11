@@ -186,6 +186,7 @@ probe = "0.5.2"
 # `failpoints` feature this crate is not compiled and every `failpoint!` in the
 # engine expands to nothing, so a release build carries no trace of it.
 fail = { version = "0.5", optional = true }
+roaring = "0.12"
 
 [features]
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
@@ -353,6 +354,10 @@ harness = false
 
 [[bench]]
 name = "hierarchy_benchmark"
+harness = false
+
+[[bench]]
+name = "label_index_benchmark"
 harness = false
 
 [[bench]]
