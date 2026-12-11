@@ -61,13 +61,58 @@ use crate::graph::{GraphStore, PropertyValue};
 /// `None` means "every": every node, every relationship type, no weight.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectionSpec {
-    /// Only nodes with this label, and relationships between them.
-    pub node_label: Option<String>,
-    /// Only relationships of this type.
-    pub edge_type: Option<String>,
-    /// A numeric relationship property used as the weight; a relationship
-    /// without a numeric value for it weighs 1.0, as in every weighted view.
+    /// Only nodes with any of these labels, and relationships between them.
+    pub node_labels: Option<Vec<String>>,
+    /// Only relationships of any of these types.
+    pub edge_types: Option<Vec<String>>,
+    /// A numeric relationship property used as the weight (across all relationship
+    /// types, or as the fallback for types not listed in `weight_properties`); a
+    /// relationship without a numeric value for it weighs 1.0, as in every weighted view.
     pub weight_property: Option<String>,
+    /// Optional per-relationship-type weight property mapping (`type -> property`).
+    pub weight_properties: BTreeMap<String, String>,
+}
+
+impl ProjectionSpec {
+    /// Summary string for `node_label` (`None` when all labels, `"L"` for one, `"L1|L2"` for many).
+    pub fn node_label_summary(&self) -> Option<String> {
+        self.node_labels.as_ref().map(|ls| ls.join("|"))
+    }
+
+    /// Summary string for `relationship_type` (`None` when all types, `"T"` for one, `"T1|T2"` for many).
+    pub fn edge_type_summary(&self) -> Option<String> {
+        self.edge_types.as_ref().map(|ts| ts.join("|"))
+    }
+
+    /// Summary string for `weight_property` (`"cost"` when uniform, `"A:w1|B:w2"` when per-type).
+    pub fn weight_property_summary(&self) -> Option<String> {
+        if self.weight_properties.is_empty() {
+            return self.weight_property.clone();
+        }
+        let mut parts: Vec<String> = self
+            .weight_properties
+            .iter()
+            .map(|(t, p)| format!("{t}:{p}"))
+            .collect();
+        if let Some(ref fallback) = self.weight_property {
+            parts.push(format!("*:{fallback}"));
+        }
+        Some(parts.join("|"))
+    }
+
+    /// Convert weight configuration into [`crate::algo::WeightSpec`].
+    pub fn weight_spec(&self) -> crate::algo::WeightSpec<'_> {
+        if !self.weight_properties.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &self.weight_properties,
+                default_property: self.weight_property.as_deref(),
+            }
+        } else if let Some(ref p) = self.weight_property {
+            crate::algo::WeightSpec::Uniform(p.as_str())
+        } else {
+            crate::algo::WeightSpec::None
+        }
+    }
 }
 
 /// A built projection: its spec, its view, and when it was built.
@@ -234,11 +279,11 @@ impl GraphProjections {
 
     /// Build the view for `spec` from `store` as it is now.
     fn build(store: &GraphStore, name: &str, spec: ProjectionSpec) -> GraphProjection {
-        let view = crate::algo::build_view(
+        let view = crate::algo::build_multi_view(
             store,
-            spec.node_label.as_deref(),
-            spec.edge_type.as_deref(),
-            spec.weight_property.as_deref(),
+            spec.node_labels.as_deref(),
+            spec.edge_types.as_deref(),
+            spec.weight_spec(),
         );
         GraphProjection {
             name: name.to_string(),
@@ -453,9 +498,10 @@ mod tests {
 
     fn people_who_know() -> ProjectionSpec {
         ProjectionSpec {
-            node_label: Some(PERSON.into()),
-            edge_type: Some(KNOWS.into()),
+            node_labels: Some(vec![PERSON.into()]),
+            edge_types: Some(vec![KNOWS.into()]),
             weight_property: None,
+            weight_properties: BTreeMap::new(),
         }
     }
 

@@ -36,8 +36,11 @@ pub fn projection_columns() -> Vec<String> {
     [
         "name",
         "node_label",
+        "node_labels",
         "relationship_type",
+        "relationship_types",
         "weight_property",
+        "weight_properties",
         "nodes",
         "relationships",
         "bytes",
@@ -69,21 +72,58 @@ fn count(n: usize) -> Value {
     Value::Property(PropertyValue::Integer(i64::try_from(n).unwrap_or(i64::MAX)))
 }
 
+/// An optional list of names as a cell: the list, or null when the spec takes all.
+fn list_or_null(names: Option<Vec<String>>) -> Value {
+    match names {
+        Some(list) => Value::List(
+            list.into_iter()
+                .map(|s| Value::Property(PropertyValue::String(s)))
+                .collect(),
+        ),
+        None => Value::Property(PropertyValue::Null),
+    }
+}
+
+/// Optional per-type weight map as a cell: a PropertyValue::Map, or null when empty.
+fn weight_map_or_null(weights: std::collections::BTreeMap<String, String>) -> Value {
+    if weights.is_empty() {
+        Value::Property(PropertyValue::Null)
+    } else {
+        let m: std::collections::HashMap<String, PropertyValue> = weights
+            .into_iter()
+            .map(|(k, v)| (k, PropertyValue::String(v)))
+            .collect();
+        Value::Property(PropertyValue::Map(m))
+    }
+}
+
 /// One row describing a projection.
 pub fn projection_record(info: ProjectionInfo, status: &str) -> Record {
     let mut record = Record::new();
+    let node_summary = info.spec.node_label_summary();
+    let edge_summary = info.spec.edge_type_summary();
+    let weight_summary = info.spec.weight_property_summary();
     record.bind(
         "name".to_string(),
         Value::Property(PropertyValue::String(info.name)),
     );
-    record.bind("node_label".to_string(), name_or_null(info.spec.node_label));
+    record.bind("node_label".to_string(), name_or_null(node_summary));
+    record.bind("node_labels".to_string(), list_or_null(info.spec.node_labels));
     record.bind(
         "relationship_type".to_string(),
-        name_or_null(info.spec.edge_type),
+        name_or_null(edge_summary),
+    );
+    record.bind(
+        "relationship_types".to_string(),
+        list_or_null(info.spec.edge_types),
     );
     record.bind(
         "weight_property".to_string(),
-        name_or_null(info.spec.weight_property),
+        name_or_null(weight_summary),
+    );
+    record.bind(
+        "weight_properties".to_string(),
+        weight_map_or_null(info.spec.weight_properties),
     );
     record.bind("nodes".to_string(), count(info.nodes));
     record.bind("relationships".to_string(), count(info.relationships));

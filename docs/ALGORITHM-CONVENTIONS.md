@@ -338,13 +338,16 @@ DROP GRAPH PROJECTION social
 
 | Statement | What it does |
 |---|---|
-| `CREATE GRAPH PROJECTION name [IF NOT EXISTS] [NODES :L] [RELATIONSHIPS :T] [WEIGHT p]` | Builds and keeps the view. A filter left out takes all of it. `IF NOT EXISTS` leaves an existing one as it is and reports it. |
+| `CREATE GRAPH PROJECTION name [IF NOT EXISTS] [NODES :L1[\|:L2...]] [RELATIONSHIPS :T1[\|:T2...]] [WEIGHT p \| WEIGHT {T1: p1, T2: p2 [, *: fallback]}]` | Builds and keeps the view across one or more node labels, one or more relationship types, and an optional uniform or per-type numeric weight property. A filter left out takes all of it. `IF NOT EXISTS` leaves an existing one as it is and reports it. |
 | `REFRESH GRAPH PROJECTION name` | Rebuilds it from the data as it is now, with the filters it was created with. |
 | `DROP GRAPH PROJECTION name [IF EXISTS]` | Releases it. |
-| `SHOW GRAPH PROJECTIONS` | One row each, by name: `name`, `node_label`, `relationship_type`, `weight_property`, `nodes`, `relationships`, `bytes`, `stale`, `status`. |
+| `SHOW GRAPH PROJECTIONS` | One row each, by name: `name`, `node_label`, `node_labels`, `relationship_type`, `relationship_types`, `weight_property`, `weight_properties`, `nodes`, `relationships`, `bytes`, `stale`, `status`, `node_properties`. |
 
-The filters are the ones every algorithm's view is built from: one node label,
-one relationship type, one numeric weight property. A relationship whose weight
+The filters are the ones every algorithm's view is built from: one or more node
+labels (`label: 'Customer'` or `label: ['Customer', 'Beneficiary']`), one or
+more relationship types (`edgeType: 'KNOWS'` or `edgeType: ['OWNS', 'MEMBER_OF']`),
+and one uniform numeric weight property (`WEIGHT cost`) or a per-relationship-type
+weight map (`WEIGHT {OWNS: pct, PLEDGED_TO: amount}`). A relationship whose weight
 is missing or not a number weighs 1.0.
 
 What it promises:
