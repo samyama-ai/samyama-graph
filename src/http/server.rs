@@ -20,7 +20,7 @@ use tracing::info;
 use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
-    export_snapshot_handler, restore_snapshot_handler,
+    export_snapshot_handler, restore_snapshot_handler, unmerge_handler,
     set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
     nlq_handler, algorithm_catalog_handler,
 };
@@ -203,6 +203,7 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     // cancel stops one whoever started it (#1693).
     if path.starts_with("/api/tenants")
         || path == "/api/snapshot/import"
+        || path == "/api/snapshot/unmerge"
         || path == "/api/enrich/policy"
         || path == "/api/retract"
         || path == "/api/slowlog"
@@ -1163,6 +1164,7 @@ impl HttpServer {
             .route("/api/queries/:id/run", post(super::queries::run_handler))
             .route("/api/snapshot/import", post(restore_snapshot_handler)
                 .layer(DefaultBodyLimit::max(SNAPSHOT_IMPORT_BODY_LIMIT)))
+            .route("/api/snapshot/unmerge", post(unmerge_handler))
             .with_state(state);
 
         let mut app = main_router

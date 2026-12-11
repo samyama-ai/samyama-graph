@@ -20,6 +20,7 @@ pub mod persist;
 pub mod verify;
 pub mod results;
 pub mod publish_gate;
+pub mod unmerge;
 
 use std::collections::{HashMap, HashSet};
 
@@ -1221,6 +1222,10 @@ pub fn import_tenant_with_dedup_options(
 }
 
 /// Import with explicit node-conflict and parallel-edge policies.
+///
+/// Every merge is recorded on the node it merged into, so it can be undone
+/// (`unmerge::unmerge`, KG-10). `import_tenant_with_merge_options` can turn
+/// that off.
 pub fn import_tenant_with_merge_policy(
     store: &mut GraphStore,
     reader: impl Read,
@@ -1228,7 +1233,26 @@ pub fn import_tenant_with_merge_policy(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None)
+    import_tenant_with_merge_options(store, reader, dedup_keys, allow_conflicts, merge_edges, true)
+}
+
+/// As `import_tenant_with_merge_policy`, choosing whether merges are recorded.
+///
+/// With `provenance`, each node an incoming node is folded into gets one
+/// [`unmerge::MergeRecord`] appended to its `_merged_from` property: the
+/// source, the absorbed snapshot id, what the merge added and what it
+/// overruled, and the edges it attached (#1796). Without it the merge is
+/// one-way, as every merge was before.
+pub fn import_tenant_with_merge_options(
+    store: &mut GraphStore,
+    reader: impl Read,
+    dedup_keys: &[&str],
+    allow_conflicts: bool,
+    merge_edges: MergeEdges,
+    provenance: bool,
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let policy = MergePolicy { allow_conflicts, merge_edges, provenance };
+    import_counted(store, reader, dedup_keys, policy, None)
 }
 
 /// Import with a rewrite applied to every node record before dedup sees it (#319).
@@ -1246,21 +1270,21 @@ pub fn import_tenant_with_node_rewrite(
     merge_edges: MergeEdges,
     rewrite: &dyn Fn(&mut SnapshotNode),
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite))
+    let policy = MergePolicy { allow_conflicts, merge_edges, provenance: true };
+    import_counted(store, reader, dedup_keys, policy, Some(rewrite))
 }
 
 fn import_counted(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
-    allow_conflicts: bool,
-    merge_edges: MergeEdges,
+    policy: MergePolicy,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every import reaches here.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: reader, bytes: 0 };
-    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite);
+    let out = import_with_undo(store, &mut counted, dedup_keys, policy, rewrite);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
     out
 }
@@ -1269,8 +1293,7 @@ fn import_with_undo(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
-    allow_conflicts: bool,
-    merge_edges: MergeEdges,
+    policy: MergePolicy,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // A failed import used to leave whatever it had already applied in the graph: a
@@ -1281,7 +1304,7 @@ fn import_with_undo(
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
-    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
+    match import_tenant_inner(store, reader, dedup_keys, policy, rewrite, &mut created_nodes, &mut merged) {
         Ok(stats) => Ok(stats),
         Err(e) => {
             for undo in merged.into_iter().rev() {
@@ -1291,6 +1314,9 @@ fn import_with_undo(
                     }
                     MergeUndo::Property(id, key) => {
                         store.remove_node_property(id, &key);
+                    }
+                    MergeUndo::Value(id, key, old) => {
+                        let _ = store.set_node_property("default", id, key, old);
                     }
                 }
             }
@@ -1303,24 +1329,48 @@ fn import_with_undo(
     }
 }
 
+/// Add an edge the import created to the merge record of an absorbed end.
+fn note_edge(
+    records: &mut HashMap<NodeId, Vec<unmerge::MergeRecord>>,
+    at: Option<(NodeId, usize)>,
+    edge: crate::graph::types::EdgeId,
+    end: &str,
+    edge_type: &str,
+) {
+    if let Some((node, i)) = at {
+        if let Some(r) = records.get_mut(&node).and_then(|l| l.get_mut(i)) {
+            r.edges.push((edge.as_u64(), end.to_string(), edge_type.to_string()));
+        }
+    }
+}
+
 /// One addition a dedup merge made to a node that existed before the import.
 enum MergeUndo {
     Label(NodeId, Label),
     Property(NodeId, String),
+    /// A property that held something else before: the merge records list
+    /// a node already had from an earlier import.
+    Value(NodeId, String, PropertyValue),
 }
 
-// Each argument is one independent import option; bundling them would only rename the problem.
-#[allow(clippy::too_many_arguments)]
+/// How a dedup import treats what it merges.
+#[derive(Clone, Copy)]
+struct MergePolicy {
+    allow_conflicts: bool,
+    merge_edges: MergeEdges,
+    provenance: bool,
+}
+
 fn import_tenant_inner(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
-    allow_conflicts: bool,
-    merge_edges: MergeEdges,
+    policy: MergePolicy,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
     created_nodes: &mut Vec<crate::graph::NodeId>,
     merged: &mut Vec<MergeUndo>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let MergePolicy { allow_conflicts, merge_edges, provenance } = policy;
     let decoder = GzDecoder::new(reader);
     let mut lines = BoundedLines::new(BufReader::new(decoder), MAX_LINE_BYTES);
 
@@ -1389,6 +1439,12 @@ fn import_tenant_inner(
     let mut imported_edge_types: HashSet<String> = HashSet::new();
     let mut hierarchy_decls: Vec<SnapshotHierarchyIndex> = Vec::new();
     let mut index_catalog: Option<SnapshotIndexCatalog> = None;
+    // Merge records (#1796), written onto their nodes once the edges are in,
+    // because a record lists the edges its merge attached.
+    let imported_at = chrono::Utc::now().to_rfc3339();
+    let mut merge_records: HashMap<NodeId, Vec<unmerge::MergeRecord>> = HashMap::new();
+    // Snapshot id of an absorbed node -> where its record is.
+    let mut absorbed: HashMap<u64, (NodeId, usize)> = HashMap::new();
 
     // Normalize dedup values: lowercase + trim for case-insensitive matching
     let normalize_dedup = |s: &str| -> String { s.trim().to_lowercase() };
@@ -1561,11 +1617,44 @@ fn import_tenant_inner(
                     prepop.remember_before_merge(store, eid, dedup_keys);
                 }
 
+                let mut record = unmerge::MergeRecord {
+                    source: header.tenant.clone(),
+                    snapshot_created_at: header.created_at.clone(),
+                    imported_at: imported_at.clone(),
+                    absorbed_id: snap_node.id,
+                    key: matched_key.unwrap_or_default().to_string(),
+                    labels: snap_node.labels.clone(),
+                    labels_added: Vec::new(),
+                    properties_added: Vec::new(),
+                    properties_shared: Vec::new(),
+                    properties_discarded: serde_json::Map::new(),
+                    edges: Vec::new(),
+                    edges_collapsed: Vec::new(),
+                };
+
                 // Merge properties from snapshot into existing node (additive only)
                 for (key, json_val) in &snap_node.props {
+                    // The absorbed node's own merge history is not merged
+                    // into the survivor's: it is kept in this record, so an
+                    // un-merge gives it back with the node.
+                    if provenance && key == unmerge::MERGE_PROVENANCE_KEY {
+                        record.properties_discarded.insert(key.clone(), json_val.clone());
+                        continue;
+                    }
                     // First writer wins. When both sides have the key and
                     // disagree, count what is dropped (#1951).
                     let held = store.node_columns.get_property(eid.as_u64() as usize, key);
+                    if provenance && !json_val.is_null() {
+                        if held == PropertyValue::Null {
+                            record.properties_added.push(key.clone());
+                        } else if held.to_json() == json_to_property(json_val).to_json() {
+                            record.properties_shared.push(key.clone());
+                        } else {
+                            // Exactly as the snapshot had it, even when the
+                            // two differ only in case and count as the same.
+                            record.properties_discarded.insert(key.clone(), json_val.clone());
+                        }
+                    }
                     if held != PropertyValue::Null && !json_val.is_null() {
                         // Both sides through the same rendering, so a value
                         // the snapshot encodes (a date, say) compares as the
@@ -1636,8 +1725,14 @@ fn import_tenant_inner(
                             )
                         })?;
                     if !had {
+                        record.labels_added.push(label.as_str().to_string());
                         merged.push(MergeUndo::Label(eid, label));
                     }
+                }
+                if provenance {
+                    let list = merge_records.entry(eid).or_default();
+                    absorbed.insert(snap_node.id, (eid, list.len()));
+                    list.push(record);
                 }
 
                 // Track labels
@@ -1806,6 +1901,23 @@ fn import_tenant_inner(
                     };
                     if collapse {
                         edges_deduplicated += 1;
+                        // Kept on the record of the end that was absorbed,
+                        // so an un-merge can create the edge again.
+                        let src_end = absorbed.get(&snap_edge.src).copied();
+                        let (end, other, outgoing) = match src_end {
+                            Some(at) => (Some(at), *new_tgt, true),
+                            None => (absorbed.get(&snap_edge.tgt).copied(), *new_src, false),
+                        };
+                        if let Some((node, i)) = end {
+                            if let Some(r) = merge_records.get_mut(&node).and_then(|l| l.get_mut(i)) {
+                                r.edges_collapsed.push(unmerge::CollapsedEdge {
+                                    edge_type: snap_edge.edge_type.clone(),
+                                    other: other.as_u64(),
+                                    outgoing,
+                                    properties: snap_edge.props.clone().into_iter().collect(),
+                                });
+                            }
+                        }
                         continue;
                     }
                     parallel_edges_kept += 1;
@@ -1813,9 +1925,9 @@ fn import_tenant_inner(
             }
 
             let unpropertied = snap_edge.props.is_empty();
-            if use_stubs && unpropertied {
+            let new_edge = if use_stubs && unpropertied {
                 // v2: use lightweight stub (adjacency-only, no Edge object)
-                store.create_edge_stub(*new_src, *new_tgt, snap_edge.edge_type.as_str())?;
+                store.create_edge_stub(*new_src, *new_tgt, snap_edge.edge_type.as_str())?
             } else {
                 // v1 or edge with properties: use full create_edge. The
                 // properties by value, as for nodes (#329).
@@ -1825,15 +1937,25 @@ fn import_tenant_inner(
                 }
 
                 if props.is_empty() {
-                    store.create_edge(*new_src, *new_tgt, snap_edge.edge_type.as_str())?;
+                    store.create_edge(*new_src, *new_tgt, snap_edge.edge_type.as_str())?
                 } else {
                     store.create_edge_with_properties(
                         *new_src,
                         *new_tgt,
                         snap_edge.edge_type.as_str(),
                         props,
-                    )?;
+                    )?
                 }
+            };
+            // Which ends came through an absorbed node, on that node's record.
+            let src_end = absorbed.get(&snap_edge.src).copied();
+            let tgt_end = absorbed.get(&snap_edge.tgt).copied();
+            let edge_type = snap_edge.edge_type.as_str();
+            if src_end.is_some() && src_end == tgt_end {
+                note_edge(&mut merge_records, src_end, new_edge, "both", edge_type);
+            } else {
+                note_edge(&mut merge_records, src_end, new_edge, "src", edge_type);
+                note_edge(&mut merge_records, tgt_end, new_edge, "tgt", edge_type);
             }
 
             // Looked up before inserting, for the reason given for labels.
@@ -1861,6 +1983,27 @@ fn import_tenant_inner(
                 .extend(catalog.definitions);
         }
         // Skip unrecognized lines
+    }
+
+    // The merge records, appended to whatever an earlier import left.
+    let mut recorded: Vec<(NodeId, Vec<unmerge::MergeRecord>)> = merge_records.into_iter().collect();
+    recorded.sort_by_key(|(id, _)| *id);
+    for (id, records) in recorded {
+        let before = store.node_property(id, unmerge::MERGE_PROVENANCE_KEY);
+        let mut list = match &before {
+            Some(PropertyValue::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        for r in &records {
+            list.push(PropertyValue::String(serde_json::to_string(r)?));
+        }
+        // Through `set_node_property`, not the column alone: a list lives in
+        // the row too, and the row is what persistence writes.
+        store.set_node_property("default", id, unmerge::MERGE_PROVENANCE_KEY, PropertyValue::Array(list))?;
+        merged.push(match before {
+            Some(old) => MergeUndo::Value(id, unmerge::MERGE_PROVENANCE_KEY.to_string(), old),
+            None => MergeUndo::Property(id, unmerge::MERGE_PROVENANCE_KEY.to_string()),
+        });
     }
 
     // Everything the stub inserts skipped: CSR compaction, the edge-type index,

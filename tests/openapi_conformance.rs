@@ -274,6 +274,11 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             "application/json",
             "{}",
         )],
+        ("POST", "/api/snapshot/unmerge") => vec![
+            json("no fields", "/api/snapshot/unmerge", r#"{}"#),
+            json("a node that never merged", "/api/snapshot/unmerge", r#"{"name": "nobody"}"#),
+            json("broken JSON", "/api/snapshot/unmerge", BROKEN),
+        ],
         // A fresh server has no catalog, so these answer `no_catalog`; the
         // loaded paths are covered by tests/query_catalog_http.rs (#2026).
         ("POST", "/api/queries/import") => vec![
