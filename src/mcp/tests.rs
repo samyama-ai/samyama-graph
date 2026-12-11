@@ -534,3 +534,65 @@ fn stdio_answers_requests_line_by_line_and_notifications_not_at_all() {
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[1]["result"]["structuredContent"]["rows"], json!([{"name": "acme"}]));
 }
+
+// ---- gaps the mutation check found (#2453) ---------------------------------
+
+#[test]
+fn the_catalogue_tool_is_an_unknown_tool_when_no_catalogue_is_served() {
+    // Not listed, so not callable: a protocol error naming the tool, not a
+    // tool result about a missing catalogue.
+    let (store, engine) = graph();
+    let r = rpc(&McpServer::default(), &store, &engine, "tools/call",
+        json!({"name": "graph_invoke_catalog_query", "arguments": {"entry_id": "x"}}));
+    assert!(r.get("result").is_none(), "{r}");
+    assert_eq!(r["error"]["code"], INVALID_PARAMS);
+    assert!(r["error"]["message"].as_str().unwrap().contains("unknown tool: graph_invoke_catalog_query"), "{r}");
+}
+
+#[test]
+fn every_read_only_centrality_comes_highest_score_first() {
+    let (store, engine) = graph();
+    let s = McpServer::default();
+    let mut ranked = 0;
+    for entry in ALGORITHM_CATALOG
+        .iter()
+        .filter(|e| e.category == AlgorithmCategory::Centrality && !e.writes && e.yields.contains(&"score"))
+    {
+        // Straight from structuredContent: `call` also re-parses the text
+        // block, and a float can come back one ulp off.
+        let r = rpc(&s, &store, &engine, "tools/call", json!({"name": "graph_run_algorithm", "arguments": {"algorithm": entry.name}}));
+        if r["result"]["isError"] == true {
+            // Some cannot run on this little chain (eigenvector does not
+            // converge on a DAG); the count below keeps the check honest.
+            continue;
+        }
+        let out = &r["result"]["structuredContent"];
+        let scores: Vec<f64> = out["rows"].as_array().unwrap().iter().filter_map(|r| r["score"].as_f64()).collect();
+        assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{}: {scores:?}", entry.name);
+        ranked += 1;
+    }
+    assert!(ranked >= 3, "only {ranked} centralities were checked");
+}
+
+#[test]
+fn the_byte_budget_counts_a_separator_for_every_row() {
+    // Each row costs its JSON plus one byte. A budget of exactly two rows
+    // without that byte must hold only one.
+    let (store, engine) = graph();
+    let q = json!({"cypher": "MATCH (p:Person) WHERE p.name IN ['dave', 'erin'] RETURN p.name AS name ORDER BY name"});
+    let (_, all) = call(&McpServer::default(), &store, &engine, "graph_query_readonly", q.clone());
+    let rows = all["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{all}");
+    let (a, b) = (rows[0].to_string().len(), rows[1].to_string().len());
+    assert_eq!(a, b, "same-length names keep the arithmetic simple");
+
+    let fits_two = McpServer::new(McpConfig { inline_budget_bytes: a + 1 + b + 1, ..McpConfig::default() });
+    let (_, out) = call(&fits_two, &store, &engine, "graph_query_readonly", q.clone());
+    assert_eq!(out["returned"], 2, "{out}");
+
+    let one_byte_short = McpServer::new(McpConfig { inline_budget_bytes: a + 1 + b, ..McpConfig::default() });
+    let (_, out) = call(&one_byte_short, &store, &engine, "graph_query_readonly", q);
+    assert_eq!(out["returned"], 1, "{out}");
+    assert_eq!(out["truncated_by"], "inline_budget_bytes");
+}
+
