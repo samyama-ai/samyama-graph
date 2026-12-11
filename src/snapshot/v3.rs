@@ -1022,6 +1022,7 @@ pub fn export(
         results: None,
         sources,
         structures: store.structure_registry.list(),
+        icons: store.icon_style().cloned(),
     };
     let manifest = Manifest {
         layout: LAYOUT.to_string(),
