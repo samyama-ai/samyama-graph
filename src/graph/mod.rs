@@ -57,6 +57,7 @@ pub mod civil;
 pub mod edge;
 pub mod feature;
 pub mod node;
+pub mod node_id_set;
 pub mod projection;
 pub mod retention;
 pub mod subgraph;
@@ -70,6 +71,7 @@ pub mod structure_log;
 // Re-export main types
 pub use edge::{Edge, EdgeView};
 pub use node::Node;
+pub use node_id_set::NodeIdSet;
 pub use property::{PropertyMap, PropertyValue};
 pub use store::{EntityRef, GraphDiff, LabelChange, PropertyChange, RollbackConflict, RollbackStats};
 pub use store::{IntegrityViolation, GraphError, GraphResult, GraphStore, GraphStatistics, PropertyStats, Histogram, HistogramAxis, IsolationLevel, TxnId, TxnStatus, Transaction, TypeAdjacency, WriteAdmission};
