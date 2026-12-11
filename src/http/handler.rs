@@ -1931,7 +1931,7 @@ pub async fn schema_handler(
 
         let sample_ids: Vec<_> = store_guard
             .label_index_ids(label)
-            .map(|ids| ids.iter().take(SCHEMA_PROPERTY_SAMPLE).copied().collect())
+            .map(|ids| ids.iter().take(SCHEMA_PROPERTY_SAMPLE).collect())
             .unwrap_or_default();
         let sampled = sample_ids.len();
         for sample_id in sample_ids {

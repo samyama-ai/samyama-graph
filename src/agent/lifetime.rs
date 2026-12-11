@@ -122,7 +122,7 @@ fn last_activity(store: &GraphStore, id: NodeId) -> Option<i64> {
 fn tenant_episodes(store: &GraphStore, tenant: &str) -> Vec<NodeId> {
     let mut ids: Vec<NodeId> = store
         .nodes_with_label(&Label::new(labels::EPISODE))
-        .map(|ids| ids.iter().copied().collect())
+        .map(|ids| ids.iter().collect())
         .unwrap_or_default();
     ids.retain(|&id| node_tenant(store, id) == tenant);
     ids.sort_unstable();
@@ -361,7 +361,7 @@ fn read_archive(dir: &AgentMemoryDir, relative: &str) -> Result<Payloads, String
     let Some(records) = file_store.nodes_with_label(&Label::new(labels::EPISODE)) else {
         return Ok(out);
     };
-    for &record in records {
+    for record in records.iter() {
         let mut properties = file_store.node_properties_merged(record);
         let stub = properties.remove(STUB_ID);
         let created = properties.remove(STUB_CREATED_AT);
@@ -511,7 +511,7 @@ pub fn prune_archive(
         .nodes_with_label(&Label::new(labels::EPISODE))
         .map(|ids| {
             ids.iter()
-                .filter_map(|&id| string_property(store, id, "archive_file"))
+                .filter_map(|id| string_property(store, id, "archive_file"))
                 .collect()
         })
         .unwrap_or_default();
@@ -615,7 +615,7 @@ pub fn snapshot_memory(
     let snapshots = dir.tenant_dir(Area::Snapshots, tenant)?;
     let mut ids: Vec<NodeId> = memory_labels()
         .filter_map(|label| store.nodes_with_label(&Label::new(label)))
-        .flat_map(|ids| ids.iter().copied())
+        .flat_map(|ids| ids.iter())
         .filter(|&id| node_tenant(store, id) == tenant)
         .collect();
     ids.sort_unstable();

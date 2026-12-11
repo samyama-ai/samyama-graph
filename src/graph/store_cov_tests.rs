@@ -2114,9 +2114,9 @@ fn node_ids_by_label_limit_zero_and_unknown_label() {
     assert_eq!(store.node_ids_by_label(&label, Some(1)), vec![a]);
     assert_eq!(store.node_ids_by_label(&label, None), vec![a, b]);
     assert_eq!(store.label_index_ids(&label).map(|s| s.len()), Some(2));
-    let bits = store.label_bitset(&label).unwrap();
-    assert!(GraphStore::bitset_contains(&bits, a));
-    assert!(!GraphStore::bitset_contains(&bits, NodeId::new(10_000)));
+    let set = store.nodes_with_label(&label).unwrap();
+    assert!(set.contains(&a));
+    assert!(!set.contains(&NodeId::new(10_000)));
 }
 
 #[test]

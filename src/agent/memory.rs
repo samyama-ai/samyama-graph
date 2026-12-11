@@ -192,7 +192,7 @@ fn trace_steps(store: &GraphStore, trace_id: &str) -> Vec<DecisionStep> {
     };
     let mut steps = nodes
         .iter()
-        .filter_map(|&node_id| read_step(store, node_id))
+        .filter_map(|node_id| read_step(store, node_id))
         .filter(|step| step.trace_id == trace_id)
         .collect::<Vec<_>>();
     steps.sort_by_key(|step| (step.step_order, step.node_id));

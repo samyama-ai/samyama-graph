@@ -32,7 +32,7 @@
 //!
 //! ## Secondary indices: label and edge-type
 //!
-//! `label_index: HashMap<Label, HashSet<NodeId>>` and
+//! `label_index: HashMap<Label, NodeIdSet>` (a Roaring bitmap per label) and
 //! `edge_type_index: HashMap<EdgeType, HashSet<EdgeId>>` act as secondary
 //! indices, analogous to B-tree indices in an RDBMS. When a Cypher query
 //! specifies `MATCH (n:Person)`, the engine looks up the `Person` entry in
@@ -80,6 +80,7 @@
 use super::catalog::GraphCatalog;
 use super::edge::{Edge, EdgeView};
 use super::node::Node;
+use super::node_id_set::NodeIdSet;
 use super::property::{PropertyMap, PropertyValue};
 use super::types::{EdgeId, EdgeType, Label, NodeId};
 use crate::vector::{VectorIndexManager, DistanceMetric, VectorResult};
@@ -647,7 +648,7 @@ impl GraphStatistics {
 /// | `edges` | `Vec<Vec<Edge>>` | Arena-allocated edge versions, indexed by `EdgeId` | O(1) |
 /// | `outgoing` | `Vec<Vec<(NodeId, EdgeId)>>` | Sorted adjacency list per node (outgoing) | O(log d) binary search |
 /// | `incoming` | `Vec<Vec<(NodeId, EdgeId)>>` | Sorted adjacency list per node (incoming) | O(log d) binary search |
-/// | `label_index` | `HashMap<Label, HashSet<NodeId>>` | Secondary index: label -> node set | O(1) lookup, O(n) scan |
+/// | `label_index` | `HashMap<Label, NodeIdSet>` | Secondary index: label -> Roaring bitmap of nodes | O(1) lookup, O(n) ascending scan |
 /// | `edge_type_index` | `HashMap<EdgeType, HashSet<EdgeId>>` | Secondary index: type -> edge set | O(1) lookup, O(n) scan |
 /// | `node_columns` | `ColumnStore` | Columnar property storage for late materialization | O(1) per cell |
 /// | `catalog` | `GraphCatalog` | Triple-level statistics for graph-native planning (ADR-015) | O(1) |
@@ -774,7 +775,7 @@ impl FrozenAdjacencyStore {
 /// `LIKES` and 2.2 of them `WORK_AT` — and the walk is ~75% of the query
 /// (#738).
 ///
-/// This is the same shape as `label_bitset`: **derived, never authoritative,
+/// This is the shape the label bitsets had before #2488: **derived, never authoritative,
 /// and dropped wholesale when the thing it derives from changes.** It is built
 /// by walking the adjacency exactly as `for_each_outgoing_neighbor` does, so
 /// it contains precisely what that walk would have visited — including the
@@ -1187,6 +1188,13 @@ struct SessionTxn {
     deleted_nodes: Vec<(Node, PropertyMap)>,
     /// Relationships it deleted, each with the properties `get_edge` gave it.
     deleted_edges: Vec<Edge>,
+    /// Node ids it freed, held back from the free list until it ends. A
+    /// `CREATE` after a `DELETE` in the same transaction would otherwise take
+    /// the deleted node's id, and ROLLBACK would then put the deleted node
+    /// back over a node it is about to remove as born, losing both (#2488).
+    freed_node_ids: Vec<u64>,
+    /// Relationship ids it freed, held back for the same reason.
+    freed_edge_ids: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -1302,23 +1310,19 @@ pub struct GraphStore {
     /// drop; the measure `merge_frozen_segments_if_needed` judges by (#740).
     frozen_dead_edges: usize,
 
-    /// Label index for fast lookups
-    label_index: HashMap<Label, HashSet<NodeId>>,
-
-    /// `label_index` as a dense bitset per label, built on demand.
+    /// Label index: the nodes carrying each label, as a Roaring bitmap.
     ///
-    /// The membership test on the expand's hot path is per **candidate edge**,
-    /// and probing the `HashSet` above means a random probe into a structure
-    /// the size of the label. Measured with `benches/adjacency_walk`, that cost
-    /// grows 10.2 -> 36.7 ns/edge as the label goes from 300k to 1.2M nodes —
-    /// 35% of the whole traversal — while everything under it stays flat
-    /// (#730). A bit per node is 150 KB for 1.2M and a load-shift-mask.
+    /// One structure for every reader (#2488). It used to be a
+    /// `HashSet<NodeId>` plus a dense `Vec<u64>` bitset derived from it for
+    /// the expand's per-edge membership test (#730), dropped and rebuilt
+    /// wholesale on every label change. The bitmap answers that test without
+    /// a hash, iterates in ascending id without a sort (#1448), counts, and
+    /// intersects for multi-label scans; a label change is one bit. See
+    /// `NodeIdSet` for why ids are held as `u32` with a `u64` overflow.
     ///
-    /// Derived, never authoritative: `label_index` remains the representation
-    /// and this is dropped wholesale whenever it changes. Two structures that
-    /// can disagree is #491's shape, and the single `invalidate_label_bits`
-    /// call site per mutation is what keeps that from happening here.
-    label_bits: std::sync::RwLock<HashMap<Label, std::sync::Arc<Vec<u64>>>>,
+    /// An entry is removed when its last member goes: absent means "no node
+    /// carries this label", which the expansion filter relies on (#592).
+    label_index: HashMap<Label, NodeIdSet>,
 
     /// Edge type index for fast lookups
     edge_type_index: HashMap<EdgeType, HashSet<EdgeId>>,
@@ -1533,7 +1537,6 @@ impl GraphStore {
             frozen_edge_watermark: 0,
             frozen_dead_edges: 0,
             label_index: HashMap::new(),
-            label_bits: std::sync::RwLock::new(HashMap::new()),
             edge_type_index: HashMap::new(),
             bulk_load_defer_depth: 0,
             bulk_load_pending: false,
@@ -1898,10 +1901,9 @@ impl GraphStore {
         }
 
         let mut label_index = self.label_index.capacity()
-            * (std::mem::size_of::<Label>() + std::mem::size_of::<HashSet<NodeId>>() + 1);
+            * (std::mem::size_of::<Label>() + std::mem::size_of::<NodeIdSet>() + 1);
         for (l, set) in self.label_index.iter() {
-            label_index += l.as_str().len()
-                + set.capacity() * (std::mem::size_of::<NodeId>() + 1);
+            label_index += l.as_str().len() + set.heap_bytes();
         }
         let mut edge_type_index = self.edge_type_index.capacity()
             * (std::mem::size_of::<EdgeType>() + std::mem::size_of::<HashSet<EdgeId>>() + 1);
@@ -2194,8 +2196,6 @@ NodeDeleted { id, .. } => {
         node.version = self.current_version;
         self.note_node_birth(node_id);
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         for label in &labels {
             self.label_index
                 .entry(label.clone())
@@ -2340,8 +2340,6 @@ NodeDeleted { id, .. } => {
         self.note_node_birth(node_id);
 
         // Add to label indices
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         for label in &labels {
             self.label_index
                 .entry(label.clone())
@@ -2559,8 +2557,6 @@ NodeDeleted { id, .. } => {
         node.version = self.current_version;
         self.note_node_birth(node_id);
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         self.label_index
             .entry(label.clone())
             .or_default()
@@ -2896,7 +2892,12 @@ NodeDeleted { id, .. } => {
         }
 
         // Add to free list for reuse (In true MVCC, we only reuse after compaction/vacuum)
-        self.free_node_ids.push(id.as_u64());
+        // Not while a session transaction is open: its ROLLBACK puts this node
+        // back under this id, so nothing else may take it first (#2488).
+        match &mut self.session_txn {
+            Some(txn) => txn.freed_node_ids.push(id.as_u64()),
+            None => self.free_node_ids.push(id.as_u64()),
+        }
         // The id is reused: a materialized feature must not answer for the
         // next node that takes it (ML-13).
         self.features.forget_node(id);
@@ -2925,8 +2926,6 @@ NodeDeleted { id, .. } => {
         // old vector would answer for whichever node takes it next (#1968).
         self.vector_index.remove_node(id);
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         for label in &latest_node.labels {
             if let Some(node_set) = self.label_index.get_mut(label) {
                 node_set.remove(&id);
@@ -3073,8 +3072,6 @@ NodeDeleted { id, .. } => {
             self.catalog.note_degrees_may_be_stale();
         }
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         if let Some(members) = self.label_index.get_mut(label) {
             members.remove(&node_id);
             // An empty set is not the same as an absent one to the expansion
@@ -3171,11 +3168,6 @@ NodeDeleted { id, .. } => {
         }
 
         self.invalidate_statistics_cache();
-        // Get the node and add the label
-        // Invalidated before the mutable borrow below, not after: the derived
-        // bitsets are stale either way, and taking `&self` while `node` is
-        // borrowed mutably does not compile (#730).
-        self.invalidate_label_bits();
 
         if !had
             && self.undo_needed(
@@ -3794,7 +3786,11 @@ NodeDeleted { id, .. } => {
         // stale entry for this id. Reusing one that is frozen overwrites the
         // tombstone that hides it and resurrects a deleted edge.
         if id.as_u64() >= self.frozen_edge_watermark {
-            self.free_edge_ids.push(id.as_u64());
+            // Held back while a session transaction is open, as for nodes.
+            match &mut self.session_txn {
+                Some(txn) => txn.freed_edge_ids.push(id.as_u64()),
+                None => self.free_edge_ids.push(id.as_u64()),
+            }
         } else {
             // Below the watermark every id is in a frozen segment: ids that
             // low are never handed out again until a merge releases them.
@@ -4380,41 +4376,68 @@ NodeDeleted { id, .. } => {
     /// *string*, all per node tested. `ExpandOperator` was doing that once per
     /// edge visited, and it was 26.7% of a profiled LDBC IC9 run (#592).
     ///
-    /// `None` means no node carries the label, which matches nothing.
-    pub fn nodes_with_label(&self, label: &Label) -> Option<&HashSet<NodeId>> {
+    /// `None` means no node carries the label, which matches nothing --
+    /// distinct from "no label required", and conflating the two makes
+    /// `-[:R]->(x:NoSuchLabel)` match everything.
+    ///
+    /// The set is the label index's own Roaring bitmap, not a copy, so a
+    /// membership test is a container lookup and a bit test with no hash, and
+    /// it is never stale: there is no derived structure to rebuild after a
+    /// label changes (#730, #2488). Iterates in ascending id.
+    pub fn nodes_with_label(&self, label: &Label) -> Option<&NodeIdSet> {
         self.label_index.get(label)
     }
 
-    /// `nodes_with_label` as a dense bitset, for callers testing many nodes
-    /// against one label.
+    /// Nodes carrying **every** label in `labels`, in ascending node id,
+    /// optionally only the first `limit` (`None` = all).
     ///
-    /// Same contract as `nodes_with_label`: `None` means no node carries the
-    /// label, which matches nothing — distinct from "no label required", and
-    /// conflating the two makes `-[:R]->(x:NoSuchLabel)` match everything.
+    /// A bitmap intersection, smallest label first, so `MATCH (n:A:B)` costs
+    /// the smaller label rather than a walk of each one into a `Vec` and a
+    /// `HashSet` (#944, #2488). Any label no node carries makes the answer
+    /// empty; an empty `labels` is empty too, not "every node" -- the caller
+    /// handles the unlabelled scan, which is a different question.
+    pub fn node_ids_with_all_labels(&self, labels: &[Label], limit: Option<usize>) -> Vec<NodeId> {
+        if labels.is_empty() || limit == Some(0) {
+            return Vec::new();
+        }
+        let Some(sets) = labels
+            .iter()
+            .map(|l| self.label_index.get(l))
+            .collect::<Option<Vec<&NodeIdSet>>>()
+        else {
+            return Vec::new();
+        };
+        if let [only] = sets.as_slice() {
+            return only.iter().take(limit.unwrap_or(usize::MAX)).collect();
+        }
+        if let Some(n) = limit {
+            // With a limit, stop at the nth match instead of building the
+            // whole intersection: walk the smallest set in ascending id and
+            // probe the others.
+            let mut sets = sets;
+            sets.sort_by_key(|s| s.len());
+            let (smallest, rest) = sets.split_first().expect("two or more labels");
+            return smallest
+                .iter()
+                .filter(|id| rest.iter().all(|s| s.contains(id)))
+                .take(n)
+                .collect();
+        }
+        NodeIdSet::intersection_of(&sets).iter().collect()
+    }
+
+    /// Re-encode every label's bitmap in its smallest form.
     ///
-    /// Built on first use and cached until any label changes. Sized by the node
-    /// vector, so a `NodeId` beyond it simply reads as absent rather than
-    /// panicking — which is what a node created after the bitset was built
-    /// would be, and it cannot happen, because creating one invalidates this.
-    pub fn label_bitset(&self, label: &Label) -> Option<std::sync::Arc<Vec<u64>>> {
-        if let Some(bits) = self.label_bits.read().unwrap().get(label) {
-            return Some(bits.clone());
+    /// Roaring builds run containers only when asked, so a label loaded as a
+    /// contiguous band of ids holds an 8 KB bitset per 65,536 ids until this
+    /// runs, and a handful of intervals after. Membership and iteration are
+    /// unchanged; later single-bit updates work on either form. Called after
+    /// bulk loads -- snapshot import and recovery -- and safe to call any
+    /// time.
+    pub fn optimize_label_index(&mut self) {
+        for set in self.label_index.values_mut() {
+            set.optimize();
         }
-        let ids = self.label_index.get(label)?;
-        let words = (self.nodes.len() / 64) + 1;
-        let mut bits = vec![0u64; words];
-        for id in ids {
-            let idx = id.as_u64() as usize;
-            if let Some(w) = bits.get_mut(idx / 64) {
-                *w |= 1u64 << (idx % 64);
-            }
-        }
-        let bits = std::sync::Arc::new(bits);
-        self.label_bits
-            .write()
-            .unwrap()
-            .insert(label.clone(), bits.clone());
-        Some(bits)
     }
 
     /// Entries a single `(type, direction)` index may hold before it is
@@ -4665,9 +4688,9 @@ NodeDeleted { id, .. } => {
     /// Drop every derived type index.
     ///
     /// Called wherever adjacency or edge types change. Wholesale, for the same
-    /// reason `invalidate_label_bits` is: an index that can disagree with the
-    /// thing it derives from is #491's shape, and a stale one here would
-    /// silently drop or invent edges.
+    /// reason the derived label bitsets were before #2488 (#730): an index
+    /// that can disagree with the thing it derives from is #491's shape, and a
+    /// stale one here would silently drop or invent edges.
     fn invalidate_type_adj(&self) {
         if self
             .type_adj_live
@@ -4685,32 +4708,14 @@ NodeDeleted { id, .. } => {
         self.type_adj.read().unwrap().len()
     }
 
-    /// Whether `id` is set in a bitset from `label_bitset`.
-    #[inline]
-    pub fn bitset_contains(bits: &[u64], id: NodeId) -> bool {
-        let idx = id.as_u64() as usize;
-        bits.get(idx / 64).is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
-    }
-
-    /// Drop the derived label bitsets. Called wherever `label_index` changes.
-    ///
-    /// Wholesale rather than per-label on purpose: the cost is rebuilding on
-    /// next use, and the alternative is a second place where the two
-    /// structures can drift apart.
-    fn invalidate_label_bits(&self) {
-        let mut w = self.label_bits.write().unwrap();
-        if !w.is_empty() {
-            w.clear();
-        }
-    }
-
     /// Every node carrying `label`, **in ascending node id**.
     ///
-    /// Read off the label bitset, not the `HashSet<NodeId>` in `label_index`.
-    /// `std`'s default hasher is keyed per `HashSet` instance, so the hash set
-    /// iterates in a different order on every store — measured: twelve stores
-    /// built from identical data gave **twelve different orders**, while
-    /// `all_nodes()` (a flattened `Vec`) gave one (#1448).
+    /// Read off the label's Roaring bitmap, which iterates in ascending id.
+    /// It used to read a `HashSet<NodeId>`, and `std`'s default hasher is
+    /// keyed per `HashSet` instance, so the hash set iterated in a different
+    /// order on every store — measured: twelve stores built from identical
+    /// data gave **twelve different orders**, while `all_nodes()` (a flattened
+    /// `Vec`) gave one (#1448).
     ///
     /// That is the same defect `node_ids_by_label` was given an ordering
     /// guarantee for in #1364, and this sibling did not inherit it. Downstream,
@@ -4719,28 +4724,17 @@ NodeDeleted { id, .. } => {
     /// graph-sample handler strided across it, so the same graph sampled twice
     /// returned different nodes.
     ///
-    /// Bits are in ascending id order by construction, so this is ordered
-    /// without a sort. Sorting the hash-set result instead costs 11.4 ms on a
-    /// 1M-node label against a 13.3 ms scan — 86% — which is why the ordering
-    /// comes from the structure rather than from a `sort_unstable` at the end.
-    /// The bitset is cached and is the same one the expand's membership test
-    /// builds, so this shares that cost rather than adding one.
+    /// The order comes from the structure, not from a `sort_unstable` at the
+    /// end: sorting the hash-set result cost 11.4 ms on a 1M-node label against
+    /// a 13.3 ms scan (#1448).
     pub fn get_nodes_by_label(&self, label: &Label) -> Vec<&Node> {
         let Some(set) = self.label_index.get(label) else {
             return Vec::new();
         };
-        let Some(bits) = self.label_bitset(label) else {
-            return Vec::new();
-        };
         let mut out = Vec::with_capacity(set.len());
-        for (w, word) in bits.iter().enumerate() {
-            let mut word = *word;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                if let Some(node) = self.get_node(NodeId::new((w * 64 + bit) as u64)) {
-                    out.push(node);
-                }
+        for id in set.iter() {
+            if let Some(node) = self.get_node(id) {
+                out.push(node);
             }
         }
         out
@@ -4758,9 +4752,9 @@ NodeDeleted { id, .. } => {
     /// that was legal and still wrong to ship: a query ported from an engine
     /// with a stable scan starts dropping rows here with nothing looking amiss.
     ///
-    /// The limited path reads the **bitset**, not a sort of the hash set. Bits
-    /// are already in ascending id order, so the scan stops at the `n`th set
-    /// bit and never touches the rest of the label — which is the whole point
+    /// The limited path reads the label's **bitmap**, not a sort of a hash
+    /// set. Members iterate in ascending id, so the scan stops at the `n`th
+    /// one and never touches the rest of the label — which is the whole point
     /// of the pushdown, and what sorting the full set would have thrown away.
     pub fn node_ids_by_label(&self, label: &Label, limit: Option<usize>) -> Vec<NodeId> {
         let Some(set) = self.label_index.get(label) else {
@@ -4769,38 +4763,12 @@ NodeDeleted { id, .. } => {
         if limit == Some(0) {
             return Vec::new();
         }
-        // Both paths walk the bitset (#1507). The unlimited one used to return
-        // `set.iter().copied().collect()` -- hash-set order -- while the doc
-        // above promised ascending ids "with or without a limit". Nothing had
-        // broken, because `NodeScanOperator` sorts the unlimited result
-        // afterwards and says so; but the guarantee was the caller's, not this
-        // function's, and the three other unlimited callers were relying on a
-        // sentence rather than on code.
-        //
-        // Reading the bitset is not a cost added to buy the ordering. On the
-        // sibling `get_nodes_by_label` it measured 13.3 ms -> 4.8 ms on a
-        // 1M-node label, 2.8x, because it skips the hash iteration entirely
-        // (#1448). One branch fewer here, not one more.
-        //
-        // No bitset means no node carries the label; `label_bitset` builds one
-        // otherwise, and it is the same structure the expand's membership test
-        // uses, so this shares that cost rather than adding one.
-        let Some(bits) = self.label_bitset(label) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(limit.unwrap_or(usize::MAX).min(set.len()));
-        for (w, word) in bits.iter().enumerate() {
-            let mut word = *word;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                out.push(NodeId::new((w * 64 + bit) as u64));
-                if Some(out.len()) == limit {
-                    return out;
-                }
-            }
-        }
-        out
+        // Both paths walk the bitmap in ascending id (#1507). The unlimited
+        // one once returned hash-set order while the doc above promised
+        // ascending ids "with or without a limit"; the guarantee now comes
+        // from the structure, and a limited walk stops at the `n`th member
+        // without touching the rest of the label.
+        set.iter().take(limit.unwrap_or(usize::MAX)).collect()
     }
 
     /// Get all edges of a specific type, in ascending edge id.
@@ -5209,6 +5177,8 @@ NodeDeleted { id, .. } => {
         self.compact_adjacency();
         self.rebuild_edge_type_index();
         self.rebuild_catalog();
+        // Run-encode the label bitmaps a bulk load filled in id bands (#2488).
+        self.optimize_label_index();
         self.bulk_load_pending = false;
         self.bulk_load_finishes += 1;
     }
@@ -5620,8 +5590,10 @@ NodeDeleted { id, .. } => {
             let mut property_samples: HashMap<String, Vec<PropertyValue>> = HashMap::new();
             let mut unorderable: HashSet<String> = HashSet::new();
 
-            for (i, &node_id) in node_ids.iter().enumerate() {
-                if i >= sample_size { break; }
+            // Spread over the label, not its lowest ids: those are the oldest
+            // nodes, and a property that varies with insertion order would be
+            // estimated from one end of its range (#2488).
+            for node_id in node_ids.sample(sample_size) {
                 // Read the merged view, not `node.properties` alone. A snapshot import
                 // populates only the columnar store, so sampling row storage found *no*
                 // properties at all and produced zero statistics -- leaving every
@@ -5750,8 +5722,9 @@ NodeDeleted { id, .. } => {
         self.label_index.get(label).map(|s| s.len()).unwrap_or(0)
     }
 
-    /// Get the raw node ID set for a label (for sampling without full materialization)
-    pub fn label_index_ids(&self, label: &Label) -> Option<&HashSet<NodeId>> {
+    /// Get the raw node ID set for a label (for sampling without full
+    /// materialization). Ascending id; see `nodes_with_label`.
+    pub fn label_index_ids(&self, label: &Label) -> Option<&NodeIdSet> {
         self.label_index.get(label)
     }
 
@@ -6163,6 +6136,9 @@ NodeDeleted { id, .. } => {
     /// COMMIT: keep everything the transaction wrote and stop recording.
     pub fn commit_session_transaction(&mut self) -> GraphResult<u64> {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
+        // The ids it freed stay free now that nothing can put them back.
+        self.free_node_ids.extend(txn.freed_node_ids);
+        self.free_edge_ids.extend(txn.freed_edge_ids);
         Ok(txn.version)
     }
 
@@ -6214,6 +6190,11 @@ NodeDeleted { id, .. } => {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
         self.bump_epoch();
         let version = txn.version;
+        // Released before the restore below, which takes back the ids of
+        // everything it puts back; what is left were ids of entities the
+        // transaction both created and deleted.
+        self.free_node_ids.extend(txn.freed_node_ids);
+        self.free_edge_ids.extend(txn.freed_edge_ids);
 
         for (node, properties) in txn.deleted_nodes {
             let id = node.id;
@@ -8223,6 +8204,7 @@ mod tests {
             ("note_node_birth", "records a new node's creation version for reads at an earlier version; a query reads the current version, which never consults it (#1200)"),
             ("journal", "appends to the journal, which no query reads"),
             ("shrink_to_fit", "returns unused capacity; every element and every id is unchanged"),
+            ("optimize_label_index", "re-encodes each label's bitmap in its smallest container form; every member, count and order is unchanged (#2488)"),
             ("intern_edge_type", "adds a type name to the table; no edge exists at that type until the caller creates one, and that path bumps"),
             ("begin_transaction", "opens a transaction record; nothing is visible until commit_transaction, which bumps"),
             ("txn_write_node", "records an id in the write set for conflict detection; the write itself bumps"),
