@@ -54,6 +54,24 @@ pub enum SamyamaError {
     PersistenceError(String),
 }
 
+/// Why [`EmbeddedClient::rollback_to`](crate::EmbeddedClient::rollback_to)
+/// failed (#2093).
+///
+/// A type of its own rather than a variant of [`SamyamaError`]: that enum is
+/// exhaustive, so a new variant would break every caller that matches on it.
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum RollbackError {
+    /// Refused, changing nothing, because another writer committed changes
+    /// since the checkpoint; carries the entities and the diff.
+    #[error("{0}")]
+    Conflict(Box<samyama::graph::RollbackConflict>),
+
+    /// Any other failure, such as an unknown checkpoint.
+    #[error(transparent)]
+    Other(#[from] SamyamaError),
+}
+
 impl From<reqwest::Error> for SamyamaError {
     /// A timeout becomes [`SamyamaError::Timeout`]; everything else stays an
     /// [`SamyamaError::HttpError`]. Rust and Python used to report both as

@@ -58,7 +58,7 @@ pub mod vector_ext;
 pub use client::SamyamaClient;
 pub use embedded::{EmbeddedClient, NlqSettings};
 pub use remote::{ConnectionConfig, RemoteClient, RowStream};
-pub use error::{SamyamaError, SamyamaResult};
+pub use error::{RollbackError, SamyamaError, SamyamaResult};
 pub use models::{ExportFormat, QueryResult, SdkNode, SdkEdge, ServerStatus, StorageStats};
 
 // ============================================================
@@ -76,6 +76,7 @@ pub use samyama::graph::{
     GraphStore, Node, Edge, NodeId, EdgeId, EdgeType, Label,
     PropertyValue, PropertyMap,
     GraphError, GraphResult,
+    GraphDiff, RollbackStats, RollbackConflict, PropertyChange, LabelChange, EntityRef,
 };
 pub use samyama::query::{QueryEngine, RecordBatch, CacheStats};
 
