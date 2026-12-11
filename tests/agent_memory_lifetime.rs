@@ -274,6 +274,8 @@ fn start_up_removes_uncommitted_files() {
         .tenant_dir(Area::Snapshots, TENANT)
         .unwrap()
         .join("tenant-a-memory-20261211-0900.sgsnap.tmp");
+    // The folder is made on first use, and nothing has written a snapshot yet.
+    std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
     std::fs::write(&partial, b"hal").unwrap();
 
     let cleanup = folder.remove_uncommitted().unwrap();
