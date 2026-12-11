@@ -6810,6 +6810,7 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
             node(3),
             lmap(&[("resourceProperty", pstr("w")), ("maxResource", PropertyValue::Float(10.0))]),
         ],
+        "or.remediationcut" => vec![node(0), node(3), lmap(&[("edgeCost", pstr("w"))])],
         // The optimisation templates (OPT-06, #1770), each over the path's
         // `V` nodes and their `w`-weighted relationships.
         "or.facilitylocation" => vec![lmap(&[
