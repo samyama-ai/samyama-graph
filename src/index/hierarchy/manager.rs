@@ -1,11 +1,13 @@
 //! Hierarchy index registry — declaration, lifecycle, staleness (ADR-035 §6).
 //!
-//! OEH is a **static** index: it is built from a snapshot of the covering relation and does
-//! not maintain itself under writes. Rather than pretend otherwise, the manager tracks
-//! staleness explicitly:
+//! OEH is built from a snapshot of the covering relation. The manager applies supported
+//! edge changes in place and tracks staleness for mutations the current embedding cannot
+//! safely absorb:
 //!
-//! - Mutating an edge whose type is part of a hierarchy's covering relation marks that
-//!   hierarchy stale. So does writing the declared measure property.
+//! - Compatible edge changes update chain reachability or near-tree exceptions in place.
+//!   New maximal nodes can be appended incrementally; new children, unsupported
+//!   reorderings, and unsupported deletions mark the affected index stale. Measure writes
+//!   update roll-ups in place.
 //! - A stale index is invisible to the planner by default, so a query silently falls back
 //!   to variable-length expansion and returns a *correct* answer rather than a fast wrong
 //!   one. `EXPLAIN` reports the fallback and its reason.
@@ -386,6 +388,139 @@ impl HierarchyIndexManager {
         }
     }
 
+    /// Whether any registered hierarchy includes this relation type.
+    pub fn covers_edge_type(&self, edge_type: &EdgeType) -> bool {
+        self.entries.read().unwrap().values().any(|entry| {
+            entry
+                .read()
+                .unwrap()
+                .spec
+                .edge_types
+                .iter()
+                .any(|candidate| candidate == edge_type)
+        })
+    }
+
+    /// Apply a covering-edge insertion to compatible live indexes, marking only entries
+    /// whose encoding cannot absorb it stale.
+    pub fn edge_inserted(
+        &self,
+        store: &GraphStore,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        let entries = self.entries.read().unwrap();
+        for entry in entries.values() {
+            let mut g = entry.write().unwrap();
+            if g.stale || !g.spec.edge_types.iter().any(|t| t == edge_type) {
+                continue;
+            }
+            if g.spec.edge_types.len() != 1 {
+                // The current index stores a set of covering pairs, not one pair per
+                // relation type. Keep mixed-type declarations on the rebuild path.
+                g.stale = true;
+                continue;
+            }
+            let (child, parent) = if g.spec.reverse {
+                (target, source)
+            } else {
+                (source, target)
+            };
+            let parent_is_new = g
+                .index
+                .as_ref()
+                .is_some_and(|index| index.poset().idx(parent).is_none());
+            let parent_measure = if parent_is_new {
+                match g.spec.measure.as_ref() {
+                    Some(measure) => read_node_measure(store, parent, measure),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let applied = g
+                .index
+                .as_mut()
+                .is_some_and(|index| {
+                    if parent_is_new {
+                        index.insert_covering_edge_with_measure(child, parent, parent_measure)
+                    } else {
+                        index.insert_covering_edge(child, parent)
+                    }
+                });
+            if !applied {
+                g.stale = true;
+            } else if let Some((nodes, edges)) = g
+                .index
+                .as_ref()
+                .map(|index| (index.poset().n(), index.poset().m()))
+            {
+                g.nodes = nodes;
+                g.edges = edges;
+            }
+        }
+    }
+
+    /// Apply a covering-edge deletion where the current representation supports it;
+    /// otherwise make the index unavailable until an explicit rebuild.
+    pub fn edge_deleted(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+        covering_pair_remains: bool,
+    ) {
+        let entries = self.entries.read().unwrap();
+        for entry in entries.values() {
+            let mut g = entry.write().unwrap();
+            if g.stale || !g.spec.edge_types.iter().any(|t| t == edge_type) {
+                continue;
+            }
+            if g.spec.edge_types.len() != 1 {
+                g.stale = true;
+                continue;
+            }
+            if covering_pair_remains {
+                continue;
+            }
+            let (child, parent) = if g.spec.reverse {
+                (target, source)
+            } else {
+                (source, target)
+            };
+            let applied = g
+                .index
+                .as_mut()
+                .is_some_and(|index| index.remove_covering_edge(child, parent));
+            if !applied {
+                g.stale = true;
+            } else if let Some((nodes, edges)) = g
+                .index
+                .as_ref()
+                .map(|index| (index.poset().n(), index.poset().m()))
+            {
+                g.nodes = nodes;
+                g.edges = edges;
+            }
+        }
+    }
+
+    /// A node deletion changes the indexed node set; current order embeddings do not
+    /// support removing a node in place, so only indexes containing it become stale.
+    pub fn node_deleted(&self, node: NodeId) {
+        let entries = self.entries.read().unwrap();
+        for entry in entries.values() {
+            let mut g = entry.write().unwrap();
+            if g.index
+                .as_ref()
+                .is_some_and(|index| index.poset().idx(node).is_some())
+            {
+                g.stale = true;
+            }
+        }
+    }
+
     /// Apply a measure write in place where possible, falling back to invalidation.
     ///
     /// A write to the declared measure changes a value, not the shape of the poset, so the
@@ -574,7 +709,7 @@ pub fn entry_encoding(entry: &HierarchyEntry) -> Option<Encoding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::GraphStore;
+    use crate::graph::{GraphStore, PropertyMap};
 
     /// A three-level ATC-shaped drug hierarchy with enrollment-style measures.
     fn drug_store() -> (GraphStore, Vec<NodeId>) {
@@ -841,6 +976,114 @@ mod tests {
             store.hierarchy_index.usable_for_edge_type(&et).is_none(),
             "create_edge on the covering relation must mark the hierarchy stale"
         );
+    }
+
+    #[test]
+    fn store_edge_changes_update_chain_index_when_topology_order_is_preserved() {
+        let mut store = GraphStore::new();
+        let mut layers = Vec::new();
+        for _ in 0..3 {
+            layers.push((0..12).map(|_| store.create_node("Technique")).collect::<Vec<_>>());
+        }
+        for layer in 1..3 {
+            for i in 0..12 {
+                store.create_edge(layers[layer][i], layers[layer - 1][i], "MAPS_TO").unwrap();
+                store
+                    .create_edge(layers[layer][i], layers[layer - 1][(i + 1) % 12], "MAPS_TO")
+                    .unwrap();
+            }
+        }
+        let mgr = Arc::clone(&store.hierarchy_index);
+        mgr.create(&store, HierarchySpec::new("h", vec![EdgeType::new("MAPS_TO")]))
+            .unwrap();
+
+        let (child, parent) = (layers[2][0], layers[0][3]);
+        let index = mgr.usable_for_edge_type(&EdgeType::new("MAPS_TO")).unwrap();
+        assert_eq!(index.read().unwrap().index.as_ref().unwrap().subsumes_ids(child, parent), Some(false));
+
+        for _ in 0..100 {
+            let edge = store.create_edge(child, parent, "MAPS_TO").unwrap();
+            let index = mgr.usable_for_edge_type(&EdgeType::new("MAPS_TO")).unwrap();
+            assert_eq!(
+                index.read().unwrap().index.as_ref().unwrap().subsumes_ids(child, parent),
+                Some(true)
+            );
+
+            store.delete_edge(edge).unwrap();
+            let index = mgr.usable_for_edge_type(&EdgeType::new("MAPS_TO")).unwrap();
+            assert_eq!(
+                index.read().unwrap().index.as_ref().unwrap().subsumes_ids(child, parent),
+                Some(false)
+            );
+        }
+
+        // Duplicate graph edges represent one covering pair in the poset. Deleting one
+        // duplicate must not remove the relation while the other edge still exists.
+        let duplicate = store
+            .create_edge(layers[1][0], layers[0][0], "MAPS_TO")
+            .unwrap();
+        store.delete_edge(duplicate).unwrap();
+        let index = mgr.usable_for_edge_type(&EdgeType::new("MAPS_TO")).unwrap();
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .index
+                .as_ref()
+                .unwrap()
+                .subsumes_ids(layers[1][0], layers[0][0]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn store_edge_insert_appends_a_new_parent_and_reads_its_measure() {
+        let mut store = GraphStore::new();
+        let root = store.create_node("Term");
+        store.get_node_mut(root).unwrap().set_property("units", 1_i64);
+        for value in 2..=25 {
+            let child = store.create_node("Term");
+            store
+                .get_node_mut(child)
+                .unwrap()
+                .set_property("units", value as i64);
+            store.create_edge(child, root, "MAPS_TO").unwrap();
+        }
+        let manager = Arc::clone(&store.hierarchy_index);
+        manager
+            .create(
+                &store,
+                HierarchySpec::new("h", vec![EdgeType::new("MAPS_TO")]).with_measure(
+                    None,
+                    "units",
+                    vec![RollupOp::Sum],
+                ),
+            )
+            .unwrap();
+
+        let mut properties = PropertyMap::new();
+        properties.insert("units".to_string(), PropertyValue::Integer(100));
+        let new_parent = store.create_node_with_properties(
+            "default",
+            vec![Label::new("Term")],
+            properties,
+        );
+        let edge = store.create_edge(root, new_parent, "MAPS_TO").unwrap();
+
+        let entry = manager.usable_for_edge_type(&EdgeType::new("MAPS_TO")).unwrap();
+        let guard = entry.read().unwrap();
+        let index = guard.index.as_ref().unwrap();
+        assert_eq!(guard.nodes, 26);
+        assert_eq!(
+            index.rollup_id(new_parent, RollupOp::Sum),
+            Some(RollupValue::Int(425))
+        );
+        drop(guard);
+
+        // Removing its only covering edge would leave an isolated poset node, so this
+        // mutation must use the stale fallback instead of leaving the index oversized.
+        store.delete_edge(edge).unwrap();
+        assert!(manager.usable_for_edge_type(&EdgeType::new("MAPS_TO")).is_none());
     }
 
     #[test]
