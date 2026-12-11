@@ -5574,8 +5574,10 @@ NodeDeleted { id, .. } => {
             let mut property_samples: HashMap<String, Vec<PropertyValue>> = HashMap::new();
             let mut unorderable: HashSet<String> = HashSet::new();
 
-            for (i, node_id) in node_ids.iter().enumerate() {
-                if i >= sample_size { break; }
+            // Spread over the label, not its lowest ids: those are the oldest
+            // nodes, and a property that varies with insertion order would be
+            // estimated from one end of its range (#2488).
+            for node_id in node_ids.sample(sample_size) {
                 // Read the merged view, not `node.properties` alone. A snapshot import
                 // populates only the columnar store, so sampling row storage found *no*
                 // properties at all and produced zero statistics -- leaving every

@@ -9401,9 +9401,10 @@ impl ExpandOperator {
         // label goes from 300k to 1.2M nodes — 35% of the whole traversal —
         // while the storage walk under it stays flat (#730).
         //
-        // Since #2488 the set is the label index's own Roaring bitmap, borrowed
+        // Since #2488 the set is the label index's own `NodeIdSet`, borrowed
         // rather than cloned into a derived bitset: no hash, and no rebuild
-        // after a label changes.
+        // after a label changes. A dense label still answers from a bitset,
+        // one the set updates on every write rather than one rebuilt here.
         let label_sets: Option<Vec<&crate::graph::NodeIdSet>> =
             if self.target_labels.is_empty() {
                 None
@@ -13965,15 +13966,16 @@ impl AdjacencyCountAggregateOperator {
         // O(degree) rather than O(1), which is what a correct answer costs --
         // and still cheaper than materialising a row per edge.
         //
-        // The probe reads the label's **Roaring bitmap**, never a hash set
-        // (#1812, #2488). It is one membership test per edge walked, so the
-        // probe's own cost is multiplied by the edge count: a SipHash'd
-        // `HashSet` probe at a billion edges *is* the query. The bitmap is a
-        // container lookup and a bit test, it is the same structure the
-        // expand's membership test and `node_ids_by_label` read, and it
-        // carries the same contract -- `None` means no node carries the label,
-        // which matches nothing, not "no label required" (#520). It is fetched
-        // once per grouped node, outside the walk.
+        // The probe reads the label's `NodeIdSet`, never a hash set (#1812,
+        // #2488). It is one membership test per edge walked, so the probe's
+        // own cost is multiplied by the edge count: a SipHash'd `HashSet`
+        // probe at a billion edges *is* the query. On a dense label the set
+        // answers from a plain bitset kept in step with its bitmap, a shift
+        // and a mask; on a sparse one, from the bitmap. It is the same
+        // structure the expand's membership test and `node_ids_by_label`
+        // read, and it carries the same contract -- `None` means no node
+        // carries the label, which matches nothing, not "no label required"
+        // (#520). It is fetched once per grouped node, outside the walk.
         let Some(members) = store.nodes_with_label(label) else {
             // No node carries the label, so nothing matches.
             return 0;
