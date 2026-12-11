@@ -2894,3 +2894,24 @@ async fn the_plan_body_fields_force_a_plan_or_are_refused() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+/// `limit` on `GET /api/slowlog` takes any non-negative integer, as the spec
+/// says, and saturates rather than refusing one past `usize` (#2540).
+#[test]
+fn slowlog_limit_saturates_instead_of_refusing_a_huge_integer() {
+    use axum::extract::Query;
+    let parse = |q: &str| {
+        let uri: axum::http::Uri = format!("/api/slowlog{q}").parse().unwrap();
+        Query::<SlowlogParams>::try_from_uri(&uri).map(|Query(p)| p.limit)
+    };
+    assert_eq!(parse("").unwrap(), None);
+    assert_eq!(parse("?limit=3").unwrap(), Some(3));
+    assert_eq!(parse("?limit=0").unwrap(), Some(0));
+    assert_eq!(
+        parse("?limit=99999999999999999999999999999999").unwrap(),
+        Some(usize::MAX)
+    );
+    for bad in ["?limit=-1", "?limit=abc", "?limit=1.5", "?limit="] {
+        assert!(parse(bad).is_err(), "{bad} should be refused");
+    }
+}
