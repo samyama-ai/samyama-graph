@@ -1188,6 +1188,13 @@ struct SessionTxn {
     deleted_nodes: Vec<(Node, PropertyMap)>,
     /// Relationships it deleted, each with the properties `get_edge` gave it.
     deleted_edges: Vec<Edge>,
+    /// Node ids it freed, held back from the free list until it ends. A
+    /// `CREATE` after a `DELETE` in the same transaction would otherwise take
+    /// the deleted node's id, and ROLLBACK would then put the deleted node
+    /// back over a node it is about to remove as born, losing both (#2488).
+    freed_node_ids: Vec<u64>,
+    /// Relationship ids it freed, held back for the same reason.
+    freed_edge_ids: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -2885,7 +2892,12 @@ NodeDeleted { id, .. } => {
         }
 
         // Add to free list for reuse (In true MVCC, we only reuse after compaction/vacuum)
-        self.free_node_ids.push(id.as_u64());
+        // Not while a session transaction is open: its ROLLBACK puts this node
+        // back under this id, so nothing else may take it first (#2488).
+        match &mut self.session_txn {
+            Some(txn) => txn.freed_node_ids.push(id.as_u64()),
+            None => self.free_node_ids.push(id.as_u64()),
+        }
         // The id is reused: a materialized feature must not answer for the
         // next node that takes it (ML-13).
         self.features.forget_node(id);
@@ -3774,7 +3786,11 @@ NodeDeleted { id, .. } => {
         // stale entry for this id. Reusing one that is frozen overwrites the
         // tombstone that hides it and resurrects a deleted edge.
         if id.as_u64() >= self.frozen_edge_watermark {
-            self.free_edge_ids.push(id.as_u64());
+            // Held back while a session transaction is open, as for nodes.
+            match &mut self.session_txn {
+                Some(txn) => txn.freed_edge_ids.push(id.as_u64()),
+                None => self.free_edge_ids.push(id.as_u64()),
+            }
         } else {
             // Below the watermark every id is in a frozen segment: ids that
             // low are never handed out again until a merge releases them.
@@ -6120,6 +6136,9 @@ NodeDeleted { id, .. } => {
     /// COMMIT: keep everything the transaction wrote and stop recording.
     pub fn commit_session_transaction(&mut self) -> GraphResult<u64> {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
+        // The ids it freed stay free now that nothing can put them back.
+        self.free_node_ids.extend(txn.freed_node_ids);
+        self.free_edge_ids.extend(txn.freed_edge_ids);
         Ok(txn.version)
     }
 
@@ -6171,6 +6190,11 @@ NodeDeleted { id, .. } => {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
         self.bump_epoch();
         let version = txn.version;
+        // Released before the restore below, which takes back the ids of
+        // everything it puts back; what is left were ids of entities the
+        // transaction both created and deleted.
+        self.free_node_ids.extend(txn.freed_node_ids);
+        self.free_edge_ids.extend(txn.freed_edge_ids);
 
         for (node, properties) in txn.deleted_nodes {
             let id = node.id;

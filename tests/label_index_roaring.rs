@@ -286,6 +286,42 @@ fn a_rolled_back_session_leaves_the_index_as_it_was() {
     assert_index_matches(&store, "after rollback");
 }
 
+/// A `CREATE` after a `DELETE` in one session transaction must not take the
+/// deleted node's id. It did: `delete_node` put the id on the free list at
+/// once, the create popped it, and ROLLBACK then restored the deleted node
+/// into the slot and removed the slot as born, so the deleted node came back
+/// with the created node's labels, or not at all. The ids a transaction frees
+/// are now held back until it ends.
+#[test]
+fn a_delete_then_create_in_one_session_rolls_back_to_the_deleted_node() {
+    let mut store = GraphStore::new();
+    let keep = store.create_node_with_labels(vec![Label::new("B"), Label::new("D")]);
+    let other = store.create_node_with_labels(vec![Label::new("A")]);
+    let before = oracle(&store);
+
+    store.begin_session_transaction().expect("begin");
+    store.delete_node("default", keep).expect("delete");
+    let created = store.create_node_with_labels(vec![Label::new("A"), Label::new("C")]);
+    assert_ne!(created, keep, "a transaction reused an id it freed");
+    store.rollback_session_transaction().expect("rollback");
+
+    assert_eq!(oracle(&store), before);
+    assert!(store.get_node(created).is_none());
+    assert!(store.get_node(other).is_some());
+    assert_index_matches(&store, "after rollback");
+
+    // And once committed, the freed id is free again.
+    store.begin_session_transaction().expect("begin");
+    store.delete_node("default", keep).expect("delete");
+    store.commit_session_transaction().expect("commit");
+    let reused = store.create_node_with_labels(vec![Label::new("E")]);
+    assert!(
+        reused == keep || reused == created,
+        "a freed id is reused after commit: got {reused:?}"
+    );
+    assert_index_matches(&store, "after commit");
+}
+
 #[test]
 fn clear_empties_the_index_and_it_refills() {
     let mut store = GraphStore::new();
