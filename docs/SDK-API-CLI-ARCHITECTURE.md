@@ -192,6 +192,7 @@ sequenceDiagram
 | `shell` | Interactive REPL | `samyama-cli shell` |
 | `load <kg>` | Download a published KG snapshot, check its SHA-256, import it | `samyama-cli load cricket` |
 | `pull <kg>` | Download a published KG snapshot and check its SHA-256, keeping it as a file | `samyama-cli pull cricket` |
+| `eval-replay` | Replay recorded agent episodes (`SamyamaEnv::record`) and check each earns its recorded reward; no server | `samyama-cli eval-replay --snapshot g.sgsnap --tasks tasks.jsonl --trace trace.jsonl` |
 
 **Output formats:** `--format table` (default), `--format json`, `--format csv`
 
