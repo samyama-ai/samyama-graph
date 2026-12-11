@@ -1,0 +1,20 @@
+[package]
+name = "samyama-observability"
+version.workspace = true
+edition = "2021"
+authors = ["Samyama Graph Database Team"]
+description = "Observability data as a property graph: OpenTelemetry traces, Prometheus/OpenMetrics samples, Kubernetes objects and alerts, resolved to one set of entities"
+license = "Apache-2.0"
+repository = "https://github.com/samyama-ai/samyama-graph"
+readme = "README.md"
+keywords = ["observability", "opentelemetry", "prometheus", "kubernetes", "graph"]
+categories = ["parser-implementations", "data-structures"]
+
+# Deliberately free of the engine, so parsing is testable without building it.
+# The graph reaches the engine as Neo4j JSON lines through `samyama convert`;
+# that path is tested in crates/samyama-convert/tests/observability.rs.
+[dependencies]
+serde = "1.0"
+serde_json = "1.0"
+serde_yaml = "0.9"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
