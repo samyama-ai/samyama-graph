@@ -1,5 +1,5 @@
 //! Integration tests for typed + undirected `algo.shortestPath`, `algo.weightedPath`,
-//! and `algo.pageRank` (Gitea Samyama.ai/samyama-graph#53).
+//! and `algo.pageRank` (ALGO-01, ALGO-05).
 //!
 //! Reference numbers are verified directly against NetworkX (`nx.shortest_path_length`,
 //! `nx.dijkstra_path_length`, and `nx.pagerank` on an undirected `nx.Graph`).
@@ -32,7 +32,7 @@ fn refused(store: &mut GraphStore, engine: &QueryEngine, q: &str) -> String {
 /// - `MEMBER_OF`: `c1 -> c2` (w=3.0), reciprocal `c2 -> c1` (w=1.0), and `c3 -> c4` (w=2.5)
 /// - `HOME_BRANCH` hub edges connecting `c0 -> br`, `c4 -> br`, `c5 -> br` (so an unfiltered
 ///   undirected shortest path from `c0` to `c4` or `c5` would shortcut in 2 hops via `br`!).
-fn build_fcb_style_fixture() -> (GraphStore, QueryEngine, Vec<u64>) {
+fn build_banking_kg_fixture() -> (GraphStore, QueryEngine, Vec<u64>) {
     let mut store = GraphStore::new();
     let engine = QueryEngine::new();
     let rows = ok(
@@ -68,7 +68,7 @@ fn build_fcb_style_fixture() -> (GraphStore, QueryEngine, Vec<u64>) {
 
 #[test]
 fn typed_undirected_bfs_matches_networkx_and_excludes_hub_edges() {
-    let (mut store, engine, ids) = build_fcb_style_fixture();
+    let (mut store, engine, ids) = build_banking_kg_fixture();
 
     // Default (`undirected: false`) walks outgoing edges only: c4 -> c0 has no directed path.
     let directed_back = ok(
@@ -120,7 +120,7 @@ fn typed_undirected_bfs_matches_networkx_and_excludes_hub_edges() {
 
 #[test]
 fn typed_undirected_weighted_path_walks_reverse_stored_edges_and_excludes_hub() {
-    let (mut store, engine, ids) = build_fcb_style_fixture();
+    let (mut store, engine, ids) = build_banking_kg_fixture();
 
     // Reverse weighted walk from c4 -> c0 over ['OWNS', 'MEMBER_OF']:
     // c4 <-(2.5)- c3 <-(1.5)- c2 -(1.0)-> c1 <-(2.0)- c0 => total cost = 7.0 (ignoring 0.1+0.1=0.2 HOME_BRANCH shortcut!).
@@ -152,7 +152,7 @@ fn typed_undirected_weighted_path_walks_reverse_stored_edges_and_excludes_hub() 
 
 #[test]
 fn shortest_path_and_weighted_path_refuse_unknown_config_keys() {
-    let (mut store, engine, ids) = build_fcb_style_fixture();
+    let (mut store, engine, ids) = build_banking_kg_fixture();
     for q in [
         format!("CALL algo.shortestPath({}, {}, {{edgType: 'OWNS'}})", ids[0], ids[1]),
         format!("CALL algo.shortestPath({}, {}, {{direction: 'both'}})", ids[0], ids[1]),
@@ -165,7 +165,7 @@ fn shortest_path_and_weighted_path_refuse_unknown_config_keys() {
 
 #[test]
 fn undirected_pagerank_matches_networkx_and_is_invariant_to_edge_direction() {
-    let (mut store, engine, ids) = build_fcb_style_fixture();
+    let (mut store, engine, ids) = build_banking_kg_fixture();
 
     // Reference from `nx.pagerank(G_unw, alpha=0.85, max_iter=200, tol=1e-12)` on the 6-node undirected graph:
     // [0.1306087641, 0.2387824718, 0.2320913146, 0.2387824718, 0.1306087641, 0.0291262136]
@@ -225,12 +225,12 @@ fn undirected_pagerank_matches_networkx_and_is_invariant_to_edge_direction() {
     ok(
         &mut store,
         &engine,
-        "CREATE GRAPH PROJECTION fcb_w NODES :Customer RELATIONSHIPS :OWNS|:MEMBER_OF WEIGHT w",
+        "CREATE GRAPH PROJECTION banking_w NODES :Customer RELATIONSHIPS :OWNS|:MEMBER_OF WEIGHT w",
     );
     let w_rows = ok(
         &mut store,
         &engine,
-        "CALL algo.pageRank({graph: 'fcb_w', undirected: true, iterations: 100}) \
+        "CALL algo.pageRank({graph: 'banking_w', undirected: true, iterations: 100}) \
          YIELD node, score RETURN id(node) AS id, score",
     );
     let mut w_scores = HashMap::new();
