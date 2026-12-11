@@ -982,10 +982,10 @@ fn create_graph_projection_reads_every_filter() {
 #[test]
 fn create_graph_projection_reads_multiple_labels_types_and_per_type_weights() {
     match projection_ddl(
-        "CREATE GRAPH PROJECTION fcb NODES :Customer|:Beneficiary RELATIONSHIPS :OWNS|:BENEFICIAL_OWNER_OF|PLEDGED_TO WEIGHT {OWNS: pct, PLEDGED_TO: amount, *: fallback}",
+        "CREATE GRAPH PROJECTION banking NODES :Customer|:Beneficiary RELATIONSHIPS :OWNS|:BENEFICIAL_OWNER_OF|PLEDGED_TO WEIGHT {OWNS: pct, PLEDGED_TO: amount, *: fallback}",
     ) {
         GraphProjectionDdl::Create { name, spec, if_not_exists } => {
-            assert_eq!(name, "fcb");
+            assert_eq!(name, "banking");
             assert!(!if_not_exists);
             assert_eq!(
                 spec.node_labels.as_deref(),
