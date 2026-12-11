@@ -768,3 +768,399 @@ async fn mutate_persists_what_the_body_changed_and_returns_its_value() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].id, id);
 }
+
+// ---------------------------------------------------------------------------
+// #1716 criterion 3: a schema change an agent proposes is applied by an Admin,
+// recorded with a catalog diff, and reverted to exactly the catalog that was
+// there before. #2413 shipped these four routes with no test of any of them;
+// `cargo check` passing is not evidence that a revert restores anything.
+// ---------------------------------------------------------------------------
+
+/// sha256("other"), so a second credential is told apart by its secret rather
+/// than by the order the credentials happen to be in.
+const D2: &str = "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa";
+
+/// A server with an audit log, which is what the agent routes require, and the
+/// credentials the test needs. Returns the router and the log, because the log
+/// is where the change ids and the before/after images live.
+fn agent_server(
+    s: &Arc<RwLock<GraphStore>>,
+    path: &std::path::Path,
+    creds: Vec<Credential>,
+) -> (Router, Arc<AuditLog>) {
+    let log = Arc::new(AuditLog::open(path).unwrap());
+    let app = HttpServer::new(Arc::clone(s), 0)
+        .with_credentials(creds)
+        .with_audit_log(Arc::clone(&log))
+        .router();
+    (app, log)
+}
+
+#[tokio::test]
+async fn a_schema_proposal_applies_and_reverts_to_the_exact_prior_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store();
+    let (app, _log) = agent_server(
+        &s,
+        &dir.path().join("audit.log"),
+        vec![cred(&format!("svc:{D}"))],
+    );
+
+    let before = s.read().await.index_catalog();
+
+    // Propose. The diff is the point: an entry that records a call but no
+    // difference is what AI-11 was already failing on.
+    let (status, headers, body) = send(
+        app.clone(),
+        post_json(
+            "/api/agent/schema/proposals",
+            r#"{"agent_id":"agent-1","rationale":"index Pump.name for lookups",
+                "statement":"CREATE INDEX ON :Pump(name)"}"#,
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let proposal: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(proposal["status"], "proposed");
+    assert_eq!(proposal["requires_admin_approval"], true);
+    assert_eq!(
+        proposal["added"].as_array().unwrap().len(),
+        1,
+        "the proposal names the definition it would add: {body}"
+    );
+    assert!(
+        proposal["removed"].as_array().unwrap().is_empty(),
+        "{body}"
+    );
+    let proposal_id = proposal["proposal_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        headers
+            .get("x-samyama-change-id")
+            .map(|v| v.to_str().unwrap()),
+        Some(proposal_id.as_str()),
+        "the header is how a caller addresses the change it just made"
+    );
+
+    // Proposing changes nothing. A proposal that mutated the catalog would make
+    // the Admin approval decorative.
+    assert_eq!(
+        s.read().await.index_catalog(),
+        before,
+        "a proposal must not touch the live catalog"
+    );
+
+    let (status, _, body) = send(
+        app.clone(),
+        post_json(
+            &format!("/api/agent/schema/proposals/{proposal_id}/apply"),
+            "{}",
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let applied: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(applied["applied"], proposal_id.as_str());
+    let change_id = applied["change_id"].as_str().unwrap().to_string();
+    assert_ne!(
+        change_id, proposal_id,
+        "the applied change is its own record, not the proposal's"
+    );
+
+    let after = s.read().await.index_catalog();
+    assert_ne!(after, before, "apply has to actually change the catalog");
+
+    // The lookup route: an operator holding the header can read what changed.
+    let (status, _, body) = send(
+        app.clone(),
+        get(
+            &format!("/api/agent/changes/{change_id}"),
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let record: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(record["agent_id"], "agent-1");
+    assert_eq!(record["change_kind"], "schema");
+    assert_eq!(record["statement"], "CREATE INDEX ON :Pump(name)");
+    assert_ne!(
+        record["before"], record["after"],
+        "the two sides are what a diff is computed from: {body}"
+    );
+
+    // And the whole point of criterion 3.
+    let (status, _, body) = send(
+        app,
+        post_json(
+            &format!("/api/agent/changes/{change_id}/revert"),
+            "{}",
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        s.read().await.index_catalog(),
+        before,
+        "revert restores the exact catalog that was there before the apply"
+    );
+}
+
+#[tokio::test]
+async fn applying_a_schema_proposal_needs_an_admin_approver() {
+    // Propose is `Write` and apply is `Admin` on purpose. If a Write
+    // credential could apply its own proposal the approval step would be
+    // theatre, so this asserts the refusal AND that nothing was applied.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store();
+    let (app, _log) = agent_server(
+        &s,
+        &dir.path().join("audit.log"),
+        vec![cred(&format!("w:{D2}:roles=write"))],
+    );
+    let before = s.read().await.index_catalog();
+
+    let (status, _, body) = send(
+        app.clone(),
+        post_json(
+            "/api/agent/schema/proposals",
+            r#"{"agent_id":"agent-1","rationale":"why not",
+                "statement":"CREATE INDEX ON :Pump(name)"}"#,
+            Some("Bearer other"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a Write credential may propose: {body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, body) = send(
+        app,
+        post_json(
+            &format!("/api/agent/schema/proposals/{id}/apply"),
+            "{}",
+            Some("Bearer other"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        s.read().await.index_catalog(),
+        before,
+        "a refused apply must leave the catalog alone"
+    );
+}
+
+#[tokio::test]
+async fn a_schema_proposal_that_was_never_applied_cannot_be_reverted() {
+    // Reverting an unapplied proposal would otherwise "restore" a catalog that
+    // was never installed, which is a write dressed up as an undo.
+    let dir = tempfile::tempdir().unwrap();
+    let s = store();
+    let (app, _log) = agent_server(
+        &s,
+        &dir.path().join("audit.log"),
+        vec![cred(&format!("svc:{D}"))],
+    );
+
+    let (_, _, body) = send(
+        app.clone(),
+        post_json(
+            "/api/agent/schema/proposals",
+            r#"{"agent_id":"agent-1","rationale":"not approved",
+                "statement":"CREATE INDEX ON :Pump(name)"}"#,
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, _, body) = send(
+        app,
+        post_json(
+            &format!("/api/agent/changes/{id}/revert"),
+            "{}",
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["error"],
+        "a proposal cannot be reverted because it was not applied",
+        "asserted on the message, not the status: a 409 is also what a stale \
+         revert returns, so the status alone does not say which refusal fired"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_change_is_still_addressable_after_the_audit_log_is_reopened() {
+    // The images live in memory and are rebuilt by replaying the file, so a
+    // restart is the case where a revert silently stops being possible.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.log");
+    let s = store();
+    let (app, _log) = agent_server(&s, &path, vec![cred(&format!("svc:{D}"))]);
+
+    let (_, _, body) = send(
+        app.clone(),
+        post_json(
+            "/api/agent/schema/proposals",
+            r#"{"agent_id":"agent-1","rationale":"survive a restart",
+                "statement":"CREATE INDEX ON :Pump(name)"}"#,
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    let proposal_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, _, body) = send(
+        app,
+        post_json(
+            &format!("/api/agent/schema/proposals/{proposal_id}/apply"),
+            "{}",
+            Some("Bearer test"),
+        ),
+    )
+    .await;
+    let change_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["change_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reopened = AuditLog::open(&path).unwrap();
+    assert_eq!(reopened.unreadable_changes(), 0, "nothing was dropped");
+    let change = reopened
+        .change(&change_id)
+        .expect("the applied change is rebuilt from the log on reopen");
+    assert_eq!(change.change_kind.as_deref(), Some("schema"));
+    assert_eq!(change.agent_id.as_deref(), Some("agent-1"));
+    assert_ne!(change.before, change.after);
+}
+
+#[test]
+fn the_addressable_change_index_stays_bounded_as_the_log_grows() {
+    // An append-only log grows for the life of the deployment. Keyed by every
+    // change it ever held, this map grows with it, and the before/after images
+    // are the expensive part -- so the newest are kept and the oldest dropped.
+    let dir = tempfile::tempdir().unwrap();
+    let log = AuditLog::open(dir.path().join("audit.log")).unwrap();
+    let overflow = MAX_TRACKED_CHANGES + 10;
+    for i in 0..overflow {
+        log.register_change(AuditedChange {
+            statement: "CREATE INDEX ON :Pump(name)".to_string(),
+            agent_id: Some("agent-1".to_string()),
+            change_id: Some(format!("change-{i}")),
+            change_kind: Some("schema".to_string()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+            before: serde_json::json!({}),
+            after: serde_json::json!({ "n": i }),
+        });
+    }
+    assert_eq!(
+        log.tracked_changes(),
+        MAX_TRACKED_CHANGES,
+        "the index is capped, not unbounded"
+    );
+    assert!(
+        log.change(&format!("change-{}", overflow - 1)).is_some(),
+        "the newest change stays addressable"
+    );
+    assert!(
+        log.change("change-0").is_none(),
+        "the oldest is forgotten, so a lookup 404s instead of the process \
+         holding every image it has ever written"
+    );
+}
+
+#[test]
+fn an_entry_naming_a_change_that_cannot_be_read_back_is_counted_not_dropped() {
+    // A change recorded in the file but unreadable on reopen is a change
+    // nobody can revert. Passing over it quietly is the failure that matters.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.log");
+    std::fs::write(
+        &path,
+        concat!(
+            // An ordinary entry: no change_id, not a change, no complaint.
+            r#"{"at":"t","method":"POST","path":"/api/query","status":200}"#,
+            "\n",
+            // Names a change, but `node_ids` is not a list of ids.
+            r#"{"change_id":"c1","statement":"x","node_ids":"nope"}"#,
+            "\n",
+            // Not JSON at all -- a truncated tail after a crash.
+            "{\"change_id\":\"c2\",\n",
+        ),
+    )
+    .unwrap();
+
+    let log = AuditLog::open(&path).unwrap();
+    assert_eq!(
+        log.unreadable_changes(),
+        1,
+        "the entry that named a change and could not be read back is counted"
+    );
+    assert_eq!(log.tracked_changes(), 0);
+    assert!(log.change("c1").is_none());
+}
+
+#[test]
+fn required_role_gates_the_agent_change_and_schema_routes() {
+    use crate::auth::Role;
+    // Reverting is destructive and the lookup returns before/after images of
+    // whatever the agent touched, so both are Admin. Proposing is inert and is
+    // the one step an agent credential performs itself.
+    assert_eq!(
+        required_role(&Method::GET, "/api/agent/changes/abc"),
+        Role::Admin
+    );
+    assert_eq!(
+        required_role(&Method::POST, "/api/agent/changes/abc/revert"),
+        Role::Admin
+    );
+    assert_eq!(
+        required_role(&Method::POST, "/api/agent/schema/proposals"),
+        Role::Write
+    );
+    assert_eq!(
+        required_role(&Method::POST, "/api/agent/schema/proposals/abc/apply"),
+        Role::Admin
+    );
+}
+
+#[test]
+fn opening_an_audit_log_on_a_character_device_does_not_read_it_without_end() {
+    // The regression this is here for: #2413 replayed the log on open with
+    // `std::fs::read_to_string(&path)`. `--audit-log /dev/full` is a supported
+    // target -- `an_audit_log_on_a_full_disk_does_not_fail_the_request` relies
+    // on it -- and reading it yields zero bytes for ever, so `open` allocated
+    // until the machine ran out of memory. In CI the runner was OOM-killed,
+    // which surfaced as "The runner has received a shutdown signal" on both
+    // architectures and destroyed the job's logs with it, so three successive
+    // runs looked like infrastructure failures rather than this.
+    //
+    // There is no assertion on the contents because there are none to have.
+    // The property under test is that `open` RETURNS, bounded, so a test that
+    // hangs or is killed is this test failing.
+    let full = std::path::Path::new("/dev/full");
+    if !full.exists() {
+        return;
+    }
+    let log = AuditLog::open(full).expect("/dev/full accepts the open");
+    assert_eq!(
+        log.tracked_changes(),
+        0,
+        "a character device holds no replayable history"
+    );
+    assert_eq!(log.unreadable_changes(), 0);
+}

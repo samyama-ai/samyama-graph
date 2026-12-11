@@ -205,9 +205,16 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         || path == "/api/snapshot/import"
         || path == "/api/enrich/policy"
         || path == "/api/retract"
+        || path.starts_with("/api/agent/changes")
         || path == "/api/slowlog"
         || path.starts_with("/api/algorithms/running")
     {
+        return Role::Admin;
+    }
+    if path == "/api/agent/schema/proposals" && *method == Method::POST {
+        return Role::Write;
+    }
+    if path.starts_with("/api/agent/schema/") {
         return Role::Admin;
     }
     if *method == Method::POST
@@ -410,9 +417,12 @@ pub struct AuditedQuery {
 
 /// Entity-level details supplied by a handler that can describe an agent
 /// mutation without teaching the outer audit middleware to parse bodies.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AuditedChange {
     pub statement: String,
+    pub agent_id: Option<String>,
+    pub change_id: Option<String>,
+    pub change_kind: Option<String>,
     pub node_ids: Vec<u64>,
     pub edge_ids: Vec<u64>,
     pub before: serde_json::Value,
@@ -420,8 +430,8 @@ pub struct AuditedChange {
 }
 
 /// Request marker present only when the server has an audit log configured.
-#[derive(Clone, Copy, Debug)]
-pub struct AuditEnabled;
+#[derive(Clone, Debug)]
+pub struct AuditEnabled(pub Arc<AuditLog>);
 
 /// SHA-256 of a statement, hex. Enough to tell two writes apart or to match one
 /// against a known query, without the text, which carries the data. One
@@ -441,6 +451,54 @@ pub fn query_hash(query: &str) -> String {
 pub struct AuditLog {
     sink: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
     path: std::path::PathBuf,
+    changes: std::sync::Mutex<ChangeIndex>,
+}
+
+/// How many agent changes stay addressable for revert.
+///
+/// The audit log is append-only and grows for the life of a deployment, so a
+/// map keyed by every change it has ever recorded grows with it, and holding
+/// each one's before/after images is the expensive part. Revert exists for a
+/// change an operator is still reasoning about, which is a recent one, so the
+/// newest `MAX_TRACKED_CHANGES` stay addressable and older ones are forgotten.
+/// A lookup for a forgotten change then 404s, which is the honest answer; the
+/// alternative is a process whose memory is a function of its whole history.
+const MAX_TRACKED_CHANGES: usize = 4_096;
+
+/// The most bytes of an existing log that are replayed on open.
+///
+/// A bound rather than trust, because `open` is handed whatever path the
+/// operator passed `--audit-log`. `/dev/full` is a legitimate target -- it
+/// accepts the open and fails every write with ENOSPC, which is exactly the
+/// disk-full behaviour `an_audit_log_on_a_full_disk_does_not_fail_the_request`
+/// pins -- and reading it yields zero bytes without end. Replaying such a path
+/// unbounded exhausts the machine's memory; on a CI runner it takes the runner
+/// down with it, which reads as an infrastructure failure rather than a bug.
+const MAX_REPLAY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The addressable changes, newest-wins and bounded.
+#[derive(Default)]
+struct ChangeIndex {
+    by_id: std::collections::HashMap<String, AuditedChange>,
+    /// Insertion order, so the oldest can be dropped once the map is full.
+    order: std::collections::VecDeque<String>,
+    /// Lines that named a change and could not be read back into one.
+    unreadable_changes: usize,
+    /// Lines that were not JSON at all -- a truncated tail, most likely.
+    unreadable_lines: usize,
+}
+
+impl ChangeIndex {
+    fn insert(&mut self, id: String, change: AuditedChange) {
+        if self.by_id.insert(id.clone(), change).is_none() {
+            self.order.push_back(id);
+        }
+        while self.order.len() > MAX_TRACKED_CHANGES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.by_id.remove(&oldest);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -452,9 +510,89 @@ impl std::fmt::Debug for AuditLog {
 impl AuditLog {
     /// Open `path` for appending, creating it if absent.
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        use std::io::BufRead;
         let path = path.into();
+        let mut changes = ChangeIndex::default();
+        // Only a regular file within the bound is replayed. A character device
+        // accepts the open and never ends, so streaming it line by line
+        // exhausts memory just as surely as reading it whole: the bytes arrive
+        // with no newline to break on.
+        let replayable = std::fs::metadata(&path)
+            .map(|meta| meta.is_file() && meta.len() <= MAX_REPLAY_BYTES)
+            .unwrap_or(false);
+        let handle = if replayable { std::fs::File::open(&path).ok() } else { None };
+        if let Some(file) = handle {
+            // A line at a time, not `read_to_string`: the log is unbounded, and
+            // reading it whole would make start-up cost its entire history in
+            // memory even though only the newest entries are kept.
+            for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    changes.unreadable_lines += 1;
+                    continue;
+                };
+                // Most entries are ordinary requests carrying no `change_id`.
+                // Those are not changes, so passing over them loses nothing.
+                let Some(change_id) = entry.get("change_id").and_then(serde_json::Value::as_str) else { continue };
+                match serde_json::from_value::<AuditedChange>(serde_json::json!({
+                    "statement": entry.get("statement").cloned().unwrap_or(serde_json::Value::Null),
+                    "agent_id": entry.get("agent_id").cloned().unwrap_or(serde_json::Value::Null),
+                    "change_id": change_id,
+                    "change_kind": entry.get("change_kind").cloned().unwrap_or(serde_json::Value::Null),
+                    "node_ids": entry.get("node_ids").cloned().unwrap_or(serde_json::Value::Null),
+                    "edge_ids": entry.get("edge_ids").cloned().unwrap_or(serde_json::Value::Null),
+                    "before": entry.get("before").cloned().unwrap_or(serde_json::Value::Null),
+                    "after": entry.get("after").cloned().unwrap_or(serde_json::Value::Null),
+                })) {
+                    Ok(change) => changes.insert(change_id.to_string(), change),
+                    // A line that names a change and cannot be read back is a
+                    // change nobody can revert. Skipping it quietly is the
+                    // failure that matters, so it is counted and reported.
+                    Err(_) => changes.unreadable_changes += 1,
+                }
+            }
+        }
+        if changes.unreadable_changes > 0 {
+            tracing::warn!(
+                "{} entries in {} name an agent change that cannot be read back, so those changes cannot be reverted",
+                changes.unreadable_changes,
+                path.display(),
+            );
+        }
+        if changes.unreadable_lines > 0 {
+            tracing::warn!(
+                "{} lines in {} are not valid JSON and were passed over; the log has a hole",
+                changes.unreadable_lines,
+                path.display(),
+            );
+        }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self { sink: std::sync::Mutex::new(std::io::BufWriter::new(file)), path })
+        Ok(Self {
+            sink: std::sync::Mutex::new(std::io::BufWriter::new(file)),
+            path,
+            changes: std::sync::Mutex::new(changes),
+        })
+    }
+
+    /// How many entries named a change that could not be read back. Non-zero
+    /// means that many recorded changes are not revertable.
+    pub fn unreadable_changes(&self) -> usize {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).unreadable_changes
+    }
+
+    /// How many changes are addressable right now, at most `MAX_TRACKED_CHANGES`.
+    pub fn tracked_changes(&self) -> usize {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).by_id.len()
+    }
+
+    /// Keep the entity snapshots addressable for a safe revert. Records are
+    /// also written to the append-only audit file and reconstructed on reopen.
+    pub fn register_change(&self, change: AuditedChange) {
+        let Some(id) = change.change_id.clone() else { return };
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).insert(id, change);
+    }
+
+    pub fn change(&self, id: &str) -> Option<AuditedChange> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner()).by_id.get(id).cloned()
     }
 
     /// Record one entry. Failures are reported and do not fail the request:
@@ -488,6 +626,15 @@ impl AuditLog {
             // Details are present only for handlers that can supply an
             // entity-level diff. Ordinary Cypher literals remain out of logs.
             entry["statement"] = serde_json::json!(&change.statement);
+            if let Some(agent_id) = &change.agent_id {
+                entry["agent_id"] = serde_json::json!(agent_id);
+            }
+            if let Some(change_id) = &change.change_id {
+                entry["change_id"] = serde_json::json!(change_id);
+            }
+            if let Some(change_kind) = &change.change_kind {
+                entry["change_kind"] = serde_json::json!(change_kind);
+            }
             entry["node_ids"] = serde_json::json!(&change.node_ids);
             entry["edge_ids"] = serde_json::json!(&change.edge_ids);
             entry["before"] = change.before.clone();
@@ -556,13 +703,13 @@ async fn audit(
     use axum::http::Method;
 
     let method = req.method().clone();
-    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        return next.run(req).await;
-    }
     let path = req.uri().path().to_string();
 
     let mut req = req;
-    req.extensions_mut().insert(AuditEnabled);
+    req.extensions_mut().insert(AuditEnabled(Arc::clone(&log)));
+    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
     let res = next.run(req).await;
     // Read off the *response*: this layer is outermost, so the credential layer
     // has not run yet when the request passes through it on the way in.
@@ -1114,6 +1261,10 @@ impl HttpServer {
             .route("/api/enrich", post(enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
+            .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
+            .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
+            .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
+            .route("/api/agent/schema/proposals/:id/apply", post(super::handler::apply_agent_schema_proposal_handler))
             .route("/api/nlq", post(nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
