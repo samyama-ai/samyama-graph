@@ -53,6 +53,7 @@ eight of eighteen documents (#1450).
 - **[ACID-GUARANTEES.md](./ACID-GUARANTEES.md)** — the transaction model: MVCC, the logical WAL, what durability `SAMYAMA_FSYNC` does and does not buy, and why there is no Raft replication to rely on.
 - **[FAILURE-MODES.md](./FAILURE-MODES.md)** — how the engine behaves when things go wrong.
 - **[FAULT-INJECTION.md](./FAULT-INJECTION.md)** — the fault suites: failpoints at the WAL, RocksDB and snapshot boundaries, corrupted files, a seeded network simulation of the HTTP write path and LazyFS power loss; what runs on a PR and what nightly, and how to replay a seed.
+- **[CHANGE-DATA-CAPTURE.md](./CHANGE-DATA-CAPTURE.md)** — the durable per-tenant change feed: turning it on, reading `GET /api/cdc/events`, the event shapes, and what is guaranteed about order, commits, restarts and retention.
 - **[QUERY-MEMORY.md](./QUERY-MEMORY.md)** — heap a Cypher query uses while it runs: peak per workload, what is released after success, failure and timeout, behaviour under concurrency, and the CI regression gate.
 - **[SOC2-CONTROL-SET.md](./SOC2-CONTROL-SET.md)** — SOC 2 gap analysis (documented, not certified): access control, audit, change management, backup and incident response, each control with its evidence and its gap.
 - **[BI-CONNECTIVITY.md](./BI-CONNECTIVITY.md)** — connecting BI tools.
@@ -85,6 +86,7 @@ eight of eighteen documents (#1450).
 - **[ADR/](./ADR/)** — Architecture Decision Records. A record of why a decision was made *when it was made*; they are not refreshed, and old ones are not stale.
 - **[release-notes/](./release-notes/)** — per-release notes, current back to [1.7.0](./release-notes/1.7.0.md). Earlier tags (1.0.x, 1.1.0, 1.7.1) have none and are not back-filled.
 - **[demos/](./demos/)** — recordings used by the top-level README.
+- **[optimization/](./optimization/)** — [CEC2017.md](./optimization/CEC2017.md): every single-objective solver on CEC2017 at D10/D30/D50 with 30 seeds, the port's check against the organisers' code, and the generated results tables.
 
 ### Retired
 
@@ -106,4 +108,4 @@ Retired 2026-10-14 because it no longer described anything in the repository (#1
 
 ### Vector benchmark methodology
 
-- **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn and checkpoint methodology; documents distinguish implemented scope from measurements still required.
+- **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn, checkpoint methodology and the [biomedical-scale protocol](./benchmarks/biomedical-vectors.md) (#1281); documents distinguish implemented scope from measurements still required.

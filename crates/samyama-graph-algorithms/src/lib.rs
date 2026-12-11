@@ -1,5 +1,6 @@
 pub mod common;
 pub mod constrained_path;
+pub mod or_templates;
 pub mod cpu_fallback;
 #[cfg(feature = "gpu")]
 pub mod gpu_dispatch;
@@ -11,6 +12,7 @@ pub mod pagerank;
 pub mod guided_path;
 pub mod incremental;
 pub mod frontier;
+pub mod graphrag;
 pub mod progress;
 pub mod community;
 pub mod pathfinding;

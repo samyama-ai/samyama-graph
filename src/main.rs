@@ -852,10 +852,13 @@ fn cmd_convert(argv: &[String]) -> i32 {
              \x20                      [--missing-endpoints fail|placeholder|drop]\n\
              \x20                      [--report report.json] [--require-lossless]\n\
              \x20                      [--mapping mapping.yaml | --preset generic|skos|owl|samyama]\n\
+             \x20                      [--sgsnap-version 2|3]\n\
              \x20      samyama convert --formats\n\n\
              The format comes from each file's extension; --from / --to override it.\n\
              A path with no extension is a CSV directory.\n\
-             RDF input is mapped by --mapping or --preset (default: generic).\n\n{}",
+             RDF input is mapped by --mapping or --preset (default: generic).\n\
+             A .sgsnap output is written as v2 (gzip JSON lines) unless --sgsnap-version 3\n\
+             asks for the Parquet layout; any version is read.\n\n{}",
             convert::format_matrix()
         );
     };
@@ -870,7 +873,15 @@ fn cmd_convert(argv: &[String]) -> i32 {
     }
 
     // Flags that take a value, and the positional arguments around them.
-    const VALUED: [&str; 6] = ["--from", "--to", "--missing-endpoints", "--report", "--mapping", "--preset"];
+    const VALUED: [&str; 7] = [
+        "--from",
+        "--to",
+        "--missing-endpoints",
+        "--report",
+        "--mapping",
+        "--preset",
+        "--sgsnap-version",
+    ];
     let mut positional = Vec::new();
     let mut values = std::collections::HashMap::new();
     let mut require_lossless = false;
@@ -989,7 +1000,21 @@ fn cmd_convert(argv: &[String]) -> i32 {
 
     // Losses are judged here, after writing, so exit 1 means "converted, and
     // something was dropped" -- the report is still written.
-    let opts = Options { on_missing_endpoint, require_lossless: false, mapping };
+    let sgsnap_version = match values.get("--sgsnap-version").copied() {
+        None => None,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if samyama::snapshot::WRITABLE_VERSIONS.contains(&n) => Some(n),
+            _ => {
+                eprintln!("convert: --sgsnap-version is 2 or 3, not {v:?}");
+                return 2;
+            }
+        },
+    };
+    if sgsnap_version.is_some() && to != Format::Sgsnap {
+        eprintln!("convert: --sgsnap-version applies to .sgsnap output, not {to}");
+        return 2;
+    }
+    let opts = Options { on_missing_endpoint, require_lossless: false, mapping, sgsnap_version };
     let file = match std::fs::File::open(input) {
         Ok(f) => f,
         Err(e) => {
@@ -2371,6 +2396,12 @@ async fn start_server() {
             Some(p) => match samyama::auth::read_credentials(std::path::Path::new(&p)) {
                 Ok(c) => {
                     println!("HTTP API: {} credential(s) loaded from {p}", c.len());
+                    // A credential with retrieval rules (#2233): from here on a
+                    // query path that does not say whose rules apply cannot
+                    // retrieve, rather than retrieving with none.
+                    if c.iter().any(|c| c.rag_hide.is_some()) {
+                        samyama::query::executor::rag_policy::require_scope();
+                    }
                     c
                 }
                 Err(e) => {
@@ -2426,9 +2457,37 @@ async fn start_server() {
     // format mismatch looked exactly like an empty database (#1657). Starting
     // without the data is a choice an operator makes with `--ephemeral`, not
     // one the server makes for them.
+    // The change feed (#2025): `--cdc-retention <events>` or
+    // `SAMYAMA_CDC_RETENTION`, the events kept per tenant. Off (0) unless
+    // set: it costs a decode of each touched row and a second write per
+    // changed entity, which a deployment that never reads it should not pay.
+    let cdc_retention: u64 = {
+        let args: Vec<String> = std::env::args().collect();
+        let raw = args
+            .iter()
+            .position(|a| a == "--cdc-retention")
+            .map(|i| args.get(i + 1).cloned().unwrap_or_default())
+            .or_else(|| std::env::var("SAMYAMA_CDC_RETENTION").ok());
+        match raw {
+            None => 0,
+            Some(v) => match v.replace('_', "").parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!("FATAL: --cdc-retention expects a number of events, got {v:?}");
+                    std::process::exit(1);
+                }
+            },
+        }
+    };
     let persistence = if let Some(path) = &config.data_path {
         match samyama::PersistenceManager::new(path) {
-            Ok(pm) => Some(Arc::new(pm)),
+            Ok(pm) => {
+                if cdc_retention > 0 {
+                    pm.set_cdc_retention(cdc_retention);
+                    println!("Change data capture on, keeping {cdc_retention} events per tenant");
+                }
+                Some(Arc::new(pm))
+            }
             Err(e) => refuse_to_start(&format!(
                 "cannot open the data directory {}: {e}",
                 path

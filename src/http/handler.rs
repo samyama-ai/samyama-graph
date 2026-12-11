@@ -326,9 +326,8 @@ pub async fn export_handler(
             }
         }
         let _seeded = payload.seed.map(crate::query::executor::operator::statement_rng::seed);
-        let batch = state
-            .engine
-            .execute(&payload.query, &*store_guard)
+        let rag = crate::auth::rag_policy_of(subject.as_ref().map(|Extension(Subject(u))| u));
+        let batch = crate::query::executor::rag_policy::with(rag, || state.engine.execute(&payload.query, &*store_guard))
             .map(|mut b| {
                 crate::export::resolve_nodes(&mut b, &*store_guard);
                 b
@@ -753,6 +752,9 @@ async fn run_query(
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
         }
     }
+    // The caller's GraphRAG retrieval rules (#2233), applied around every
+    // execution below, on the thread that runs it.
+    let rag = crate::auth::rag_policy_of(subject.as_ref().map(|Extension(Subject(u))| u));
 
     // OSS serves exactly one graph. The `graph` argument used to be accepted and then
     // ignored: every read and write landed in the same store, so two datasets loaded into
@@ -797,11 +799,11 @@ async fn run_query(
     // that does not send `Accept: application/x-ndjson` gets the buffered JSON
     // envelope it always got. See `stream_query` for what the stream promises.
     if accepts_ndjson(&headers) {
-        return stream_query(&state, payload, params).await;
+        return stream_query(&state, payload, params, rag).await;
     }
 
     if let Some(tx) = payload.tx.as_deref() {
-        return query_in_transaction(&state, tx, &payload, &params).await;
+        return query_in_transaction(&state, tx, &payload, &params, rag).await;
     }
 
     // Asked of the parser, not of the query text. Two string matchers used to
@@ -855,13 +857,15 @@ async fn run_query(
                 } else {
                     None
                 };
-                let result = state.engine.execute_mut_with_params_within(
-                    &payload.query,
-                    store,
-                    &payload.graph,
-                    &params,
-                    time_limit,
-                );
+                let result = crate::query::executor::rag_policy::with(rag.clone(), || {
+                    state.engine.execute_mut_with_params_within(
+                        &payload.query,
+                        store,
+                        &payload.graph,
+                        &params,
+                        time_limit,
+                    )
+                });
                 stats.elapsed_ms = ms(started.elapsed());
                 if let (Some((log_start, before_version)), Some(agent_id)) =
                     (agent_log_start, payload.agent_id.as_deref())
@@ -918,7 +922,7 @@ async fn run_query(
         // the key carries the dialect. Bypassing is the conservative half of that:
         // a slower answer rather than a Cypher answer to a GQL question.
         let use_cache = use_cache && requested_dialect(&payload) == crate::query::Dialect::Cypher;
-        let result = if use_cache {
+        let result = crate::query::executor::rag_policy::with(rag.clone(), || if use_cache {
             match state.engine.execute_cached_with_params_within(
                 &payload.query,
                 &*store_guard,
@@ -939,7 +943,7 @@ async fn run_query(
                 time_limit,
                 requested_dialect(&payload),
             )
-        };
+        });
         stats.elapsed_ms = ms(started.elapsed());
         // Read while the guard is still held: taken afterwards it could name a
         // version this result was not computed against, which is worse than
@@ -1143,6 +1147,7 @@ async fn stream_query(
     state: &AppState,
     payload: QueryRequest,
     params: crate::query::BoundParams,
+    rag: std::sync::Arc<crate::query::executor::rag_policy::RagPolicy>,
 ) -> axum::response::Response {
     let refuse = |why: &str| {
         (
@@ -1219,7 +1224,8 @@ async fn stream_query(
 
         let mut started = false;
         let mut sent_rows = 0usize;
-        let outcome = engine.execute_streaming_with_params_within(
+        // On this blocking thread, where the statement runs (#2233).
+        let outcome = crate::query::executor::rag_policy::with(rag, || engine.execute_streaming_with_params_within(
             &query,
             &guard,
             &params,
@@ -1245,7 +1251,7 @@ async fn stream_query(
                 Ok(())
             },
             time_limit,
-        );
+        ));
         let notifications = crate::query::executor::operator::notifications::take();
         // The last row has been handed over: nothing the trailer says needs
         // the store, so writers may go before the consumer reads it.
@@ -1319,6 +1325,7 @@ async fn query_in_transaction(
     tx: &str,
     payload: &QueryRequest,
     params: &crate::query::BoundParams,
+    rag: std::sync::Arc<crate::query::executor::rag_policy::RagPolicy>,
 ) -> axum::response::Response {
     let mut sessions = state.transactions.lock().await;
     let past_deadline = match sessions.get_mut(tx) {
@@ -1339,7 +1346,7 @@ async fn query_in_transaction(
         .unwrap_or(false);
     let time_limit = state.query_time_limit(&payload.graph);
     let started = std::time::Instant::now();
-    let result = if is_write {
+    let result = crate::query::executor::rag_policy::with(rag, || if is_write {
         state.engine.execute_mut_with_params_within(
             &payload.query,
             store,
@@ -1351,7 +1358,7 @@ async fn query_in_transaction(
         state
             .engine
             .execute_with_params_within(&payload.query, store, params, time_limit)
-    };
+    });
     let stats = QueryStats { elapsed_ms: ms(started.elapsed()), is_write, ..QueryStats::default() };
     let props = result
         .as_ref()
@@ -1395,7 +1402,7 @@ fn render_row(
 /// Rust debug text of the value, not the value (API-04, #1728). A list or map
 /// written only of literals did not show it, because the parser folds those
 /// into one property value; anything built from an expression did.
-fn render_value(
+pub(crate) fn render_value(
     val: &Value,
     full_props: &HashMap<u64, HashMap<String, PropertyValue>>,
     nodes: &mut HashMap<String, serde_json::Value>,
@@ -1964,7 +1971,31 @@ pub fn parse_vm_rss(status: &str) -> Option<u64> {
 /// `?limit=N` on `GET /api/slowlog`.
 #[derive(Debug, Deserialize)]
 pub struct SlowlogParams {
+    #[serde(default, deserialize_with = "saturating_limit")]
     limit: Option<usize>,
+}
+
+/// A non-negative integer of any size, held as `usize` and saturating there
+/// (#2540).
+///
+/// The spec gives `limit` a minimum and no maximum, and the handler caps it at
+/// the ring's size anyway, so `?limit=99999999999999999999` asks for the whole
+/// ring. Read as plain `usize` it was a 400 instead: a request the spec calls
+/// valid, rejected, which is what SEC-API-FUZZ reports as ST202. Anything that
+/// is not a run of ASCII digits is still a 400.
+fn saturating_limit<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(s) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(serde::de::Error::custom(format!(
+            "limit must be a non-negative integer, got {s:?}"
+        )));
+    }
+    Ok(Some(s.parse::<usize>().unwrap_or(usize::MAX)))
 }
 
 /// `GET /api/slowlog` — the most recent queries past `SLOW_QUERY_MS`, newest
@@ -3835,7 +3866,30 @@ pub async fn import_json_handler(
 // ==================== Snapshot Handlers ====================
 
 /// POST /api/snapshot/export — export a .sgsnap snapshot
-pub async fn export_snapshot_handler(State(state): State<AppState>) -> impl IntoResponse {
+/// Query parameters for snapshot export.
+#[derive(Deserialize, Default)]
+pub struct SnapshotExportParams {
+    /// The `.sgsnap` version to write: 2 (gzip JSON lines, the default) or 3
+    /// (Parquet, #1099).
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+pub async fn export_snapshot_handler(
+    State(state): State<AppState>,
+    Query(params): Query<SnapshotExportParams>,
+) -> impl IntoResponse {
+    let opts = crate::snapshot::WriteOptions {
+        version: params.version.unwrap_or(crate::snapshot::format::SNAPSHOT_VERSION),
+        ..Default::default()
+    };
+    if !crate::snapshot::WRITABLE_VERSIONS.contains(&opts.version) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("version is 2 or 3, not {}", opts.version) })),
+        )
+            .into_response();
+    }
     let store_guard = crate::store_lock::read(&state.store).await;
 
     let mut buf = Vec::new();
@@ -3843,8 +3897,8 @@ pub async fn export_snapshot_handler(State(state): State<AppState>) -> impl Into
     // too, because a `.sgsnap` an operator cannot open without a key should not
     // be indistinguishable from one they can.
     let exported = match &state.snapshot_key {
-        None => crate::snapshot::export_tenant(&store_guard, &mut buf),
-        Some(k) => crate::snapshot::export_tenant_encrypted(&store_guard, &mut buf, k),
+        None => crate::snapshot::export_tenant_with_options(&store_guard, &mut buf, &opts),
+        Some(k) => crate::snapshot::export_tenant_encrypted_with_options(&store_guard, &mut buf, k, &opts),
     };
     match exported {
         Ok(stats) => {
@@ -3906,8 +3960,10 @@ pub async fn restore_snapshot_handler(
     Query(params): Query<SnapshotImportParams>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    // Read the snapshot file from multipart
+    // Read the snapshot file from multipart, and the optional `.sgqueries`
+    // sidecar the header links to (#2026).
     let mut snapshot_data: Option<Vec<u8>> = None;
+    let mut queries_data: Option<Vec<u8>> = None;
 
     // A read error used to end this loop as the end of the form would, so an
     // upload past the body limit or cut off in transit was answered "No file
@@ -3918,11 +3974,16 @@ pub async fn restore_snapshot_handler(
             Ok(None) => break,
             Err(e) => return snapshot_multipart_refusal("Failed to read multipart request", e),
         };
-        if field.name().unwrap_or("") == "file" {
-            match field.bytes().await {
+        match field.name().unwrap_or("") {
+            "file" => match field.bytes().await {
                 Ok(bytes) => snapshot_data = Some(bytes.to_vec()),
                 Err(e) => return snapshot_multipart_refusal("Failed to read file", e),
-            }
+            },
+            "queries" => match field.bytes().await {
+                Ok(bytes) => queries_data = Some(bytes.to_vec()),
+                Err(e) => return snapshot_multipart_refusal("Failed to read queries", e),
+            },
+            _ => {}
         }
     }
 
@@ -3947,10 +4008,63 @@ pub async fn restore_snapshot_handler(
     // A header that cannot be read is left to the import below to report: the
     // peek's checks are a subset of the import's, so anything that fails here
     // fails there too, and nothing is written either way.
-    if let Ok(header) = crate::snapshot::peek_header_maybe_encrypted(
+    let peeked = crate::snapshot::peek_header_maybe_encrypted(
         std::io::Cursor::new(&data),
         state.snapshot_key.as_deref(),
-    ) {
+    )
+    .ok();
+    let queries_link = peeked.as_ref().and_then(|h| h.queries.clone());
+
+    // A sidecar is checked, and parsed, before anything is written: a catalog
+    // that is not the one the header names answers questions about some other
+    // graph, and refusing it after the import would leave the data replaced
+    // and the catalog gone.
+    let sidecar = match (&queries_data, &queries_link) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return super::queries::refusal(
+                axum::http::StatusCode::CONFLICT,
+                "catalog_mismatch",
+                "a `queries` part was sent, but this snapshot's header links no catalog, \
+                 so there is nothing to check it against"
+                    .into(),
+                [("expected".to_string(), serde_json::Value::Null)]
+                    .into_iter()
+                    .collect(),
+            )
+        }
+        (Some(bytes), Some(link)) => {
+            if let Err(e) = crate::snapshot::verify::check_queries_ref(link, bytes) {
+                return super::queries::refusal(
+                    axum::http::StatusCode::CONFLICT,
+                    "catalog_mismatch",
+                    e,
+                    [
+                        ("expected".to_string(), json!(link.sha256)),
+                        (
+                            "got".to_string(),
+                            json!(crate::snapshot::verify::queries_sha256(bytes)),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                );
+            }
+            match super::queries::parse_catalog(bytes) {
+                Ok(c) => Some((bytes, c)),
+                Err(e) => {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "invalid_catalog",
+                        e,
+                        Default::default(),
+                    )
+                }
+            }
+        }
+    };
+
+    if let Some(header) = &peeked {
         if let Some(e) =
             state.quota_refuses(&default_graph(), header.node_count, header.edge_count)
         {
@@ -4070,6 +4184,20 @@ pub async fn restore_snapshot_handler(
                 None => (store_guard.rebuild_vector_index_full(), None),
             };
 
+            // The graph's data was replaced, so its catalog's questions are
+            // about a graph that is gone (#2026). The sidecar, checked above,
+            // takes its place.
+            let graph = default_graph();
+            super::queries::drop_catalog(&state.query_catalogs, &graph);
+            let loaded = sidecar
+                .map(|(bytes, c)| super::queries::install(&state.query_catalogs, &graph, bytes, c));
+            let queries = json!({
+                "linked": queries_link.is_some(),
+                "expected_file": queries_link.as_ref().map(|l| &l.file),
+                "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                "loaded": loaded.is_some(),
+            });
+
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
                     // The rows are in memory but not on disk. Said so here
@@ -4130,6 +4258,7 @@ pub async fn restore_snapshot_handler(
                     "failed": r.failed,
                     "conflicts": stats.index_conflicts,
                 })),
+                "queries": queries,
             }))
             .into_response()
         }
@@ -5414,6 +5543,7 @@ mod tests {
             persistence: None,
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         };
         let app = Router::new()
             .route("/api/query", post(query_handler))
@@ -5477,6 +5607,7 @@ mod tests {
             persistence: None,
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         };
         let app = Router::new()
             .route("/api/schema", get(schema_handler))
@@ -5532,6 +5663,7 @@ mod tests {
                 persistence: None,
             snapshot_key: None,
                 transactions: Default::default(),
+                query_catalogs: Default::default(),
             };
             let app = Router::new()
                 .route("/api/query", axum::routing::post(query_handler))
@@ -5657,6 +5789,7 @@ mod tests {
             persistence: None,
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         };
         let engine = state.engine.clone();
         let app = Router::new()
@@ -5739,6 +5872,7 @@ mod tests {
             persistence: None,
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         };
         let app = Router::new()
             .route("/api/query", axum::routing::post(query_handler))
@@ -5834,6 +5968,7 @@ mod tests {
             persistence: None,
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         }
     }
 
@@ -6451,6 +6586,7 @@ mod tests {
             persistence: Some(std::sync::Arc::clone(&pm)),
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         };
         let app = Router::new()
             .route("/api/query", post(query_handler))
@@ -6505,6 +6641,7 @@ mod tests {
             persistence: Some(std::sync::Arc::clone(&pm)),
             snapshot_key: None,
             transactions: Default::default(),
+            query_catalogs: Default::default(),
         };
         (state, pm, dir)
     }

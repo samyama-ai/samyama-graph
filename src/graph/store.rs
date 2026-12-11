@@ -2633,8 +2633,15 @@ NodeDeleted { id, .. } => {
     pub fn set_column_property(&mut self, node_id: NodeId, key: &str, value: PropertyValue) {
         self.bump_epoch();
         let idx = node_id.as_u64() as usize;
-        self.node_columns.set_property(idx, key, value.clone());
-        self.update_hierarchies_for_property(node_id, key, &value);
+        // The copy is for the hierarchy index alone. Without one it was a
+        // clone of every value written, a heap allocation per string, made
+        // to be dropped unread -- once per property on every bulk load (#329).
+        if self.hierarchy_index.is_empty() {
+            self.node_columns.set_property(idx, key, value);
+        } else {
+            self.node_columns.set_property(idx, key, value.clone());
+            self.update_hierarchies_for_property(node_id, key, &value);
+        }
     }
 
     /// Intern an edge type string → u16 index. Returns existing index if already interned.
