@@ -15,6 +15,7 @@ pub mod encryption;
 pub mod eval_gen;
 pub mod format;
 pub mod keys;
+pub mod mapping;
 pub mod persist;
 pub mod verify;
 pub mod results;
@@ -1336,20 +1337,50 @@ pub fn import_tenant_with_merge_policy(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    // `snapshot__io` (#2219): every import reaches here.
-    let started = std::time::Instant::now();
-    let mut counted = Counted { inner: reader, bytes: 0 };
-    let out = import_tenant_counted(store, &mut counted, dedup_keys, allow_conflicts, merge_edges);
-    crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
-    out
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None)
 }
 
-fn import_tenant_counted(
+/// Import with a rewrite applied to every node record before dedup sees it (#319).
+///
+/// This is how a reviewed entity mapping reaches the merge: the rewrite stamps
+/// matched nodes with a canonical id (and adds equivalent labels), and that id
+/// is passed as one more dedup key, so the ordinary dedup path does the
+/// merging. The rewrite must be deterministic; the import is only as
+/// reproducible as it is. See [`mapping`].
+pub fn import_tenant_with_node_rewrite(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
     allow_conflicts: bool,
     merge_edges: MergeEdges,
+    rewrite: &dyn Fn(&mut SnapshotNode),
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite))
+}
+
+fn import_counted(
+    store: &mut GraphStore,
+    reader: impl Read,
+    dedup_keys: &[&str],
+    allow_conflicts: bool,
+    merge_edges: MergeEdges,
+    rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    // `snapshot__io` (#2219): every import reaches here.
+    let started = std::time::Instant::now();
+    let mut counted = Counted { inner: reader, bytes: 0 };
+    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite);
+    crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
+    out
+}
+
+fn import_with_undo(
+    store: &mut GraphStore,
+    reader: impl Read,
+    dedup_keys: &[&str],
+    allow_conflicts: bool,
+    merge_edges: MergeEdges,
+    rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // A failed import used to leave whatever it had already applied in the graph: a
     // truncated snapshot returned "unexpected end of file" *and* several million nodes,
@@ -1359,7 +1390,7 @@ fn import_tenant_counted(
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
-    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, &mut created_nodes, &mut merged) {
+    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
         Ok(stats) => Ok(stats),
         Err(e) => {
             for undo in merged.into_iter().rev() {
@@ -1387,12 +1418,15 @@ enum MergeUndo {
     Property(NodeId, String),
 }
 
+// Each argument is one independent import option; bundling them would only rename the problem.
+#[allow(clippy::too_many_arguments)]
 fn import_tenant_inner(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
     allow_conflicts: bool,
     merge_edges: MergeEdges,
+    rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
     created_nodes: &mut Vec<crate::graph::NodeId>,
     merged: &mut Vec<MergeUndo>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
@@ -1522,7 +1556,11 @@ fn import_tenant_inner(
 
         if let ParsedRecord::Malformed(e) = record {
             return Err(e.into());
-        } else if let ParsedRecord::Node(snap_node) = record {
+        } else if let ParsedRecord::Node(mut snap_node) = record {
+            if let Some(rewrite) = rewrite {
+                rewrite(&mut snap_node);
+            }
+
             // A node with no labels is legal -- Neo4j allows it, `CREATE (n)`
             // makes one, and `create_node_with_labels` takes an empty
             // iterator. Defaulting to `""` and creating the node *with* that
