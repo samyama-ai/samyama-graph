@@ -95,7 +95,7 @@ The counterpart here is a statement, not a procedure, and is not aliased:
 | GDS | here |
 |---|---|
 | `gds.graph.project('social', 'Person', 'KNOWS')` | `CREATE GRAPH PROJECTION social NODES :Person RELATIONSHIPS :KNOWS` |
-| `gds.graph.project('fcb', ['Customer', 'Beneficiary'], ['OWNS', 'PLEDGED_TO'])` | `CREATE GRAPH PROJECTION fcb NODES :Customer\|:Beneficiary RELATIONSHIPS :OWNS\|:PLEDGED_TO` |
+| `gds.graph.project('banking', ['Customer', 'Beneficiary'], ['OWNS', 'PLEDGED_TO'])` | `CREATE GRAPH PROJECTION banking NODES :Customer\|:Beneficiary RELATIONSHIPS :OWNS\|:PLEDGED_TO` |
 | `gds.graph.project(..., {relationshipProperties: 'cost'})` | `... WEIGHT cost` (or per-type `WEIGHT {OWNS: pct, PLEDGED_TO: amount}`) |
 | `gds.pageRank.stream('social')` | `CALL algo.pageRank({graph: 'social'})` |
 | `gds.graph.list()` | `SHOW GRAPH PROJECTIONS` |
