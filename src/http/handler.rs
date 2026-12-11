@@ -4537,6 +4537,8 @@ pub async fn nlq_handler(
                     "model": model,
                     // From the translation cache: no model call, no tokens (AI-13).
                     "cached": t.cached,
+                    // How the model was held to its answer (EVAL-09, #1743).
+                    "decoding": t.decoding.as_str(),
                 })),
             )
                 .into_response()
