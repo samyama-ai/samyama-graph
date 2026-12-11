@@ -212,15 +212,20 @@ impl NodeIdSet {
             .chain(self.high.iter().map(|&v| NodeId::new(v)))
     }
 
-    /// At most `k` members spread evenly over the set, ascending.
+    /// At most `k` members spread over the set, ascending and deterministic.
     ///
-    /// The `i`-th is the member at rank `i * len / k`, found with a rank
-    /// select rather than by walking the set, so it costs `O(k)` selects
-    /// however large the set. Every member when `len <= k`.
+    /// The ranks are cut into `k` equal strata, `[i * len / k, (i + 1) *
+    /// len / k)`, and one member is taken from each at an offset given by a
+    /// hash of `i`. Each is found with a rank select rather than by walking
+    /// the set, so it costs `O(k)` selects however large the set. Every
+    /// member when `len <= k`.
     ///
-    /// For sampling statistics: the lowest `k` ids would be the oldest
+    /// For sampling statistics. The lowest `k` ids would be the oldest
     /// nodes, and a property that varies with insertion order would be
-    /// estimated from one end of its range.
+    /// estimated from one end of its range. A fixed stride instead aliases
+    /// with periodic data: 6,000 nodes sampled 1,000 ways is every 6th id, and
+    /// on a property set to `id % 4` it never sees an odd value. The hashed
+    /// offset breaks the period while the strata keep the spread.
     pub fn sample(&self, k: usize) -> impl Iterator<Item = NodeId> + '_ {
         let len = self.len();
         let take = len.min(k);
@@ -230,7 +235,11 @@ impl NodeIdSet {
                 i
             } else {
                 // `u128` so `i * len` cannot overflow.
-                ((i as u128 * len as u128) / k as u128) as usize
+                let start = (i as u128 * len as u128) / k as u128;
+                let end = ((i as u128 + 1) * len as u128) / k as u128;
+                // `len > k`, so every stratum holds at least one rank.
+                let width = (end - start).max(1);
+                (start + u128::from(Self::mix(i as u64)) % width) as usize
             };
             if (rank as u64) < low_len {
                 self.low
@@ -243,6 +252,15 @@ impl NodeIdSet {
                     .map(|&v| NodeId::new(v))
             }
         })
+    }
+
+    /// SplitMix64's finaliser: a fixed, well-spread hash of a stratum index.
+    #[inline]
+    fn mix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
     }
 
     /// The members of every set in `sets`, ascending. Empty for no sets.
@@ -512,10 +530,12 @@ mod tests {
         assert_eq!(got.len(), 1_000);
         assert!(got.windows(2).all(|w| w[0] < w[1]), "ascending, no repeats");
         assert!(got.iter().all(|id| set.contains(id)));
-        // Rank i * len / k: the first is the smallest member and the last is
-        // within one stride of the largest, not the thousandth-smallest.
-        assert_eq!(got[0], NodeId::new(0));
-        assert!(got[999].as_u64() > 59_000, "{:?}", got[999]);
+        // One per stratum of 20 ranks (60 ids): the first is in the lowest
+        // stratum and the last in the highest, not the thousandth-smallest.
+        assert!(got[0].as_u64() < 60, "{:?}", got[0]);
+        assert!(got[999].as_u64() >= 59_940, "{:?}", got[999]);
+        // Deterministic: the same set samples the same members.
+        assert_eq!(set.sample(1_000).collect::<Vec<_>>(), got);
         // A set no larger than k is returned whole.
         let small: NodeIdSet = ids(&[4, 9, wide + 7]).into_iter().collect();
         assert_eq!(
@@ -523,5 +543,19 @@ mod tests {
             ids(&[4, 9, wide + 7])
         );
         assert_eq!(NodeIdSet::new().sample(10).count(), 0);
+    }
+
+    #[test]
+    fn a_sample_does_not_alias_with_periodic_data() {
+        // 6,000 ids sampled 1,000 ways: a fixed stride of 6 sees only even
+        // residues mod 4, so `g = id % 4` estimated `g = 1` at zero.
+        let set: NodeIdSet = (0..6_000u64).map(NodeId::new).collect();
+        let mut by_residue = [0usize; 4];
+        for id in set.sample(1_000) {
+            by_residue[(id.as_u64() % 4) as usize] += 1;
+        }
+        for (r, &n) in by_residue.iter().enumerate() {
+            assert!((150..=350).contains(&n), "residue {r}: {by_residue:?}");
+        }
     }
 }
