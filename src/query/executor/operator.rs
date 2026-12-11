@@ -9576,10 +9576,20 @@ impl ExpandOperator {
         // The bound side of each target comparison, read once for this row
         // rather than once per edge. One that cannot be evaluated is dropped
         // here and left to the filter, which raises whatever it raises.
-        let comparisons: Vec<(&TargetComparison, Value)> = self
+        //
+        // The target's column is looked up by name here too, once per row: per
+        // candidate it was a string hash and compare, ~8% of LDBC BI-17 (#2248).
+        let comparisons: Vec<(
+            &TargetComparison,
+            Value,
+            Option<crate::graph::storage::columnar::ColumnId>,
+        )> = self
             .target_comparisons
             .iter()
-            .filter_map(|c| Some((c, eval_expression(&c.bound, record, store).ok()?)))
+            .filter_map(|c| {
+                let bound = eval_expression(&c.bound, record, store).ok()?;
+                Some((c, bound, store.node_columns.column_id(&c.property)))
+            })
             .collect();
         let keeps = |target: NodeId, eid: crate::graph::EdgeId| -> bool {
             // The induced-edge rule: the type and the far end in the view.
@@ -9638,9 +9648,45 @@ impl ExpandOperator {
             // Read and compared exactly as the filter does -- `resolve_property`
             // is what `read_property` returns for a node -- so a row is dropped
             // here only when the filter would drop it too.
-            for (c, bound) in &comparisons {
-                let own =
-                    Value::Property(Value::NodeRef(target).resolve_property(&c.property, store));
+            for (c, bound, column) in &comparisons {
+                // What `resolve_property` returns for a node: the column value,
+                // else the row's (`GraphStore::node_property`), else null.
+                let own = match column {
+                    Some(id) => {
+                        let v = store.node_columns.get_by_id(*id, target.as_u64() as usize);
+                        if v.is_null() {
+                            store
+                                .get_node(target)
+                                .and_then(|n| n.get_property(&c.property).cloned())
+                                .unwrap_or(PropertyValue::Null)
+                        } else {
+                            v
+                        }
+                    }
+                    None => Value::NodeRef(target).resolve_property(&c.property, store),
+                };
+                // Two integers -- every LDBC id -- compare directly; anything
+                // else goes through `eval_binary_op` exactly as before.
+                if let (PropertyValue::Integer(o), Value::Property(PropertyValue::Integer(b))) =
+                    (&own, bound)
+                {
+                    let (l, r) = if c.target_on_left { (*o, *b) } else { (*b, *o) };
+                    let holds = match c.op {
+                        BinaryOp::Lt => Some(l < r),
+                        BinaryOp::Le => Some(l <= r),
+                        BinaryOp::Gt => Some(l > r),
+                        BinaryOp::Ge => Some(l >= r),
+                        BinaryOp::Eq => Some(l == r),
+                        BinaryOp::Ne => Some(l != r),
+                        _ => None,
+                    };
+                    match holds {
+                        Some(false) => return false,
+                        Some(true) => continue,
+                        None => {}
+                    }
+                }
+                let own = Value::Property(own);
                 let (l, r) = if c.target_on_left {
                     (own, bound.clone())
                 } else {
@@ -31389,6 +31435,49 @@ mod expand_bound_comparison_reads {
         // Pushed: `a.p` once per `a`, `b.p` once per edge during the walk, and
         // the residual filter reads both again for the rows that survive.
         assert_eq!(pushed, NODES + edges + 2 * kept);
+    }
+
+    /// The integer fast path answers what `eval_binary_op` answers, and every
+    /// other pairing still goes through it: integers, floats, strings,
+    /// booleans and a missing value, against each operator, pushed into the
+    /// walk and evaluated after a `WITH` that stops the push (#2248).
+    #[test]
+    fn mixed_types_compare_the_same_pushed_or_not() {
+        const NODES: usize = 120;
+        let mut store = GraphStore::new();
+        let ns: Vec<NodeId> = (0..NODES).map(|_| store.create_node("N")).collect();
+        for (i, &n) in ns.iter().enumerate() {
+            let v = match i % 6 {
+                0 | 1 => PropertyValue::Integer((i * 37 % 50) as i64),
+                2 => PropertyValue::Float((i * 37 % 50) as f64 + 0.5),
+                3 => PropertyValue::String(format!("{}", i % 50)),
+                4 => PropertyValue::Boolean(i % 2 == 0),
+                _ => continue, // no `p` at all
+            };
+            store.set_node_property("default", n, "p", v).unwrap();
+        }
+        for i in 0..NODES {
+            for d in 1..=5 {
+                store
+                    .create_edge(ns[i], ns[(i + d * 13) % NODES], "R")
+                    .unwrap();
+            }
+        }
+        for op in ["<", "<=", ">", ">=", "=", "<>"] {
+            for (l, r) in [("b.p", "a.p"), ("a.p", "b.p")] {
+                let (pushed, _) = run(
+                    &store,
+                    &format!("MATCH (a:N)-[:R]->(b:N) WHERE {l} {op} {r} RETURN count(*) AS n"),
+                );
+                let (after, _) = run(
+                    &store,
+                    &format!(
+                        "MATCH (a:N)-[:R]->(b:N) WITH a, b WHERE {l} {op} {r} RETURN count(*) AS n"
+                    ),
+                );
+                assert_eq!(pushed, after, "`{l} {op} {r}`");
+            }
+        }
     }
 }
 
