@@ -943,7 +943,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
 pub const KNOWN_OTHER_PROCEDURES: &[&str] =
-    &["ai.rag.retrieve", "ai.rag.withheld", "eval.checkConsistency"];
+    &["ai.rag.retrieve", "ai.rag.withheld", "ai.rag.verify_or_refuse", "eval.checkConsistency"];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
@@ -952,6 +952,7 @@ pub fn unknown_procedure_message(name: &str) -> String {
         .iter()
         .chain(KNOWN_OTHER_PROCEDURES)
         .chain(super::feature_ops::FeatureProcedure::NAMES)
+        .chain(super::memory_ops::MemoryProcedure::NAMES)
         .copied();
     match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),
@@ -3204,7 +3205,13 @@ impl QueryPlanner {
         // 2. Handle CALL if present
         if let Some(call_clause) = &query.call_clause {
             let scope = Self::vector_hierarchy_scope(query, call_clause, store);
-            let pushdown = Self::vector_call_pushdown(query, call_clause, scope.is_some());
+            // With a MATCH that is not just the hierarchy anchor, the MATCH
+            // and its WHERE decide which nodes count towards k (#2256).
+            let pushdown = if query.match_clauses.is_empty() || scope.is_some() {
+                Self::vector_call_pushdown(query, call_clause, scope.is_some())
+            } else {
+                self.vector_match_pushdown(query, call_clause)
+            };
             let call_op = self.plan_call_filtered(call_clause, store, pushdown, scope)?;
             if let Some(existing_op) = operator {
                 // Check for shared variables to decide between Join and Cartesian Product
@@ -4242,6 +4249,20 @@ impl QueryPlanner {
             )?));
         }
 
+        // Agent memory: remember, recall and decision traces (#2099).
+        if let Some(procedure) = super::memory_ops::MemoryProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::memory_ops::MemoryOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
         // BM25 + vector + local expansion, fused and reranked (#1279).
         if super::hybrid_ops::is_procedure(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -4299,6 +4320,19 @@ impl QueryPlanner {
             return Ok(Box::new(
                 super::consistency_ops::ConsistencyCheckOperator::new(rules, &yields)?,
             ));
+        }
+
+        // The check-or-refuse gate over a retrieval's evidence (#2234).
+        if call_clause.procedure_name == super::rag_verify::NAME {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::rag_verify::RagVerifyOperator::new(
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
         }
 
         if call_clause.procedure_name == super::rag_ops::NAME
@@ -11116,13 +11150,144 @@ impl QueryPlanner {
         if !Self::can_pushdown_match(&query.match_clauses[0], &yielded) {
             return Ok(None);
         }
-        let mut call_op = self.plan_call(call, store)?;
+        let pushdown = self.vector_match_pushdown(query, call);
+        let mut call_op = self.plan_call_filtered(call, store, pushdown, None)?;
         let required: Vec<MatchClause> =
             query.match_clauses.iter().filter(|mc| !mc.optional).cloned().collect();
         if let Some(pred) = self.bound_node_constraints(&required, &yielded) {
             call_op = Box::new(FilterOperator::new(call_op, pred));
         }
         Ok(Some((call_op, yielded)))
+    }
+
+    /// What a vector search followed by a MATCH can apply itself, so the
+    /// nodes it counts towards k are ones that can yield a row (#2256). Used
+    /// both when the search seeds the MATCH (`vector_call_seed`) and when the
+    /// two are joined.
+    ///
+    /// `CALL ... YIELD node, score MATCH (node)-[:T]->(c) WHERE node.topic = 0`
+    /// used to take the k nearest of all nodes and filter them afterwards:
+    /// at 2% selectivity and k = 200, about four rows survived. #1969 made a
+    /// WHERE directly on the CALL decide which nodes count towards k; this
+    /// does the same for the WHERE of a MATCH that follows it. Three parts:
+    ///
+    /// - conjuncts of the WHERE that name only the yielded node;
+    /// - the labels and inline properties the MATCH gives that node;
+    /// - with a single MATCH clause, the clause itself as an existence test
+    ///   on the node, with the conjuncts that name only its variables:
+    ///   `EXISTS { (node)-[:TAGGED_WITH]->(c), (r {code: 'C1'}) WHERE
+    ///   subsumes(c, r) }`. A node for which that is false yields no row.
+    ///
+    /// The MATCH and the whole WHERE still run above the search, so no row
+    /// passes that did not before; the search only stops spending its k on
+    /// nodes the MATCH would drop. Nothing is pushed when any MATCH is
+    /// OPTIONAL (its WHERE does not remove rows) or a WITH follows the CALL
+    /// (a WITH keeps the k it was handed, as before), and no conjunct that
+    /// is volatile or a full-body `EXISTS` (planned as a semi-join, #1211).
+    fn vector_match_pushdown(&self, query: &Query, call: &CallClause) -> Option<Expression> {
+        if call.procedure_name != "db.index.vector.queryNodes"
+            || query.with_clause.is_some()
+            || query.match_clauses.iter().any(|mc| mc.optional)
+        {
+            return None;
+        }
+        let node_var = Self::vector_node_var(call);
+        let only_node: HashSet<String> = std::iter::once(node_var.clone()).collect();
+        let vars_of = |e: &Expression| {
+            let mut vars = HashSet::new();
+            Self::collect_expression_variables(e, &mut vars);
+            vars
+        };
+        let conjuncts: Vec<Expression> = query
+            .where_clause
+            .as_ref()
+            .map(|wc| flatten_and_predicates(&wc.predicate))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !is_volatile(c) && exists_body_of(c).is_none())
+            .collect();
+
+        let mut parts: Vec<Expression> = conjuncts
+            .iter()
+            .filter(|c| vars_of(c) == only_node)
+            .cloned()
+            .collect();
+        if let Some(pred) = self.bound_node_constraints(&query.match_clauses, &only_node) {
+            parts.push(pred);
+        }
+        if let [mc] = query.match_clauses.as_slice() {
+            if let Some(reach) = Self::vector_seed_reach(mc, &node_var, &conjuncts, &vars_of) {
+                parts.push(reach);
+            }
+        }
+        parts.into_iter().reduce(|left, right| Expression::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        })
+    }
+
+    /// The one MATCH clause after a vector search as an `EXISTS` on the
+    /// yielded node (#2256), with the WHERE conjuncts that name only the
+    /// clause's own variables. `None` when the clause names nothing but the
+    /// node, or has a shape an `EXISTS` does not evaluate the same way: a
+    /// path variable, a shortest-path form, or a written restrictor or
+    /// selector.
+    fn vector_seed_reach(
+        mc: &MatchClause,
+        node_var: &str,
+        conjuncts: &[Expression],
+        vars_of: &dyn Fn(&Expression) -> HashSet<String>,
+    ) -> Option<Expression> {
+        let mut pattern_vars: HashSet<String> = HashSet::new();
+        for path in &mc.pattern.paths {
+            if path.path_variable.is_some()
+                || !matches!(path.path_type, PathType::Normal)
+                || path.restrictor_explicit
+                || !matches!(path.selector, PathSelector::All)
+            {
+                return None;
+            }
+            // An inline property given by an expression can name a variable
+            // bound outside the clause, which the `EXISTS` would not have.
+            let computed = |exprs: &Option<HashMap<String, Expression>>| exprs.as_ref().is_some_and(|e| !e.is_empty());
+            if computed(&path.start.property_exprs)
+                || path
+                    .segments
+                    .iter()
+                    .any(|s| computed(&s.node.property_exprs) || computed(&s.edge.property_exprs))
+            {
+                return None;
+            }
+            pattern_vars.extend(path.start.variable.iter().cloned());
+            for seg in &path.segments {
+                pattern_vars.extend(seg.node.variable.iter().cloned());
+                pattern_vars.extend(seg.edge.variable.iter().cloned());
+            }
+        }
+        let has_segments = mc.pattern.paths.iter().any(|p| !p.segments.is_empty());
+        if !pattern_vars.contains(node_var) || (pattern_vars.len() == 1 && !has_segments) {
+            return None;
+        }
+        let local = conjuncts
+            .iter()
+            .filter(|c| {
+                let vars = vars_of(c);
+                !vars.is_empty() && vars.is_subset(&pattern_vars)
+            })
+            .cloned()
+            .reduce(|left, right| Expression::Binary {
+                left: Box::new(left),
+                op: BinaryOp::And,
+                right: Box::new(right),
+            });
+        Some(Expression::ExistsSubquery {
+            pattern: mc.pattern.clone(),
+            where_clause: local.map(|predicate| Box::new(WhereClause { predicate })),
+            bare_pattern: false,
+            count: false,
+            body: None,
+        })
     }
 
     /// The labels and inline properties `clauses` give a variable already in
