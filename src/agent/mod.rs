@@ -2,6 +2,7 @@
 //!
 //! Implements agents that can use tools to enrich the graph.
 
+pub mod consolidate;
 pub mod enrich;
 pub mod executor;
 pub mod memory;
@@ -389,6 +390,7 @@ mod tests {
     #[test]
     fn no_agent_writer_takes_the_write_lock_outside_the_persisted_writer() {
         let sources = [
+            ("consolidate.rs", include_str!("consolidate.rs")),
             ("enrich.rs", include_str!("enrich.rs")),
             ("executor.rs", include_str!("executor.rs")),
             ("memory.rs", include_str!("memory.rs")),

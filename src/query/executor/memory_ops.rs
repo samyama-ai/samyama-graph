@@ -8,11 +8,15 @@
 //! | `agent.memory.recall(query_text, query_embedding, session_filter, temporal_as_of, k, max_hops)` | `node, score, memory_tier, provenance_episode` | no |
 //! | `agent.memory.record_decision(session_id, parent_step_id, action, rationale, evidence_node_ids, outcome)` | `decision_node_id, trace_id` | yes |
 //! | `agent.memory.inspect_trace(trace_id)` | `step_order, decision_node, retrieved_context_nodes, tool_calls, causal_edges` | no |
+//! | `agent.memory.consolidate(session_filter, min_support, min_reward, dry_run, options)` | `run_id, dry_run, consolidated_episodes, new_semantic_facts, updated_semantic_facts, new_procedural_rules, updated_procedural_rules, remaining_episodes` | yes |
+//! | `agent.memory.undo_consolidation(run_id)` | `run_id, deleted_rules, deleted_edges, restored_properties` | yes |
 //!
 //! Arguments after the first may be left out or passed as `null`.
 //!
 //! - `episode` is the content as a string, or a map with `content` and any of
-//!   `agent_id`, `user_id`, `namespace`, `observed_at`.
+//!   `agent_id`, `user_id`, `namespace`, `observed_at`, and for
+//!   consolidation (#2132) `task`, `tools` (the tool names called, in order),
+//!   `reward` (0 to 1) and `latency_ms`.
 //! - `entities` is a list of names, or of maps with `name` and any of `kind`
 //!   and `id` (an existing node, or its id, that the name stands for).
 //! - `relations` is a list of maps with `subject`, `relation`, `object` and
@@ -21,6 +25,13 @@
 //! - `record_decision` takes an optional seventh argument, `trace_id`, for a
 //!   first step in a named trace; a step with a parent joins the parent's.
 //! - Times are epoch milliseconds or a temporal value.
+//! - `consolidate` (#2132, [`crate::agent::consolidate`]) distils the
+//!   statement tenant's episodes into promoted facts and procedural rules.
+//!   `session_filter` is a session id or a list of them; `min_support` and
+//!   `min_reward` gate a rule; `dry_run` plans and writes nothing. `options`
+//!   is a map with any of `namespace`, `min_sources`, `max_episodes`,
+//!   `min_age_ms`, `independent_by` (`'session'`, `'agent'` or `'user'`) and
+//!   `default_confidence`. `undo_consolidation` undoes a run by its id.
 //!
 //! The two that write are routed to the write path by `Query::is_write`, and
 //! run inside the statement's transaction: the RESP and HTTP paths persist
@@ -45,6 +56,8 @@ pub enum MemoryProcedure {
     Recall,
     RecordDecision,
     InspectTrace,
+    Consolidate,
+    UndoConsolidation,
 }
 
 impl MemoryProcedure {
@@ -57,6 +70,10 @@ impl MemoryProcedure {
                 Some(Self::RecordDecision)
             }
             "agent.memory.inspect_trace" | "agent.memory.inspecttrace" => Some(Self::InspectTrace),
+            "agent.memory.consolidate" => Some(Self::Consolidate),
+            "agent.memory.undo_consolidation" | "agent.memory.undoconsolidation" => {
+                Some(Self::UndoConsolidation)
+            }
             _ => None,
         }
     }
@@ -67,6 +84,8 @@ impl MemoryProcedure {
         "agent.memory.recall",
         "agent.memory.record_decision",
         "agent.memory.inspect_trace",
+        "agent.memory.consolidate",
+        "agent.memory.undo_consolidation",
     ];
 
     pub fn name(self) -> &'static str {
@@ -75,12 +94,17 @@ impl MemoryProcedure {
             Self::Recall => "agent.memory.recall",
             Self::RecordDecision => "agent.memory.record_decision",
             Self::InspectTrace => "agent.memory.inspect_trace",
+            Self::Consolidate => "agent.memory.consolidate",
+            Self::UndoConsolidation => "agent.memory.undo_consolidation",
         }
     }
 
     /// Whether it writes, and so needs the write path.
     pub fn writes(self) -> bool {
-        matches!(self, Self::Remember | Self::RecordDecision)
+        matches!(
+            self,
+            Self::Remember | Self::RecordDecision | Self::Consolidate | Self::UndoConsolidation
+        )
     }
 
     pub fn columns(self) -> &'static [&'static str] {
@@ -95,6 +119,22 @@ impl MemoryProcedure {
                 "tool_calls",
                 "causal_edges",
             ],
+            Self::Consolidate => &[
+                "run_id",
+                "dry_run",
+                "consolidated_episodes",
+                "new_semantic_facts",
+                "updated_semantic_facts",
+                "new_procedural_rules",
+                "updated_procedural_rules",
+                "remaining_episodes",
+            ],
+            Self::UndoConsolidation => &[
+                "run_id",
+                "deleted_rules",
+                "deleted_edges",
+                "restored_properties",
+            ],
         }
     }
 
@@ -105,6 +145,8 @@ impl MemoryProcedure {
             Self::Recall => 6,
             Self::RecordDecision => 7,
             Self::InspectTrace => 1,
+            Self::Consolidate => 5,
+            Self::UndoConsolidation => 1,
         }
     }
 }
@@ -282,7 +324,25 @@ impl Arg<'_> {
     }
 }
 
-const EPISODE_KEYS: &[&str] = &["content", "agent_id", "user_id", "namespace", "observed_at"];
+const EPISODE_KEYS: &[&str] = &[
+    "content",
+    "agent_id",
+    "user_id",
+    "namespace",
+    "observed_at",
+    "task",
+    "tools",
+    "reward",
+    "latency_ms",
+];
+const CONSOLIDATE_OPTION_KEYS: &[&str] = &[
+    "namespace",
+    "min_sources",
+    "max_episodes",
+    "min_age_ms",
+    "independent_by",
+    "default_confidence",
+];
 const ENTITY_KEYS: &[&str] = &["name", "kind", "id"];
 const RELATION_KEYS: &[&str] = &[
     "subject",
@@ -396,6 +456,16 @@ impl MemoryOperator {
                 episode.user_id = field("user_id").string()?;
                 episode.namespace = field("namespace").string()?;
                 episode.observed_at = field("observed_at").millis()?;
+                episode.task = field("task").string()?;
+                let tools = field("tools");
+                for tool in tools.list()? {
+                    match tool {
+                        Value::Property(PropertyValue::String(name)) => episode.tools.push(name),
+                        _ => return Err(tools.bad("a list of tool names")),
+                    }
+                }
+                episode.reward = field("reward").float()?;
+                episode.latency_ms = field("latency_ms").float()?;
             }
         }
 
@@ -490,6 +560,78 @@ impl MemoryOperator {
             as_of: a[3].millis()?,
             k: a[4].non_negative()?.unwrap_or(defaults.k),
             max_hops: a[5].non_negative()?.unwrap_or(defaults.max_hops),
+            include_consolidated: defaults.include_consolidated,
+        })
+    }
+
+    fn consolidate_params(
+        &self,
+        store: &GraphStore,
+    ) -> ExecutionResult<crate::agent::consolidate::ConsolidateParams> {
+        let call = self.procedure.name();
+        let a = self.arguments(
+            store,
+            &[
+                "session_filter",
+                "min_support",
+                "min_reward",
+                "dry_run",
+                "options",
+            ],
+        )?;
+        let sessions = match &a[0].value {
+            v if v.is_null() => None,
+            Value::Property(PropertyValue::String(s)) => Some(vec![s.clone()]),
+            _ => Some(
+                a[0].list()?
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::Property(PropertyValue::String(s)) => Ok(s),
+                        _ => Err(a[0].bad("a session id or a list of them")),
+                    })
+                    .collect::<ExecutionResult<Vec<_>>>()?,
+            ),
+        };
+        let mut policy = crate::agent::consolidate::ConsolidationPolicy::default();
+        if let Some(n) = a[1].non_negative()? {
+            policy.min_support = n;
+        }
+        if let Some(r) = a[2].float()? {
+            policy.min_reward = r;
+        }
+        let dry_run = a[3].bool()?.unwrap_or(false);
+        let mut namespace = None;
+        if !a[4].is_null() {
+            let entries = a[4].map(CONSOLIDATE_OPTION_KEYS)?;
+            let field = |key: &'static str| Arg {
+                call,
+                what: key,
+                value: entries.get(key).cloned().unwrap_or(Value::Null),
+            };
+            namespace = field("namespace").string()?;
+            if let Some(n) = field("min_sources").non_negative()? {
+                policy.min_sources = n;
+            }
+            if let Some(n) = field("max_episodes").non_negative()? {
+                policy.max_episodes = n;
+            }
+            if let Some(n) = field("min_age_ms").non_negative()? {
+                policy.min_age_ms = i64::try_from(n).unwrap_or(i64::MAX);
+            }
+            if let Some(c) = field("default_confidence").float()? {
+                policy.default_confidence = c;
+            }
+            let by = field("independent_by");
+            if let Some(name) = by.string()? {
+                policy.independent_by = crate::agent::consolidate::SourceKey::from_name(&name)
+                    .ok_or_else(|| by.bad("'session', 'agent' or 'user'"))?;
+            }
+        }
+        Ok(crate::agent::consolidate::ConsolidateParams {
+            sessions,
+            namespace,
+            policy,
+            dry_run,
         })
     }
 
@@ -562,11 +704,12 @@ impl MemoryOperator {
                     })
                     .collect())
             }
-            MemoryProcedure::Remember | MemoryProcedure::RecordDecision => {
-                Err(ExecutionError::write_in_read(format!(
-                    "{call} writes agent memory, so it needs the write path"
-                )))
-            }
+            MemoryProcedure::Remember
+            | MemoryProcedure::RecordDecision
+            | MemoryProcedure::Consolidate
+            | MemoryProcedure::UndoConsolidation => Err(ExecutionError::write_in_read(format!(
+                "{call} writes agent memory, so it needs the write path"
+            ))),
         }
     }
 
@@ -651,6 +794,61 @@ impl MemoryOperator {
                     ("trace_id", string(step.trace_id)),
                 ])])
             }
+            MemoryProcedure::Consolidate => {
+                let params = self.consolidate_params(store)?;
+                let now = smriti::now_millis();
+                let done = crate::agent::consolidate::consolidate_in(
+                    store,
+                    tenant,
+                    &params,
+                    now,
+                    &crate::agent::consolidate::new_run_id(now),
+                    &crate::agent::consolidate::CommonWords,
+                )
+                .map_err(refused)?;
+                let count = |n: usize| int(i64::try_from(n).unwrap_or(i64::MAX));
+                Ok(vec![self.row(vec![
+                    (
+                        "run_id",
+                        if done.dry_run {
+                            Value::Null
+                        } else {
+                            string(done.run_id)
+                        },
+                    ),
+                    (
+                        "dry_run",
+                        Value::Property(PropertyValue::Boolean(done.dry_run)),
+                    ),
+                    ("consolidated_episodes", count(done.consolidated_episodes)),
+                    ("new_semantic_facts", count(done.new_semantic_facts)),
+                    ("updated_semantic_facts", count(done.updated_semantic_facts)),
+                    ("new_procedural_rules", count(done.new_procedural_rules)),
+                    (
+                        "updated_procedural_rules",
+                        count(done.updated_procedural_rules),
+                    ),
+                    ("remaining_episodes", count(done.remaining_episodes)),
+                ])])
+            }
+            MemoryProcedure::UndoConsolidation => {
+                let a = self.arguments(store, &["run_id"])?;
+                let run_id = a[0].required_string()?;
+                let done = crate::agent::consolidate::undo_in(
+                    store,
+                    tenant,
+                    &run_id,
+                    smriti::now_millis(),
+                )
+                .map_err(refused)?;
+                let count = |n: usize| int(i64::try_from(n).unwrap_or(i64::MAX));
+                Ok(vec![self.row(vec![
+                    ("run_id", string(done.run_id)),
+                    ("deleted_rules", count(done.deleted_rules)),
+                    ("deleted_edges", count(done.deleted_edges)),
+                    ("restored_properties", count(done.restored_properties)),
+                ])])
+            }
             MemoryProcedure::Recall | MemoryProcedure::InspectTrace => self.compute(store),
         }
     }
@@ -706,6 +904,8 @@ mod tests {
         assert!(call_writes("AGENT.MEMORY.RECORD_DECISION"));
         assert!(!call_writes("agent.memory.recall"));
         assert!(!call_writes("agent.memory.inspect_trace"));
+        assert!(call_writes("agent.memory.consolidate"));
+        assert!(call_writes("agent.memory.undo_consolidation"));
         assert!(!call_writes("db.labels"));
     }
 
