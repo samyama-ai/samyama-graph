@@ -34,6 +34,10 @@ pub struct CommandHandler {
     /// The log `--audit-log` opened, shared with the HTTP server (#2081). Set
     /// once, before the first connection.
     audit: OnceLock<Arc<crate::http::server::AuditLog>>,
+    /// What this server serves read-only, once set (`--serve-snapshot`,
+    /// #1679). A `OnceLock`, like `audit`, so it is set through the shared
+    /// handler after construction.
+    read_only: OnceLock<String>,
 }
 
 impl CommandHandler {
@@ -52,6 +56,7 @@ impl CommandHandler {
             persistence,
             tenant_manager,
             audit: OnceLock::new(),
+            read_only: OnceLock::new(),
         }
     }
 
@@ -67,6 +72,7 @@ impl CommandHandler {
             persistence,
             tenant_manager,
             audit: OnceLock::new(),
+            read_only: OnceLock::new(),
         }
     }
 
@@ -84,6 +90,39 @@ impl CommandHandler {
     pub(crate) fn audit_entry_for(&self, value: &RespValue) -> Option<AuditEntry> {
         self.audit.get()?;
         let args = value.as_array().ok()?;
+        let (command, tenant, query_hash) = self.state_change(args)?;
+        Some(AuditEntry { command, tenant, query_hash })
+    }
+
+    /// Serve read-only (#1679): every command that would change the graph or
+    /// the server's state is refused, naming `what`.
+    pub fn set_read_only(&self, what: impl Into<String>) {
+        let _ = self.read_only.set(what.into());
+    }
+
+    /// The refusal for `value` on a read-only server, or `None` to run it.
+    ///
+    /// Refused: what the audit log records as a change (`state_change`: a
+    /// write statement by either query command, `GRAPH.DELETE`, `GRAPH.SLOWLOG
+    /// RESET`, subgraph definitions, commit and rollback), and `GRAPH.BEGIN`,
+    /// whose transaction exists to write. One classification for both, so the
+    /// audit log and read-only serving cannot disagree on what a write is.
+    pub(crate) fn read_only_refusal(&self, value: &RespValue) -> Option<RespValue> {
+        let what = self.read_only.get()?;
+        let args = value.as_array().ok()?;
+        let command = args.first()?.as_string().ok()??.to_uppercase();
+        if command == "GRAPH.BEGIN" || self.state_change(args).is_some() {
+            return Some(RespValue::Error(format!(
+                "ERR this server serves {what} read-only (--serve-snapshot): {command} would change it, \
+                 so it was not run"
+            )));
+        }
+        None
+    }
+
+    /// `(command, tenant, query hash)` for a command that changes the graph
+    /// or the server's state, or `None` for one that only reads.
+    fn state_change(&self, args: &[RespValue]) -> Option<(String, Option<String>, Option<String>)> {
         let command = args.first()?.as_string().ok()??.to_uppercase();
         let named_graph = || args.get(1).and_then(|v| v.as_string().ok().flatten());
         let (tenant, query_hash) = match command.as_str() {
@@ -111,7 +150,7 @@ impl CommandHandler {
             "GRAPH.SUBGRAPH.CREATE" | "GRAPH.SUBGRAPH.DROP" => (Some("default".to_string()), None),
             _ => return None,
         };
-        Some(AuditEntry { command, tenant, query_hash })
+        Some((command, tenant, query_hash))
     }
 
     /// Write `entry`, now that the reply says how the command ended.
