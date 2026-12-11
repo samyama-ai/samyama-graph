@@ -3,9 +3,8 @@
 //! Provides GPU SUM via tree reduction in shared memory.
 //! Returns f64 result from f32 GPU computation.
 
-use crate::buffer::{
-    create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, dispatch_compute,
-    download_f32,
+use crate::buffer::{try_dispatch_compute, 
+    create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, download_f32,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;
@@ -77,7 +76,7 @@ pub fn gpu_sum_f64(ctx: &GpuContext, values: &[f64]) -> Result<f64, GpuError> {
         ],
     });
 
-    dispatch_compute(ctx, &pipeline, &bind_group, num_workgroups);
+    try_dispatch_compute(ctx, &pipeline, &bind_group, num_workgroups)?;
 
     // Download partial sums and reduce on CPU
     let partial_sums = download_f32(ctx, &output_buf, num_workgroups as usize)?;

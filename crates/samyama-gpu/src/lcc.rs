@@ -270,7 +270,7 @@ pub fn gpu_lcc(
         ],
     });
 
-    buffer::dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count);
+    buffer::try_dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count)?;
 
     let coeffs_f32 = download_f32(ctx, &coefficients_buf, node_count)?;
 

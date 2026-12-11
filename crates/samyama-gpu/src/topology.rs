@@ -167,7 +167,7 @@ pub fn gpu_count_triangles(
     });
 
     let workgroup_count = (edge_count as u32 + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-    buffer::dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count);
+    buffer::try_dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count)?;
 
     let result = download_u32(ctx, &counter_buf, 1)?;
     Ok(result[0] as usize)
