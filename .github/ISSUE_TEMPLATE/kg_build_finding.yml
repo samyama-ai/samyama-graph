@@ -1,0 +1,69 @@
+name: Engine issue found while building a KG
+description: A bug or gap in the engine that a knowledge-graph build ran into. Labelled `kg-build`, so each KG's engine issues can be counted (KG-12).
+title: "[KG] "
+labels: ["bug", "kg-build"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when building, loading or querying one of the published
+        knowledge graphs hit something in the engine. The `kg-build` label and
+        the **Knowledge graph** field below are what
+        `scripts/kg_bug_count.py` counts, so please name the KG's repository
+        exactly (for example `cybersec-kg`).
+
+        A defect in the KG's own data (a wrong value, a missing relationship)
+        belongs in that KG's repository, not here.
+  - type: input
+    id: kg
+    attributes:
+      label: Knowledge graph
+      description: The KG repository's name, as on github.com/samyama-ai.
+      placeholder: cybersec-kg
+    validations:
+      required: true
+  - type: dropdown
+    id: step
+    attributes:
+      label: Build step
+      description: Where in the build the engine got in the way.
+      options:
+        - load / import
+        - schema / indexes
+        - query
+        - algorithm
+        - vector search / NLQ
+        - snapshot export / import
+        - other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Engine version
+      description: "`samyama --version`, or the release or commit the build used."
+      placeholder: v1.19.0
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What the engine did, with the error or the wrong result.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Query or command
+      description: The smallest Cypher query, command or loader call that shows it.
+      render: cypher
+  - type: textarea
+    id: expected
+    attributes:
+      label: What was expected
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Workaround in the KG, if any
+      description: What the build does instead today, so it can be removed once this is fixed.

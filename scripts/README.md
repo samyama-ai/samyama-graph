@@ -3,7 +3,8 @@
 This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
-`.github/workflows/tag-release.yml`, and `.github/workflows/triage-sla.yml`.
+`.github/workflows/tag-release.yml`, `.github/workflows/triage-sla.yml`, and
+`.github/workflows/kg-bug-count.yml`.
 
 ## Automated checks
 
@@ -20,6 +21,8 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `test_snapshot_property_audit.py` | Tests the property audit against snapshots built to have the defects it exists to find. | `python3 scripts/test_snapshot_property_audit.py` |
 | `test_check_release_gate.py` | Tests the release-gate validator. | `python3 scripts/test_check_release_gate.py` |
 | `check_release_gate.py` | Blocks a release tag when its CH-REGRESS verdict is missing, stale, red, or does not cover the commit being tagged. | `python3 scripts/check_release_gate.py RELEASE-GATE.json --commit SHA` |
+| `kg_bug_count.py` | Counts, per KG, the engine issues filed from KG builds: issues labelled `kg-build` by the KG-build issue form, grouped by a `kg:<repo>` label or the form's Knowledge graph field (KG-12, #1797). An issue that names no KG is listed as unnamed, never dropped; a missing label exits 1 rather than print 0. `kg-bug-count.yml` runs it weekly. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/kg_bug_count.py --json kg-bugs.json` |
+| `test_kg_bug_count.py` | Tests the per-KG count offline, with hand-built issues and a fake GitHub. | `python3 scripts/test_kg_bug_count.py` |
 | `triage_sla.py` | Reports the first-response time of every issue opened from outside the maintainer team, and fails if one opened since `SUPPORT.md` was published waited more than 2 business days. `triage-sla.yml` runs it on weekdays; it needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/triage_sla.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
 | `verify-sweep.sh` | Runs tests, examples, benchmarks, and case studies, recording a result for each. The nightly workflow runs it. | `scripts/verify-sweep.sh --only tests` |
