@@ -65,6 +65,9 @@
   "POST /api/tenants": [
     "ST202"
   ],
+  "POST /api/tx/{id}/commit": [
+    "ST202"
+  ],
   "POST /api/vector-search": [
     "ST202"
   ],
