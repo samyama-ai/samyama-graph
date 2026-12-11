@@ -391,6 +391,12 @@ What these numbers are and are not:
   measures; LCC's cost on skewed graphs is a separate performance question.
 - **One host, one sitting.** These are not cross-engine figures and not a
   claim about L or XL, which were not run.
+- **Every time above is a single run, with no spread.** The runner timed each
+  algorithm once when this table was measured. `--runs N` (EVAL-11, #1010) now
+  times each one N times and prints the median with `n` and the range beside
+  it; `--json` records every run under `samples` (`n`, `min`, `max`, `ms`).
+  There is no warm-up: the first, cold run is one of the N, so it usually sets
+  the max. These figures stay n=1 until the sweep is re-run.
 
 ## LDBC SNB Interactive
 

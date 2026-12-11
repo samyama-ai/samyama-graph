@@ -495,3 +495,103 @@ pub fn scale_covered(runs: &[(Option<&str>, bool)]) -> Option<&'static str> {
             !of_class.is_empty() && of_class.iter().all(|ok| *ok)
         })
 }
+
+// ============================================================================
+// REPEATED TIMINGS (EVAL-11, #1010)
+// ============================================================================
+
+/// Every timing of one algorithm over `--runs` runs, in run order.
+///
+/// A single number cannot be weighed: a median of one run and a median of
+/// three are different claims, and a report that keeps only the middle value
+/// cannot tell them apart. This keeps every run, so the report can state how
+/// many runs there were and how far apart they landed (EVAL-11, #1010).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Timings(Vec<std::time::Duration>);
+
+impl Timings {
+    /// The timings of at least one run; `None` for none, which is not a
+    /// measurement.
+    pub fn new(samples: Vec<std::time::Duration>) -> Option<Self> {
+        if samples.is_empty() { None } else { Some(Self(samples)) }
+    }
+
+    /// How many runs were timed.
+    pub fn n(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn min(&self) -> std::time::Duration {
+        *self.0.iter().min().expect("Timings is never empty")
+    }
+
+    pub fn max(&self) -> std::time::Duration {
+        *self.0.iter().max().expect("Timings is never empty")
+    }
+
+    /// The middle timing; with an even count, the mean of the two middle
+    /// ones, as Python's `statistics.median` computes it.
+    pub fn median(&self) -> std::time::Duration {
+        let mut sorted = self.0.clone();
+        sorted.sort();
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2
+        }
+    }
+
+    /// Every timing, in run order.
+    pub fn samples(&self) -> &[std::time::Duration] {
+        &self.0
+    }
+
+    /// `n=3, min 1.20ms, max 1.31ms`; a single run says `n=1` and no range,
+    /// because one run has none.
+    pub fn describe(&self) -> String {
+        if self.n() == 1 {
+            "n=1".to_string()
+        } else {
+            format!(
+                "n={}, min {}, max {}",
+                self.n(),
+                format_duration(self.min()),
+                format_duration(self.max()),
+            )
+        }
+    }
+}
+
+/// Run `f` `runs` times, timing each run on its own, and return the last
+/// run's result with every timing.
+///
+/// Each result is dropped outside the timed window, so freeing a large answer
+/// is not counted as part of computing the next one.
+pub fn timed<T>(runs: usize, mut f: impl FnMut() -> T) -> (T, Timings) {
+    assert!(runs > 0, "runs must be at least 1");
+    let mut samples = Vec::with_capacity(runs);
+    let mut last = None;
+    for _ in 0..runs {
+        let start = std::time::Instant::now();
+        let out = f();
+        samples.push(start.elapsed());
+        last = Some(out);
+    }
+    (
+        last.expect("runs > 0"),
+        Timings::new(samples).expect("runs > 0"),
+    )
+}
+
+/// The value of `--runs`: 1 when absent, otherwise a positive whole number.
+pub fn parse_runs(arg: Option<&str>) -> Result<usize, String> {
+    match arg {
+        None => Ok(1),
+        Some(s) => match s.trim().parse::<usize>() {
+            Ok(0) => Err("--runs must be at least 1: zero runs measure nothing".to_string()),
+            Ok(n) => Ok(n),
+            Err(_) => Err(format!("--runs must be a positive whole number, not {s:?}")),
+        },
+    }
+}
