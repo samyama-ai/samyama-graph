@@ -18,6 +18,7 @@ This guide explains how to get set up and how to get a change merged.
 - [Opening a Pull Request](#opening-a-pull-request)
 - [Where to Start](#where-to-start)
 - [Project Layout](#project-layout)
+- [Canonical Remote, Mirrors, and Spec Version Pinning](#canonical-remote-mirrors-and-spec-version-pinning)
 - [Releasing](#releasing)
 
 ## Code of Conduct
@@ -343,6 +344,18 @@ scripts/           # CI gates, coverage, release checks, dataset downloads
 sdk/               # Python and TypeScript client SDKs (outside the cargo workspace)
 tests/             # Integration tests; fixtures/ holds their inputs (compat/ idiom corpora, migrate/ APOC exports, …)
 ```
+
+## Canonical Remote, Mirrors, and Spec Version Pinning
+
+- **Canonical repository & branches:** GitHub ([`github.com/samyama-ai/samyama-graph`](https://github.com/samyama-ai/samyama-graph)) is the single canonical source of truth.
+  - **`dev`** is the active integration branch for feature, bug-fix, and documentation pull requests.
+  - **`main`** is the release branch promoted from `dev` and tagged (`vX.Y.Z`) via `prepare-release.yml` + `tag-release.yml`.
+- **Downstream mirrors (such as `gitlab.com/samyama-ai/samyama-graph`):**
+  - Downstream mirrors are **fast-forward mirrors** of GitHub `main` and `refs/tags/v*` release tags.
+  - **Never merge or push commits directly to a downstream mirror's `main` branch:** mirror synchronization refuses non-fast-forward overwrites rather than force-pushing over diverged mirror commits, which stalls mirror updates until those commits are reconciled into canonical GitHub `main` first. Always open code and documentation pull requests against GitHub `dev`.
+- **Pinning rule for domain-KG specs & benchmark manifests:**
+  - Domain knowledge-graph specifications (clinical, financial, and enterprise KGs) must pin a **released semver tag** (for example `v1.19.0`), **not** a bare commit SHA from one remote's `main`.
+  - Benchmark and ETL run manifests must record the running engine's reported version (`samyama --version` / `GET /api/health` / workspace `Cargo.toml` version) alongside the pinned release tag so every run is tied unambiguously to a published release.
 
 ## Releasing
 
