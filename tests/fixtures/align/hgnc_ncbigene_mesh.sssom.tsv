@@ -1,0 +1,22 @@
+# A small SSSOM fixture for the alignment manifest tests (#2474).
+# mapping_set_id: https://github.com/samyama-ai/samyama-graph/tests/fixtures/align/hgnc_ncbigene_mesh.sssom.tsv
+# license: https://creativecommons.org/publicdomain/zero/1.0/
+# Gene cross-references are from HGNC (CC0) and NCBI Gene (public domain);
+# the MeSH tree relation is from NLM MeSH (public domain). The last exactMatch
+# row is deliberately wrong: it would chain TP53 and BRCA1 into one class and
+# must be refused by the primary-authority guard.
+# curie_map:
+#   HGNC: http://identifiers.org/hgnc/
+#   NCBIGene: http://identifiers.org/ncbigene/
+#   ENSEMBL: http://identifiers.org/ensembl/
+#   UniProtKB: http://identifiers.org/uniprot/
+#   MESH: http://id.nlm.nih.gov/mesh/
+subject_id	subject_label	predicate_id	object_id	mapping_justification
+HGNC:11998	TP53	skos:exactMatch	NCBIGene:7157	semapv:ManualMappingCuration
+HGNC:11998	TP53	skos:exactMatch	ENSEMBL:ENSG00000141510	semapv:ManualMappingCuration
+HGNC:1100	BRCA1	skos:exactMatch	NCBIGene:672	semapv:ManualMappingCuration
+HGNC:1100	BRCA1	skos:exactMatch	ENSEMBL:ENSG00000012048	semapv:ManualMappingCuration
+NCBIGene:7157	TP53	skos:relatedMatch	UniProtKB:P04637	semapv:ManualMappingCuration
+HGNC:1100	BRCA1	skos:relatedMatch	UniProtKB:P38398	semapv:ManualMappingCuration
+MESH:D003924	Diabetes Mellitus, Type 2	skos:broadMatch	MESH:D003920	semapv:ManualMappingCuration
+NCBIGene:672	BRCA1	skos:exactMatch	HGNC:11998	semapv:ManualMappingCuration
