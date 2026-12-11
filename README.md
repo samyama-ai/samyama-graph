@@ -7,6 +7,7 @@
   <p align="center">
     <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.17.0-blue" alt="Version"></a>
     <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
     <a href="https://graph.samyama.cloud/book/"><img src="https://img.shields.io/badge/book-read_the_docs-orange" alt="Book"></a>
     <a href="https://chat.whatsapp.com/Jjjkb3uWRDi1YMdfffaD9d"><img src="https://img.shields.io/badge/community-WhatsApp-25D366?logo=whatsapp&logoColor=white" alt="WhatsApp Community"></a>
@@ -265,7 +266,8 @@ self-contained, LDBC needs a data download.
 
 These run in-tree; LDBC certification is a formal third-party process we have not
 been through. Full results, provenance and caveats:
-**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. Tests, coverage, CI gates and
+fault injection on one page: **[docs/QUALITY.md](docs/QUALITY.md)**.
 
 ## Knowledge graphs
 
@@ -358,6 +360,7 @@ and disaster recovery, ADMIN commands, and Ed25519 signed license tokens.
 | Examples and loaders — 127 programs, 19 domain demos, 15 data loaders | [examples/README.md](examples/README.md) |
 | Cypher compatibility | [docs/CYPHER-COMPATIBILITY.md](docs/CYPHER-COMPATIBILITY.md) |
 | Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+| Quality card — tests, coverage, CI gates, QA results | [docs/QUALITY.md](docs/QUALITY.md) |
 | Knowledge graph catalog | [docs/KG-CATALOG.md](docs/KG-CATALOG.md) |
 | Security, auth, TLS and data handling | [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md) |
 | Migrating from Neo4j | [docs/MIGRATING-FROM-NEO4J.md](docs/MIGRATING-FROM-NEO4J.md) |
