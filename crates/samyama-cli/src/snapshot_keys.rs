@@ -81,3 +81,45 @@ pub fn run_snapshot_keys(
     );
     Ok(())
 }
+
+/// `snapshot audit`: properties present but empty of meaning (#1815).
+pub fn run_snapshot_audit(files: &[PathBuf], json: bool) -> Result<(), Box<dyn Error>> {
+    let reports = samyama::snapshot::content::audit_snapshots(files)?;
+    let defects: usize = reports.iter().map(|r| r.defects).sum();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        for report in &reports {
+            println!(
+                "{}: {} nodes, {} labels, {} properties; {} defect(s), {} note(s)",
+                report.file, report.nodes, report.labels, report.properties, report.defects, report.notes
+            );
+            if report.findings.is_empty() {
+                continue;
+            }
+            let mut table = Table::new();
+            table.set_content_arrangement(ContentArrangement::Dynamic);
+            table.set_header(["severity", "kind", "label.property", "present / nodes", "non-empty", "distinct", "detail"]);
+            for f in &report.findings {
+                table.add_row([
+                    format!("{:?}", f.severity).to_lowercase(),
+                    f.kind.to_string(),
+                    format!("{}.{}", f.label, f.property),
+                    format!("{} / {}", f.present, f.label_nodes),
+                    f.non_empty.to_string(),
+                    f.distinct.to_string(),
+                    f.detail.clone(),
+                ]);
+            }
+            println!("{table}");
+        }
+    }
+    if defects > 0 {
+        return Err(format!(
+            "{defects} defect(s) across {} snapshot(s): present but carrying no content",
+            reports.iter().filter(|r| r.defects > 0).count()
+        )
+        .into());
+    }
+    Ok(())
+}

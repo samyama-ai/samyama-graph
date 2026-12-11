@@ -16,6 +16,7 @@ pub mod eval_gen;
 pub mod format;
 pub mod keys;
 pub mod mapping;
+pub mod content;
 pub mod persist;
 pub mod verify;
 pub mod results;
