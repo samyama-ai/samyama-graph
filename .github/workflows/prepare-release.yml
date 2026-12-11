@@ -63,6 +63,7 @@ jobs:
           V="${{ inputs.version }}"
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" sdk/python/Cargo.toml
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" sdk/python/pyproject.toml
+          sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$V\"/g" server.json
 
       - uses: actions/setup-node@v4
         with:

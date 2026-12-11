@@ -56,3 +56,20 @@ class ToolConfig:
             exclude_labels=data.get("exclude_labels", []),
             custom_tools=custom,
         )
+
+    def to_sgqueries_catalog(self, tenant: str | None = None) -> dict:
+        """Convert ``custom_tools`` into a ``samyama.queries/1`` ``.sgqueries`` catalog dict (#2523)."""
+        from samyama_cli import convert_custom_tools_dict_to_sgqueries
+
+        raw = {
+            "custom_tools": [
+                {
+                    "name": ct.name,
+                    "description": ct.description,
+                    "cypher_template": ct.cypher_template,
+                    "parameters": ct.parameters,
+                }
+                for ct in self.custom_tools
+            ]
+        }
+        return convert_custom_tools_dict_to_sgqueries(raw, tenant=tenant)
