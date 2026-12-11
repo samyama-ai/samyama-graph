@@ -344,6 +344,8 @@ sdk/               # Python and TypeScript client SDKs (outside the cargo worksp
 tests/             # Integration tests; fixtures/ holds their inputs (compat/ idiom corpora, migrate/ APOC exports, …)
 ```
 
+> **MCP Server Policy (`#2523`):** All new Model Context Protocol (MCP) tools, resources, prompts, security gates, and capability checks belong **exclusively in the native Rust engine (`src/mcp/`)**. The Python package (`sdk/python/samyama_cli`) is a zero-tool-logic launcher (`uvx samyama mcp`) and stdio-to-`POST /mcp` bridge; `sdk/python/samyama_mcp` (FastMCP) is **deprecated and feature-frozen** (do not add new tools or features there).
+
 ## Releasing
 
 Releases publish three of the six workspace crates to crates.io, the

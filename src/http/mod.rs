@@ -1,8 +1,10 @@
 //! HTTP module for Web UI and REST API
 
 pub mod server;
+pub mod cdc;
 pub mod handler;
 pub mod optimize;
+pub mod queries;
 pub mod tenants;
 pub mod transactions;
 pub mod uc_problems;

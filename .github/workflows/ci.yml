@@ -1186,7 +1186,7 @@ jobs:
         # each inside the function that needs it -- but without them installed
         # here the Arrow helper's suite `importorskip`s itself and reports as
         # passed while asserting nothing (#1097).
-        run: pip install pytest fastmcp pyarrow pandas
+        run: pip install pytest fastmcp pyyaml pyarrow pandas
       - name: python -- tests
         id: py_tests
         continue-on-error: true
@@ -1203,6 +1203,7 @@ jobs:
             tests/test_mcp_generators.py \
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
+            tests/test_samyama_mcp_launcher.py \
             tests/test_arrow_helper.py
 
       - name: SDKS -- every step above ran, and every one of them passed
