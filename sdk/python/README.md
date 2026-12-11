@@ -206,3 +206,7 @@ provider, so passing any of these arguments to it raises `ValueError`.
   — the MCP server.
 
 Apache-2.0.
+
+<!-- The MCP Registry reads the next comment to confirm that its entry belongs to
+     this PyPI package. Keep the name in step with the repository's server.json. -->
+<!-- mcp-name: ai.samyama/samyama-graph -->

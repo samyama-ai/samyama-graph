@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import warnings
 
 
 def _build_social_demo(client, graph: str = "default") -> None:
@@ -95,6 +96,13 @@ def _build_social_demo(client, graph: str = "default") -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    warnings.warn(
+        "samyama-mcp-serve is deprecated and feature-frozen (#2523); use "
+        "`samyama mcp` (`uvx --from samyama samyama mcp`) instead. "
+        "samyama-mcp-serve will be removed in two minor releases.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     parser = argparse.ArgumentParser(
         prog="samyama-mcp-serve",
         description="Auto-generate an MCP server from a Samyama graph.",
