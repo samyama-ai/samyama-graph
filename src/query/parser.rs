@@ -1583,14 +1583,73 @@ fn projection_name(pair: pest::iterators::Pair<Rule>) -> String {
         .unwrap_or_default()
 }
 
-/// The single `label` inside a `NODES :L` or `RELATIONSHIPS :T` filter.
-fn projection_filter(pair: pest::iterators::Pair<Rule>) -> Option<String> {
-    pair.into_inner()
-        .find(|p| p.as_rule() == Rule::label)
-        .map(|p| unescape_name(p.as_str()))
+/// One or more `label` items inside a `NODES :L1|:L2` or `RELATIONSHIPS :T1|:T2` filter (#52).
+fn projection_filter_list(pair: pest::iterators::Pair<Rule>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for inner in pair.into_inner() {
+        if inner.as_rule() == Rule::projection_type_list {
+            for item in inner.into_inner() {
+                if item.as_rule() == Rule::label {
+                    let name = unescape_name(item.as_str());
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        } else if inner.as_rule() == Rule::label {
+            let name = unescape_name(inner.as_str());
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
-/// `CREATE GRAPH PROJECTION` (ALGO-05). A filter left out is `None`: all of it.
+/// `WEIGHT prop` or `WEIGHT {TYPE_A: prop_a, TYPE_B: prop_b [, *: default_prop]}` (#52).
+fn parse_projection_weight(
+    pair: pest::iterators::Pair<Rule>,
+    spec: &mut crate::graph::projection::ProjectionSpec,
+) {
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::property_key => {
+                spec.weight_property = Some(unescape_name(inner.as_str()));
+            }
+            Rule::projection_weight_map => {
+                for entry in inner.into_inner() {
+                    if entry.as_rule() != Rule::projection_weight_entry {
+                        continue;
+                    }
+                    let mut parts = entry.into_inner();
+                    let Some(k_pair) = parts.next() else { continue };
+                    let Some(v_pair) = parts.next() else { continue };
+                    let key = match k_pair.as_rule() {
+                        Rule::projection_wildcard => "*".to_string(),
+                        Rule::string => {
+                            unescape_string_literal(k_pair.as_str()).unwrap_or_else(|_| k_pair.as_str().to_string())
+                        }
+                        _ => unescape_name(k_pair.as_str()),
+                    };
+                    let val = match v_pair.as_rule() {
+                        Rule::string => {
+                            unescape_string_literal(v_pair.as_str()).unwrap_or_else(|_| v_pair.as_str().to_string())
+                        }
+                        _ => unescape_name(v_pair.as_str()),
+                    };
+                    if key == "*" {
+                        spec.weight_property = Some(val);
+                    } else {
+                        spec.weight_properties.insert(key, val);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `CREATE GRAPH PROJECTION` (ALGO-05, #52). A filter left out is `None`: all of it.
 fn parse_create_graph_projection(pair: pest::iterators::Pair<Rule>) -> GraphProjectionDdl {
     let mut name = String::new();
     let mut if_not_exists = false;
@@ -1599,14 +1658,9 @@ fn parse_create_graph_projection(pair: pest::iterators::Pair<Rule>) -> GraphProj
         match part.as_rule() {
             Rule::variable if name.is_empty() => name = unescape_name(part.as_str()),
             Rule::if_not_exists => if_not_exists = true,
-            Rule::projection_nodes => spec.node_label = projection_filter(part),
-            Rule::projection_relationships => spec.edge_type = projection_filter(part),
-            Rule::projection_weight => {
-                spec.weight_property = part
-                    .into_inner()
-                    .find(|p| p.as_rule() == Rule::property_key)
-                    .map(|p| unescape_name(p.as_str()))
-            }
+            Rule::projection_nodes => spec.node_labels = projection_filter_list(part),
+            Rule::projection_relationships => spec.edge_types = projection_filter_list(part),
+            Rule::projection_weight => parse_projection_weight(part, &mut spec),
             _ => {}
         }
     }

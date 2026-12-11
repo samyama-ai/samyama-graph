@@ -95,16 +95,20 @@ The counterpart here is a statement, not a procedure, and is not aliased:
 | GDS | here |
 |---|---|
 | `gds.graph.project('social', 'Person', 'KNOWS')` | `CREATE GRAPH PROJECTION social NODES :Person RELATIONSHIPS :KNOWS` |
-| `gds.graph.project(..., {relationshipProperties: 'cost'})` | `... WEIGHT cost` |
+| `gds.graph.project('banking', ['Customer', 'Beneficiary'], ['OWNS', 'PLEDGED_TO'])` | `CREATE GRAPH PROJECTION banking NODES :Customer\|:Beneficiary RELATIONSHIPS :OWNS\|:PLEDGED_TO` |
+| `gds.graph.project(..., {relationshipProperties: 'cost'})` | `... WEIGHT cost` (or per-type `WEIGHT {OWNS: pct, PLEDGED_TO: amount}`) |
 | `gds.pageRank.stream('social')` | `CALL algo.pageRank({graph: 'social'})` |
 | `gds.graph.list()` | `SHOW GRAPH PROJECTIONS` |
 | `gds.graph.drop('social')` | `DROP GRAPH PROJECTION social` |
 
-`gds.graph.project` itself still does not resolve: GDS's form takes several
-labels, several types and per-type property maps, and a projection here takes
-one of each. Mapping the call would accept projections it then built
-differently. Without a projection, our algorithms run against the store
-directly, so a port can also simply drop the `gds.graph.project` call.
+`gds.graph.project` itself still does not resolve as a procedure: GDS's form
+also carries per-type orientation (`NATURAL`, `REVERSE`, `UNDIRECTED`) and node
+property projections, whereas `CREATE GRAPH PROJECTION` is DDL over labels,
+relationship types and uniform or per-type edge weights (with orientation
+controlled per algorithm call via `undirected`). Without a projection, our
+algorithms also accept `label: ['A', 'B']` and `edgeType: ['R1', 'R2']` directly
+against the store, so a port can either use `CREATE GRAPH PROJECTION` or drop
+the `gds.graph.project` call.
 
 ## What is not measured
 

@@ -10,17 +10,17 @@ pub mod incremental;
 use crate::graph::{GraphStore, EdgeType, Label, PropertyValue};
 pub use samyama_graph_algorithms::GraphView;
 use samyama_graph_algorithms::NodeId as AlgoNodeId;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 // Re-export algorithms
 pub use samyama_graph_algorithms::{
-    page_rank, page_rank_with, PageRankConfig,
+    page_rank, page_rank_undirected, page_rank_undirected_with, page_rank_with, PageRankConfig,
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
     Progress, NoProgress, Stopped,
     RESIDUAL_TOLERANCE,
     weakly_connected_components, WccResult,
     strongly_connected_components, SccResult,
-    bfs, dijkstra, bfs_all_shortest_paths, PathResult,
+    bfs, bfs_with_direction, dijkstra, dijkstra_with_direction, bfs_all_shortest_paths, PathResult,
     edmonds_karp, FlowResult,
     prim_mst, MSTResult,
     count_triangles,
@@ -51,6 +51,23 @@ pub use samyama_graph_algorithms::{
     ngram_contamination, Contamination, DEFAULT_NGRAM,
 };
 
+/// How relationship weights are resolved when building a [`GraphView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightSpec<'a> {
+    /// Unweighted (`GraphView::weights` is `None`).
+    None,
+    /// One numeric relationship property read across every included relationship
+    /// (missing or non-numeric values fall back to `1.0`).
+    Uniform(&'a str),
+    /// Per-relationship-type weight property mapping (`type -> property`), with an
+    /// optional default property for included relationship types not in `by_type`.
+    /// Missing or non-numeric values fall back to `1.0`.
+    PerType {
+        by_type: &'a BTreeMap<String, String>,
+        default_property: Option<&'a str>,
+    },
+}
+
 /// Build a GraphView from the store for algorithm execution
 pub fn build_view(
     store: &GraphStore,
@@ -59,6 +76,20 @@ pub fn build_view(
     weight_property: Option<&str>,
 ) -> GraphView {
     match build_view_with(store, node_label, edge_type, weight_property, &NoProgress) {
+        Ok(view) => view,
+        Err(_) => unreachable!("NoProgress never stops a build"),
+    }
+}
+
+/// Build a [`GraphView`] filtered by an optional set of node labels, an optional
+/// set of relationship types, and an optional [`WeightSpec`] (#52).
+pub fn build_multi_view(
+    store: &GraphStore,
+    node_labels: Option<&[String]>,
+    edge_types: Option<&[String]>,
+    weights: WeightSpec<'_>,
+) -> GraphView {
+    match build_multi_view_with(store, node_labels, edge_types, weights, &NoProgress) {
         Ok(view) => view,
         Err(_) => unreachable!("NoProgress never stops a build"),
     }
@@ -83,7 +114,32 @@ pub fn build_view_with(
     weight_property: Option<&str>,
     progress: &dyn Progress,
 ) -> Result<GraphView, Stopped> {
-    build_view_inner(store, node_label, edge_type, weight_property, None, progress).map(|(view, _)| view)
+    let labels = node_label.as_ref().map(std::slice::from_ref);
+    let types = edge_type.as_ref().map(std::slice::from_ref);
+    let weights = weight_property.map_or(WeightSpec::None, WeightSpec::Uniform);
+    build_view_inner(store, labels, types, weights, None, progress).map(|(view, _)| view)
+}
+
+/// [`build_multi_view`], reporting progress and supporting multi-label, multi-type,
+/// and per-relationship-type weights (#52).
+pub fn build_multi_view_with(
+    store: &GraphStore,
+    node_labels: Option<&[String]>,
+    edge_types: Option<&[String]>,
+    weights: WeightSpec<'_>,
+    progress: &dyn Progress,
+) -> Result<GraphView, Stopped> {
+    let label_refs: Option<Vec<&str>> = node_labels.map(|ls| ls.iter().map(String::as_str).collect());
+    let type_refs: Option<Vec<&str>> = edge_types.map(|ts| ts.iter().map(String::as_str).collect());
+    build_view_inner(
+        store,
+        label_refs.as_deref(),
+        type_refs.as_deref(),
+        weights,
+        None,
+        progress,
+    )
+    .map(|(view, _)| view)
 }
 
 /// A view plus edge timestamps aligned with its `out_targets`, for the
@@ -106,7 +162,39 @@ pub fn build_temporal_view(
     edge_type: Option<&str>,
     time_property: Option<&str>,
 ) -> (GraphView, Vec<i64>) {
-    let (view, times) = match build_view_inner(store, node_label, edge_type, None, Some(time_property), &NoProgress) {
+    let labels = node_label.as_ref().map(std::slice::from_ref);
+    let types = edge_type.as_ref().map(std::slice::from_ref);
+    let (view, times) = match build_view_inner(
+        store,
+        labels,
+        types,
+        WeightSpec::None,
+        Some(time_property),
+        &NoProgress,
+    ) {
+        Ok(built) => built,
+        Err(_) => unreachable!("NoProgress never stops a build"),
+    };
+    (view, times.unwrap_or_default())
+}
+
+/// [`build_temporal_view`] accepting multi-label and multi-type filters (#52).
+pub fn build_multi_temporal_view(
+    store: &GraphStore,
+    node_labels: Option<&[String]>,
+    edge_types: Option<&[String]>,
+    time_property: Option<&str>,
+) -> (GraphView, Vec<i64>) {
+    let label_refs: Option<Vec<&str>> = node_labels.map(|ls| ls.iter().map(String::as_str).collect());
+    let type_refs: Option<Vec<&str>> = edge_types.map(|ts| ts.iter().map(String::as_str).collect());
+    let (view, times) = match build_view_inner(
+        store,
+        label_refs.as_deref(),
+        type_refs.as_deref(),
+        WeightSpec::None,
+        Some(time_property),
+        &NoProgress,
+    ) {
         Ok(built) => built,
         Err(_) => unreachable!("NoProgress never stops a build"),
     };
@@ -119,15 +207,16 @@ pub fn build_temporal_view(
 /// drift out of step with what is aligned against it.
 fn build_view_inner(
     store: &GraphStore,
-    node_label: Option<&str>,
-    edge_type: Option<&str>,
-    weight_property: Option<&str>,
+    node_labels: Option<&[&str]>,
+    edge_types: Option<&[&str]>,
+    weights_spec: WeightSpec<'_>,
     time_property: Option<Option<&str>>,
     progress: &dyn Progress,
 ) -> Result<(GraphView, Option<Vec<i64>>), Stopped> {
     // 1. Collect relevant nodes
     //
-    // Sorted by id regardless of source. `get_nodes_by_label` walks a
+    // Sorted by id regardless of source (and deduplicated when a node carries
+    // more than one of the requested labels). `get_nodes_by_label` walks a
     // `HashSet<NodeId>` (`label_index`), and `std`'s default hasher is keyed
     // per `HashSet` instance -- so the *same* label on two graphs built the
     // same way, or the same store's index rebuilt, iterates in a different
@@ -139,19 +228,26 @@ fn build_view_inner(
     // determinism ML-06 asks for and silently broke whenever a label filter
     // was used. `all_nodes()` is already id-ordered (a flattened `Vec`), so
     // this sort is a no-op there and only pays for itself on the label path.
-    let mut nodes: Vec<AlgoNodeId> = if let Some(label_str) = node_label {
-        let label = Label::new(label_str);
-        store.get_nodes_by_label(&label)
-            .iter()
-            .map(|n| n.id.as_u64())
-            .collect()
-    } else {
-        store.all_nodes()
-            .iter()
-            .map(|n| n.id.as_u64())
-            .collect()
+    let mut nodes: Vec<AlgoNodeId> = match node_labels {
+        Some(labels) => {
+            let mut ids = Vec::new();
+            for &label_str in labels {
+                let label = Label::new(label_str);
+                ids.extend(store.get_nodes_by_label(&label).into_iter().map(|n| n.id.as_u64()));
+            }
+            ids.sort_unstable();
+            if labels.len() > 1 {
+                ids.dedup();
+            }
+            ids
+        }
+        None => {
+            let mut ids: Vec<AlgoNodeId> = store.all_nodes().into_iter().map(|n| n.id.as_u64()).collect();
+            ids.sort_unstable();
+            ids
+        }
     };
-    nodes.sort_unstable();
+    let _ = &mut nodes;
 
     // 2. Build index mappings
     let mut index_to_node = Vec::with_capacity(nodes.len());
@@ -165,12 +261,15 @@ fn build_view_inner(
     let node_count = index_to_node.len();
 
     // 3. Build adjacency lists (Intermediate step)
-    let filter_edge_type = edge_type.map(EdgeType::new);
+    let filter_edge_types: Option<Vec<EdgeType>> =
+        edge_types.map(|ts| ts.iter().map(|&t| EdgeType::new(t)).collect());
+
+    let weighted = !matches!(weights_spec, WeightSpec::None);
 
     // Temp storage
     let mut temp_outgoing: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     let mut temp_incoming: Vec<Vec<usize>> = vec![Vec::new(); node_count];
-    let mut temp_weights: Option<Vec<Vec<f64>>> = if weight_property.is_some() {
+    let mut temp_weights: Option<Vec<Vec<f64>>> = if weighted {
         Some(vec![Vec::new(); node_count])
     } else {
         None
@@ -186,8 +285,8 @@ fn build_view_inner(
         
         for edge in edges {
             // Apply edge filter if present
-            if let Some(ref et) = filter_edge_type {
-                if edge.edge_type != *et {
+            if let Some(ref allowed) = filter_edge_types {
+                if !allowed.iter().any(|et| edge.edge_type == *et) {
                     continue;
                 }
             }
@@ -199,11 +298,17 @@ fn build_view_inner(
 
                 // Handle weights
                 if let Some(ref mut w_vec) = temp_weights {
-                    let prop_name = weight_property.unwrap();
-                    let w = match edge.get_property(prop_name) {
+                    let prop_name = match weights_spec {
+                        WeightSpec::None => None,
+                        WeightSpec::Uniform(p) => Some(p),
+                        WeightSpec::PerType { by_type, default_property } => {
+                            by_type.get(edge.edge_type.as_str()).map(String::as_str).or(default_property)
+                        }
+                    };
+                    let w = match prop_name.and_then(|p| edge.get_property(p)) {
                         Some(PropertyValue::Integer(i)) => *i as f64,
                         Some(PropertyValue::Float(f)) => *f,
-                        _ => 1.0, 
+                        _ => 1.0,
                     };
                     w_vec[u_idx].push(w);
                 }

@@ -19574,6 +19574,112 @@ impl AlgorithmOperator {
         }
     }
 
+    /// Parse a `label` or `edgeType` filter value: either a single string or a
+    /// non-empty list of strings (#52).
+    fn parse_filter_arg(call: &str, key: &str, val: &PropertyValue) -> ExecutionResult<Vec<String>> {
+        match val {
+            PropertyValue::String(s) => Ok(vec![s.clone()]),
+            PropertyValue::Array(items) if !items.is_empty() => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        PropertyValue::String(s) if !s.trim().is_empty() => {
+                            if !out.contains(s) {
+                                out.push(s.clone());
+                            }
+                        }
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "{call}: `{key}` has the wrong type (expected a string or non-empty list of non-empty strings): {other:?}"
+                            )))
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            other => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` has the wrong type (expected a string or non-empty list of strings): {other:?}"
+            ))),
+        }
+    }
+
+    /// Parse a positional `label` or `edgeType` expression (string literal or non-empty string-list literal).
+    /// Non-string lists (such as integer seed-node lists `[1, 2]`) return `None`.
+    fn parse_positional_filter(expr: &Expression) -> Option<Vec<String>> {
+        match expr {
+            Expression::Literal(PropertyValue::String(s)) => Some(vec![s.clone()]),
+            Expression::Literal(PropertyValue::Array(items))
+                if !items.is_empty() && items.iter().all(|v| matches!(v, PropertyValue::String(_))) =>
+            {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if let PropertyValue::String(s) = item {
+                        if !out.contains(s) {
+                            out.push(s.clone());
+                        }
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse a weight specification (`String` uniform property or `Map` `{REL_TYPE: 'prop', '*': 'fallback'}`).
+    fn parse_weight_arg(
+        call: &str,
+        key: &str,
+        val: &PropertyValue,
+    ) -> ExecutionResult<(Option<String>, std::collections::BTreeMap<String, String>)> {
+        match val {
+            PropertyValue::String(s) => Ok((Some(s.clone()), std::collections::BTreeMap::new())),
+            PropertyValue::Map(m) if !m.is_empty() => {
+                let mut by_type = std::collections::BTreeMap::new();
+                let mut fallback = None;
+                for (k, v) in m {
+                    match v {
+                        PropertyValue::String(p) if !p.trim().is_empty() => {
+                            if k == "*" {
+                                fallback = Some(p.clone());
+                            } else {
+                                by_type.insert(k.clone(), p.clone());
+                            }
+                        }
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "{call}: `{key}` map entry `{k}` must be a non-empty property name, got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                Ok((fallback, by_type))
+            }
+            other => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` has the wrong type (expected a property name or per-type property map): {other:?}"
+            ))),
+        }
+    }
+
+    fn ensure_incremental_single_filter<'a>(
+        &self,
+        labels: Option<&'a [String]>,
+        edge_types: Option<&'a [String]>,
+    ) -> ExecutionResult<(Option<&'a str>, Option<&'a str>)> {
+        if labels.is_some_and(|l| l.len() > 1) || edge_types.is_some_and(|t| t.len() > 1) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `{}: true` tracks incremental deltas for at most one label and one relationship type; \
+                 use a named graph projection (`CREATE GRAPH PROJECTION ...`) or omit `{}` for multi-type views",
+                self.name,
+                Self::INCREMENTAL_KEY,
+                Self::INCREMENTAL_KEY
+            )));
+        }
+        Ok((
+            labels.and_then(|l| l.first().map(String::as_str)),
+            edge_types.and_then(|t| t.first().map(String::as_str)),
+        ))
+    }
+
     /// The graph for this call: the projection `graph` names, or a view built
     /// from the store with these filters, exactly as before projections.
     ///
@@ -19587,18 +19693,37 @@ impl AlgorithmOperator {
         edge_type: Option<&str>,
         weight_property: Option<&str>,
     ) -> ExecutionResult<AlgoView> {
+        let labels = label.map(|s| vec![s.to_string()]);
+        let types = edge_type.map(|s| vec![s.to_string()]);
+        let weights = weight_property.map_or(crate::algo::WeightSpec::None, crate::algo::WeightSpec::Uniform);
+        self.multi_view(store, labels.as_deref(), types.as_deref(), weights)
+    }
+
+    /// Multi-label, multi-relationship-type, and per-type weighted view builder (#52).
+    fn multi_view(
+        &self,
+        store: &GraphStore,
+        labels: Option<&[String]>,
+        edge_types: Option<&[String]>,
+        weights: crate::algo::WeightSpec<'_>,
+    ) -> ExecutionResult<AlgoView> {
         let Some(projection) = self.requested_projection(store)? else {
-            let view = crate::algo::build_view_with(store, label, edge_type, weight_property, &VIEW_PROGRESS)
+            let view = crate::algo::build_multi_view_with(store, labels, edge_types, weights, &VIEW_PROGRESS)
                 .map_err(|stopped| ExecutionError::RuntimeError(format!(
                     "{}: {} stopped building its graph view after {} of {} nodes",
                     stop_reason(), self.name, stopped.done, stopped.total
                 )))?;
             return Ok(AlgoView::Built(view));
         };
-        let given: Vec<&str> = [("a label", label), ("a relationship type", edge_type), ("a weight", weight_property)]
-            .into_iter()
-            .filter_map(|(what, value)| value.map(|_| what))
-            .collect();
+        let has_weight = !matches!(weights, crate::algo::WeightSpec::None);
+        let given: Vec<&str> = [
+            ("a label", labels.is_some()),
+            ("a relationship type", edge_types.is_some()),
+            ("a weight", has_weight),
+        ]
+        .into_iter()
+        .filter_map(|(what, present)| present.then_some(what))
+        .collect();
         if !given.is_empty() {
             return Err(ExecutionError::bad_argument(format!(
                 "{}: the graph projection `{}` already decides the nodes, relationships and weight \
@@ -20066,7 +20191,11 @@ impl AlgorithmOperator {
     }
 
     fn execute_pagerank(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        Self::reject_unknown_config_keys(&self.args, "pageRank", &["damping", "incremental", "iterations"])?;
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "pageRank",
+            &["damping", "edgeType", "incremental", "iterations", "label", "undirected"],
+        )?;
         let incremental = self.incremental_requested()?;
         if incremental && Self::config_has_key(&self.args, "iterations") {
             return Err(ExecutionError::bad_argument(format!(
@@ -20078,38 +20207,53 @@ impl AlgorithmOperator {
             )));
         }
         // Arguments: (label?, edge_type?, config_map?)
-        let mut label = None;
-        let mut edge_type = None;
+        let mut labels = self.args.first().and_then(Self::parse_positional_filter);
+        let mut edge_types = self.args.get(1).and_then(Self::parse_positional_filter);
         let mut config = crate::algo::PageRankConfig::default();
+        let mut undirected = false;
 
-        if self.args.len() > 0 {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[0] {
-                label = Some(s.clone());
-            }
-        }
-        if self.args.len() > 1 {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[1] {
-                edge_type = Some(s.clone());
-            }
-        }
-        
         // Parse optional config map
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.pageRank", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.pageRank", "edgeType", v)?);
+                }
                 if let Some(PropertyValue::Integer(i)) = m.get("iterations") {
                     config.iterations = *i as usize;
                 }
                 if let Some(PropertyValue::Float(f)) = m.get("damping") {
                     config.damping_factor = *f;
                 }
+                if let Some(v) = m.get("undirected") {
+                    match v {
+                        PropertyValue::Boolean(b) => undirected = *b,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "algo.pageRank: `undirected` must be true or false, got {other:?}"
+                            )))
+                        }
+                    }
+                }
             }
         }
 
         if incremental {
+            if undirected {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `{}: true` is not supported with `undirected: true`",
+                    self.name,
+                    Self::INCREMENTAL_KEY
+                )));
+            }
+            let (label, edge_type) =
+                self.ensure_incremental_single_filter(labels.as_deref(), edge_types.as_deref())?;
             let (scores, _) = crate::algo::incremental::page_rank(
                 store,
-                label.as_deref(),
-                edge_type.as_deref(),
+                label,
+                edge_type,
                 config.damping_factor,
                 &VIEW_PROGRESS,
                 &RUN_PROGRESS,
@@ -20119,9 +20263,14 @@ impl AlgorithmOperator {
         }
 
         // Build view and run
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
-        let scores = crate::algo::page_rank_with(&view, config, &RUN_PROGRESS)
-            .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
+        let scores = if undirected {
+            crate::algo::page_rank_undirected_with(&view, config, &RUN_PROGRESS)
+                .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?
+        } else {
+            crate::algo::page_rank_with(&view, config, &RUN_PROGRESS)
+                .map_err(|stopped| algorithm_stopped("algo.pageRank", "iterations", stopped))?
+        };
         self.push_pagerank_rows(store, scores)
     }
 
@@ -20155,7 +20304,12 @@ impl AlgorithmOperator {
     }
 
     fn execute_shortest_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        // Arguments: (source_node, target_node, config?)
+        // Arguments: (source_node, target_node, edge_type_or_config?, config?)
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "shortestPath",
+            &["edgeType", "label", "undirected", "weightProperties", "weightProperty", "weight_property"],
+        )?;
         if self.args.len() < 2 {
             return Err(ExecutionError::RuntimeError("shortestPath requires source and target".to_string()));
         }
@@ -20170,41 +20324,78 @@ impl AlgorithmOperator {
             _ => return Err(ExecutionError::TypeError("Target must be integer ID".to_string())),
         };
 
+        let mut labels = None;
+        let mut edge_types = self.args.get(2).and_then(Self::parse_positional_filter);
         let mut weight_prop = None;
-        if self.args.len() > 2 {
-            if let Expression::Literal(PropertyValue::Map(m)) = &self.args[2] {
-                if let Some(PropertyValue::String(s)) = m.get("weight_property") {
-                    weight_prop = Some(s.clone());
+        let mut weight_map = std::collections::BTreeMap::new();
+        let mut undirected = false;
+
+        for arg in self.args.iter().skip(2) {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.shortestPath", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.shortestPath", "edgeType", v)?);
+                }
+                if let Some(v) = m.get("undirected") {
+                    match v {
+                        PropertyValue::Boolean(b) => undirected = *b,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "algo.shortestPath: `undirected` must be true or false, got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                for key in ["weight_property", "weightProperty", "weightProperties"] {
+                    if let Some(v) = m.get(key) {
+                        let (w, wm) = Self::parse_weight_arg("algo.shortestPath", key, v)?;
+                        if let Some(w) = w {
+                            weight_prop = Some(w);
+                        }
+                        weight_map.extend(wm);
+                    }
                 }
             }
         }
-        
+
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight_prop.as_deref(),
+            }
+        } else if let Some(ref w) = weight_prop {
+            crate::algo::WeightSpec::Uniform(w.as_str())
+        } else {
+            crate::algo::WeightSpec::None
+        };
+
         // Build view
-        let view = self.view(store, None, None, weight_prop.as_deref())?;
-        
-        // Run Algorithm
-        let result = if let Some(prop) = weight_prop.as_deref() {
-            Self::refuse_negative_weights(&view, "shortestPath", prop)?;
-            // The library refuses too now, so the guard above is belt and
-            // braces rather than the only thing standing there (#1303).
-            crate::algo::dijkstra(&view, source_id, target_id)
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
+
+        // Run Algorithm (weighted Dijkstra when weights were requested or the projection carries weights)
+        let use_weights = !matches!(weight_spec, crate::algo::WeightSpec::None) || view.weights.is_some();
+        let result = if use_weights {
+            let prop_name = weight_prop.as_deref().unwrap_or("weight");
+            Self::refuse_negative_weights(&view, "shortestPath", prop_name)?;
+            crate::algo::dijkstra_with_direction(&view, source_id, target_id, undirected)
                 .map_err(|e| ExecutionError::RuntimeError(format!("shortestPath: {e}")))?
         } else {
-            crate::algo::bfs(&view, source_id, target_id)
+            crate::algo::bfs_with_direction(&view, source_id, target_id, undirected)
         };
 
         if let Some(result) = result {
-             let mut record = Record::new();
-             record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
-             
-             // Construct path list
-             let mut path_nodes = Vec::new();
-             for nid_u64 in result.path {
-                 path_nodes.push(PropertyValue::Integer(nid_u64 as i64));
-             }
-             record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
-             
-             self.results.push(record);
+            let mut record = Record::new();
+            record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
+
+            let mut path_nodes = Vec::new();
+            for nid_u64 in result.path {
+                path_nodes.push(PropertyValue::Integer(nid_u64 as i64));
+            }
+            record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
+
+            self.results.push(record);
         }
 
         Ok(())
@@ -20218,39 +20409,31 @@ impl AlgorithmOperator {
         // positionally, as the centrality procedures read them.
         Self::reject_unknown_config_keys(&self.args, "wcc", &["edgeType", "incremental", "label"])?;
         // Arguments: (label?, edge_type?) or ({label, edgeType})
-        let mut label = None;
-        let mut edge_type = None;
+        let mut labels = self.args.first().and_then(Self::parse_positional_filter);
+        let mut edge_types = self.args.get(1).and_then(Self::parse_positional_filter);
 
-        if self.args.len() > 0 {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[0] {
-                label = Some(s.clone());
-            }
-        }
-        if self.args.len() > 1 {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[1] {
-                edge_type = Some(s.clone());
-            }
-        }
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
-                if let Some(PropertyValue::String(v)) = m.get("label") {
-                    label = Some(v.clone());
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.wcc", "label", v)?);
                 }
-                if let Some(PropertyValue::String(v)) = m.get("edgeType") {
-                    edge_type = Some(v.clone());
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.wcc", "edgeType", v)?);
                 }
             }
         }
 
         if self.incremental_requested()? {
+            let (label, edge_type) =
+                self.ensure_incremental_single_filter(labels.as_deref(), edge_types.as_deref())?;
             let (components, _) =
-                crate::algo::incremental::wcc(store, label.as_deref(), edge_type.as_deref(), &VIEW_PROGRESS)
+                crate::algo::incremental::wcc(store, label, edge_type, &VIEW_PROGRESS)
                     .map_err(|e| self.incremental_failed(e))?;
             return self.push_component_rows(store, components);
         }
 
         // Build view and run WCC
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
         let result = crate::algo::weakly_connected_components(&view);
         self.push_component_rows(store, result.node_component)
     }
@@ -20294,22 +20477,22 @@ impl AlgorithmOperator {
         &self,
         store: &GraphStore,
     ) -> ExecutionResult<(crate::algo::GraphView, crate::algo::TemporalEdges)> {
-        let (mut label, mut edge_type, mut time_prop) = (None, None, None);
+        let (mut labels, mut edge_types, mut time_prop) = (None, None, None);
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
-                if let Some(PropertyValue::String(v)) = m.get("label") {
-                    label = Some(v.clone());
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg(&self.name, "label", v)?);
                 }
-                if let Some(PropertyValue::String(v)) = m.get("edgeType") {
-                    edge_type = Some(v.clone());
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg(&self.name, "edgeType", v)?);
                 }
                 if let Some(PropertyValue::String(v)) = m.get("timeProperty") {
                     time_prop = Some(v.clone());
                 }
             }
         }
-        let (view, times) = crate::algo::build_temporal_view(
-            store, label.as_deref(), edge_type.as_deref(), time_prop.as_deref(),
+        let (view, times) = crate::algo::build_multi_temporal_view(
+            store, labels.as_deref(), edge_types.as_deref(), time_prop.as_deref(),
         );
         let edges = crate::algo::TemporalEdges::new(&view, times)
             .map_err(|e| ExecutionError::RuntimeError(e.to_string()))?;
@@ -20562,39 +20745,39 @@ impl AlgorithmOperator {
         };
         Self::reject_unknown_config_keys(&self.args, &self.name, keys)?;
         let incremental = self.incremental_requested()?;
-        let (mut label, mut edge_type, mut undirected) = (None, None, None);
+        let (mut labels, mut edge_types, mut undirected) = (None, None, None);
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
-                if let Some(PropertyValue::String(v)) = m.get("label") {
-                    label = Some(v.clone());
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg(&self.name, "label", v)?);
                 }
-                if let Some(PropertyValue::String(v)) = m.get("edgeType") {
-                    edge_type = Some(v.clone());
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg(&self.name, "edgeType", v)?);
                 }
                 if let Some(PropertyValue::Boolean(b)) = m.get("undirected") {
                     undirected = Some(*b);
                 }
             }
         }
-        // The first positional string is a label, as the other algorithms take
+        // The first positional string (or string list) is a label, as the other algorithms take
         // it, so `algo.betweenness('Person')` works like `algo.pageRank('Person')`.
-        if label.is_none() {
-            if let Some(Expression::Literal(PropertyValue::String(s))) = self.args.first() {
-                label = Some(s.clone());
-            }
+        if labels.is_none() {
+            labels = self.args.first().and_then(Self::parse_positional_filter);
         }
         if incremental {
             // `undirected` is accepted and, as in the plain call, changes
             // nothing: degree is in plus out either way.
+            let (label, edge_type) =
+                self.ensure_incremental_single_filter(labels.as_deref(), edge_types.as_deref())?;
             let (mut scores, _) =
-                crate::algo::incremental::degree(store, label.as_deref(), edge_type.as_deref(), &VIEW_PROGRESS)
+                crate::algo::incremental::degree(store, label, edge_type, &VIEW_PROGRESS)
                     .map_err(|e| self.incremental_failed(e))?;
             // `ranked`'s order: score descending, then node id.
             scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
             self.push_centrality_rows(store, scores);
             return Ok(());
         }
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
         // Undirected by default: centrality on a social or dependency graph is
         // almost always asked of the undirected reading, and a caller who
         // wants the directed one says so. Stated here because the two give
@@ -20660,21 +20843,21 @@ impl AlgorithmOperator {
         which: crate::algo::LinkScore,
     ) -> ExecutionResult<()> {
         Self::reject_unknown_config_keys(&self.args, &self.name, &["edgeType", "label", "limit"])?;
-        let (mut label, mut edge_type, mut limit) = (None, None, 100usize);
+        let (mut labels, mut edge_types, mut limit) = (None, None, 100usize);
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
-                if let Some(PropertyValue::String(v)) = m.get("label") {
-                    label = Some(v.clone());
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg(&self.name, "label", v)?);
                 }
-                if let Some(PropertyValue::String(v)) = m.get("edgeType") {
-                    edge_type = Some(v.clone());
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg(&self.name, "edgeType", v)?);
                 }
                 if let Some(PropertyValue::Integer(n)) = m.get("limit") {
                     limit = (*n).max(0) as usize;
                 }
             }
         }
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
 
         let ids: Vec<u64> = self
             .args
@@ -21328,23 +21511,21 @@ impl AlgorithmOperator {
 
     /// The label/edgeType projection every structural algorithm shares.
     fn structural_view(&self, store: &GraphStore) -> ExecutionResult<AlgoView> {
-        let (mut label, mut edge_type) = (None, None);
+        let (mut labels, mut edge_types) = (None, None);
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
-                if let Some(PropertyValue::String(v)) = m.get("label") {
-                    label = Some(v.clone());
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg(&self.name, "label", v)?);
                 }
-                if let Some(PropertyValue::String(v)) = m.get("edgeType") {
-                    edge_type = Some(v.clone());
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg(&self.name, "edgeType", v)?);
                 }
             }
         }
-        if label.is_none() {
-            if let Some(Expression::Literal(PropertyValue::String(v))) = self.args.first() {
-                label = Some(v.clone());
-            }
+        if labels.is_none() {
+            labels = self.args.first().and_then(Self::parse_positional_filter);
         }
-        self.view(store, label.as_deref(), edge_type.as_deref(), None)
+        self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)
     }
 
     fn bind_node(&self, store: &GraphStore, rec: &mut Record, key: &str, id: u64) {
@@ -21638,22 +21819,49 @@ impl AlgorithmOperator {
     /// forty look identical through `shortestPath`, and in a resilience review
     /// they are not.
     fn execute_path_enum(&mut self, store: &GraphStore, kind: PathKind) -> ExecutionResult<()> {
-        Self::reject_unknown_config_keys(&self.args, &self.name, &["edgeType", "heuristicProperty", "k", "label", "limit", "weightProperty"])?;
-        let (mut label, mut edge_type, mut weight, mut heuristic) = (None, None, None, None);
+        Self::reject_unknown_config_keys(
+            &self.args,
+            &self.name,
+            &["edgeType", "heuristicProperty", "k", "label", "limit", "weightProperties", "weightProperty"],
+        )?;
+        let (mut labels, mut edge_types, mut weight, mut weight_map, mut heuristic) =
+            (None, None, None, std::collections::BTreeMap::new(), None);
         let mut k = 3usize;
         let mut limit = 1000usize;
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
-                if let Some(PropertyValue::String(v)) = m.get("label") { label = Some(v.clone()); }
-                if let Some(PropertyValue::String(v)) = m.get("edgeType") { edge_type = Some(v.clone()); }
-                if let Some(PropertyValue::String(v)) = m.get("weightProperty") { weight = Some(v.clone()); }
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg(&self.name, "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg(&self.name, "edgeType", v)?);
+                }
+                if let Some(v) = m.get("weightProperty") {
+                    let (w, wm) = Self::parse_weight_arg(&self.name, "weightProperty", v)?;
+                    if let Some(w) = w { weight = Some(w); }
+                    weight_map.extend(wm);
+                }
+                if let Some(v) = m.get("weightProperties") {
+                    let (w, wm) = Self::parse_weight_arg(&self.name, "weightProperties", v)?;
+                    if let Some(w) = w { weight = Some(w); }
+                    weight_map.extend(wm);
+                }
                 if let Some(PropertyValue::String(v)) = m.get("heuristicProperty") { heuristic = Some(v.clone()); }
                 if let Some(PropertyValue::Integer(v)) = m.get("k") { k = (*v).max(1) as usize; }
                 if let Some(PropertyValue::Integer(v)) = m.get("limit") { limit = (*v).max(1) as usize; }
             }
         }
-        let view = self.view(
-            store, label.as_deref(), edge_type.as_deref(), weight.as_deref())?;
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight.as_deref(),
+            }
+        } else if let Some(ref w) = weight {
+            crate::algo::WeightSpec::Uniform(w.as_str())
+        } else {
+            crate::algo::WeightSpec::None
+        };
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
         let ids: Vec<u64> = self.args.iter().filter_map(|a| match a {
             Expression::Literal(PropertyValue::Integer(n)) => Some(*n as u64),
             _ => None,
@@ -21670,11 +21878,12 @@ impl AlgorithmOperator {
             })
         };
         let (s, t) = (idx(ids[0])?, idx(ids[1])?);
-        if let Some(prop) = weight.as_deref() {
+        if !matches!(weight_spec, crate::algo::WeightSpec::None) {
             // `allShortestPaths` counts hops and is unaffected; the other two
             // sum weights, so a negative one changes what they return.
             if !matches!(kind, PathKind::All) {
-                Self::refuse_negative_weights(&view, &self.name, prop)?;
+                let w_name = weight.as_deref().unwrap_or("weightProperties");
+                Self::refuse_negative_weights(&view, &self.name, w_name)?;
             }
         }
         // A third positional integer is `k`, so `algo.yens(a, b, 5)` reads the
@@ -21875,7 +22084,10 @@ impl AlgorithmOperator {
                 "{call}: `decay` must be above 0 and at most 1, got {decay}"
             )));
         }
-        let edge_type = string("edgeType")?;
+        let edge_types = match config.get("edgeType") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(&call, "edgeType", v)?),
+        };
 
         // The time window, read off each node. A node without the property,
         // or with one that is not a time, is outside any window: "facts from
@@ -21939,7 +22151,7 @@ impl AlgorithmOperator {
             ExecutionError::bad_argument(format!("{call}: no vector index on :{label}({property})"))
         })?;
 
-        let view = self.view(store, None, edge_type.as_deref(), None)?;
+        let view = self.multi_view(store, None, edge_types.as_deref(), crate::algo::WeightSpec::None)?;
         let seeds: Vec<Seed> = seeds
             .into_iter()
             .filter_map(|(id, distance)| {
@@ -22059,10 +22271,19 @@ impl AlgorithmOperator {
                 )))
             }
         };
-        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let edge_types = match config.get("edgeType") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(&self.name, "edgeType", v)?),
+        };
         let structure = Structure::resolve(store, structure.as_deref())
             .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
-        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let struct_labels = structure.convention.label.as_ref().map(|l| vec![l.clone()]);
+        let view = self.multi_view(
+            store,
+            struct_labels.as_deref(),
+            edge_types.as_deref(),
+            crate::algo::WeightSpec::None,
+        )?;
         let route = astar(&structure, &view, source, target, cost, undirected)
             .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
         if let Some(r) = route {
@@ -22110,7 +22331,10 @@ impl AlgorithmOperator {
                 )))
             }
         } as usize;
-        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let edge_types = match config.get("edgeType") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(&self.name, "edgeType", v)?),
+        };
         let structure = Structure::resolve(store, structure.as_deref())
             .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
         let radius = match config.get("radius") {
@@ -22129,7 +22353,13 @@ impl AlgorithmOperator {
                 ))
             })?,
         };
-        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let struct_labels = structure.convention.label.as_ref().map(|l| vec![l.clone()]);
+        let view = self.multi_view(
+            store,
+            struct_labels.as_deref(),
+            edge_types.as_deref(),
+            crate::algo::WeightSpec::None,
+        )?;
         let pairs = stress(&structure, &view, radius)
             .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
         for p in pairs.into_iter().take(limit) {
@@ -22166,7 +22396,7 @@ impl AlgorithmOperator {
         Self::reject_unknown_config_keys(
             &self.args,
             "sample.neighbors",
-            &["batchSize", "direction", "edgeType", "fanout", "label", "seed", "weightProperty"],
+            &["batchSize", "direction", "edgeType", "fanout", "label", "seed", "weightProperties", "weightProperty"],
         )?;
         let bad = |msg: String| ExecutionError::bad_argument(format!("{WHAT}: {msg}"));
 
@@ -22191,9 +22421,9 @@ impl AlgorithmOperator {
             return Err(bad("the list of seed nodes is empty".to_string()));
         }
 
-        let (mut fanout, mut direction, mut weight, mut batch_size, mut seed) =
-            (None, crate::algo::SampleDirection::Out, None, None, DEFAULT_SEED);
-        let (mut label, mut edge_type) = (None, None);
+        let (mut fanout, mut direction, mut weight, mut weight_map, mut batch_size, mut seed) =
+            (None, crate::algo::SampleDirection::Out, None, std::collections::BTreeMap::new(), None, DEFAULT_SEED);
+        let (mut labels, mut edge_types) = (None, None);
         for arg in &self.args {
             let Expression::Literal(PropertyValue::Map(m)) = arg else { continue };
             for (key, value) in m {
@@ -22229,15 +22459,24 @@ impl AlgorithmOperator {
                             ))),
                         }
                     }
-                    ("weightProperty", PropertyValue::String(w)) => weight = Some(w.clone()),
+                    ("weightProperty", v) => {
+                        let (w, wm) = Self::parse_weight_arg(WHAT, "weightProperty", v)?;
+                        if let Some(w) = w { weight = Some(w); }
+                        weight_map.extend(wm);
+                    }
+                    ("weightProperties", v) => {
+                        let (w, wm) = Self::parse_weight_arg(WHAT, "weightProperties", v)?;
+                        if let Some(w) = w { weight = Some(w); }
+                        weight_map.extend(wm);
+                    }
                     ("batchSize", PropertyValue::Integer(n)) if *n >= 1 => batch_size = Some(*n as usize),
                     ("batchSize", other) => {
                         return Err(bad(format!("`batchSize` must be at least 1, got {other:?}")))
                     }
                     ("seed", PropertyValue::Integer(n)) => seed = *n as u64,
-                    ("label", PropertyValue::String(v)) => label = Some(v.clone()),
-                    ("edgeType", PropertyValue::String(v)) => edge_type = Some(v.clone()),
-                    (k @ ("direction" | "weightProperty" | "seed" | "label" | "edgeType"), other) => {
+                    ("label", v) => labels = Some(Self::parse_filter_arg(WHAT, "label", v)?),
+                    ("edgeType", v) => edge_types = Some(Self::parse_filter_arg(WHAT, "edgeType", v)?),
+                    (k @ ("direction" | "seed"), other) => {
                         return Err(bad(format!("`{k}` has the wrong type: {other:?}")))
                     }
                     _ => {}
@@ -22253,7 +22492,18 @@ impl AlgorithmOperator {
             return Err(bad("`fanout` is empty; give at least one hop".to_string()));
         }
 
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), weight.as_deref())?;
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight.as_deref(),
+            }
+        } else if let Some(ref w) = weight {
+            crate::algo::WeightSpec::Uniform(w.as_str())
+        } else {
+            crate::algo::WeightSpec::None
+        };
+        let is_weighted = !matches!(weight_spec, crate::algo::WeightSpec::None);
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
         let mut seeds = Vec::with_capacity(seed_ids.len());
         for id in seed_ids {
             let idx = u64::try_from(id).ok().and_then(|raw| view.node_to_index.get(&raw).copied());
@@ -22267,7 +22517,7 @@ impl AlgorithmOperator {
         let spec = crate::algo::SampleSpec {
             fanouts,
             direction,
-            weighted: weight.is_some(),
+            weighted: is_weighted,
             batch_size: batch_size.unwrap_or(seeds.len()),
             seed,
         };
@@ -22430,8 +22680,15 @@ impl AlgorithmOperator {
             Some("both") | Some("any") | Some("undirected") => crate::algo::SampleDirection::Both,
             Some(d) => return Err(bad(format!("unknown `direction` {d:?}; use 'out', 'in' or 'both'"))),
         };
-        let (label, edge_type) = (text("label")?, text("edgeType")?);
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let labels = match config.get("label") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(&what, "label", v)?),
+        };
+        let edge_types = match config.get("edgeType") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(&what, "edgeType", v)?),
+        };
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
         let mut seeds = Vec::with_capacity(seed_ids.len());
         for id in seed_ids {
             let idx = u64::try_from(id).ok().and_then(|raw| view.node_to_index.get(&raw).copied());
@@ -23067,31 +23324,27 @@ impl AlgorithmOperator {
     }
 
     fn execute_cdlp(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        Self::reject_unknown_config_keys(&self.args, "cdlp", &["maxIterations"])?;
+        Self::reject_unknown_config_keys(&self.args, "cdlp", &["edgeType", "label", "maxIterations"])?;
         // Arguments: (label?, edge_type?, config_map?)
-        let mut label = None;
-        let mut edge_type = None;
+        let mut labels = self.args.first().and_then(Self::parse_positional_filter);
+        let mut edge_types = self.args.get(1).and_then(Self::parse_positional_filter);
         let mut config = crate::algo::CdlpConfig::default();
 
-        if !self.args.is_empty() {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[0] {
-                label = Some(s.clone());
-            }
-        }
-        if self.args.len() > 1 {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[1] {
-                edge_type = Some(s.clone());
-            }
-        }
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.cdlp", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.cdlp", "edgeType", v)?);
+                }
                 if let Some(PropertyValue::Integer(i)) = m.get("maxIterations") {
                     config.max_iterations = *i as usize;
                 }
             }
         }
 
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
         let result = crate::algo::cdlp(&view, &config);
 
         for (node_id, community_id) in result.labels {
@@ -23131,22 +23384,21 @@ impl AlgorithmOperator {
     /// Local clustering coefficient (LDBC LCC). CPU-first; routes to the GPU automatically
     /// above the size threshold when built with `--features gpu`.
     fn execute_lcc(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        // Arguments: (label?, edge_type?)
-        let mut label = None;
-        let mut edge_type = None;
-
-        if !self.args.is_empty() {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[0] {
-                label = Some(s.clone());
+        // Arguments: (label?, edge_type?) or ({label, edgeType})
+        let mut labels = self.args.first().and_then(Self::parse_positional_filter);
+        let mut edge_types = self.args.get(1).and_then(Self::parse_positional_filter);
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.lcc", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.lcc", "edgeType", v)?);
+                }
             }
         }
-        if self.args.len() > 1 {
-            if let Expression::Literal(PropertyValue::String(s)) = &self.args[1] {
-                edge_type = Some(s.clone());
-            }
-        }
 
-        let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), crate::algo::WeightSpec::None)?;
         let result = crate::algo::local_clustering_coefficient(&view);
 
         for (node_id, coeff) in result.coefficients {
@@ -23647,7 +23899,14 @@ impl AlgorithmOperator {
             ))
         })?;
         let cost_property = text("costProperty")?;
-        let (label, edge_type) = (text("label")?, text("edgeType")?);
+        let labels = match config.get("label") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(call, "label", v)?),
+        };
+        let edge_types = match config.get("edgeType") {
+            None => None,
+            Some(v) => Some(Self::parse_filter_arg(call, "edgeType", v)?),
+        };
         let max_resource = match config.get("maxResource") {
             Some(PropertyValue::Integer(v)) => *v as f64,
             Some(PropertyValue::Float(v)) => *v,
@@ -23666,8 +23925,16 @@ impl AlgorithmOperator {
         // One view per property: a view holds one weight. Built from the same
         // nodes and relationships, so they list the edges in the same order --
         // checked, because the resources are matched to the costs by position.
-        let costs = self.view(store, label.as_deref(), edge_type.as_deref(), cost_property.as_deref())?;
-        let resources = self.view(store, label.as_deref(), edge_type.as_deref(), Some(&resource_property))?;
+        let cost_spec = cost_property
+            .as_deref()
+            .map_or(crate::algo::WeightSpec::None, crate::algo::WeightSpec::Uniform);
+        let costs = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), cost_spec)?;
+        let resources = self.multi_view(
+            store,
+            labels.as_deref(),
+            edge_types.as_deref(),
+            crate::algo::WeightSpec::Uniform(&resource_property),
+        )?;
         if costs.out_offsets != resources.out_offsets || costs.out_targets != resources.out_targets {
             return Err(ExecutionError::RuntimeError(format!(
                 "{call}: the cost and resource views list different relationships"
@@ -23745,7 +24012,13 @@ impl AlgorithmOperator {
     }
 
     fn execute_weighted_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        // Arguments: (source_node_id, target_node_id, weight_property)
+        // Arguments: (source_node_id, target_node_id, weight_property, config?) or
+        //            (source_node_id, target_node_id, {weightProperty, label, edgeType, undirected, graph})
+        Self::reject_unknown_config_keys(
+            &self.args,
+            "weightedPath",
+            &["edgeType", "label", "undirected", "weightProperties", "weightProperty", "weight_property"],
+        )?;
         if self.args.len() < 3 {
             return Err(ExecutionError::RuntimeError("weightedPath requires source, target, and weight property".to_string()));
         }
@@ -23759,32 +24032,84 @@ impl AlgorithmOperator {
             Expression::Literal(PropertyValue::Integer(id)) => *id as u64,
             _ => return Err(ExecutionError::TypeError("Target must be integer ID".to_string())),
         };
-        
-        let weight_prop = match &self.args[2] {
-            Expression::Literal(PropertyValue::String(s)) => s.clone(),
+
+        let mut weight_prop = match &self.args[2] {
+            Expression::Literal(PropertyValue::String(s)) => Some(s.clone()),
+            Expression::Literal(PropertyValue::Map(_)) => None,
             _ => return Err(ExecutionError::TypeError("Weight property must be a string".to_string())),
+        };
+        let mut weight_map = std::collections::BTreeMap::new();
+        let mut labels = None;
+        let mut edge_types = None;
+        let mut undirected = false;
+
+        for arg in self.args.iter().skip(2) {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.weightedPath", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.weightedPath", "edgeType", v)?);
+                }
+                if let Some(v) = m.get("undirected") {
+                    match v {
+                        PropertyValue::Boolean(b) => undirected = *b,
+                        other => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "algo.weightedPath: `undirected` must be true or false, got {other:?}"
+                            )))
+                        }
+                    }
+                }
+                for key in ["weightProperty", "weight_property", "weightProperties"] {
+                    if let Some(v) = m.get(key) {
+                        let (w, wm) = Self::parse_weight_arg("algo.weightedPath", key, v)?;
+                        if let Some(w) = w {
+                            weight_prop = Some(w);
+                        }
+                        weight_map.extend(wm);
+                    }
+                }
+            }
+        }
+
+        let uses_projection = Self::config_has_key(&self.args, Self::GRAPH_KEY);
+        if weight_prop.is_none() && weight_map.is_empty() && !uses_projection {
+            return Err(ExecutionError::RuntimeError(
+                "weightedPath requires source, target, and weight property".to_string(),
+            ));
+        }
+
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight_prop.as_deref(),
+            }
+        } else if let Some(ref w) = weight_prop {
+            crate::algo::WeightSpec::Uniform(w.as_str())
+        } else {
+            crate::algo::WeightSpec::None
         };
 
         // Build view with weights
-        let view = self.view(store, None, None, Some(&weight_prop))?;
-        Self::refuse_negative_weights(&view, "weightedPath", &weight_prop)?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
+        let prop_label = weight_prop.as_deref().unwrap_or("weightProperties");
+        Self::refuse_negative_weights(&view, "weightedPath", prop_label)?;
 
-        let shortest = crate::algo::dijkstra(&view, source_id, target_id)
+        let shortest = crate::algo::dijkstra_with_direction(&view, source_id, target_id, undirected)
             .map_err(|e| ExecutionError::RuntimeError(format!("weightedPath: {e}")))?;
         if let Some(result) = shortest {
-             let mut record = Record::new();
-             record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
-             
-             // Construct path list
-             let mut path_nodes = Vec::new();
-             for nid_u64 in result.path {
-                 let nid = NodeId::new(nid_u64);
-                 // We add just IDs for now, or could fetch full nodes if needed
-                 path_nodes.push(PropertyValue::Integer(nid.as_u64() as i64));
-             }
-             record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
-             
-             self.results.push(record);
+            let mut record = Record::new();
+            record.bind("cost".to_string(), Value::Property(PropertyValue::Float(result.cost)));
+
+            let mut path_nodes = Vec::new();
+            for nid_u64 in result.path {
+                let nid = NodeId::new(nid_u64);
+                path_nodes.push(PropertyValue::Integer(nid.as_u64() as i64));
+            }
+            record.bind("path".to_string(), Value::Property(PropertyValue::Array(path_nodes)));
+
+            self.results.push(record);
         }
 
         Ok(())
@@ -24404,17 +24729,45 @@ impl AlgorithmOperator {
     }
 
     fn execute_mst(&mut self, store: &GraphStore) -> ExecutionResult<()> {
-        // Arguments: (weight_property?)
-        let weight_prop = if self.args.len() > 0 {
-            match &self.args[0] {
-                Expression::Literal(PropertyValue::String(s)) => Some(s.clone()),
-                _ => None,
+        // Arguments: (weight_property?) or ({label, edgeType, weightProperty, weightProperties, graph})
+        let mut weight_prop = self.args.first().and_then(|a| match a {
+            Expression::Literal(PropertyValue::String(s)) => Some(s.clone()),
+            _ => None,
+        });
+        let mut weight_map = std::collections::BTreeMap::new();
+        let (mut labels, mut edge_types) = (None, None);
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                if let Some(v) = m.get("label") {
+                    labels = Some(Self::parse_filter_arg("algo.mst", "label", v)?);
+                }
+                if let Some(v) = m.get("edgeType") {
+                    edge_types = Some(Self::parse_filter_arg("algo.mst", "edgeType", v)?);
+                }
+                if let Some(v) = m.get("weightProperty") {
+                    let (w, wm) = Self::parse_weight_arg("algo.mst", "weightProperty", v)?;
+                    if let Some(w) = w { weight_prop = Some(w); }
+                    weight_map.extend(wm);
+                }
+                if let Some(v) = m.get("weightProperties") {
+                    let (w, wm) = Self::parse_weight_arg("algo.mst", "weightProperties", v)?;
+                    if let Some(w) = w { weight_prop = Some(w); }
+                    weight_map.extend(wm);
+                }
             }
+        }
+        let weight_spec = if !weight_map.is_empty() {
+            crate::algo::WeightSpec::PerType {
+                by_type: &weight_map,
+                default_property: weight_prop.as_deref(),
+            }
+        } else if let Some(ref w) = weight_prop {
+            crate::algo::WeightSpec::Uniform(w.as_str())
         } else {
-            None
+            crate::algo::WeightSpec::None
         };
 
-        let view = self.view(store, None, None, weight_prop.as_deref())?;
+        let view = self.multi_view(store, labels.as_deref(), edge_types.as_deref(), weight_spec)?;
         let result = crate::algo::prim_mst(&view);
 
         // Return total weight

@@ -44,14 +44,14 @@ pub use common::{GraphView, NodeId};
 pub use constrained_path::{
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
 };
-pub use pagerank::{page_rank, page_rank_with, PageRankConfig};
+pub use pagerank::{page_rank, page_rank_undirected, page_rank_undirected_with, page_rank_with, PageRankConfig};
 pub use progress::{NoProgress, Progress, Stopped};
 pub use guided_path::{guided_shortest_path, GuidedPath};
 pub use incremental::{
     IncrementalDegree, IncrementalPageRank, IncrementalPageRankError, IncrementalWcc, RESIDUAL_TOLERANCE,
 };
 pub use community::{weakly_connected_components, WccResult, strongly_connected_components, SccResult};
-pub use pathfinding::{bfs, dijkstra, bfs_all_shortest_paths, PathResult};
+pub use pathfinding::{bfs, bfs_all_shortest_paths, bfs_with_direction, dijkstra, dijkstra_with_direction, PathResult};
 pub use flow::{edmonds_karp, FlowResult};
 pub use mst::{prim_mst, MSTResult};
 pub use topology::count_triangles;
