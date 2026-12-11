@@ -133,6 +133,12 @@ Any Redis client also works over RESP on port 6379. Details:
 [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
 [Rust](crates/samyama-sdk/README.md).
 
+**Next, a path for your role** — each a short tutorial whose every query CI runs:
+[application developer](docs/getting-started/application-developer.md) ·
+[data scientist](docs/getting-started/data-scientist.md) ·
+[AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
+[DBA](docs/getting-started/dba.md).
+
 ## Two demos
 
 ### 1. Four public datasets, one graph, one query
@@ -355,6 +361,7 @@ and disaster recovery, ADMIN commands, and Ed25519 signed license tokens.
 |----------|------|
 | **The Book** | [graph.samyama.cloud/book](https://graph.samyama.cloud/book/) |
 | All documentation | [docs/README.md](docs/README.md) |
+| Getting started, by role | [docs/getting-started/](docs/getting-started/README.md) |
 | Examples and loaders — 127 programs, 19 domain demos, 15 data loaders | [examples/README.md](examples/README.md) |
 | Cypher compatibility | [docs/CYPHER-COMPATIBILITY.md](docs/CYPHER-COMPATIBILITY.md) |
 | Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |

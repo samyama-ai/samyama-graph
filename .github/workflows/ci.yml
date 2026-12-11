@@ -340,7 +340,9 @@ jobs:
       - name: CH-DOC-EXEC -- the Cypher in our documentation parses
         # Byte-identical to the step inside `test`, so the two cannot drift into
         # disagreeing about what the gate is.
-        run: cargo run --release --example doc_check
+        run: |
+          cargo run --release --example doc_check -- \
+            --expect-tutorials application-developer.md,data-scientist.md,ai-agent-developer.md,dba.md
 
       # The second gate a documentation-only change can break, and the one
       # #1854 did not cover. CH-DOC-EXEC parses the Cypher in `*.md`;
@@ -689,7 +691,14 @@ jobs:
         # showing clause syntax rather than whole queries opt out with
         # ```cypher,ignore, and the opt-out count is printed so it cannot grow
         # unnoticed.
-        run: cargo run --release --example doc_check
+        #
+        # DX-07 (#1782). The four getting-started paths in docs/getting-started/
+        # run as tutorials: every block, in order, on one fresh graph. They are
+        # named here so a deleted or renamed role fails the gate instead of
+        # quietly leaving the count.
+        run: |
+          cargo run --release --example doc_check -- \
+            --expect-tutorials application-developer.md,data-scientist.md,ai-agent-developer.md,dba.md
 
       - name: CH-API — the OpenAPI document and the server describe one API
         id: ch_api
