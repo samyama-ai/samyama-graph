@@ -107,4 +107,4 @@ Retired 2026-10-14 because it no longer described anything in the repository (#1
 
 ### Vector benchmark methodology
 
-- **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn and checkpoint methodology; documents distinguish implemented scope from measurements still required.
+- **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn, checkpoint methodology and the [biomedical-scale protocol](./benchmarks/biomedical-vectors.md) (#1281); documents distinguish implemented scope from measurements still required.
