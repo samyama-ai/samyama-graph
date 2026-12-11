@@ -289,3 +289,38 @@ fn the_graph_native_trie_join_counts_parallel_edges_inside_the_cycle() {
     assert!(count(&store, CYCLIC[1].2) > 0, "the fixture has triangles");
 }
 
+
+/// A fused close reads the closing node's list in the direction the close
+/// runs: `(c)-[:R]->(a)` is proved by `a`'s *incoming* `R` list. When the store
+/// held only the half the walk needs -- built by an earlier query, read by the
+/// expand from its first row (#1066) -- the check for "does the index hold
+/// the close's half" looked at the wrong half, took the close from an empty
+/// list, and dropped every closing edge. Each half alone, both, and neither
+/// must give the answer the unindexed walk gives, in both orientations.
+#[test]
+fn a_fused_close_answers_the_same_whichever_halves_of_the_index_are_built() {
+    let phrasings = [
+        "MATCH (a:P)-[:R]->(b:P)-[:R]->(c:P)-[:R]->(a) RETURN count(*) AS n",
+        "MATCH (a:P)<-[:R]-(b:P)<-[:R]-(c:P)<-[:R]-(a) RETURN count(*) AS n",
+    ];
+    for cypher in phrasings {
+        assert!(plan(&fixture(40), cypher).contains("TrieJoin"), "{cypher} does not fuse");
+        let expected = count(&fixture(40), cypher);
+        assert!(expected > 0, "{cypher}: the fixture has no match");
+        for (out, inc) in [(true, false), (false, true), (true, true)] {
+            let store = fixture(40);
+            let t = store.edge_type_id(&samyama::graph::EdgeType::new("R")).unwrap();
+            if out {
+                assert!(store.type_adjacency(t, true).is_some());
+            }
+            if inc {
+                assert!(store.type_adjacency(t, false).is_some());
+            }
+            assert_eq!(
+                count(&store, cypher),
+                expected,
+                "{cypher} with the outgoing index {out} and the incoming {inc}"
+            );
+        }
+    }
+}
