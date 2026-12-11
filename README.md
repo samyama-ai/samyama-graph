@@ -49,9 +49,20 @@ services:
       # Lets the hosted visualizer (step 4) call this server from your browser.
       SAMYAMA_CORS_ORIGINS: https://graph.samyama.cloud
     volumes:
-      - samyama-data:/app/samyama_data
+      - samyama-data:/data
 volumes:
   samyama-data:
+```
+
+The image runs as a non-root user (UID 65532) with no shell, and keeps its data
+in `/data`. **Upgrading from an image that ran as root** (1.18 and earlier, whose
+data lived in `/app/samyama_data`): point the volume at `/data` as above and hand
+its files to that user once, or the server refuses to start with
+`cannot open the data directory /data ... Permission denied`:
+
+```bash
+docker volume ls | grep samyama-data   # compose prefixes the folder name: <folder>_samyama-data
+docker run --rm -v <that-volume>:/data busybox chown -R 65532:65532 /data
 ```
 
 **2 — Start it**

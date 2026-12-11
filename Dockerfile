@@ -31,23 +31,27 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release && \
     cp target/release/samyama /samyama-bin
 
-# Runtime stage
-FROM debian:bookworm-slim
+# The data directory, created here because the runtime image has no shell to
+# create it with, and copied across owned by the user the server runs as.
+RUN mkdir -p /data-dir
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    libstdc++6 \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
+# Runtime stage (#2202): distroless `cc`, the same Debian 12 the binary was
+# built on, so its glibc, libgcc and libstdc++ (RocksDB is C++) are the ones it
+# linked against. No shell, no apt, no curl: nothing in the image but the
+# libraries the binary loads, CA certificates and time zones. `nonroot` is
+# UID/GID 65532; the numeric USER below is what lets Kubernetes verify
+# `runAsNonRoot: true` without resolving a name.
+FROM gcr.io/distroless/cc-debian12:nonroot
 
-WORKDIR /app
-
-# Copy the binary from builder (extracted outside the cache-mounted target dir)
 COPY --from=builder /samyama-bin /usr/local/bin/samyama
+COPY --from=builder --chown=65532:65532 /data-dir /data
 
-# Create data directory for persistence
-RUN mkdir -p /data
+USER 65532:65532
+
+# The working directory is the data directory: anything the server writes
+# relative to where it runs lands on the one writable path, so the image also
+# runs with `--read-only` and a volume on /data.
+WORKDIR /data
 
 # Expose RESP protocol port
 EXPOSE 6379
@@ -62,7 +66,10 @@ ENV RUST_LOG=info
 # server degraded by a failed write as down. Set SAMYAMA_HEALTHCHECK_TOKEN to
 # have it read the status through authentication.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["samyama", "healthcheck"]
+    CMD ["/usr/local/bin/samyama", "healthcheck"]
 
-# Run the server, binding to 0.0.0.0 so it's reachable from outside the container
-CMD ["samyama", "--host", "0.0.0.0"]
+# Bind to 0.0.0.0 so it is reachable from outside the container, and persist to
+# /data. Without --data-path the server wrote to ./samyama_data under /app, and
+# a volume mounted on /data -- the directory the image created for it -- kept
+# nothing across a restart.
+CMD ["/usr/local/bin/samyama", "--host", "0.0.0.0", "--data-path", "/data"]
