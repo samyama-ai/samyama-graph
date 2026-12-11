@@ -3,7 +3,8 @@
 This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
-`.github/workflows/tag-release.yml`, and `.github/workflows/triage-sla.yml`.
+`.github/workflows/tag-release.yml`, `.github/workflows/triage-sla.yml`, and
+`.github/workflows/adoption-report.yml`.
 
 ## Automated checks
 
@@ -14,7 +15,7 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `ci_breaking_change_ack.sh` | Run by the `semver` and `openapi-breaking` CI jobs after they find a breaking change: passes only if the pull request has the `breaking-change` label, read through the API so a re-run sees a label added later (#2205). | CI only (`PR`, `GH_TOKEN` and `GITHUB_REPOSITORY` set) |
 | `check_lint_ratchet.sh` | Prevents the Clippy warning count from exceeding its configured ceiling. | `scripts/check_lint_ratchet.sh 796` |
 | `check_thread_determinism.sh` | Compares openCypher TCK results across thread counts. CI supplies the TCK feature directory. | `scripts/check_thread_determinism.sh /path/to/tck/features` |
-| `adoption_report.py` | Records stars, forks and open issues from GitHub and downloads from crates.io, PyPI and npm for this repository, so growth shows as movement (DX-14, #1788). Package names come from the repo's manifests; a source that cannot be read is reported as unavailable or not published, never as 0. `--previous` adds the change in running totals since an earlier `--json` report. Needs no engine; `GITHUB_TOKEN` is optional. | `python3 scripts/adoption_report.py --json --out report.json` |
+| `adoption_report.py` | Records stars, forks and open issues from GitHub and downloads from crates.io, PyPI and npm for this repository, so growth shows as movement (DX-14, #1788). Package names come from the repo's manifests; a source that cannot be read is reported as unavailable or not published, never as 0. `--previous` adds the change in running totals since an earlier `--json` report, and `--render` prints a saved `--json` report as the table without fetching. `adoption-report.yml` runs it monthly and keeps each report for the next month's comparison. Needs no engine; `GITHUB_TOKEN` is optional. | `python3 scripts/adoption_report.py --json --out report.json` |
 | `test_adoption_report.py` | Tests the adoption report offline, with fake responses and a throwaway local server. | `python3 scripts/test_adoption_report.py` |
 | `snapshot_property_audit.py` | Reports, for every node label and edge type in a `.sgsnap`, how many records carry each property, how many are empty and how many distinct values there are, and flags columns that are always empty, constant, or hold only a few values (#1815). It reads the file directly, needs no engine, and exits 2 on a snapshot it cannot fully read (truncated, unknown record type, missing fields). | `python3 scripts/snapshot_property_audit.py football.sgsnap --flagged-only` |
 | `test_snapshot_property_audit.py` | Tests the property audit against snapshots built to have the defects it exists to find. | `python3 scripts/test_snapshot_property_audit.py` |

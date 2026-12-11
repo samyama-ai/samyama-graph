@@ -773,6 +773,13 @@ jobs:
         # change that breaks them should fail here, not on some later weekday.
         run: python3 scripts/test_triage_sla.py
 
+      - name: The adoption report never prints an unknown number as one
+        if: matrix.os == 'ubuntu-24.04'
+        # The monthly report itself lives in adoption-report.yml (DX-14,
+        # #1788). Its rules are a property of the code: a change that breaks
+        # them should fail here, not on the 1st of next month. Offline.
+        run: python3 scripts/test_adoption_report.py
+
       - name: LINT-RATCHET — the clippy warning count may not rise
         id: lint_ratchet
         if: matrix.os == 'ubuntu-24.04'
