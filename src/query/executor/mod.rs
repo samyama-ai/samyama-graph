@@ -90,6 +90,7 @@ pub mod structure_ops;
 pub mod point_ops;
 pub mod shacl_call;
 pub mod rag_ops;
+pub mod claim_ops;
 pub mod rag_policy;
 pub mod rag_verify;
 pub mod hybrid_ops;
