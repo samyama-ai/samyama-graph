@@ -20,3 +20,5 @@ rand_distr = "0.4"
 
 [dev-dependencies]
 criterion = "0.5"
+# The CEC2017 runner's summary (examples/cec2017_benchmark.rs).
+serde_json = "1.0"

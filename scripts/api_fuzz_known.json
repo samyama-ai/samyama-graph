@@ -34,6 +34,9 @@
   "POST /api/nlq": [
     "ST202"
   ],
+  "POST /api/queries/import": [
+    "ST202"
+  ],
   "POST /api/query": [
     "ST103",
     "ST202"
