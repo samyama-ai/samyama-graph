@@ -50,7 +50,7 @@ pub use guided_path::{guided_shortest_path, GuidedPath};
 pub use incremental::{
     IncrementalDegree, IncrementalPageRank, IncrementalPageRankError, IncrementalWcc, RESIDUAL_TOLERANCE,
 };
-pub use community::{weakly_connected_components, WccResult, strongly_connected_components, SccResult};
+pub use community::{weakly_connected_components, weakly_connected_component_labels, WccResult, strongly_connected_components, SccResult};
 pub use pathfinding::{bfs, dijkstra, bfs_all_shortest_paths, PathResult};
 pub use flow::{edmonds_karp, FlowResult};
 pub use mst::{prim_mst, MSTResult};
