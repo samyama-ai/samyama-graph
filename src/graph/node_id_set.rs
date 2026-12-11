@@ -23,6 +23,27 @@
 //! test, and it keeps the type correct for every `NodeId` the API accepts
 //! rather than truncating one silently.
 //!
+//! # The dense view, for membership
+//!
+//! A Roaring probe is a binary search over the containers' keys and then,
+//! in an array container, a binary search over up to 4,096 `u16`s. The expand
+//! and the labelled degree count make one probe per edge walked, so that
+//! search is multiplied by the edge count: measured, it cost 16.8x the
+//! unlabelled walk where the old dense bitset cost 3-4x (#1812).
+//!
+//! So a set that is **dense** also keeps a plain `Vec<u64>` with one bit per
+//! id below its largest member, and [`NodeIdSet::contains`] reads that: a
+//! shift and a mask, as before. Unlike the old cache it is not derived on
+//! demand and dropped on change; `insert` and `remove` update the bit in the
+//! same call that updates the bitmap, so it cannot be stale.
+//!
+//! Dense means at least one member per 64 ids of range, so the view costs at
+//! most 8 bytes per member, under the `HashSet`'s ~10. It is built when the
+//! set becomes that dense, and dropped once it falls below half of that (one
+//! member per 128 ids), so a set near the line does not rebuild on every
+//! write. A sparse label -- a few members spread over a large id range --
+//! keeps no view and is probed in the bitmap, where it is small.
+//!
 //! Iteration is in **ascending id** (#1364, #1448): the bitmap iterates in
 //! order, and every overflow id is larger than every bitmap id.
 
@@ -32,13 +53,26 @@ use std::collections::BTreeSet;
 use super::types::NodeId;
 
 /// A set of `NodeId`s, ascending on iteration. See the module docs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeIdSet {
     /// Every member below `2^32`.
     low: RoaringBitmap,
     /// Members at or above `2^32`. Empty in practice.
     high: BTreeSet<u64>,
+    /// `low` as one bit per id, while `low` is dense; see the module docs.
+    /// When present it holds exactly the members of `low`.
+    dense: Option<Vec<u64>>,
 }
+
+/// Equal when the members are: whether a dense view is held is a matter of
+/// how the set got here, not of what it contains.
+impl PartialEq for NodeIdSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.low == other.low && self.high == other.high
+    }
+}
+
+impl Eq for NodeIdSet {}
 
 impl NodeIdSet {
     /// An empty set.
@@ -52,29 +86,109 @@ impl NodeIdSet {
         u32::try_from(raw).map_err(|_| raw)
     }
 
+    /// Words a dense view needs to hold `max`.
+    #[inline]
+    fn words_for(max: u32) -> usize {
+        max as usize / 64 + 1
+    }
+
+    /// Worth building: at least one member per 64 ids of range.
+    #[inline]
+    fn dense_enough_to_build(members: u64, words: usize) -> bool {
+        words as u64 <= members
+    }
+
+    /// Worth keeping: at least one member per 128 ids of range.
+    #[inline]
+    fn dense_enough_to_keep(members: u64, words: usize) -> bool {
+        words as u64 <= members.saturating_mul(2)
+    }
+
+    /// Build the dense view from the bitmap if the set is dense enough, and
+    /// drop it otherwise.
+    fn rebuild_dense(&mut self) {
+        self.dense = match self.low.max() {
+            Some(max) if Self::dense_enough_to_build(self.low.len(), Self::words_for(max)) => {
+                let mut words = vec![0u64; Self::words_for(max)];
+                for v in self.low.iter() {
+                    words[v as usize / 64] |= 1u64 << (v % 64);
+                }
+                Some(words)
+            }
+            _ => None,
+        };
+    }
+
     /// Add `id`. `true` if it was not already present.
     pub fn insert(&mut self, id: NodeId) -> bool {
-        match Self::split(id) {
-            Ok(v) => self.low.insert(v),
-            Err(v) => self.high.insert(v),
+        let v = match Self::split(id) {
+            Ok(v) => v,
+            Err(v) => return self.high.insert(v),
+        };
+        if !self.low.insert(v) {
+            return false;
         }
+        let members = self.low.len();
+        let need = Self::words_for(v);
+        match &mut self.dense {
+            Some(words) if need > words.len() && !Self::dense_enough_to_keep(members, need) => {
+                // A member far past the rest: the view would be mostly zeros.
+                self.dense = None;
+            }
+            Some(words) => {
+                if need > words.len() {
+                    words.resize(need, 0);
+                }
+                words[v as usize / 64] |= 1u64 << (v % 64);
+            }
+            None => {
+                let max = self.low.max().unwrap_or(v);
+                if Self::dense_enough_to_build(members, Self::words_for(max)) {
+                    self.rebuild_dense();
+                }
+            }
+        }
+        true
     }
 
     /// Remove `id`. `true` if it was present.
     pub fn remove(&mut self, id: &NodeId) -> bool {
-        match Self::split(*id) {
-            Ok(v) => self.low.remove(v),
-            Err(v) => self.high.remove(&v),
+        let v = match Self::split(*id) {
+            Ok(v) => v,
+            Err(v) => return self.high.remove(&v),
+        };
+        if !self.low.remove(v) {
+            return false;
         }
+        let members = self.low.len();
+        if let Some(words) = &mut self.dense {
+            // In range: the view holds every member, and `v` was one.
+            words[v as usize / 64] &= !(1u64 << (v % 64));
+            if !Self::dense_enough_to_keep(members, words.len()) {
+                self.dense = None;
+            }
+        }
+        true
     }
 
     /// Whether `id` is a member. Takes a reference, as `HashSet::contains`
     /// did, so existing call sites read the same.
+    ///
+    /// The expand and the labelled degree count call this once per edge
+    /// walked, so it is written to stay a shift and a mask on a dense set
+    /// even in a debug build (#1812).
     #[inline]
     pub fn contains(&self, id: &NodeId) -> bool {
-        match Self::split(*id) {
-            Ok(v) => self.low.contains(v),
-            Err(v) => self.high.contains(&v),
+        let raw = id.0;
+        if raw > u64::from(u32::MAX) {
+            return self.high.contains(&raw);
+        }
+        match &self.dense {
+            Some(words) => {
+                let w = (raw >> 6) as usize;
+                w < words.len() && (words[w] >> (raw & 63)) & 1 == 1
+            }
+            None => self.low.contains(raw as u32),
         }
     }
 
@@ -98,6 +212,39 @@ impl NodeIdSet {
             .chain(self.high.iter().map(|&v| NodeId::new(v)))
     }
 
+    /// At most `k` members spread evenly over the set, ascending.
+    ///
+    /// The `i`-th is the member at rank `i * len / k`, found with a rank
+    /// select rather than by walking the set, so it costs `O(k)` selects
+    /// however large the set. Every member when `len <= k`.
+    ///
+    /// For sampling statistics: the lowest `k` ids would be the oldest
+    /// nodes, and a property that varies with insertion order would be
+    /// estimated from one end of its range.
+    pub fn sample(&self, k: usize) -> impl Iterator<Item = NodeId> + '_ {
+        let len = self.len();
+        let take = len.min(k);
+        let low_len = self.low.len();
+        (0..take).filter_map(move |i| {
+            let rank = if len <= k {
+                i
+            } else {
+                // `u128` so `i * len` cannot overflow.
+                ((i as u128 * len as u128) / k as u128) as usize
+            };
+            if (rank as u64) < low_len {
+                self.low
+                    .select(rank as u32)
+                    .map(|v| NodeId::new(u64::from(v)))
+            } else {
+                self.high
+                    .iter()
+                    .nth(rank - low_len as usize)
+                    .map(|&v| NodeId::new(v))
+            }
+        })
+    }
+
     /// The members of every set in `sets`, ascending. Empty for no sets.
     ///
     /// A bitmap `AND` per set, smallest first, so the running result only
@@ -108,7 +255,11 @@ impl NodeIdSet {
         let Some((first, rest)) = order.split_first() else {
             return NodeIdSet::new();
         };
-        let mut out = (*first).clone();
+        let mut out = NodeIdSet {
+            low: first.low.clone(),
+            high: first.high.clone(),
+            dense: None,
+        };
         for s in rest {
             if out.is_empty() {
                 break;
@@ -118,6 +269,7 @@ impl NodeIdSet {
                 out.high.retain(|v| s.high.contains(v));
             }
         }
+        out.rebuild_dense();
         out
     }
 
@@ -127,9 +279,16 @@ impl NodeIdSet {
     /// but builds **run** containers only when asked. A label loaded as a
     /// contiguous band of ids -- what a bulk import produces -- is one run per
     /// 65,536 ids once this is called, rather than an 8 KB bitset. Membership
-    /// and iteration answer the same either way; only the size changes.
+    /// and iteration answer the same either way; only the size changes. The
+    /// dense view, which membership reads, is untouched.
     pub fn optimize(&mut self) -> bool {
         self.low.optimize()
+    }
+
+    /// Whether membership is answered from the dense view. For tests and
+    /// for the memory report's reader; the answers are the same either way.
+    pub fn has_dense_view(&self) -> bool {
+        self.dense.is_some()
     }
 
     /// Heap bytes held, for `GraphStore::memory_report`.
@@ -142,7 +301,11 @@ impl NodeIdSet {
         let headers = u64::from(s.n_containers) * 32;
         // A `BTreeSet<u64>` entry is the key plus its share of a node.
         let high = self.high.len() * 2 * std::mem::size_of::<u64>();
-        (containers + headers) as usize + high
+        let dense = self
+            .dense
+            .as_ref()
+            .map_or(0, |w| w.capacity() * std::mem::size_of::<u64>());
+        (containers + headers) as usize + high + dense
     }
 }
 
@@ -267,5 +430,98 @@ mod tests {
         assert!(!set.contains(&NodeId::new(5)));
         assert!(set.insert(NodeId::new(5)));
         assert_eq!(set.len(), 200_000);
+    }
+
+    #[test]
+    fn the_dense_view_follows_every_write() {
+        // The view must hold exactly the bitmap's members at every step: a
+        // probe reads it and nothing else. Walk the set across the build and
+        // drop thresholds in both directions and check every id each time.
+        let mut set = NodeIdSet::new();
+        let mut model = HashSet::new();
+        let check = |set: &NodeIdSet, model: &HashSet<NodeId>, at: &str| {
+            for probe in 0..5_000u64 {
+                let id = NodeId::new(probe);
+                assert_eq!(set.contains(&id), model.contains(&id), "{at}: {probe}");
+            }
+            assert_eq!(set.len(), model.len(), "{at}");
+        };
+        for x in 0..1_000u64 {
+            set.insert(NodeId::new(x));
+            model.insert(NodeId::new(x));
+        }
+        assert!(set.has_dense_view(), "a contiguous band is dense");
+        check(&set, &model, "band");
+
+        // Thin it out: the view stays until under one member per 128 ids.
+        for x in (0..1_000u64).filter(|x| x % 50 != 0) {
+            set.remove(&NodeId::new(x));
+            model.remove(&NodeId::new(x));
+        }
+        check(&set, &model, "thinned");
+        for x in (0..1_000u64).filter(|x| x % 200 != 0) {
+            set.remove(&NodeId::new(x));
+            model.remove(&NodeId::new(x));
+        }
+        assert!(!set.has_dense_view(), "5 members over 1,000 ids is sparse");
+        check(&set, &model, "sparse");
+
+        // Refill: the view comes back, built from the bitmap.
+        for x in 0..2_000u64 {
+            set.insert(NodeId::new(x));
+            model.insert(NodeId::new(x));
+        }
+        assert!(set.has_dense_view());
+        check(&set, &model, "refilled");
+
+        // One member far past the rest drops the view rather than growing it.
+        set.insert(NodeId::new(10_000_000));
+        model.insert(NodeId::new(10_000_000));
+        assert!(!set.has_dense_view());
+        check(&set, &model, "outlier");
+        assert!(set.contains(&NodeId::new(10_000_000)));
+
+        // Removing every member leaves an empty set that answers no.
+        for x in model.drain() {
+            set.remove(&x);
+        }
+        assert!(set.is_empty());
+        assert!(!set.has_dense_view());
+        check(&set, &model, "empty");
+    }
+
+    #[test]
+    fn equality_ignores_the_dense_view() {
+        let a: NodeIdSet = (0..100u64).map(NodeId::new).collect();
+        let mut b = a.clone();
+        b.insert(NodeId::new(1_000_000));
+        b.remove(&NodeId::new(1_000_000));
+        assert_eq!(a.has_dense_view(), !b.has_dense_view());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_sample_is_spread_over_the_whole_set() {
+        let wide = u64::from(u32::MAX);
+        let set: NodeIdSet = (0..20_000u64)
+            .map(|x| x * 3)
+            .chain([wide + 1, wide + 2])
+            .map(NodeId::new)
+            .collect();
+        let got: Vec<NodeId> = set.sample(1_000).collect();
+        assert_eq!(got.len(), 1_000);
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "ascending, no repeats");
+        assert!(got.iter().all(|id| set.contains(id)));
+        // Rank i * len / k: the first is the smallest member and the last is
+        // within one stride of the largest, not the thousandth-smallest.
+        assert_eq!(got[0], NodeId::new(0));
+        assert!(got[999].as_u64() > 59_000, "{:?}", got[999]);
+        // A set no larger than k is returned whole.
+        let small: NodeIdSet = ids(&[4, 9, wide + 7]).into_iter().collect();
+        assert_eq!(
+            small.sample(1_000).collect::<Vec<_>>(),
+            ids(&[4, 9, wide + 7])
+        );
+        assert_eq!(NodeIdSet::new().sample(10).count(), 0);
     }
 }
