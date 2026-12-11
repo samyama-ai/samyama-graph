@@ -1783,7 +1783,31 @@ pub fn parse_vm_rss(status: &str) -> Option<u64> {
 /// `?limit=N` on `GET /api/slowlog`.
 #[derive(Debug, Deserialize)]
 pub struct SlowlogParams {
+    #[serde(default, deserialize_with = "saturating_limit")]
     limit: Option<usize>,
+}
+
+/// A non-negative integer of any size, held as `usize` and saturating there
+/// (#2540).
+///
+/// The spec gives `limit` a minimum and no maximum, and the handler caps it at
+/// the ring's size anyway, so `?limit=99999999999999999999` asks for the whole
+/// ring. Read as plain `usize` it was a 400 instead: a request the spec calls
+/// valid, rejected, which is what SEC-API-FUZZ reports as ST202. Anything that
+/// is not a run of ASCII digits is still a 400.
+fn saturating_limit<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(s) = Option::<String>::deserialize(d)? else {
+        return Ok(None);
+    };
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(serde::de::Error::custom(format!(
+            "limit must be a non-negative integer, got {s:?}"
+        )));
+    }
+    Ok(Some(s.parse::<usize>().unwrap_or(usize::MAX)))
 }
 
 /// `GET /api/slowlog` — the most recent queries past `SLOW_QUERY_MS`, newest
