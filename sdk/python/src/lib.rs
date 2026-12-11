@@ -4,7 +4,7 @@
 
 use pyo3::prelude::*;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::{PyImportError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyImportError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::types::{PyBytes, PyDict};
 use samyama_sdk::{
     ConnectionConfig, EmbeddedClient, ExportFormat, NlqSettings, RemoteClient, RowStream, SamyamaClient as SamyamaClientTrait,
@@ -318,6 +318,80 @@ fn convert_query_result(result: SdkQueryResult) -> PyResult<QueryResult> {
     })
 }
 
+/// A query's `params` dict as JSON, for binding as `$name` (#2215).
+///
+/// Keys must be strings. Values may be None, bool, int, float, str, or a list
+/// or dict of those; anything else is a `TypeError` naming the parameter,
+/// rather than its `str()` sent in its place.
+fn params_from_py(params: Option<&Bound<'_, PyDict>>) -> PyResult<HashMap<String, serde_json::Value>> {
+    let mut out = HashMap::new();
+    if let Some(d) = params {
+        for (k, v) in d.iter() {
+            let name: String = k
+                .extract()
+                .map_err(|_| PyTypeError::new_err(format!("parameter names must be str, not {}", k.get_type())))?;
+            let value = py_to_json(&v)
+                .map_err(|e| PyTypeError::new_err(format!("parameter ${name}: {e}")))?;
+            out.insert(name, value);
+        }
+    }
+    Ok(out)
+}
+
+/// How deeply lists and dicts may nest in a parameter. Deeper is refused,
+/// which also stops a list that contains itself before it exhausts the stack.
+const MAX_PARAM_DEPTH: usize = 64;
+
+fn py_to_json(v: &Bound<'_, PyAny>) -> Result<serde_json::Value, String> {
+    py_to_json_at(v, 0)
+}
+
+fn py_to_json_at(v: &Bound<'_, PyAny>, depth: usize) -> Result<serde_json::Value, String> {
+    use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
+    if depth > MAX_PARAM_DEPTH {
+        return Err(format!("a value nested more than {MAX_PARAM_DEPTH} deep cannot be bound"));
+    }
+    if v.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    // bool before int: Python's True is an int.
+    if v.is_instance_of::<PyBool>() {
+        return v.extract::<bool>().map(serde_json::Value::Bool).map_err(|e| e.to_string());
+    }
+    if v.is_instance_of::<PyInt>() {
+        return v
+            .extract::<i64>()
+            .map(serde_json::Value::from)
+            .map_err(|_| "an int outside the 64-bit range".to_string());
+    }
+    if v.is_instance_of::<PyFloat>() {
+        let f = v.extract::<f64>().map_err(|e| e.to_string())?;
+        return serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| format!("{f} cannot be bound"));
+    }
+    if v.is_instance_of::<PyString>() {
+        return v.extract::<String>().map(serde_json::Value::String).map_err(|e| e.to_string());
+    }
+    if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() {
+        let items = v
+            .try_iter()
+            .map_err(|e| e.to_string())?
+            .map(|item| item.map_err(|e| e.to_string()).and_then(|i| py_to_json_at(&i, depth + 1)))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(serde_json::Value::Array(items));
+    }
+    if let Ok(d) = v.extract::<Bound<'_, PyDict>>() {
+        let mut map = serde_json::Map::new();
+        for (k, item) in d.iter() {
+            let key: String = k.extract().map_err(|_| "map keys must be str".to_string())?;
+            map.insert(key, py_to_json_at(&item, depth + 1)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(format!("a {} cannot be bound", v.get_type()))
+}
+
 /// Convert a serde_json::Value to a Python object
 fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match value {
@@ -564,21 +638,27 @@ impl SamyamaClient {
 
     /// Execute a Cypher query.
     ///
+    /// `params` are bound as `$name` (#2215): `query("MATCH (p {id: $id}) RETURN p",
+    /// params={"id": 42})`. A value is never written into the query text, so a
+    /// quote in it is a character, not syntax, and `42` stays a number.
+    ///
     /// `graph` selects the target graph. This build serves a single graph, `"default"`,
     /// and the server rejects any other name. It previously accepted and ignored the
     /// argument, so datasets written under different graph names silently merged into one
     /// (#366). To keep datasets apart here, run a separate instance per dataset.
-    #[pyo3(signature = (cypher, graph="default", cancel=None))]
+    #[pyo3(signature = (cypher, graph="default", cancel=None, params=None))]
     fn query(
         &self,
         py: Python<'_>,
         cypher: &str,
         graph: &str,
         cancel: Option<CancelToken>,
+        params: Option<Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        let params = params_from_py(params.as_ref())?;
         let result = match &*self.inner {
-            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
-            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
+            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_with_params(graph, cypher, &params))?,
+            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_with_params(graph, cypher, &params))?,
         };
         match result {
             Ok(r) => convert_query_result(r),
@@ -588,18 +668,20 @@ impl SamyamaClient {
 
     /// Execute a read-only Cypher query.
     ///
-    /// See `query` for what `graph` does -- and does not -- select.
-    #[pyo3(signature = (cypher, graph="default", cancel=None))]
+    /// See `query` for `params`, and for what `graph` does -- and does not -- select.
+    #[pyo3(signature = (cypher, graph="default", cancel=None, params=None))]
     fn query_readonly(
         &self,
         py: Python<'_>,
         cypher: &str,
         graph: &str,
         cancel: Option<CancelToken>,
+        params: Option<Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        let params = params_from_py(params.as_ref())?;
         let result = match &*self.inner {
-            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?,
-            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?,
+            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_readonly_with_params(graph, cypher, &params))?,
+            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_readonly_with_params(graph, cypher, &params))?,
         };
         match result {
             Ok(r) => convert_query_result(r),

@@ -1346,6 +1346,169 @@ paths:
               schema:
                 type: object
 
+  /mcp:
+    post:
+      operationId: mcp
+      summary: Model Context Protocol server (Streamable HTTP)
+      description: |
+        The engine's MCP server (#2215): one JSON-RPC 2.0 message per request,
+        answered with one JSON-RPC message. `initialize`, `ping`, `tools/list`
+        and `tools/call` are served; every tool is read-only, every value is
+        bound as a parameter, and each answer is cut to a bounded number of
+        rows and bytes. Which tools are listed is the tool mode
+        (`SAMYAMA_MCP_TOOL_MODE`: `lazy` lists only `samyama_search_tools`
+        and adds what a session finds; `progressive` lists the seven
+        meta-tools; `eager` adds `find_<Label>` and `expand_<TYPE>` per label
+        and relationship type; `auto`, the default, is `eager` up to 12
+        labels and types and `progressive` above).
+
+        `initialize` starts a session and answers with an `Mcp-Session-Id`
+        header; sent back, it keeps the session's mode and, in `lazy` mode,
+        the tools it has found. An unknown id is a 404. When a call adds tools
+        and the request accepts `text/event-stream`, the answer is an event
+        stream of `notifications/tools/list_changed` followed by the response.
+        A body that is not one JSON-RPC message to the server (not JSON, not
+        an object, `jsonrpc` other than `"2.0"`, no string `method`, `params`
+        not an object) is refused with 400. A well-formed request that fails
+        (an unknown method or tool, bad arguments) is a JSON-RPC `error` in a
+        200 response, as JSON-RPC carries it; a notification is accepted with
+        202 and no body. The same server runs over stdio as
+        `samyama mcp --snapshot <file>`. A request from a browser whose
+        `Origin` is neither a loopback origin nor one of the server's CORS
+        origins is refused with 403, so a page cannot reach the tools
+        through DNS rebinding.
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          description: The session `initialize` started.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc:
+                  type: string
+                  enum: ['2.0']
+                id: {}
+                method:
+                  type: string
+                params:
+                  type: object
+      responses:
+        '200':
+          description: >-
+            The JSON-RPC response (a `result` or an `error`). When the call
+            added tools and the request accepts `text/event-stream`, an event
+            stream instead: `notifications/tools/list_changed`, then the
+            response, each as an `event: message` whose `data` is the JSON.
+          headers:
+            Mcp-Session-Id:
+              description: The new session's id; sent only in answer to `initialize`.
+              schema:
+                type: string
+          content:
+            text/event-stream:
+              schema:
+                type: string
+            application/json:
+              schema:
+                type: object
+                required: [jsonrpc]
+                properties:
+                  jsonrpc:
+                    type: string
+                  id: {}
+                  result:
+                    type: object
+                  error:
+                    type: object
+                    required: [code, message]
+                    properties:
+                      code:
+                        type: integer
+                      message:
+                        type: string
+        '202':
+          description: A notification, accepted; no body
+        '400':
+          description: The body is not one JSON-RPC request or notification to the server
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+        '403':
+          description: The credential may not read the default graph, or the request's Origin is not allowed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+        '404':
+          description: The `Mcp-Session-Id` names no live session; initialize again
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+    delete:
+      operationId: mcpEndSession
+      summary: End an MCP session
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The session is ended
+        '400':
+          description: No `Mcp-Session-Id` header
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+        '403':
+          description: The credential may not read the default graph, or the request's Origin is not allowed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+        '404':
+          description: No such session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+
   /api/vector/indexes:
     get:
       operationId: listVectorIndexes
