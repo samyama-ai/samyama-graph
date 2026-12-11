@@ -1,0 +1,3 @@
+@prefix ex: <http://example.org/> .
+ex:alice ex:knows ex:bob ; ex:age 30 ; ex:name "Alice"@en .
+_:b ex:p ( 1 2 3 ) .

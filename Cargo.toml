@@ -7,7 +7,9 @@ members = [
     "crates/samyama-gpu",
     "crates/samyama-cli",
 ]
-exclude = ["sdk/python"]
+# `fuzz/` and `soundness/miri/` are their own crates (#2206): cargo-fuzz and
+# Miri need a nightly toolchain, and neither belongs in an ordinary build.
+exclude = ["sdk/python", "fuzz", "soundness/miri"]
 
 # Single source of truth for the release version. Every workspace crate
 # inherits it via `version.workspace = true`, so a release is one edit here
@@ -247,6 +249,12 @@ rumqttc = { version = "0.25.1", default-features = false }
 turmoil = "0.7.2"
 # The simulated client speaks HTTP/1 over turmoil's TCP, which reqwest cannot.
 hyper = { version = "1", features = ["client", "server", "http1"] }
+
+# Property tests (#2206): the parsers and decoders never panic on arbitrary
+# input, and the RESP codec round-trips. `std` only: the default `fork` and
+# `timeout` features pull in rusty-fork and wait-timeout, and nothing here
+# runs a case in a subprocess.
+proptest = { version = "1.5", default-features = false, features = ["std"] }
 
 # The fault suites (#2208). They need the `failpoints` feature, so a plain
 # `cargo test --workspace` does not build them; CI's `fault-injection` job and
