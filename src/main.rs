@@ -62,6 +62,12 @@ fn main() {
 }
 
 async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Applied>) {
+    // Before the logger: over stdio, stdout *is* the MCP channel, and text
+    // logs go to stdout. One log line there would be a malformed message to
+    // the client. With no subscriber installed, tracing writes nothing.
+    if argv.get(1).map(String::as_str) == Some("mcp") {
+        std::process::exit(cmd_mcp(&argv));
+    }
     match samyama::logging::LogFormat::from_args_and_env(&argv) {
         Ok(format) => samyama::logging::init(format),
         Err(e) => {
@@ -113,6 +119,95 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     start_server().await;
     // Spans still waiting in the export batch (#2077).
     samyama::logging::shutdown();
+}
+
+/// `samyama mcp --snapshot <g.sgsnap> [--catalog <queries.json>]
+/// [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]`
+///
+/// Serves the snapshot read-only over MCP's stdio transport (#2215): one
+/// JSON-RPC message per line on stdin, one reply per line on stdout,
+/// diagnostics on stderr. Exits when stdin closes.
+fn cmd_mcp(argv: &[String]) -> i32 {
+    // The BSD sysexits codes, as docs/MCP.md documents them.
+    /// The command line is wrong.
+    const EX_USAGE: i32 = 64;
+    /// The snapshot or catalogue could not be read.
+    const EX_DATAERR: i32 = 65;
+    /// stdin or stdout failed while serving.
+    const EX_IOERR: i32 = 74;
+    const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
+        [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]";
+    let mut config = samyama::mcp::McpConfig::default();
+    let mut snapshot: Option<String> = None;
+    let mut it = argv.iter().skip(2);
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| -> Result<String, i32> {
+            it.next().cloned().ok_or_else(|| {
+                eprintln!("{name} needs a value\n{USAGE}");
+                EX_USAGE
+            })
+        };
+        let number = |name: &str, v: String| -> Result<usize, i32> {
+            v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                eprintln!("{name} takes a positive integer, not {v:?}");
+                EX_USAGE
+            })
+        };
+        let step = match a.as_str() {
+            "--snapshot" => value(a).map(|v| snapshot = Some(v)),
+            "--catalog" => value(a).and_then(|path| {
+                std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+                    .map(|c| config.catalog = Some(c))
+                    .map_err(|e| {
+                        eprintln!("could not read catalogue {path}: {e}");
+                        EX_DATAERR
+                    })
+            }),
+            "--max-rows" => value(a).and_then(|v| number(a, v)).map(|n| config.max_rows = n),
+            "--inline-budget-bytes" => {
+                value(a).and_then(|v| number(a, v)).map(|n| config.inline_budget_bytes = n)
+            }
+            "--timeout-ms" => value(a)
+                .and_then(|v| number(a, v))
+                .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),
+            other => {
+                eprintln!("unknown argument {other}\n{USAGE}");
+                Err(EX_USAGE)
+            }
+        };
+        if let Err(code) = step {
+            return code;
+        }
+    }
+    let Some(path) = snapshot else {
+        eprintln!("{USAGE}");
+        return EX_USAGE;
+    };
+    let mut store = samyama::GraphStore::new();
+    let loaded = std::fs::File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| samyama::snapshot::import_tenant(&mut store, f).map_err(|e| e.to_string()));
+    if let Err(e) = loaded {
+        eprintln!("could not load {path}: {e}");
+        return EX_DATAERR;
+    }
+    eprintln!(
+        "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges)",
+        store.node_count(),
+        store.edge_count()
+    );
+    let server = samyama::mcp::McpServer::new(config);
+    let engine = samyama::query::QueryEngine::new();
+    let stdin = std::io::stdin();
+    match samyama::mcp::serve_stdio(&server, &store, &engine, stdin.lock(), std::io::stdout().lock()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("samyama mcp: {e}");
+            EX_IOERR
+        }
+    }
 }
 
 /// `samyama queries list <catalog>`
