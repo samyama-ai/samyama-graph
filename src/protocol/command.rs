@@ -252,6 +252,9 @@ impl CommandHandler {
             Ok(None) => return RespValue::Error("ERR null query".to_string()),
             Err(e) => return RespValue::Error(format!("ERR {}", e)),
         };
+        if let Some(refusal) = Self::refuse_by_grant(auth, &graph_name, &query_str) {
+            return refusal;
+        }
         let params = match Self::params_from_args(&query_str, &args[3..]) {
             Ok(p) => p,
             Err(e) => return RespValue::Error(format!("ERR {e}")),
@@ -356,6 +359,14 @@ impl CommandHandler {
             Ok(None) => return RespValue::Error("ERR null graph name".to_string()),
             Err(e) => return RespValue::Error(format!("ERR {}", e)),
         };
+        // A capability grant's caveats (#2216), before the subgraph branch so
+        // both paths are covered by one check, and once per statement because
+        // checking charges the grant's budgets. GRAPH.RO_QUERY arrives here too.
+        if let Some(Ok(Some(query))) = args.get(2).map(|a| a.as_string()) {
+            if let Some(refusal) = Self::refuse_by_grant(auth, &graph_name, &query) {
+                return refusal;
+            }
+        }
         if graph_name != "default" {
             // A named subgraph of the tenant graph is addressed the same way (#337).
             if let Some(reply) = self.query_named_subgraph(&graph_name, args, store, auth).await {
@@ -617,6 +628,19 @@ impl CommandHandler {
             Err(e) => return Some(RespValue::Error(format!("ERR {e}"))),
         };
         Some(self.run_in_subgraph(&scope, &query_str, &params, &guard, auth))
+    }
+
+    /// The refusal for `query` on `graph` if `auth` is a capability grant whose
+    /// caveats do not allow it (#2216); `None` otherwise.
+    fn refuse_by_grant(
+        auth: Option<&crate::auth::Credential>,
+        graph: &str,
+        query: &str,
+    ) -> Option<RespValue> {
+        auth?
+            .authorize_grant_query(graph, query)
+            .err()
+            .map(|e| RespValue::Error(format!("ERR {e}")))
     }
 
     /// Run a read in `scope` against `store`. Shared by the plain and the

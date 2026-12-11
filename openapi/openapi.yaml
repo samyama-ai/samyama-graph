@@ -2468,6 +2468,118 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/auth/grants:
+    post:
+      operationId: mintGrant
+      summary: Mint a capability grant
+      description: |
+        Mints an offline-verifiable, attenuable capability grant (#2216) for
+        the calling Admin's tenant. The body is the first block's caveats;
+        `exp`, `tenants` and `ops` are required. The returned token is sent as
+        `Authorization: Bearer <token>` and may be used only on
+        `POST /api/query`, where every statement is checked against its
+        caveats. Needs an Admin credential that is not itself a grant, and a
+        server started with `--grant-key`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GrantCaveats'
+            example:
+              exp: 1767225600
+              tenants: [default]
+              ops:
+                - read
+                - create_node:
+                    labels: [Finding]
+      responses:
+        '201':
+          description: Grant minted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, token]
+                properties:
+                  id:
+                    type: string
+                    description: The grant id, 32 hexadecimal characters
+                  token:
+                    type: string
+                    description: The bearer token
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: >
+            The caller is not an Admin, is itself a grant, or the server
+            requires no credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Capability grants are not enabled (no `--grant-key`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/auth/grants/{id}/revoke:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+        description: >
+          A grant id (32 hexadecimal characters), or the id of one
+          attenuation of a grant
+    post:
+      operationId: revokeGrant
+      summary: Revoke a capability grant
+      description: |
+        Revokes a grant, or one attenuation of it (#2216). A revoked grant
+        stops authenticating at once. Revoking an id twice is not an error;
+        `already` says whether it was revoked before.
+      responses:
+        '200':
+          description: Grant revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revoked, already]
+                properties:
+                  id:
+                    type: string
+                  revoked:
+                    type: boolean
+                  already:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: >
+            The caller is not an Admin, is itself a grant, or the server
+            requires no credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Capability grants are not enabled (no `--grant-key`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The revocation could not be recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
   parameters:
     Graph:
@@ -2979,6 +3091,50 @@ components:
             relationships:
               type: integer
               description: Relationships in the view now
+    GrantCaveats:
+      type: object
+      description: >
+        The restrictions one block of a capability grant places on its holder
+        (#2216). Unknown fields are refused.
+      additionalProperties: false
+      properties:
+        exp:
+          type: integer
+          description: Expiry, in Unix seconds. Required on the first block.
+        nbf:
+          type: integer
+          description: Not valid before this time, in Unix seconds.
+        tenants:
+          type: array
+          items:
+            type: string
+          description: The graphs this grant may address. Required on the first block.
+        ops:
+          type: array
+          description: >
+            The operations allowed. Required on the first block. Each is a
+            name (`read`, `schema`, `load`, ...) or an object naming one with
+            its restrictions, e.g. `{"create_node": {"labels": ["Finding"]}}`.
+          items: {}
+        allow_labels:
+          type: array
+          items:
+            type: string
+          description: Labels a statement may name.
+        deny_labels:
+          type: array
+          items:
+            type: string
+          description: Labels a statement may not name.
+        mvcc_branch:
+          type: string
+          description: Confine writes to this MVCC branch (writes refused until #2093).
+        max_queries:
+          type: integer
+          description: Statements, of any kind, this block allows in total.
+        max_mutations:
+          type: integer
+          description: Writing statements this block allows in total.
     ErrorResponse:
       type: object
       properties:

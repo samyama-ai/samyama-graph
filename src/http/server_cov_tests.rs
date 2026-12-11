@@ -768,3 +768,72 @@ async fn mutate_persists_what_the_body_changed_and_returns_its_value() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].id, id);
 }
+
+// ---------- capability grants (#2216) ----------
+
+/// An admin mints a grant that may create `:Finding` nodes; the grant is held
+/// to exactly that on `/api/query`, may not use any other route, and stops
+/// working the moment it is revoked.
+#[tokio::test]
+async fn a_grant_is_enforced_on_the_query_route_and_revocation_stops_it() {
+    crate::auth::grant::test_authority();
+    let s = store();
+    let app = HttpServer::new(Arc::clone(&s), 0)
+        .with_credentials(vec![cred(&format!("ops:{D}"))])
+        .router();
+    let caveats = format!(
+        r#"{{"exp": {}, "tenants": ["default"],
+            "ops": [{{"create_node": {{"labels": ["Finding"]}}}}]}}"#,
+        crate::auth::grant::now_secs() + 600
+    );
+    let (status, _, body) = send(
+        app.clone(),
+        post_json("/api/auth/grants", &caveats, Some("Bearer test")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let minted: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let id = minted["id"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {}", minted["token"].as_str().unwrap());
+
+    let query = |q: &str| post_json("/api/query", &serde_json::json!({ "query": q }).to_string(), Some(&bearer));
+    let (status, _, body) = send(app.clone(), query("CREATE (:Finding {sev: 3})")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for q in ["MATCH (n) DETACH DELETE n", "CREATE (:Person)", "MATCH (f:Finding) SET f.sev = 1"] {
+        let (status, _, body) = send(app.clone(), query(q)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{q}: {body}");
+    }
+    assert_eq!(s.read().await.node_count(), 1);
+
+    // Only the query route checks caveats, so it is the only one a grant may use.
+    let (status, _, _) = send(app.clone(), get("/api/status", Some(&bearer))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        app.clone(),
+        post_json("/api/auth/grants", &caveats, Some(&bearer)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a grant minted a grant");
+
+    // A changed token does not authenticate at all.
+    let mut forged = bearer.clone();
+    forged.push('A');
+    let (status, _, _) = send(app.clone(), query("CREATE (:Finding)")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        app.clone(),
+        post_json("/api/query", r#"{"query":"CREATE (:Finding)"}"#, Some(&forged)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, body) = send(
+        app.clone(),
+        post_json(&format!("/api/auth/grants/{id}/revoke"), "", Some("Bearer test")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, _) = send(app, query("CREATE (:Finding)")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a revoked grant still ran");
+    assert_eq!(s.read().await.node_count(), 2);
+}
