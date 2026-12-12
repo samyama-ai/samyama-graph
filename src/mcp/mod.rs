@@ -81,6 +81,9 @@ pub struct McpConfig {
     /// holds every tenant's query text, so over HTTP only an operator (Admin)
     /// may read it; over stdio the process is the caller's own.
     pub diagnostics: bool,
+    /// Process-wide (or server-scoped) memory pool that bounds total memory
+    /// across all sessions' result cursors (#2548).
+    pub cursor_pool: std::sync::Arc<resources::CursorPool>,
 }
 
 /// Rows a tool returns at most, unless configured (`--max-rows`).
@@ -130,6 +133,7 @@ impl Default for McpConfig {
             diagnostics: false,
             catalog: None,
             tool_mode: None,
+            cursor_pool: resources::CursorPool::global(),
         }
     }
 }
@@ -205,7 +209,11 @@ impl Session {
     /// A session that lasts across messages: it keeps result cursors and
     /// schema subscriptions.
     pub fn persistent() -> Session {
-        Session { persistent: true, ..Session::default() }
+        Session {
+            persistent: true,
+            resources: resources::ResourceState::persistent(),
+            ..Session::default()
+        }
     }
 
     /// Whether this session keeps cursors across messages.
@@ -214,8 +222,8 @@ impl Session {
     }
 
     /// The result cursors this session holds, by id.
-    pub fn cursor_ids(&self) -> impl Iterator<Item = &str> {
-        self.resources.cursors.keys().map(String::as_str)
+    pub fn cursor_ids(&self) -> impl Iterator<Item = String> {
+        self.resources.cursor_ids().into_iter()
     }
 
     /// The mode, once a message has fixed it.

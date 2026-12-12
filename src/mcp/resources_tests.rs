@@ -306,10 +306,106 @@ fn a_session_keeps_at_most_max_cursors_and_drops_the_oldest() {
     let uris: Vec<String> = (0..MAX_CURSORS + 1).map(|_| cut_answer(&s, &mut session, &store, &engine).1).collect();
     assert_eq!(session.cursor_ids().count(), MAX_CURSORS);
     let e = read(&s, &mut session, &store, &engine, &uris[0]).unwrap_err();
+    assert_eq!(e["code"], RESOURCE_NOT_FOUND);
     assert!(e["message"].as_str().unwrap().contains("no such cursor"), "the oldest went: {e}");
+    assert!(e["message"].as_str().unwrap().contains("re-run"), "guides client to re-run tool: {e}");
     assert!(read(&s, &mut session, &store, &engine, &uris[MAX_CURSORS]).is_ok(), "the newest stays");
     // A cursor is the session's own.
     assert!(read(&s, &mut Session::persistent(), &store, &engine, &uris[MAX_CURSORS]).is_err());
+}
+
+#[test]
+fn cursor_pool_bounds_total_bytes_across_many_sessions_and_evicts_lru_cursors() {
+    let (store, engine) = graph();
+    let budget = 24 * 1024;
+    let pool = CursorPool::with_budget(budget);
+    let s = McpServer::new(McpConfig {
+        tool_mode: Some(ToolMode::Progressive),
+        cursor_pool: Arc::clone(&pool),
+        ..McpConfig::default()
+    });
+
+    let mut sessions: Vec<Session> = (0..6).map(|_| Session::persistent()).collect();
+    let mut first_uris: Vec<String> = Vec::new();
+    let mut last_uri = String::new();
+
+    // 6 sessions x 16 large answers = 96 cursors (~150+ KiB total if unbounded).
+    for (si, sess) in sessions.iter_mut().enumerate() {
+        for ci in 0..MAX_CURSORS {
+            let (err, out) = call(
+                &s,
+                sess,
+                &store,
+                &engine,
+                "graph_query_readonly",
+                json!({"cypher": ALL_ITEMS}),
+            );
+            assert!(!err, "tool call ({si},{ci}) must succeed even when evicting: {out}");
+            let uri = out["resource_uri"].as_str().expect("cursor uri").to_string();
+            assert!(
+                pool.bytes_used() <= budget,
+                "cursor bytes {} exceeded budget {} at ({si},{ci})",
+                pool.bytes_used(),
+                budget
+            );
+            if ci == 0 {
+                first_uris.push(uri.clone());
+            }
+            last_uri = uri;
+        }
+    }
+
+    assert!(pool.evictions_total() > 0, "cross-session evictions must be counted");
+    // The earliest session's first cursor was evicted and tells the client to re-run the tool.
+    let err = read(&s, &mut sessions[0], &store, &engine, &first_uris[0]).unwrap_err();
+    assert_eq!(err["code"], RESOURCE_NOT_FOUND);
+    let msg = err["message"].as_str().unwrap();
+    assert!(msg.contains("evicted") && msg.contains("re-run"), "expected eviction guidance, got: {msg}");
+
+    // The newest cursor is still readable and parses its serialized rows cleanly.
+    let newest = read(&s, sessions.last_mut().unwrap(), &store, &engine, &format!("{last_uri}?offset=48")).unwrap();
+    assert_eq!(newest["rows"], json!([{"n": 49, "kind": "odd"}, {"n": 50, "kind": "even"}]));
+
+    // Dropping every session frees all remaining cursor bytes from the pool.
+    drop(sessions);
+    assert_eq!(pool.bytes_used(), 0);
+    assert_eq!(pool.cursors_live(), 0);
+}
+
+#[test]
+fn reading_a_cursor_refreshes_its_cross_session_lru_order() {
+    let (store, engine) = graph();
+    // Measure one cursor's exact approx_bytes so we size the budget to hold 2 cursors, not 3.
+    let probe_pool = CursorPool::with_budget(1024 * 1024);
+    let probe_srv = McpServer::new(McpConfig { cursor_pool: Arc::clone(&probe_pool), ..McpConfig::default() });
+    let mut probe_sess = Session::persistent();
+    let _ = cut_answer(&probe_srv, &mut probe_sess, &store, &engine);
+    let one_cursor_bytes = probe_pool.bytes_used();
+    assert!(one_cursor_bytes > 1000, "approx_bytes accounts for serialized rows + overhead: {one_cursor_bytes}");
+
+    let pool = CursorPool::with_budget(one_cursor_bytes * 2 + 64);
+    let s = McpServer::new(McpConfig { cursor_pool: Arc::clone(&pool), ..McpConfig::default() });
+    let (mut s0, mut s1, mut s2) = (Session::persistent(), Session::persistent(), Session::persistent());
+
+    let (_, u0) = cut_answer(&s, &mut s0, &store, &engine);
+    let (_, u1) = cut_answer(&s, &mut s1, &store, &engine);
+    // Touch u0 so u1 becomes the least-recently-used cursor across sessions.
+    assert!(read(&s, &mut s0, &store, &engine, &u0).is_ok());
+    // Inserting u2 must evict u1 (LRU), keeping u0 alive!
+    let (_, u2) = cut_answer(&s, &mut s2, &store, &engine);
+    assert!(pool.bytes_used() <= pool.budget_bytes());
+    assert!(read(&s, &mut s0, &store, &engine, &u0).is_ok(), "recently read cursor u0 stays");
+    assert!(read(&s, &mut s2, &store, &engine, &u2).is_ok(), "newest cursor u2 stays");
+    let e1 = read(&s, &mut s1, &store, &engine, &u1).unwrap_err();
+    assert_eq!(e1["code"], RESOURCE_NOT_FOUND);
+}
+
+#[test]
+fn cursor_budget_env_parses_or_falls_back_to_default() {
+    assert_eq!(cursor_budget_from(None), DEFAULT_CURSOR_BUDGET_BYTES);
+    assert_eq!(cursor_budget_from(Some("1048576")), 1_048_576);
+    assert_eq!(cursor_budget_from(Some("0")), 0);
+    assert_eq!(cursor_budget_from(Some("not-a-number")), DEFAULT_CURSOR_BUDGET_BYTES);
 }
 
 #[test]
