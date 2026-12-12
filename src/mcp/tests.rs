@@ -881,3 +881,154 @@ fn every_argument_of_every_tool_in_every_mode_is_described() {
     }
     let _ = engine;
 }
+
+#[test]
+fn vector_and_embedding_properties_are_elided_in_tool_answers_unless_requested() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    engine
+        .execute_mut(
+            "CREATE (a:Doc {name: 'paper-1'})-[:SIMILAR_TO]->(b:Doc {name: 'paper-2'})",
+            &mut store,
+            "default",
+        )
+        .unwrap();
+    let a_id = NodeId::new(id_of(&store, &engine, "paper-1") as u64);
+    let b_id = NodeId::new(id_of(&store, &engine, "paper-2") as u64);
+    store
+        .set_node_property("default", a_id, "embedding", PropertyValue::Vector(vec![0.125_f32; 1536]))
+        .unwrap();
+    store
+        .set_node_property("default", b_id, "embedding", PropertyValue::Vector(vec![0.25_f32; 1536]))
+        .unwrap();
+    let edge_id = store.get_outgoing_edges(a_id)[0].id;
+    store.set_edge_property_sparse(edge_id, "edge_vec", PropertyValue::Vector(vec![0.5_f32; 768]));
+
+    // Also test Cypher float-array embeddings (registered on a vector index and >=32-d unindexed).
+    let mut params = BoundParams::new();
+    params.insert("v64".into(), PropertyValue::Array((0..64).map(|i| PropertyValue::Float(i as f64 * 0.01)).collect()));
+    engine
+        .execute_mut("CREATE (:Chunk {name: 'c1', idx_vec: [0.1, 0.2, 0.3, 0.4]})", &mut store, "default")
+        .unwrap();
+    engine
+        .execute_mut(
+            "CREATE VECTOR INDEX chunk_vec FOR (c:Chunk) ON (c.idx_vec) OPTIONS {dimensions: 4, similarity: 'cosine'}",
+            &mut store,
+            "default",
+        )
+        .unwrap();
+    let c_id = NodeId::new(id_of(&store, &engine, "c1") as u64);
+    store
+        .set_node_property(
+            "default",
+            c_id,
+            "raw_float_emb",
+            PropertyValue::Array((0..64).map(|i| PropertyValue::Float(i as f64 * 0.01)).collect()),
+        )
+        .unwrap();
+
+    let s = McpServer::default();
+    let (err, out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Doc", "key": "name", "value": "paper-1"}),
+    );
+    assert!(!err, "{out}");
+    assert_eq!(out["returned"], 1);
+    assert!(
+        out.to_string().len() < DEFAULT_INLINE_BUDGET_BYTES,
+        "1536-d vector answer must stay under inline_budget_bytes ({}): got {} bytes",
+        DEFAULT_INLINE_BUDGET_BYTES,
+        out.to_string().len()
+    );
+    assert_eq!(
+        out["rows"][0]["n"]["properties"]["embedding"],
+        json!({"_vector_dims": 1536})
+    );
+
+    // Edge vectors and direct scalar vector projections are elided too.
+    let (err, q_out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_query_readonly",
+        json!({"cypher": "MATCH (a:Doc {name: 'paper-1'})-[r:SIMILAR_TO]->() RETURN a.embedding AS emb, r"}),
+    );
+    assert!(!err, "{q_out}");
+    assert_eq!(q_out["rows"][0]["emb"], json!({"_vector_dims": 1536}));
+    assert_eq!(q_out["rows"][0]["r"]["properties"]["edge_vec"], json!({"_vector_dims": 768}));
+
+    // Cypher float-array embeddings (vector-indexed and >=32-d) are elided too.
+    let (err, c_out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Chunk", "key": "name", "value": "c1"}),
+    );
+    assert!(!err, "{c_out}");
+    assert_eq!(c_out["rows"][0]["n"]["properties"]["idx_vec"], json!({"_vector_dims": 4}));
+    assert_eq!(c_out["rows"][0]["n"]["properties"]["raw_float_emb"], json!({"_vector_dims": 64}));
+
+    // Opt-in include_vectors: true returns the raw vector array.
+    let (err, raw_out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Doc", "key": "name", "value": "paper-1", "include_vectors": true}),
+    );
+    assert!(!err, "{raw_out}");
+    assert_eq!(
+        raw_out["rows"][0]["n"]["properties"]["embedding"].as_array().map(Vec::len),
+        Some(1536)
+    );
+}
+
+#[test]
+fn first_row_does_not_bypass_inline_budget_bytes_and_long_strings_are_truncated() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    let huge_body = "a".repeat(12_000);
+    let node_id = store.create_node("Article");
+    store.set_node_property("default", node_id, "name", PropertyValue::String("a1".into())).unwrap();
+    store.set_node_property("default", node_id, "body", PropertyValue::String(huge_body)).unwrap();
+
+    // 1. Long string property (>1 KiB) is truncated with explicit marker so single entity lookup fits budget.
+    let s = McpServer::default();
+    let (err, out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Article", "key": "name", "value": "a1"}),
+    );
+    assert!(!err, "{out}");
+    assert_eq!(out["returned"], 1);
+    assert!(out.to_string().len() <= DEFAULT_INLINE_BUDGET_BYTES, "got {} bytes", out.to_string().len());
+    let rendered_body = out["rows"][0]["n"]["properties"]["body"].as_str().unwrap();
+    assert!(rendered_body.contains("…(truncated, 12000 bytes)"), "{rendered_body}");
+
+    // 2. Even if Row 0 itself is larger than inline_budget_bytes, data tools enforce inline_budget_bytes on Row 0!
+    let tight = McpServer::new(McpConfig { inline_budget_bytes: 180, ..McpConfig::default() });
+    let (err, over) = call(
+        &tight,
+        &store,
+        &engine,
+        "graph_query_readonly",
+        json!({"cypher": "UNWIND range(1, 30) AS i RETURN collect('entry-' + toString(i)) AS items"}),
+    );
+    assert!(!err, "{over}");
+    assert_eq!(over["row_count"], 1);
+    assert_eq!(over["returned"], 0, "oversized Row 0 must not bypass inline_budget_bytes: {over}");
+    assert_eq!(over["truncated"], true);
+    assert_eq!(over["truncated_by"], "inline_budget_bytes");
+    assert!(over["rows"].to_string().len() <= 180);
+
+    // 3. graph_discover_schema still returns its single token-budgeted schema row whole.
+    let (err, schema) = call(&tight, &store, &engine, "graph_discover_schema", json!({"token_budget": 500}));
+    assert!(!err, "{schema}");
+    assert_eq!(schema["returned"], 1);
+}

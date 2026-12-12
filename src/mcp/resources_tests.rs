@@ -155,6 +155,44 @@ fn a_node_and_its_provenance_are_readable_by_id() {
 }
 
 #[test]
+fn node_resource_returns_raw_vector_while_tool_answers_elide_it() {
+    let (mut store, engine) = graph();
+    let s = server();
+    let doc = NodeId::new(id_of(&store, &engine, "source"));
+    store
+        .set_node_property("default", doc, "embedding", PropertyValue::Vector(vec![0.5_f32; 1536]))
+        .unwrap();
+
+    let (err, tool_out) = call(
+        &s,
+        &mut Session::default(),
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Doc", "key": "name", "value": "source"}),
+    );
+    assert!(!err, "{tool_out}");
+    assert_eq!(
+        tool_out["rows"][0]["n"]["properties"]["embedding"],
+        json!({"_vector_dims": 1536})
+    );
+
+    let raw_node = read(
+        &s,
+        &mut Session::default(),
+        &store,
+        &engine,
+        &format!("samyama://default/node/{}", doc.as_u64()),
+    )
+    .unwrap();
+    assert_eq!(
+        raw_node["properties"]["embedding"].as_array().map(Vec::len),
+        Some(1536),
+        "samyama://default/node/{{id}} returns the raw vector on explicit resource read"
+    );
+}
+
+#[test]
 fn a_catalogue_is_readable_only_when_served() {
     let (store, engine) = graph();
     let e = read(&server(), &mut Session::default(), &store, &engine, "samyama://default/catalog/queries").unwrap_err();

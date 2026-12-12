@@ -41,7 +41,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
 use super::{
-    cell, known, node_json, str_arg, McpServer, Nodes, Session, ToolError, ToolResult,
+    cell, known, node_json_raw, str_arg, McpServer, RenderOpts, Session, ToolError, ToolResult,
     INVALID_PARAMS,
 };
 use crate::graph::{GraphStore, Label, NodeId, PropertyValue};
@@ -154,7 +154,7 @@ impl ResourceState {
 
 /// Every row of `batch` as JSON, up to the cursor limits, and whether that is
 /// all of them.
-pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, nodes: Nodes) -> (Vec<J>, bool) {
+pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, opts: RenderOpts) -> (Vec<J>, bool) {
     let mut rows = Vec::new();
     let mut bytes = 0usize;
     for record in &batch.records {
@@ -164,7 +164,7 @@ pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, nodes: Nodes) ->
         let row: Map<String, J> = batch
             .columns
             .iter()
-            .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, nodes))))
+            .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, opts))))
             .collect();
         let row = J::Object(row);
         bytes += row.to_string().len();
@@ -377,7 +377,7 @@ impl McpServer {
             },
             ["node", id] => {
                 let id = node_id(store, id).map_err(|e| not_found(uri, e))?;
-                Ok(node_json(id, store))
+                Ok(node_json_raw(id, store))
             }
             ["node", id, "provenance"] => {
                 let id = node_id(store, id).map_err(|e| not_found(uri, e))?;
@@ -550,7 +550,10 @@ fn label_schema(store: &GraphStore, label: &str) -> ToolResult {
         for (k, v) in &node.properties {
             let (types, samples) = props.entry(k.clone()).or_default();
             types.insert(type_name(v));
-            let sample = v.to_json();
+            let sample = match v {
+                PropertyValue::Vector(vec) => json!({"_vector_dims": vec.len()}),
+                _ => v.to_json(),
+            };
             if samples.len() < SAMPLES_PER_PROPERTY && !samples.contains(&sample) {
                 samples.push(sample);
             }
@@ -577,6 +580,7 @@ fn type_name(v: &PropertyValue) -> &'static str {
         PropertyValue::Null => "Null",
         PropertyValue::Array(_) => "List",
         PropertyValue::Map(_) => "Map",
+        PropertyValue::Vector(_) => "Vector",
         _ => "Other",
     }
 }
