@@ -94,10 +94,10 @@ The meta-tools, which every mode reaches (`lazy` once they are found):
 |---|---|---|
 | `graph_discover_schema(token_budget)` | `db.schema.forLLM`: labels with counts, property types and samples, relationship triples, an example query. Call first. | `token_budget` 2000, 100 to 20,000 |
 | `graph_search_tools(intent_query, k)` | ranks the tools and the catalogue's questions against an intent (BM25 over their names and text) | `k` 5, at most 20; `intent_query` at most 1,000 characters |
-| `graph_query_readonly(cypher, params)` | one read-only Cypher statement, values passed as `params` | rows cut to `max_rows` |
-| `graph_lookup_entity(label, key, value, limit)` | nodes with a label whose property equals a value | `limit` `max_rows` |
-| `graph_traverse(start_id, edge_types, direction, max_hops, limit)` | distinct nodes within `max_hops` of a node | `edge_types` any, `direction` out, `max_hops` 1, at most 5, `limit` `max_rows` |
-| `graph_hybrid_search(fulltext_index, query_text, vector_index, query_vector, label_filter, hierarchy_root, k)` | `db.hybrid.search`: full-text and vector search fused. The engine embeds nothing; pass the vector. `label_filter` keeps nodes with that label; `hierarchy_root` keeps nodes under that node id in a `CREATE HIERARCHY INDEX` hierarchy. With either, four times `k` candidates are fused and filtered, so a filter still finds `k` when there are `k` to find. | `k` 10, at most 100 |
+| `graph_query_readonly(cypher, params, include_vectors)` | one read-only Cypher statement, values passed as `params` | rows cut to `max_rows`; vectors elided unless `include_vectors: true` |
+| `graph_lookup_entity(label, key, value, limit, include_vectors)` | nodes with a label whose property equals a value | `limit` `max_rows`; vectors elided unless `include_vectors: true` |
+| `graph_traverse(start_id, edge_types, direction, max_hops, limit, include_vectors)` | distinct nodes within `max_hops` of a node | `edge_types` any, `direction` out, `max_hops` 1, at most 5, `limit` `max_rows` |
+| `graph_hybrid_search(fulltext_index, query_text, vector_index, query_vector, label_filter, hierarchy_root, k, include_vectors)` | `db.hybrid.search`: full-text and vector search fused. The engine embeds nothing; pass the vector. `label_filter` keeps nodes with that label; `hierarchy_root` keeps nodes under that node id in a `CREATE HIERARCHY INDEX` hierarchy. With either, four times `k` candidates are fused and filtered, so a filter still finds `k` when there are `k` to find. | `k` 10, at most 100 |
 | `graph_run_algorithm(algorithm, config \| args)` | a read-only algorithm from the engine's catalogue (`GET /api/algorithms/catalog`), e.g. `algo.pageRank` with `{iterations: 20}`; `config` or `args`, not both | the catalogue's defaults |
 | `samyama_read_resource(uri)` | reads a `samyama://` [resource](#resources): the next page of a cut answer, a node, its provenance, one label's schema. For clients that do not read MCP resources themselves. | a page is at most `max_rows` rows (100 with `limit`) and the byte budget |
 | `graph_invoke_catalog_query(entry_id, params)` | a catalogued question by id; only listed when `--catalog` is given | |
@@ -123,11 +123,21 @@ an error that says so, and `graph_run_algorithm` refuses algorithms the
 catalogue marks as writing (`algo.node2vec`, `algo.fastRP`, ...).
 
 **Bounded answers.** A result is cut to `max_rows` rows, then to
-`inline_budget_bytes` of JSON. Every answer says how many rows there were
+`inline_budget_bytes` of JSON -- including the first row on data tools (only
+`graph_discover_schema`, which enforces its own `token_budget`, and explicit
+`include_vectors: true` requests may return a single row past
+`inline_budget_bytes`). Every answer says how many rows there were
 (`row_count`), how many it carries (`returned`), whether it was cut
 (`truncated`) and by which limit (`truncated_by`). Nodes come back as
 `{_id, _labels, properties}` and relationships as
-`{_id, _type, _start, _end, properties}`. An algorithm's rows carry compact nodes
+`{_id, _type, _start, _end, properties}`. In tool answers, vector and embedding
+properties (`PropertyValue::Vector`, vector-indexed float lists, and float
+arrays of 32 or more dimensions) are elided as `{"_vector_dims": n}` instead of
+emitting thousands of floats, and string properties longer than 1,024 bytes are
+cut at a UTF-8 character boundary with `"…(truncated, N bytes)"`. Raw vectors
+and full untruncated properties are returned only on explicit request: reading
+`samyama://default/node/{id}`, or passing `include_vectors: true` to a query,
+lookup, traversal or hybrid search tool. An algorithm's rows carry compact nodes
 (`{_id, _labels}` and the first of `name`, `title`, `id`), so the budget holds
 many of them rather than a few, and a centrality ranking comes highest score
 first. On a 31,128-node graph `algo.pageRank` returns the top 20 in about 5 KB.

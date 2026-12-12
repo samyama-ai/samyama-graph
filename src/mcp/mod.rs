@@ -90,6 +90,13 @@ pub const DEFAULT_MAX_ROWS: usize = 20;
 /// (`--inline-budget-bytes`).
 pub const DEFAULT_INLINE_BUDGET_BYTES: usize = 4096;
 
+/// String property bytes shown inline in tool answers before truncation (#2549).
+pub const MAX_INLINE_STRING_BYTES: usize = 1024;
+
+/// Numeric float arrays of at least this length are treated as embeddings and
+/// elided as `{"_vector_dims": n}` in tool answers even without a vector index (#2549).
+pub const VECTOR_ARRAY_ELIDE_DIMS: usize = 32;
+
 /// Each query's time limit, unless configured (`--timeout-ms`).
 pub const DEFAULT_TIME_LIMIT: Duration = Duration::from_secs(30);
 
@@ -503,14 +510,16 @@ impl McpServer {
                 "Run one read-only Cypher statement. Pass values as params and refer to them as $name; never put them in the text.",
                 json!({"type": "object", "required": ["cypher"], "properties": {
                     "cypher": {"type": "string", "description": "one read-only Cypher statement"},
-                    "params": {"type": "object", "description": "values for the statement's $names"}}})),
+                    "params": {"type": "object", "description": "values for the statement's $names"},
+                    "include_vectors": {"type": "boolean", "description": "include raw vector arrays instead of {_vector_dims} summaries; default false"}}})),
             tool("graph_lookup_entity", "Look up nodes",
                 "Nodes with a label whose property equals a value.",
                 json!({"type": "object", "required": ["label", "key", "value"], "properties": {
                     "label": {"type": "string", "description": "a label in the graph"},
                     "key": {"type": "string", "description": "Property name."},
                     "value": {"description": "String, number or boolean."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}})),
+                    "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"},
+                    "include_vectors": {"type": "boolean", "description": "include raw vector arrays instead of {_vector_dims} summaries; default false"}}})),
             tool("graph_traverse", "Traverse",
                 "Distinct nodes reachable from a node id within max_hops, optionally over given relationship types and in one direction.",
                 json!({"type": "object", "required": ["start_id"], "properties": {
@@ -518,7 +527,8 @@ impl McpServer {
                     "edge_types": {"type": "array", "items": {"type": "string"}, "description": "relationship types to follow; default any"},
                     "direction": {"type": "string", "enum": ["out", "in", "both"], "description": "default out"},
                     "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS, "description": "default 1"},
-                    "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}})),
+                    "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"},
+                    "include_vectors": {"type": "boolean", "description": "include raw vector arrays instead of {_vector_dims} summaries; default false"}}})),
             tool("graph_hybrid_search", "Hybrid search",
                 "Full-text and/or vector search fused into one ranking (db.hybrid.search). Give a full-text index with query_text, a vector index with query_vector, or both. The engine embeds nothing: pass the vector. label_filter keeps nodes with that label; hierarchy_root keeps nodes under that node in a declared hierarchy index.",
                 json!({"type": "object", "properties": {
@@ -528,7 +538,8 @@ impl McpServer {
                     "query_vector": {"type": "array", "items": {"type": "number"}, "description": "the embedded query, as long as the index's vectors"},
                     "label_filter": {"type": "string", "description": "keep only nodes with this label"},
                     "hierarchy_root": {"type": "integer", "minimum": 0, "description": "keep only nodes under the node with this id, by a CREATE HIERARCHY INDEX"},
-                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_HYBRID_K, "description": "how many results"}}})),
+                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_HYBRID_K, "description": "how many results"},
+                    "include_vectors": {"type": "boolean", "description": "include raw vector arrays instead of {_vector_dims} summaries; default false"}}})),
             tool("graph_run_algorithm", "Run an algorithm",
                 "Run a read-only graph algorithm from the engine's catalogue, e.g. algo.pageRank with config {iterations: 20}. Pass config for algorithms that take a map, args for positional ones.",
                 json!({"type": "object", "required": ["algorithm"], "properties": {
@@ -574,7 +585,8 @@ impl McpServer {
                     "inputSchema": {"type": "object", "required": ["key", "value"], "properties": {
                         "key": {"type": "string", "description": "Property name."},
                         "value": {"description": "String, number or boolean."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}},
+                        "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"},
+                        "include_vectors": {"type": "boolean", "description": "include raw vector arrays instead of {_vector_dims} summaries; default false"}}},
                     "annotations": read_only}),
                 Generated::Expand(ty) => json!({"name": name, "title": format!("Expand {ty}"),
                     "description": format!("Nodes reached from a node id over {ty} relationships."),
@@ -582,7 +594,8 @@ impl McpServer {
                         "start_id": {"type": "integer", "minimum": 0, "description": "the node to start from (an _id from another tool)"},
                         "direction": {"type": "string", "enum": ["out", "in", "both"], "description": "default out"},
                         "max_hops": {"type": "integer", "minimum": 1, "maximum": MAX_HOPS, "description": "default 1"},
-                        "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"}}},
+                        "limit": {"type": "integer", "minimum": 1, "description": "most rows; default and cap the server's max_rows"},
+                        "include_vectors": {"type": "boolean", "description": "include raw vector arrays instead of {_vector_dims} summaries; default false"}}},
                     "annotations": read_only}),
             })
             .collect()
@@ -712,7 +725,7 @@ impl McpServer {
              RETURN schema, estimated_tokens, complete"
         );
         let batch = self.read(engine, store, &cypher, &BoundParams::new())?;
-        Ok(self.bounded(&batch, store, usize::MAX))
+        Ok(self.bounded_with(&batch, store, usize::MAX, RenderOpts::schema()))
     }
 
     fn search_tools(&self, args: &J, mode: ToolMode, store: &GraphStore) -> ToolResult {
@@ -762,6 +775,7 @@ impl McpServer {
     fn query_readonly(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
         let cypher = str_arg(args, "cypher")?.ok_or("cypher is required")?;
         let params = object_params(args.get("params"))?;
+        let raw_vectors = include_vectors_arg(args)?;
         crate::query::bind::reject_unused(&cypher, &params)?;
         if engine.statement_is_write(&cypher).map_err(|e| e.to_string())? {
             return Err(ToolError(
@@ -769,13 +783,14 @@ impl McpServer {
             ));
         }
         let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded(&batch, store, self.config.max_rows))
+        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::tool(raw_vectors)))
     }
 
     fn lookup_entity(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
         let label = str_arg(args, "label")?.ok_or("label is required")?;
         let key = str_arg(args, "key")?.ok_or("key is required")?;
         let value = args.get("value").ok_or("value is required")?;
+        let raw_vectors = include_vectors_arg(args)?;
         let label = known(&label, store.all_labels().iter().map(|l| l.as_str()), "label")?;
         let key = identifier(&key, "key")?;
         let limit = self.limit(args)?;
@@ -783,7 +798,7 @@ impl McpServer {
         params.insert("value".into(), crate::query::bind::property_from_json(value)?);
         let cypher = format!("MATCH (n:`{label}`) WHERE n.`{key}` = $value RETURN n LIMIT {limit}");
         let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded(&batch, store, limit))
+        Ok(self.bounded_with(&batch, store, limit, RenderOpts::tool(raw_vectors)))
     }
 
     fn traverse(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
@@ -822,17 +837,19 @@ impl McpServer {
             other => return Err(format!("direction must be out, in or both, not {other}").into()),
         };
         let limit = self.limit(args)?;
+        let raw_vectors = include_vectors_arg(args)?;
         let mut params = BoundParams::new();
         params.insert("start".into(), PropertyValue::Integer(start));
         let cypher = format!(
             "MATCH {pattern} WHERE id(s) = $start AND id(m) <> $start RETURN DISTINCT m LIMIT {limit}"
         );
         let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded(&batch, store, limit))
+        Ok(self.bounded_with(&batch, store, limit, RenderOpts::tool(raw_vectors)))
     }
 
     fn hybrid_search(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
         let k = int_arg(args, "k")?.unwrap_or(DEFAULT_HYBRID_K).clamp(1, MAX_HYBRID_K);
+        let raw_vectors = include_vectors_arg(args)?;
         let label = match str_arg(args, "label_filter")? {
             Some(l) => Some(known(&l, store.all_labels().iter().map(|l| l.as_str()), "label")?),
             None => None,
@@ -876,7 +893,7 @@ impl McpServer {
         }
         cypher.push_str(&format!(" RETURN node, score ORDER BY score DESC LIMIT {k}"));
         let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded(&batch, store, self.config.max_rows))
+        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::tool(raw_vectors)))
     }
 
     fn run_algorithm(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
@@ -923,7 +940,7 @@ impl McpServer {
         };
         let cypher = format!("CALL {}({call_args}) YIELD {yields} RETURN {yields}{order}", entry.name);
         let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded_as(&batch, store, self.config.max_rows, Nodes::Compact))
+        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::compact()))
     }
 
     fn invoke_catalog_query(&self, args: &J, store: &GraphStore) -> ToolResult {
@@ -963,13 +980,14 @@ impl McpServer {
 
     /// The batch as `{columns, rows, row_count, returned, truncated}`, cut to
     /// `max_rows` (never more than the configured `max_rows`; `usize::MAX`
-    /// for no row cap) and then to the byte budget. The first row is always
-    /// kept, so a single large answer -- the schema -- is returned whole.
+    /// for no row cap) and then to `inline_budget_bytes`. Only token-budgeted
+    /// schema output and explicit `include_vectors: true` requests allow Row 0
+    /// to exceed `inline_budget_bytes` (#2549).
     fn bounded(&self, batch: &RecordBatch, store: &GraphStore, max_rows: usize) -> J {
-        self.bounded_as(batch, store, max_rows, Nodes::Full)
+        self.bounded_with(batch, store, max_rows, RenderOpts::tool(false))
     }
 
-    fn bounded_as(&self, batch: &RecordBatch, store: &GraphStore, max_rows: usize, nodes: Nodes) -> J {
+    fn bounded_with(&self, batch: &RecordBatch, store: &GraphStore, max_rows: usize, opts: RenderOpts) -> J {
         let cap = if max_rows == usize::MAX {
             usize::MAX
         } else {
@@ -987,11 +1005,13 @@ impl McpServer {
             let row: Map<String, J> = batch
                 .columns
                 .iter()
-                .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, nodes))))
+                .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, opts))))
                 .collect();
             let row = J::Object(row);
             let size = row.to_string().len() + 1;
-            if bytes + size > self.config.inline_budget_bytes && !rows.is_empty() {
+            if bytes + size > self.config.inline_budget_bytes
+                && (!rows.is_empty() || !opts.allow_oversized_first_row)
+            {
                 cut = Some("inline_budget_bytes");
                 break;
             }
@@ -1009,7 +1029,7 @@ impl McpServer {
             out["truncated_by"] = json!(reason);
             // Every row, for `call_tool` to keep in a cursor (#2220); the
             // key is removed before the answer is sent.
-            let (all, complete) = resources::all_rows(batch, store, nodes);
+            let (all, complete) = resources::all_rows(batch, store, opts);
             out[resources::ALL_ROWS] = J::Array(all);
             out[resources::ALL_ROWS_COMPLETE] = json!(complete);
         }
@@ -1044,7 +1064,93 @@ enum Nodes {
     Compact,
 }
 
-fn compact_node_json(id: NodeId, store: &GraphStore) -> J {
+/// Cell and property rendering options for MCP answers (#2549).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RenderOpts {
+    nodes: Nodes,
+    include_vectors: bool,
+    truncate_strings: bool,
+    allow_oversized_first_row: bool,
+}
+
+impl RenderOpts {
+    fn tool(include_vectors: bool) -> Self {
+        RenderOpts {
+            nodes: Nodes::Full,
+            include_vectors,
+            truncate_strings: true,
+            allow_oversized_first_row: include_vectors,
+        }
+    }
+
+    fn schema() -> Self {
+        RenderOpts {
+            nodes: Nodes::Full,
+            include_vectors: false,
+            truncate_strings: false,
+            allow_oversized_first_row: true,
+        }
+    }
+
+    fn compact() -> Self {
+        RenderOpts {
+            nodes: Nodes::Compact,
+            include_vectors: false,
+            truncate_strings: true,
+            allow_oversized_first_row: false,
+        }
+    }
+
+    pub(super) fn raw_node() -> Self {
+        RenderOpts {
+            nodes: Nodes::Full,
+            include_vectors: true,
+            truncate_strings: false,
+            allow_oversized_first_row: true,
+        }
+    }
+}
+
+fn truncate_inline_str(s: &str) -> String {
+    let mut end = MAX_INLINE_STRING_BYTES.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…(truncated, {} bytes)", &s[..end], s.len())
+}
+
+fn prop_value_json(v: &PropertyValue, indexed_vector: bool, opts: RenderOpts) -> J {
+    match v {
+        PropertyValue::Vector(vec) if !opts.include_vectors => json!({"_vector_dims": vec.len()}),
+        PropertyValue::Array(items) if !opts.include_vectors && !items.is_empty() => {
+            let all_numeric = items
+                .iter()
+                .all(|i| matches!(i, PropertyValue::Float(_) | PropertyValue::Integer(_)));
+            let has_float = items.iter().any(|i| matches!(i, PropertyValue::Float(_)));
+            if all_numeric && (indexed_vector || (items.len() >= VECTOR_ARRAY_ELIDE_DIMS && has_float)) {
+                json!({"_vector_dims": items.len()})
+            } else {
+                J::Array(items.iter().map(|i| prop_value_json(i, false, opts)).collect())
+            }
+        }
+        PropertyValue::Array(items) => {
+            J::Array(items.iter().map(|i| prop_value_json(i, false, opts)).collect())
+        }
+        PropertyValue::Map(m) => {
+            let sorted: BTreeMap<&String, J> = m
+                .iter()
+                .map(|(k, val)| (k, prop_value_json(val, false, opts)))
+                .collect();
+            J::Object(sorted.into_iter().map(|(k, val)| (k.clone(), val)).collect())
+        }
+        PropertyValue::String(s) if opts.truncate_strings && s.len() > MAX_INLINE_STRING_BYTES => {
+            J::String(truncate_inline_str(s))
+        }
+        _ => v.to_json(),
+    }
+}
+
+fn compact_node_json(id: NodeId, store: &GraphStore, opts: RenderOpts) -> J {
     match store.node_materialized(id) {
         Some(n) => {
             let mut labels: Vec<&str> = n.labels.iter().map(|l| l.as_str()).collect();
@@ -1054,7 +1160,7 @@ fn compact_node_json(id: NodeId, store: &GraphStore) -> J {
                 .iter()
                 .find_map(|k| n.properties.get(*k).map(|v| (*k, v)))
             {
-                out[k] = v.to_json();
+                out[k] = prop_value_json(v, false, opts);
             }
             out
         }
@@ -1065,42 +1171,61 @@ fn compact_node_json(id: NodeId, store: &GraphStore) -> J {
 /// One cell as JSON. A node is its id, labels and properties; an edge its id,
 /// type, ends and properties, read from the store so late-materialised
 /// references carry their data.
-fn cell(v: &Cell, store: &GraphStore, nodes: Nodes) -> J {
+fn cell(v: &Cell, store: &GraphStore, opts: RenderOpts) -> J {
     match v {
-        Cell::Node(id, _) | Cell::NodeRef(id) => match nodes {
-            Nodes::Full => node_json(*id, store),
-            Nodes::Compact => compact_node_json(*id, store),
+        Cell::Node(id, _) | Cell::NodeRef(id) => match opts.nodes {
+            Nodes::Full => node_json_with(*id, store, opts),
+            Nodes::Compact => compact_node_json(*id, store, opts),
         },
         Cell::Edge(id, e) => json!({
             "_id": id.as_u64(), "_type": e.edge_type.as_str(),
             "_start": e.source.as_u64(), "_end": e.target.as_u64(),
-            "properties": props_json(e.properties.iter()),
+            "properties": props_json(e.properties.iter(), opts, |_| false),
         }),
         Cell::EdgeRef(id, s, t, ty) => {
-            let props = store.get_edge(*id).map(|e| props_json(e.properties.iter())).unwrap_or_default();
+            let props = store
+                .get_edge(*id)
+                .map(|e| props_json(e.properties.iter(), opts, |_| false))
+                .unwrap_or_default();
             json!({"_id": id.as_u64(), "_type": ty.as_str(), "_start": s.as_u64(), "_end": t.as_u64(),
                    "properties": props})
         }
-        Cell::List(items) => J::Array(items.iter().map(|i| cell(i, store, nodes)).collect()),
-        Cell::Map(m) => J::Object(m.iter().map(|(k, v)| (k.clone(), cell(v, store, nodes))).collect()),
+        Cell::Property(p) => prop_value_json(p, false, opts),
+        Cell::List(items) => J::Array(items.iter().map(|i| cell(i, store, opts)).collect()),
+        Cell::Map(m) => J::Object(m.iter().map(|(k, v)| (k.clone(), cell(v, store, opts))).collect()),
         other => crate::snapshot::results::cell_json(other),
     }
 }
 
-fn node_json(id: NodeId, store: &GraphStore) -> J {
+/// Full raw node JSON (including raw vector arrays and untruncated strings),
+/// used by `samyama://default/node/{id}` (#2549).
+pub(super) fn node_json_raw(id: NodeId, store: &GraphStore) -> J {
+    node_json_with(id, store, RenderOpts::raw_node())
+}
+
+fn node_json_with(id: NodeId, store: &GraphStore, opts: RenderOpts) -> J {
     match store.node_materialized(id) {
         Some(n) => {
             let mut labels: Vec<&str> = n.labels.iter().map(|l| l.as_str()).collect();
             labels.sort_unstable();
-            json!({"_id": id.as_u64(), "_labels": labels, "properties": props_json(n.properties.iter())})
+            let props = props_json(n.properties.iter(), opts, |key| {
+                !opts.include_vectors && labels.iter().any(|l| store.has_vector_index(l, key))
+            });
+            json!({"_id": id.as_u64(), "_labels": labels, "properties": props})
         }
         None => json!({"_id": id.as_u64()}),
     }
 }
 
-fn props_json<'a>(props: impl Iterator<Item = (&'a String, &'a PropertyValue)>) -> Map<String, J> {
+fn props_json<'a>(
+    props: impl Iterator<Item = (&'a String, &'a PropertyValue)>,
+    opts: RenderOpts,
+    is_indexed_vec: impl Fn(&str) -> bool,
+) -> Map<String, J> {
     // Sorted, so the same node renders the same way twice.
-    let sorted: BTreeMap<&String, J> = props.map(|(k, v)| (k, v.to_json())).collect();
+    let sorted: BTreeMap<&String, J> = props
+        .map(|(k, v)| (k, prop_value_json(v, is_indexed_vec(k), opts)))
+        .collect();
     sorted.into_iter().map(|(k, v)| (k.clone(), v)).collect()
 }
 
@@ -1120,6 +1245,20 @@ fn int_arg(args: &J, name: &str) -> Result<Option<i64>, ToolError> {
             .map(Some)
             .ok_or_else(|| ToolError(format!("{name} must be an integer"))),
     }
+}
+
+fn bool_arg(args: &J, name: &str) -> Result<Option<bool>, ToolError> {
+    match args.get(name) {
+        None | Some(J::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ToolError(format!("{name} must be a boolean"))),
+    }
+}
+
+fn include_vectors_arg(args: &J) -> Result<bool, ToolError> {
+    Ok(bool_arg(args, "include_vectors")?.unwrap_or(false))
 }
 
 fn object_params(v: Option<&J>) -> Result<BoundParams, ToolError> {
