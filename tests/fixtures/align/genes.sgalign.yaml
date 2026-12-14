@@ -1,0 +1,28 @@
+# Alignment manifest for the #2474 tests: genes keyed by HGNC in one source and
+# by bare NCBI Gene ids in another, proteins keyed by UniProt accession, MeSH
+# headings, and variants that refer to a gene by its NCBI id.
+version: 1
+name: genes-fixture
+# Priority order. HGNC is the primary authority: no class may hold two HGNC ids.
+authorities: [HGNC, NCBIGENE, ENSEMBL, UNIPROTKB, MESH]
+concordance:
+  - path: hgnc_ncbigene_mesh.sssom.tsv
+    version: fixture-2026-12
+    license: CC0-1.0
+sources:
+  - {name: HGNC, label: Gene, key: hgnc_id, authority: HGNC}
+  - {name: NCBI, label: Gene, key: gene_id, authority: NCBIGENE}
+  - {name: UniProt, label: Protein, key: accession, authority: UNIPROTKB}
+  - {name: MeSH, label: MeSHTerm, key: mesh_id, authority: MESH}
+  # A variant names its gene; that is a reference, not the variant's identity.
+  - {name: "*", label: Variant, key: gene_id, authority: NCBIGENE, merge: false}
+rules:
+  # Same sort, same granularity: one node.
+  - {predicate: skos:exactMatch, action: merge}
+  # Instance to concept: a typed foreign-key edge, never a merge.
+  - {predicate: skos:exactMatch, action: link, edge_type: IN_GENE, from_label: Variant, to_label: Gene}
+  # Across granularity: a gene and the protein it encodes.
+  - {predicate: skos:relatedMatch, action: link, edge_type: ENCODES, from_label: Gene, to_label: Protein}
+  # Subsumption: a hierarchy edge, never a merge.
+  - {predicate: skos:broadMatch, action: link, edge_type: IS_A}
+  - {predicate: skos:closeMatch, action: ignore}
