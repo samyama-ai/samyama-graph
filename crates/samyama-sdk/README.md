@@ -147,6 +147,17 @@ the graph the agent leaves. An episode that changed the graph is undone at the
 next `reset`, and the same seed draws the same tasks, so a run repeats exactly.
 The tasks file format is in the `env` module documentation.
 
+`env.record()` gives the episode as one line of a trace file: its task, its
+actions, its reward and the snapshot's SHA-256. Anyone with the same snapshot
+file and tasks can then check a published result:
+
+```text
+samyama-cli eval-replay --snapshot cricket.sgsnap --tasks tasks.jsonl --trace trace.jsonl
+```
+
+It replays every episode in this process, with no server, and exits 1 if any
+reward differs or an episode was recorded on another snapshot.
+
 ## Checked, not just written
 
 Every Rust block in this README is compiled as a program of its own that
