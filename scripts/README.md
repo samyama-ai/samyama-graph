@@ -3,7 +3,7 @@
 This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
-`.github/workflows/tag-release.yml`, and `.github/workflows/triage-sla.yml`.
+`.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`, and `.github/workflows/triage-sla.yml`.
 
 ## Automated checks
 
@@ -20,6 +20,10 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `test_snapshot_property_audit.py` | Tests the property audit against snapshots built to have the defects it exists to find. | `python3 scripts/test_snapshot_property_audit.py` |
 | `test_check_release_gate.py` | Tests the release-gate validator. | `python3 scripts/test_check_release_gate.py` |
 | `check_release_gate.py` | Blocks a release tag when its CH-REGRESS verdict is missing, stale, red, or does not cover the commit being tagged. | `python3 scripts/check_release_gate.py RELEASE-GATE.json --commit SHA` |
+| `verify_release.py` | Checks every attested artifact of a release (tarballs, `.deb`, `.rpm`, source SBOM, the GHCR image and its SBOM, the crates on crates.io) against the release policy: signer workflow, the tag's commit, a GitHub-hosted runner (#2198). A crate crates.io does not have at that version is reported, not failed. `verify-release.yml` runs it after every publish. Needs `gh`. | `python3 scripts/verify_release.py --version 1.19.0 --only image` |
+| `test_verify_release.py` | Tests the release verifier offline, with `gh`, `curl` and crates.io replaced by fakes. | `python3 scripts/test_verify_release.py` |
+| `sbom_diff.py` | Reports the packages added, removed and changed version between two SPDX SBOMs, keyed by ecosystem and name, duplicates collapsed. `verify-release.yml` runs it against the previous release. | `python3 scripts/sbom_diff.py old.spdx.json new.spdx.json` |
+| `test_sbom_diff.py` | Tests the SBOM diff on synthetic documents. | `python3 scripts/test_sbom_diff.py` |
 | `triage_sla.py` | Reports the first-response time of every issue opened from outside the maintainer team, and fails if one opened since `SUPPORT.md` was published waited more than 2 business days. `triage-sla.yml` runs it on weekdays; it needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/triage_sla.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
 | `verify-sweep.sh` | Runs tests, examples, benchmarks, and case studies, recording a result for each. The nightly workflow runs it. | `scripts/verify-sweep.sh --only tests` |
