@@ -1,9 +1,15 @@
 {
+  "POST /api/agent/schema/proposals": [
+    "ST202"
+  ],
   "DELETE /api/tenants/{id}": [
     "ST103"
   ],
   "GET /api/hierarchies": [
     "ST103",
+    "ST202"
+  ],
+  "GET /api/icons": [
     "ST202"
   ],
   "GET /api/structure": [
@@ -32,6 +38,9 @@
     "ST202"
   ],
   "POST /api/nlq": [
+    "ST202"
+  ],
+  "POST /api/queries/import": [
     "ST202"
   ],
   "POST /api/query": [
@@ -72,6 +81,9 @@
     "ST202"
   ],
   "POST /optimize/solve": [
+    "ST202"
+  ],
+  "PUT /api/icons": [
     "ST202"
   ],
   "PUT /api/structure": [
