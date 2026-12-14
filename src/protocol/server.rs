@@ -266,7 +266,64 @@ async fn respond_unaudited(
         return RespValue::Error("NOAUTH Authentication required.".to_string());
     }
 
+    // A capability grant (#2216) is checked per statement, and only the query
+    // commands check it; anything else would let a grant act outside its
+    // caveats, so it is refused until it is taught to check them.
+    if txn.authenticated_as.as_ref().is_some_and(|c| c.is_grant())
+        && !matches!(
+            name.as_deref(),
+            Some("AUTH" | "PING" | "ECHO" | "GRAPH.QUERY" | "GRAPH.RO_QUERY" | "GRAPH.BEGIN"
+                | "GRAPH.COMMIT" | "GRAPH.ROLLBACK")
+        )
+    {
+        return RespValue::Error(format!(
+            "ERR unauthorized: a capability grant may not use {}",
+            name.as_deref().unwrap_or("this command")
+        ));
+    }
+
     match (name.as_deref(), txn.open.as_mut()) {
+        // `AUTH <grant token>`: one argument, told apart from Redis's
+        // `AUTH <password>` by the token's prefix, so a two-argument AUTH that
+        // is not a grant is still the error it was.
+        (Some("AUTH"), _)
+            if credentials.is_some()
+                && value.as_array().is_ok_and(|a| {
+                    a.len() == 2
+                        && a[1].as_string().ok().flatten().is_some_and(|t| {
+                            t.starts_with(crate::auth::grant::TOKEN_PREFIX)
+                        })
+                }) =>
+        {
+            let token = value.as_array().ok().and_then(|a| a[1].as_string().ok().flatten()).unwrap_or_default();
+            match crate::auth::authenticate_grant(&token) {
+                Ok(user) => {
+                    txn.authenticated_as = Some(user);
+                    RespValue::SimpleString("OK".to_string())
+                }
+                Err(e) => RespValue::Error(format!("ERR invalid grant: {e}")),
+            }
+        }
+        // `AUTH.REVOKE <grant id>` (#2216): an operator's command, as the
+        // HTTP route is.
+        (Some("AUTH.REVOKE"), _) => {
+            let args = value.as_array().unwrap_or(&[]);
+            if args.len() != 2 {
+                return RespValue::Error("ERR wrong number of arguments for 'auth.revoke' command".to_string());
+            }
+            match txn.authenticated_as.as_ref() {
+                Some(c) if !c.is_grant() && c.has_role(crate::auth::Role::Admin) => {}
+                _ => return RespValue::Error("ERR unauthorized: missing Admin role".to_string()),
+            }
+            let Some(authority) = crate::auth::grant::authority() else {
+                return RespValue::Error("ERR capability grants are not enabled on this server".to_string());
+            };
+            let id = args[1].as_string().ok().flatten().unwrap_or_default();
+            match authority.registry().revoke(&id) {
+                Ok(_) => RespValue::SimpleString("OK".to_string()),
+                Err(e) => RespValue::Error(format!("ERR {e}")),
+            }
+        }
         (Some("AUTH"), _) => {
             if let Some(creds) = credentials {
                 let args = value.as_array().unwrap_or(&[]);
@@ -1668,5 +1725,62 @@ mod tests {
             drop(s);
             server.await.unwrap();
         }
+    }
+
+    /// #2216: a grant authenticates with one-argument AUTH, is held to its
+    /// caveats on every query path, may use no other command, and a revocation
+    /// by an admin on another connection refuses its very next statement.
+    #[tokio::test]
+    async fn a_grant_is_enforced_over_resp_and_revocation_stops_it() {
+        use crate::auth::grant::{test_authority, Caveats, Op};
+        let authority = test_authority();
+        let g = authority
+            .mint(
+                None,
+                &Caveats {
+                    exp: Some(crate::auth::grant::now_secs() + 600),
+                    tenants: Some(vec!["default".into()]),
+                    ops: Some(vec![Op::CreateNode { labels: Some(vec!["Finding".into()]) }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let store = Arc::new(RwLock::new(GraphStore::new()));
+        let handler = CommandHandler::new(None);
+        let c = creds(&[&format!("ops:{TEST_DIGEST}")]);
+
+        let mut agent = ConnTxn::default();
+        let r = respond(&handler, &cmd(&["AUTH", "sg1.garbage"]), &store, &mut agent, Some(&c)).await;
+        assert!(is_error(&r) && agent.authenticated_as.is_none(), "{r:?}");
+        let r = respond(&handler, &cmd(&["AUTH", &g.token]), &store, &mut agent, Some(&c)).await;
+        assert!(!is_error(&r), "{r:?}");
+
+        let ok = cmd(&["GRAPH.QUERY", "default", "CREATE (:Finding)"]);
+        assert!(!is_error(&respond(&handler, &ok, &store, &mut agent, Some(&c)).await));
+        for refused in [
+            cmd(&["GRAPH.QUERY", "default", "MATCH (n) DETACH DELETE n"]),
+            cmd(&["GRAPH.QUERY", "default", "CREATE (:Person)"]),
+            cmd(&["GRAPH.QUERY", "other", "CREATE (:Finding)"]),
+            cmd(&["GRAPH.DELETE", "default"]),
+            cmd(&["GRAPH.LIST"]),
+            cmd(&["AUTH.REVOKE", &g.id]),
+        ] {
+            let r = respond(&handler, &refused, &store, &mut agent, Some(&c)).await;
+            assert!(matches!(&r, RespValue::Error(e) if e.contains("unauthorized")), "{refused:?} answered {r:?}");
+        }
+        // Inside a transaction too.
+        respond(&handler, &cmd(&["GRAPH.BEGIN"]), &store, &mut agent, Some(&c)).await;
+        let r = respond(&handler, &cmd(&["GRAPH.QUERY", "default", "MATCH (n) DELETE n"]), &store, &mut agent, Some(&c)).await;
+        assert!(is_error(&r), "{r:?}");
+        respond(&handler, &cmd(&["GRAPH.ROLLBACK"]), &store, &mut agent, Some(&c)).await;
+        assert_eq!(crate::store_lock::read(&store).await.node_count(), 1);
+
+        let mut admin = ConnTxn::default();
+        assert!(!is_error(&respond(&handler, &cmd(&["AUTH", "ops", "test"]), &store, &mut admin, Some(&c)).await));
+        let r = respond(&handler, &cmd(&["AUTH.REVOKE", &g.id]), &store, &mut admin, Some(&c)).await;
+        assert!(!is_error(&r), "{r:?}");
+        let r = respond(&handler, &ok, &store, &mut agent, Some(&c)).await;
+        assert!(matches!(&r, RespValue::Error(e) if e.contains("revoked")), "{r:?}");
+        assert_eq!(crate::store_lock::read(&store).await.node_count(), 1);
     }
 }
