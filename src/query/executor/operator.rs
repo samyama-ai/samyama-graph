@@ -2682,7 +2682,7 @@ fn sorted_keys(mut keys: Vec<PropertyValue>) -> Vec<PropertyValue> {
 /// every comparison confidently, including the ones Cypher says have no
 /// answer. Using it for a query-level comparison is what turned "unknown" into
 /// a definite `false`.
-fn cypher_ordering(left: &PropertyValue, right: &PropertyValue) -> Option<std::cmp::Ordering> {
+pub(crate) fn cypher_ordering(left: &PropertyValue, right: &PropertyValue) -> Option<std::cmp::Ordering> {
     use PropertyValue::*;
     match (left, right) {
         (Integer(l), Integer(r)) => Some(l.cmp(r)),
@@ -3179,7 +3179,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "point.distance", "point.withinbbox", "properties", "radians", "rand", "randomuuid",
     "range", "relationships", "rels", "replace", "reverse", "right", "round", "rtrim",
     "sign", "sin", "sinh", "size", "split", "sqrt", "startnode", "stdev", "stdevp",
-    "substring", "subsumes", "tail", "tan", "tanh", "time", "time.truncate",
+    "substring", "subsumes", "tail", "tan", "tanh", "temporal.within", "time", "time.truncate",
     "timestamp", "toboolean", "tobooleanornull", "tofloat", "tofloatornull", "toint",
     "tointeger", "tointegerornull", "tolower", "tolowercase", "tostring",
     "tostringornull", "toupper", "touppercase", "trim", "type", "valuetype",
@@ -3377,6 +3377,7 @@ const MIN_ARITY: &[(&str, usize)] = &[
     ("point.withinbbox", 3),
     ("feature.value", 2),
     ("feature.vector", 2),
+    ("temporal.within", 2),
     ("vector.similarity.cosine", 2),
     ("vector.similarity.euclidean", 2),
     ("vector.similarity.maxsim", 2),
@@ -4899,6 +4900,59 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             let a = as_point(&args[0], "point.distance")?;
             let b = as_point(&args[1], "point.distance")?;
             Ok(Value::Property(PropertyValue::Float(point_distance(&a, &b)?)))
+        }
+        // `x WITHIN d` (NDS-03b, #1665): `x` lies in `[now - d, now]`. A
+        // list is a series, true when any sample does; a sample is a time or a
+        // `[time, value, ...]` list. Three-valued like every comparison: an
+        // undecidable sample (null, or a time that does not compare with now)
+        // makes a "no" into null, never into a silent false.
+        "temporal.within" => {
+            let window = match &args[1] {
+                Value::Null | Value::Property(PropertyValue::Null) => return Ok(Value::Null),
+                Value::Property(d @ PropertyValue::Duration { .. }) => d.clone(),
+                other => {
+                    return Err(ExecutionError::TypeError(format!(
+                        "WITHIN takes a duration on its right, e.g. `x WITHIN duration({{days: 7}})`; \
+                         got {other:?}"
+                    )))
+                }
+            };
+            let now = eval_function("datetime", &[], store)?;
+            let since = eval_binary_op(&BinaryOp::Sub, now.clone(), Value::Property(window))?;
+            let in_window = |t: Value| -> ExecutionResult<Option<bool>> {
+                let after = eval_binary_op(&BinaryOp::Ge, t.clone(), since.clone())?;
+                let before = eval_binary_op(&BinaryOp::Le, t, now.clone())?;
+                Ok(match (after, before) {
+                    (Value::Property(PropertyValue::Boolean(a)), Value::Property(PropertyValue::Boolean(b))) => Some(a && b),
+                    _ => None,
+                })
+            };
+            let sample_time = |v: &PropertyValue| -> Value {
+                match v {
+                    PropertyValue::Array(xs) => xs.first().cloned().map(Value::Property).unwrap_or(Value::Null),
+                    other => Value::Property(other.clone()),
+                }
+            };
+            let answer = match &args[0] {
+                Value::Null | Value::Property(PropertyValue::Null) => None,
+                Value::Property(PropertyValue::Array(samples)) => {
+                    let mut unknown = false;
+                    let mut hit = false;
+                    for s in samples {
+                        match in_window(sample_time(s))? {
+                            Some(true) => {
+                                hit = true;
+                                break;
+                            }
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
+                    }
+                    if hit { Some(true) } else if unknown { None } else { Some(false) }
+                }
+                other => in_window(other.clone())?,
+            };
+            Ok(answer.map_or(Value::Null, |b| Value::Property(PropertyValue::Boolean(b))))
         }
         "point.withinbbox" => {
             let p = as_point(&args[0], "point.withinBBox")?;
@@ -9092,6 +9146,56 @@ impl ExpandOperator {
     /// it, decisively not. IC11 feeds this expand 13,306 rows.
     const TYPE_INDEX_AFTER_ROWS: usize = 512;
 
+    /// The type indexes this expand reads for edge type `t`, or `None` when
+    /// they cannot serve its walk.
+    ///
+    /// `build` asks the store to build a missing index; without it only an
+    /// index already built is returned.
+    ///
+    /// An undirected pattern walks both sides, so it needs both indexes or
+    /// neither -- half an index would mean half the walk takes the fast path
+    /// and the accounting for self-loops stops lining up.
+    ///
+    /// **The halves the walk needs and the halves the close needs are
+    /// different questions.** Asking only the first meant a cyclic close whose
+    /// direction wanted the other half found an empty list, skipped its test,
+    /// and did nothing -- an optimisation that compiles, looks implemented,
+    /// and never runs. FinBench CR-4's middle hop is `Outgoing` and its close
+    /// needs `a`'s *incoming* list, which is precisely that case (#1090). So
+    /// the request is the union.
+    fn type_index_pair(&self, t: u16, store: &GraphStore, build: bool) -> Option<TypeIndexPair> {
+        let (close_out, close_in) = match self.co_neighbour_var {
+            None => (false, false),
+            // The close runs `target -> co_var`, so an outgoing close is
+            // proved by `co_var`'s incoming list.
+            Some(_) => match self.co_neighbour_dir {
+                Direction::Outgoing => (false, true),
+                Direction::Incoming => (true, false),
+                Direction::Both => (true, true),
+            },
+        };
+        let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
+        let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
+        let fetch = |outgoing: bool| {
+            if build {
+                store.type_adjacency(t, outgoing)
+            } else {
+                store.type_adjacency_if_built(t, outgoing)
+            }
+        };
+        let out = if want_out { fetch(true) } else { None };
+        let inc = if want_in { fetch(false) } else { None };
+        // Usability is judged on what the *walk* needs: the close is an
+        // optimisation and its absence costs rows, never answers, so a
+        // missing close-half must not disable the walk's fast path.
+        let usable = match self.direction {
+            Direction::Outgoing => out.is_some(),
+            Direction::Incoming => inc.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        };
+        usable.then_some((out, inc))
+    }
+
     /// Enforce relationship isomorphism for this expand.
     ///
     /// `starts_clause` marks the first expand of a MATCH clause, which drops
@@ -9377,47 +9481,25 @@ impl ExpandOperator {
         self.rows_seen += 1;
         if self.type_index.is_none() && self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS {
             if let Some(t) = single_type {
-                // An undirected pattern walks both sides, so it needs both
-                // indexes or neither — half an index would mean half the walk
-                // takes the fast path and the accounting for self-loops below
-                // stops lining up.
-                //
-                // **The halves the walk needs and the halves the close needs
-                // are different questions.** This asked only the first, so a
-                // cyclic close whose direction wanted the other half found an
-                // empty list, skipped its test, and did nothing — an
-                // optimisation that compiles, looks implemented, and never
-                // runs. FinBench CR-4's middle hop is `Outgoing` and its close
-                // needs `a`'s *incoming* list, which is precisely that case
-                // (#1090). So the requirement is the union.
-                let (close_out, close_in) = match self.co_neighbour_var {
-                    None => (false, false),
-                    // The close runs `target -> co_var`, so an outgoing close
-                    // is proved by `co_var`'s incoming list.
-                    Some(_) => match self.co_neighbour_dir {
-                        Direction::Outgoing => (false, true),
-                        Direction::Incoming => (true, false),
-                        Direction::Both => (true, true),
-                    },
-                };
-                let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
-                let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
-                let out = if want_out { store.type_adjacency(t, true) } else { None };
-                let inc = if want_in { store.type_adjacency(t, false) } else { None };
-                // Usability is still judged on what the *walk* needs: the
-                // close is an optimisation and its absence costs rows, never
-                // answers, so a missing close-half must not disable the walk's
-                // fast path.
-                let usable = match self.direction {
-                    Direction::Outgoing => out.is_some(),
-                    Direction::Incoming => inc.is_some(),
-                    Direction::Both => out.is_some() && inc.is_some(),
-                };
-                self.type_index = Some(if usable { Some((out, inc)) } else { None });
+                self.type_index = Some(self.type_index_pair(t, store, true));
             }
         }
         let typed = match (&self.type_index, single_type) {
             (Some(Some(pair)), Some(_)) => Some(pair.clone()),
+            // Below the threshold this expand does not *build* an index, but it
+            // must not ignore one an earlier query already paid for. A
+            // single-anchor expand -- LDBC IS3's `(p {id})-[:KNOWS]-(friend)`
+            // -- otherwise never reaches row 512, so it type-checked every
+            // incident edge of `p`, all types and both directions, while the
+            // exact `KNOWS` lists sat in the store (#1066). The variable-length
+            // expand has read a built index from its first walk since #1197.
+            //
+            // Peeked per input row and not kept in `type_index`: the store
+            // drops its indexes on every write, and an `Arc` held across rows
+            // would go on serving the edges as they were. A peek is two
+            // read-locked hash lookups, and a row reaching it is about to walk
+            // a whole adjacency list.
+            (None, Some(t)) => self.type_index_pair(t, store, false),
             _ => None,
         };
         // Borrowed, not copied. These returned `Vec` and reached it with
@@ -9461,8 +9543,24 @@ impl ExpandOperator {
         // The half the *closing segment* requires, not the half this expand
         // walks. `(c)-[:R]->(a)` is proved by `a`'s incoming list; `(c)<-[:R]-(a)`
         // by its outgoing one; an undirected close by either.
+        //
+        // The index answers the close only when it holds *every* half the
+        // close reads. `usable` judged the walk's halves, not these (#1090).
+        // This used to test the halves the wrong way round -- an outgoing
+        // close asked for the outgoing index -- which never showed while the
+        // only index this expand saw was one it built itself, with the close
+        // halves included. An index peeked from the store (#1066) can hold
+        // the walk's half alone: the inverted test then took the close from
+        // an empty list and dropped every closing edge, and an undirected
+        // close with one half would have pruned on that half alone.
+        let close_dir = self.co_neighbour_dir.clone();
+        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| match close_dir {
+            Direction::Outgoing => inc.is_some(),
+            Direction::Incoming => out.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        });
         let co_lists: Vec<&[(NodeId, crate::graph::EdgeId)]> = match co_node {
-            Some(c) if typed.is_some() => {
+            Some(c) if close_via_index => {
                 let mut v: Vec<&[(NodeId, crate::graph::EdgeId)]> = Vec::new();
                 if !matches!(self.co_neighbour_dir, Direction::Outgoing) {
                     let l = out_of(&typed, c);
@@ -9483,10 +9581,20 @@ impl ExpandOperator {
         // The bound side of each target comparison, read once for this row
         // rather than once per edge. One that cannot be evaluated is dropped
         // here and left to the filter, which raises whatever it raises.
-        let comparisons: Vec<(&TargetComparison, Value)> = self
+        //
+        // The target's column is looked up by name here too, once per row: per
+        // candidate it was a string hash and compare, ~8% of LDBC BI-17 (#2248).
+        let comparisons: Vec<(
+            &TargetComparison,
+            Value,
+            Option<crate::graph::storage::columnar::ColumnId>,
+        )> = self
             .target_comparisons
             .iter()
-            .filter_map(|c| Some((c, eval_expression(&c.bound, record, store).ok()?)))
+            .filter_map(|c| {
+                let bound = eval_expression(&c.bound, record, store).ok()?;
+                Some((c, bound, store.node_columns.column_id(&c.property)))
+            })
             .collect();
         let keeps = |target: NodeId, eid: crate::graph::EdgeId| -> bool {
             // The induced-edge rule: the type and the far end in the view.
@@ -9545,9 +9653,45 @@ impl ExpandOperator {
             // Read and compared exactly as the filter does -- `resolve_property`
             // is what `read_property` returns for a node -- so a row is dropped
             // here only when the filter would drop it too.
-            for (c, bound) in &comparisons {
-                let own =
-                    Value::Property(Value::NodeRef(target).resolve_property(&c.property, store));
+            for (c, bound, column) in &comparisons {
+                // What `resolve_property` returns for a node: the column value,
+                // else the row's (`GraphStore::node_property`), else null.
+                let own = match column {
+                    Some(id) => {
+                        let v = store.node_columns.get_by_id(*id, target.as_u64() as usize);
+                        if v.is_null() {
+                            store
+                                .get_node(target)
+                                .and_then(|n| n.get_property(&c.property).cloned())
+                                .unwrap_or(PropertyValue::Null)
+                        } else {
+                            v
+                        }
+                    }
+                    None => Value::NodeRef(target).resolve_property(&c.property, store),
+                };
+                // Two integers -- every LDBC id -- compare directly; anything
+                // else goes through `eval_binary_op` exactly as before.
+                if let (PropertyValue::Integer(o), Value::Property(PropertyValue::Integer(b))) =
+                    (&own, bound)
+                {
+                    let (l, r) = if c.target_on_left { (*o, *b) } else { (*b, *o) };
+                    let holds = match c.op {
+                        BinaryOp::Lt => Some(l < r),
+                        BinaryOp::Le => Some(l <= r),
+                        BinaryOp::Gt => Some(l > r),
+                        BinaryOp::Ge => Some(l >= r),
+                        BinaryOp::Eq => Some(l == r),
+                        BinaryOp::Ne => Some(l != r),
+                        _ => None,
+                    };
+                    match holds {
+                        Some(false) => return false,
+                        Some(true) => continue,
+                        None => {}
+                    }
+                }
+                let own = Value::Property(own);
                 let (l, r) = if c.target_on_left {
                     (own, bound.clone())
                 } else {
@@ -9580,13 +9724,7 @@ impl ExpandOperator {
         // other and relationship isomorphism applies to it. A self-loop on the
         // closing node sits in both of its lists and is taken once (#640).
         let fused = self.fused_close.is_some();
-        let close_dir = self.co_neighbour_dir.clone();
-        // The index answers the close only when it holds the half the close
-        // reads. `usable` above judged the walk's halves, not these (#1090).
-        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| {
-            (matches!(close_dir, Direction::Incoming) || out.is_some())
-                && (matches!(close_dir, Direction::Outgoing) || inc.is_some())
-        });
+        // `close_via_index` is resolved with `co_lists` above.
         let closing_edges = |target: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<crate::graph::EdgeId>| {
             out.clear();
             let Some(c) = co_node else { return };
@@ -12660,9 +12798,16 @@ impl AggregatorState {
 /// 1.6 MB for the 3-hop, whatever the row count, and is still large enough
 /// that the per-batch costs -- a
 /// `Vec`, a call through the operator tree, the parallel record build in a
-/// scan, which starts at 1,024 rows -- stay amortised. The deadline is checked
-/// every ten batches, so it is now checked every 40,960 rows rather than every
-/// 655,360.
+/// scan, which starts at 1,024 rows -- stay amortised.
+///
+/// A sort and a `WITH` barrier hold their whole input too, and pull it in
+/// batches of this size as well (#2273). The deadline is checked after every
+/// batch -- it was every tenth in an aggregate and never in a sort -- because
+/// a batch is built in full before its consumer sees it: a query under a time
+/// limit built 65,536 expanded rows, most of a 59 MB sort, before anything
+/// could stop it. At 4,096 rows a batch is a few hundred microseconds of work
+/// in release, so an expired deadline stops the query with one batch built
+/// rather than its whole intermediate.
 const AGGREGATE_BATCH_ROWS: usize = 4096;
 
 /// Aggregate operator: GROUP BY + Aggregations
@@ -12826,7 +12971,8 @@ impl PhysicalOperator for AggregateOperator {
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         if !self.executed {
             let mut rows = Vec::new();
-            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, 65536)? {
+            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 rows.extend(batch.records);
             }
             self.input = Box::new(MaterializedOperator::new(rows));
@@ -13064,13 +13210,8 @@ impl AggregateOperator {
         let mut groups: rustc_hash::FxHashMap<IdentityKey, Vec<AggregatorState>> =
             rustc_hash::FxHashMap::default();
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 {
-                check_deadline()?;
-            }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 let key = IdentityKey::of(record.get(var));
                 let states = groups.entry(key).or_insert_with(|| {
@@ -13172,11 +13313,8 @@ impl AggregateOperator {
         // Probing first means the allocation happens once per group.
         let mut scratch: Vec<Value> = Vec::with_capacity(self.group_by.len());
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 scratch.clear();
                 for reader in key_readers.iter_mut() {
@@ -13235,11 +13373,8 @@ impl AggregateOperator {
 
         let all_simple_count = Self::all_simple_count(&self.aggregates);
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 let key = key_reader.read(&record, store)?;
 
@@ -13292,11 +13427,8 @@ impl AggregateOperator {
         let mut readers: Vec<RowReader> =
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
 
             if all_simple_count {
                 // Ultra-fast: just count rows
@@ -15045,7 +15177,7 @@ impl SortOperator {
         // row and sort the resulting keys, rather than re-evaluating both
         // sides inside the comparator on every one of the ~n·log₂(n)
         // comparisons (#518).
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let bound = self.limit_hint;
 
         // With a bound, the buffer is trimmed back to k whenever it grows
@@ -15098,6 +15230,7 @@ impl SortOperator {
             let mut keys: Vec<SortKey<'_>> = Vec::new();
             let mut rows: Vec<Record> = Vec::new();
             while let Some(batch) = self.input.next_batch(store, batch_size)? {
+                check_deadline()?;
                 keys.reserve(batch.records.len());
                 rows.reserve(batch.records.len());
                 let mut known = known_values(&mut self.input, batch.records.len());
@@ -15107,6 +15240,9 @@ impl SortOperator {
                     rows.push(record);
                 }
             }
+            // Once more before ordering: the sort and the reordered copy of the
+            // rows are the last allocations of this operator.
+            check_deadline()?;
             let sort_items = &self.sort_items;
             // With an early-stopping consumer above -- `DISTINCT ... ORDER BY ...
             // LIMIT k`, whose limit cannot pass the Distinct (#522) -- order only
@@ -15165,6 +15301,7 @@ impl SortOperator {
         let mut keyed: Vec<(SortKey<'_>, usize, Record)> = Vec::new();
         let mut seq = 0usize;
         while let Some(batch) = self.input.next_batch(store, pull)? {
+            check_deadline()?;
             let mut known = known_values(&mut self.input, batch.records.len());
             for record in batch.records {
                 let r = retained_key.zip(known.next().flatten());
@@ -19415,6 +19552,7 @@ impl AlgorithmOperator {
         ("contaminationcheck", "it compares node text properties, which a projection does not keep"),
         ("or.constrainedshortestpath", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
         ("or.shortestpathwithconstraints", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
+        ("or.remediationcut", "it reads a cost on nodes as well as on relationships, and a projection keeps neither node properties nor which relationships have no cost"),
         ("or.facilitylocation", "it reads labelled nodes and their properties, which a projection does not keep"),
         ("or.pmedian", "it reads labelled nodes and their properties, which a projection does not keep"),
         ("or.setcover", "it reads labelled nodes and their properties, which a projection does not keep"),
@@ -20165,8 +20303,11 @@ impl AlgorithmOperator {
 
         // Build view and run WCC
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
-        let result = crate::algo::weakly_connected_components(&view);
-        self.push_component_rows(store, result.node_component)
+        // Labels by dense index: the rows are built straight from them, so
+        // the two maps `weakly_connected_components` returns are not built.
+        let labels = crate::algo::weakly_connected_component_labels(&view);
+        let rows = labels.into_iter().enumerate().map(|(i, c)| (view.index_to_node[i], c));
+        self.push_component_rows(store, rows)
     }
 
     /// One `(node, componentId)` row per node, by component then node id.
@@ -23658,6 +23799,175 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// `algo.or.remediationCut(sources, targets, {nodeCost, edgeCost [,
+    /// label, edgeType]})` (OPT-06, #2213).
+    ///
+    /// The cheapest set of nodes and relationships whose removal leaves no
+    /// path from any source to any target, following relationship direction.
+    /// A node costs `nodeCost` to cut and a relationship `edgeCost`; one
+    /// without the property cannot be cut. Exact: a minimum cut, see
+    /// `samyama_graph_algorithms::remediation_cut`.
+    ///
+    /// Always one row: `nodes` and `relationships` (ids) and `cost`, then the
+    /// result envelope (OPT-09): `objective` (the cost), `feasible`, `gap`
+    /// (0), `iterations` (augmenting paths) and `total_time_ms`. When nothing
+    /// that can be cut separates them, `feasible` is false and the rest null.
+    fn execute_remediation_cut(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let call = "algo.or.remediationCut";
+        Self::reject_unknown_config_keys(&self.args, call, &["edgeCost", "edgeType", "label", "nodeCost"])?;
+        let ids = |i: usize, what: &str| -> ExecutionResult<Vec<u64>> {
+            let bad = |got: &dyn std::fmt::Debug| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: {what} must be a node id or a list of node ids, got {got:?}"
+                ))
+            };
+            match self.args.get(i) {
+                Some(Expression::Literal(PropertyValue::Integer(id))) if *id >= 0 => Ok(vec![*id as u64]),
+                Some(Expression::Literal(PropertyValue::Array(items))) => items
+                    .iter()
+                    .map(|v| match v {
+                        PropertyValue::Integer(id) if *id >= 0 => Ok(*id as u64),
+                        other => Err(bad(other)),
+                    })
+                    .collect(),
+                other => Err(bad(&other)),
+            }
+        };
+        let (sources, targets) = (ids(0, "the sources")?, ids(1, "the targets")?);
+        let config = match self.args.get(2) {
+            Some(Expression::Literal(PropertyValue::Map(m))) => m.clone(),
+            _ => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: the third argument must be a map naming what each cut costs, \
+                     e.g. {{nodeCost: 'fix_hours', edgeCost: 'close_hours'}}. A parameter inside \
+                     the map is not read here; pass the whole map as one parameter instead"
+                )))
+            }
+        };
+        let text = |key: &str| match config.get(key) {
+            None => Ok(None),
+            Some(PropertyValue::String(v)) if !v.trim().is_empty() => Ok(Some(v.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` must be a non-empty string, got {other:?}"
+            ))),
+        };
+        let (node_cost, edge_cost) = (text("nodeCost")?, text("edgeCost")?);
+        let (label, edge_type) = (text("label")?, text("edgeType")?);
+        if node_cost.is_none() && edge_cost.is_none() {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: give `nodeCost`, `edgeCost` or both: the property that says what cutting \
+                 a node or a relationship costs. Without either, nothing can be cut"
+            )));
+        }
+        let number = |what: &str, key: &str, v: Option<PropertyValue>| match v {
+            None | Some(PropertyValue::Null) => Ok(None),
+            Some(PropertyValue::Integer(x)) => Ok(Some(x as f64)),
+            Some(PropertyValue::Float(x)) => Ok(Some(x)),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` on {what} must be a number, got {other:?}"
+            ))),
+        };
+
+        // The network, read from the store rather than a view: a view gives
+        // a relationship without the property a default weight, and here
+        // "no cost" has to mean "cannot be cut", not "costs 1".
+        let mut ids_in: Vec<NodeId> = match &label {
+            Some(l) => store.get_nodes_by_label(&Label::new(l.as_str())).into_iter().map(|n| n.id).collect(),
+            None => store.all_nodes().into_iter().map(|n| n.id).collect(),
+        };
+        ids_in.sort_unstable();
+        let index: std::collections::HashMap<NodeId, usize> =
+            ids_in.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let mut net = crate::algo::CutNetwork { node_count: ids_in.len(), ..Default::default() };
+        let mut edge_ids = Vec::new();
+        for (i, &id) in ids_in.iter().enumerate() {
+            if i % 4096 == 0 {
+                check_deadline()?;
+            }
+            let cost = match &node_cost {
+                Some(key) => number(&format!("node {}", id.as_u64()), key, store.node_property(id, key))?,
+                None => None,
+            };
+            net.node_cost.push(cost);
+            let mut out = store.get_outgoing_edges(id);
+            out.sort_unstable_by_key(|e| e.id);
+            for edge in out {
+                if edge_type.as_deref().is_some_and(|t| edge.edge_type.as_str() != t) {
+                    continue;
+                }
+                let Some(&to) = index.get(&edge.target) else { continue };
+                let cost = match &edge_cost {
+                    Some(key) => number(
+                        &format!("relationship {}", edge.id.as_u64()),
+                        key,
+                        store.edge_properties_merged(edge.id).get(key).cloned(),
+                    )?,
+                    None => None,
+                };
+                net.edges.push((i, to, cost));
+                edge_ids.push(edge.id);
+            }
+        }
+        let place = |id: u64, what: &str| {
+            index.get(&NodeId::new(id)).copied().ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: {what} {id} is not a node{}",
+                    label.as_deref().map(|l| format!(" labelled :{l}")).unwrap_or_default()
+                ))
+            })
+        };
+        net.sources = sources.iter().map(|&id| place(id, "source")).collect::<ExecutionResult<_>>()?;
+        net.targets = targets.iter().map(|&id| place(id, "target")).collect::<ExecutionResult<_>>()?;
+
+        let started = std::time::Instant::now();
+        let cut = crate::algo::min_remediation_cut(&net, &|| check_deadline().is_err()).map_err(|e| match e {
+            crate::algo::CutError::Interrupted => {
+                ExecutionError::RuntimeError(format!("Query timed out: {call} was still searching"))
+            }
+            other => ExecutionError::bad_argument(format!("{call}: {other}")),
+        })?;
+        let total_time_ms = duration_ms(started.elapsed());
+
+        let mut record = Record::new();
+        let float = |v: f64| Value::Property(PropertyValue::Float(v));
+        let null = || Value::Property(PropertyValue::Null);
+        let list = |xs: Vec<u64>| {
+            Value::Property(PropertyValue::Array(xs.into_iter().map(|x| PropertyValue::Integer(x as i64)).collect()))
+        };
+        match cut.cost {
+            Some(cost) => {
+                record.bind("nodes".to_string(), list(cut.nodes.iter().map(|&i| ids_in[i].as_u64()).collect()));
+                record.bind(
+                    "relationships".to_string(),
+                    list(cut.edges.iter().map(|&i| edge_ids[i].as_u64()).collect()),
+                );
+                record.bind("cost".to_string(), float(cost));
+                Self::bind_result_envelope(
+                    &mut record,
+                    float(cost),
+                    Value::Property(PropertyValue::Boolean(true)),
+                    float(0.0),
+                    total_time_ms,
+                );
+            }
+            None => {
+                for column in ["nodes", "relationships", "cost"] {
+                    record.bind(column.to_string(), null());
+                }
+                Self::bind_result_envelope(
+                    &mut record,
+                    null(),
+                    Value::Property(PropertyValue::Boolean(false)),
+                    null(),
+                    total_time_ms,
+                );
+            }
+        }
+        record.bind("iterations".to_string(), Value::Property(PropertyValue::Integer(cut.augmentations as i64)));
+        self.results.push(record);
+        Ok(())
+    }
+
     fn execute_weighted_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         // Arguments: (source_node_id, target_node_id, weight_property)
         if self.args.len() < 3 {
@@ -24587,6 +24897,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -24728,6 +25039,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -27689,8 +28001,8 @@ impl WithBarrierOperator {
             // Aggregation path: group by non-aggregate items
             let mut groups: HashMap<Vec<Value>, Vec<AggregatorState>> = HashMap::new();
 
-            let batch_size = AGGREGATE_BATCH_ROWS;
-            while let Some(batch) = self.input.next_batch(store, batch_size)? {
+            while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 for record in batch.records {
                     let mut key = Vec::new();
                     for (expr, _) in &self.group_by {
@@ -27773,8 +28085,8 @@ impl WithBarrierOperator {
             };
 
             let mut records = Vec::new();
-            let batch_size = 65536;
-            'outer: while let Some(batch) = self.input.next_batch(store, batch_size)? {
+            'outer: while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 for record in batch.records {
                     let mut new_record = Record::new();
                     for (expr, alias) in &self.items {
@@ -27913,7 +28225,8 @@ impl PhysicalOperator for WithBarrierOperator {
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         if !self.executed {
             let mut rows = Vec::new();
-            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, 65536)? {
+            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 rows.extend(batch.records);
             }
             self.input = Box::new(MaterializedOperator::new(rows));
@@ -31302,6 +31615,49 @@ mod expand_bound_comparison_reads {
         // Pushed: `a.p` once per `a`, `b.p` once per edge during the walk, and
         // the residual filter reads both again for the rows that survive.
         assert_eq!(pushed, NODES + edges + 2 * kept);
+    }
+
+    /// The integer fast path answers what `eval_binary_op` answers, and every
+    /// other pairing still goes through it: integers, floats, strings,
+    /// booleans and a missing value, against each operator, pushed into the
+    /// walk and evaluated after a `WITH` that stops the push (#2248).
+    #[test]
+    fn mixed_types_compare_the_same_pushed_or_not() {
+        const NODES: usize = 120;
+        let mut store = GraphStore::new();
+        let ns: Vec<NodeId> = (0..NODES).map(|_| store.create_node("N")).collect();
+        for (i, &n) in ns.iter().enumerate() {
+            let v = match i % 6 {
+                0 | 1 => PropertyValue::Integer((i * 37 % 50) as i64),
+                2 => PropertyValue::Float((i * 37 % 50) as f64 + 0.5),
+                3 => PropertyValue::String(format!("{}", i % 50)),
+                4 => PropertyValue::Boolean(i % 2 == 0),
+                _ => continue, // no `p` at all
+            };
+            store.set_node_property("default", n, "p", v).unwrap();
+        }
+        for i in 0..NODES {
+            for d in 1..=5 {
+                store
+                    .create_edge(ns[i], ns[(i + d * 13) % NODES], "R")
+                    .unwrap();
+            }
+        }
+        for op in ["<", "<=", ">", ">=", "=", "<>"] {
+            for (l, r) in [("b.p", "a.p"), ("a.p", "b.p")] {
+                let (pushed, _) = run(
+                    &store,
+                    &format!("MATCH (a:N)-[:R]->(b:N) WHERE {l} {op} {r} RETURN count(*) AS n"),
+                );
+                let (after, _) = run(
+                    &store,
+                    &format!(
+                        "MATCH (a:N)-[:R]->(b:N) WITH a, b WHERE {l} {op} {r} RETURN count(*) AS n"
+                    ),
+                );
+                assert_eq!(pushed, after, "`{l} {op} {r}`");
+            }
+        }
     }
 }
 
