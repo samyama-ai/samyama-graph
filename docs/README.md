@@ -28,6 +28,7 @@ eight of eighteen documents (#1450).
 
 ### Start here
 
+- **[getting-started/](./getting-started/)** — one tutorial per role: [application developer](./getting-started/application-developer.md), [data scientist](./getting-started/data-scientist.md), [AI / agent developer](./getting-started/ai-agent-developer.md) and [DBA](./getting-started/dba.md). CI runs every Cypher block in each, top to bottom, on a fresh graph (DX-07).
 - **[TROUBLESHOOTING.md](./TROUBLESHOOTING.md)** — what to do when something does not work.
 - **[GLOSSARY.md](./GLOSSARY.md)** — domain and engine terms (MVCC, HNSW, NLQ, MCP, GAK).
 - **[MIGRATING-FROM-NEO4J.md](./MIGRATING-FROM-NEO4J.md)** — bringing queries and data across, and the compatibility report that tells you what will run.
