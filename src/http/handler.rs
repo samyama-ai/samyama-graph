@@ -4593,6 +4593,7 @@ fn sorted_index_catalog(mut catalog: crate::index::catalog::IndexCatalog) -> cra
         IndexDefinition::Hierarchy { name, .. } => (9u8, name.clone(), String::new(), String::new()),
         IndexDefinition::Projection { name, .. } => (10u8, name.clone(), String::new(), String::new()),
         IndexDefinition::Structure { convention } => (11u8, convention.name.clone(), String::new(), String::new()),
+        IndexDefinition::UniqueConstraintUpsert { label, property } => (12u8, label.clone(), property.clone(), String::new()),
     });
     catalog
 }

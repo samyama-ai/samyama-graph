@@ -7590,6 +7590,7 @@ NodeDeleted { id, .. } => {
             IndexDefinition::Projection { .. } => 6,
             IndexDefinition::Hierarchy { .. } => 7,
             IndexDefinition::Structure { .. } => 8,
+            IndexDefinition::UniqueConstraintUpsert { .. } => 0,
         };
         let changed_families: Vec<u8> = (0..=8)
             .filter(|id| {
@@ -7633,6 +7634,22 @@ NodeDeleted { id, .. } => {
         let after_constraints = property_pairs(&self.index_catalog());
         for (label, property) in target_properties.difference(&after_constraints) {
             self.create_property_index(&Label::new(label), property);
+        }
+        // Upsert flags while every constraint they name still exists: the
+        // flag is cleared before its constraint is dropped, set after it is made.
+        let upsert_pairs = |catalog: &crate::index::catalog::IndexCatalog| {
+            catalog.definitions.iter().filter_map(|definition| match definition {
+                IndexDefinition::UniqueConstraintUpsert { label, property } => Some((label.clone(), property.clone())),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        let current_upsert = upsert_pairs(expected);
+        let target_upsert = upsert_pairs(target);
+        for (label, property) in current_upsert.difference(&target_upsert) {
+            self.set_unique_constraint_on_duplicate(&Label::new(label), property, false)?;
+        }
+        for (label, property) in target_upsert.difference(&current_upsert) {
+            self.set_unique_constraint_on_duplicate(&Label::new(label), property, true)?;
         }
         for (label, property) in current_unique.difference(&target_unique) {
             self.drop_unique_constraint(&Label::new(label), property);
