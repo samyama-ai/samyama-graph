@@ -318,6 +318,11 @@ jobs:
     # The tag-release workflow dispatches this publisher explicitly because
     # releases created with GITHUB_TOKEN do not start other workflows. Notify
     # clients only after a real engine publish succeeded.
+    #
+    # tag-release runs `gh workflow run publish-crate.yml --ref vX.Y.Z` and
+    # does not set the `ref` input, so the tag is github.ref_name there; a
+    # hand dispatch may name it in `ref` instead. Reading `inputs.ref` alone
+    # skipped this job on every real release.
     if: >-
       needs.publish.result == 'success'
       && vars.CLIENTS_RELEASE_ENABLED == 'true'
@@ -325,7 +330,7 @@ jobs:
            && startsWith(github.event.release.tag_name, 'v'))
           || (github.event_name == 'workflow_dispatch'
               && inputs.dry_run == false
-              && startsWith(inputs.ref, 'v')))
+              && startsWith(inputs.ref || github.ref_name, 'v')))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -345,7 +350,7 @@ jobs:
           if [ "$EVENT_NAME" = "release" ]; then
             TAG="$RELEASE_TAG"
           else
-            TAG="$INPUT_REF"
+            TAG="${INPUT_REF:-$GITHUB_REF_NAME}"
           fi
           VERSION=${TAG#v}
           gh api repos/samyama-ai/samyama-clients/dispatches \
