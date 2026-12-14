@@ -7637,6 +7637,9 @@ NodeDeleted { id, .. } => {
         }
         // Upsert flags while every constraint they name still exists: the
         // flag is cleared before its constraint is dropped, set after it is made.
+        // Dropping a constraint clears its flag too, so a flag removed together
+        // with its constraint needs no step of its own; clearing it here first
+        // is harmless and keeps this loop correct for a flag removed alone.
         let upsert_pairs = |catalog: &crate::index::catalog::IndexCatalog| {
             catalog.definitions.iter().filter_map(|definition| match definition {
                 IndexDefinition::UniqueConstraintUpsert { label, property } => Some((label.clone(), property.clone())),

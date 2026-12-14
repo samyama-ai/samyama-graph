@@ -341,3 +341,34 @@ fn a_graph_without_upsert_constraints_creates_as_before() {
     run(&mut s, "CREATE (:Order {id: 1})");
     assert_eq!(count(&s, "Order"), 2);
 }
+
+#[test]
+fn dropping_the_constraint_drops_its_mode() {
+    use samyama::graph::Label;
+    use samyama::index::IndexDefinition;
+
+    let mut s = upsert_store();
+    assert!(s.drop_unique_constraint(&Label::new("Order"), "id"));
+    let stale = s.index_catalog().definitions.into_iter().any(|d| {
+        matches!(
+            d,
+            IndexDefinition::UniqueConstraintUpsert { ref label, ref property }
+                if label == "Order" && property == "id"
+        )
+    });
+    assert!(
+        !stale,
+        "the catalog still declares the dropped constraint's mode"
+    );
+
+    // Declared again without the option, it refuses a duplicate as any
+    // constraint does, rather than updating as the dropped one did.
+    run(
+        &mut s,
+        "CREATE CONSTRAINT FOR (o:Order) REQUIRE o.id IS UNIQUE",
+    );
+    run(&mut s, "CREATE (:Order {id: 1, total: 10})");
+    let err = try_run(&mut s, "CREATE (:Order {id: 1, total: 20})").unwrap_err();
+    assert!(err.contains("already has value"), "{err}");
+    assert_eq!(count(&s, "Order"), 1);
+}

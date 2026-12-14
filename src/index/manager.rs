@@ -168,11 +168,16 @@ impl IndexManager {
 
     /// Drop only the uniqueness registry entry. The ordinary property index is
     /// kept because it may have existed before the constraint was added.
+    ///
+    /// Its `onDuplicate: 'update'` mode goes with it: the mode belongs to the
+    /// constraint, and a stale one would be listed in the catalog and come
+    /// back if the constraint were declared again without the option (#2176).
     pub fn drop_unique_constraint(&self, label: &Label, property: &str) -> bool {
         let key = PropertyIndexKey {
             label: label.clone(),
             property: property.to_string(),
         };
+        self.upsert_constraints.write().unwrap().remove(&key);
         self.unique_constraints.write().unwrap().remove(&key).is_some()
     }
 
