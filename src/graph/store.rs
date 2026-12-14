@@ -2737,7 +2737,8 @@ NodeDeleted { id, .. } => {
         if !property_is_storable(&val) {
             return Err(GraphError::ConstraintViolation(format!(
                 "InvalidPropertyType: `{key_str}` cannot hold a map inside a list. \
-                 A property is a scalar or a list of scalars."
+                 A property is a scalar or a list of scalars. Use one property per map \
+                 field instead, or store the map as a JSON string."
             )));
         }
         if matches!(val, PropertyValue::Null) {
@@ -2905,7 +2906,9 @@ NodeDeleted { id, .. } => {
         let val = value.into();
         if !property_is_storable(&val) {
             return Err(GraphError::ConstraintViolation(format!(
-                "InvalidPropertyType: `{key_str}` cannot hold a map inside a list."
+                "InvalidPropertyType: `{key_str}` cannot hold a map inside a list. \
+                 A property is a scalar or a list of scalars. Use one property per map \
+                 field instead, or store the map as a JSON string."
             )));
         }
         // A write to an edge that does not exist is an error, for a value as
@@ -6582,7 +6585,8 @@ NodeDeleted { id, .. } => {
         if !property_is_storable(&value) {
             return Err(GraphError::ConstraintViolation(format!(
                 "InvalidPropertyType: `{key}` cannot hold a map inside a list. \
-                 A property is a scalar or a list of scalars."
+                 A property is a scalar or a list of scalars. Use one property per map \
+                 field instead, or store the map as a JSON string."
             )));
         }
         let txn = self.active_txn(txn_id)?;

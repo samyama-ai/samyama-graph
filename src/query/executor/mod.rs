@@ -158,7 +158,11 @@ pub enum ExecutionError {
     /// and a null cannot: an unset property and a deleted node both answered
     /// `null`, so a query that read a node it had already deleted looked
     /// exactly like a query reading a property nobody set.
-    #[error("[{}] {0} was deleted in this query and cannot be read", crate::query::error_code::ENTITY_DELETED)]
+    ///
+    /// Holds the whole message, which starts "node 2 was deleted in this query
+    /// and cannot be read"; [`deleted_read`](operator) adds what was read and
+    /// how to read it in time.
+    #[error("[{}] {0}", crate::query::error_code::ENTITY_DELETED)]
     EntityNotFound(String),
 
     /// A runtime fault that carries its own code.

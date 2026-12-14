@@ -945,6 +945,24 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
 pub const KNOWN_OTHER_PROCEDURES: &[&str] =
     &["ai.rag.retrieve", "ai.rag.withheld", "ai.rag.verify_or_refuse", "eval.checkConsistency"];
 
+/// Refuse arguments to a procedure that takes none (DX-06, TCK
+/// `InvalidNumberOfArguments`).
+///
+/// `CALL db.labels('Person')` used to run and return every label: the argument
+/// was dropped without a word, so a caller who meant to filter got an answer
+/// that looked filtered and was not. The same reasoning as `db.schema.forLLM`'s
+/// budget: an argument silently ignored is worse than one refused.
+fn takes_no_arguments(call: &crate::query::ast::CallClause) -> Result<(), ExecutionError> {
+    match call.arguments.len() {
+        0 => Ok(()),
+        n => Err(ExecutionError::bad_argument(format!(
+            "`{name}` takes no arguments, and was given {n}: it reads the whole \
+             schema, so there is nothing to pass. Use it as `CALL {name}()` instead.",
+            name = call.procedure_name
+        ))),
+    }
+}
+
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
 pub fn unknown_procedure_message(name: &str) -> String {
@@ -4595,14 +4613,19 @@ impl QueryPlanner {
         } else if call_clause.procedure_name == "db.checkIntegrity"
             || call_clause.procedure_name == "db.checkintegrity"
         {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(crate::query::executor::operator::CheckIntegrityOperator::new()))
         } else if call_clause.procedure_name == "db.labels" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(ShowLabelsOperator::new()))
         } else if call_clause.procedure_name == "db.relationshipTypes" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(ShowRelationshipTypesOperator::new()))
         } else if call_clause.procedure_name == "db.propertyKeys" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(ShowPropertyKeysOperator::new()))
         } else if call_clause.procedure_name == "db.schema.visualization" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(SchemaVisualizationOperator::new()))
         } else if call_clause.procedure_name == "db.schema.forLLM"
             || call_clause.procedure_name == "db.schema.forllm"

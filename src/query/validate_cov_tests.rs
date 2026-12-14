@@ -25,7 +25,7 @@ fn catalogue() -> Vec<(ValidationError, &'static str, &'static str)> {
         (
             V::MixedUnionAndUnionAll,
             c::CLAUSE_CONFLICT,
-            "Cannot mix UNION and UNION ALL",
+            "Cannot mix `UNION ALL` and UNION",
         ),
         (
             V::ConcludesWithWith,
@@ -43,14 +43,14 @@ fn catalogue() -> Vec<(ValidationError, &'static str, &'static str)> {
             "Exactly one relationship type",
         ),
         (
-            V::CreateUndirectedRelationship,
+            V::CreateUndirectedRelationship("r".into()),
             c::INVALID_WRITE_PATTERN,
-            "Only directed relationships",
+            "`r` has no direction: only directed relationships",
         ),
         (
-            V::CreateVariableLengthRelationship,
+            V::CreateVariableLengthRelationship("r".into()),
             c::INVALID_WRITE_PATTERN,
-            "cannot be created",
+            "`r` is variable-length: variable length relationships cannot be created",
         ),
         (
             V::UnboundedWalk,
@@ -145,7 +145,20 @@ fn catalogue() -> Vec<(ValidationError, &'static str, &'static str)> {
             c::VARIABLE_NOT_BOUND,
             "`m` is not bound",
         ),
-        (V::UnaliasedWithItem, c::CLAUSE_CONFLICT, "needs an alias"),
+        (V::UnaliasedWithItem(None), c::CLAUSE_CONFLICT, "needs an alias"),
+        (
+            V::UnaliasedWithItem(Some("count(*)".into())),
+            c::CLAUSE_CONFLICT,
+            "`count(*)` in WITH needs an alias",
+        ),
+        (
+            V::NestedAggregation {
+                outer: "sum".into(),
+                inner: "count".into(),
+            },
+            c::AGGREGATE_MISUSE,
+            "NestedAggregation: `sum` has another aggregate, count()",
+        ),
         (
             V::UnknownFunction("nope".into()),
             c::UNKNOWN_FUNCTION,
