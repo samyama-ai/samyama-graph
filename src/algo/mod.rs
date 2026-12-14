@@ -16,9 +16,10 @@ use std::collections::HashMap;
 pub use samyama_graph_algorithms::{
     page_rank, page_rank_with, PageRankConfig,
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
+    min_remediation_cut, CutError, CutNetwork, RemediationCut,
     Progress, NoProgress, Stopped,
     RESIDUAL_TOLERANCE,
-    weakly_connected_components, WccResult,
+    weakly_connected_components, weakly_connected_component_labels, WccResult,
     strongly_connected_components, SccResult,
     bfs, dijkstra, bfs_all_shortest_paths, PathResult,
     edmonds_karp, FlowResult,

@@ -234,6 +234,7 @@ fn state(pm: &Arc<PersistenceManager>) -> samyama::http::server::AppState {
         persistence: Some(pm.clone()),
         snapshot_key: None,
         transactions: Default::default(),
+        query_catalogs: Default::default(),
     }
 }
 
