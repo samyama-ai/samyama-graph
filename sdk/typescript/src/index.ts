@@ -25,4 +25,11 @@ export type {
   CatalogRunResult,
   CatalogLinkState,
   CatalogError,
+  NodeIconStyle,
+  EdgeIconStyle,
+  IconStyle,
+  IconStyleSource,
+  IconStyleResponse,
+  IconReport,
+  PutIconsResult,
 } from "./types.js";

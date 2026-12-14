@@ -7,9 +7,9 @@ use crate::persistence::PersistedWriter;
 /// list (#2242) once that exists -- export exclusion and the publish gate read
 /// that list, and a decision's `rationale` is free text a tenant would not want
 /// in a published snapshot. Until then this label is not excluded from either.
-const DECISION_LABEL: &str = "AgentDecision";
-const CAUSED_BY: &str = "CAUSED_BY";
-const EVIDENCED_BY: &str = "EVIDENCED_BY";
+pub const DECISION_LABEL: &str = "AgentDecision";
+pub const CAUSED_BY: &str = "CAUSED_BY";
+pub const EVIDENCED_BY: &str = "EVIDENCED_BY";
 
 /// A decision recorded as one step in an inspectable trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +127,8 @@ pub fn record_decision_in(
         .map_err(|error| format!("could not store decision: {error}"))?;
     let node_id = store.create_node(DECISION_LABEL);
     let fields = [
+        // Whose decision it is: every tenant shares one in-memory store (#2244).
+        ("tenant", PropertyValue::String(tenant.to_owned())),
         ("session_id", PropertyValue::String(session_id.to_owned())),
         ("trace_id", PropertyValue::String(trace_id.clone())),
         ("step_order", PropertyValue::Integer(step_order as i64)),

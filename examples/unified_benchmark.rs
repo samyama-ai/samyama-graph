@@ -35,6 +35,13 @@
 //! compared case-insensitively, or `*` for any. Mappings reach only the dedup
 //! phase: PubMed and OMOP are imported plain and are never rewritten.
 //!
+//! `--align-manifest FILE.sgalign.yaml` applies a declarative alignment (#2474):
+//! SSSOM concordance files, ranked identifier authorities and per-predicate
+//! Merge-vs-Link rules. `skos:exactMatch` merge rules stamp the dedup phase the
+//! way `--mapping` does (the two can be combined); `link` rules add typed edges
+//! (`IS_A`, `ENCODES`, `CODED_AS`, ...) once every source is loaded. Unions the
+//! primary-authority guard refused, and the manifest's digest, are printed.
+//!
 //! `--queries` takes a directory (every `.csv` in it) or a single `.csv`, and
 //! may be repeated. Every file considered is reported, including the ones that
 //! yielded nothing and why.
@@ -457,6 +464,32 @@ async fn main() -> Result<(), Error> {
         None => dedup_keys,
     };
 
+    // Declarative alignment manifest (#2474).
+    let alignment = match get_arg(&args, "--align-manifest") {
+        None => None,
+        Some(path) => {
+            let a = samyama::snapshot::align::Alignment::load(&path)?;
+            let s = a.summary();
+            eprintln!(
+                "Alignment {}: {} mappings read, {} exact classes, {} link rows, {} unions refused by the primary-authority guard; digest {}",
+                path.display(),
+                s.mappings_read,
+                s.classes,
+                s.link_rows,
+                s.conflicts,
+                a.digest()
+            );
+            for c in a.conflicts().iter().take(10) {
+                eprintln!("  refused: {c}");
+            }
+            Some(a)
+        }
+    };
+    let dedup_keys: Vec<&str> = match &alignment {
+        Some(a) => a.dedup_keys(&dedup_keys),
+        None => dedup_keys,
+    };
+
     let client = EmbeddedClient::new();
     let total_start = Instant::now();
 
@@ -506,8 +539,9 @@ async fn main() -> Result<(), Error> {
             eprint!("Importing {} snapshot (dedup)... ", name);
         }
         let t0 = Instant::now();
-        let stats = if let Some(index) = &mapping_index {
-            let rewriter = index.rewriter(name);
+        let stats = if mapping_index.is_some() || alignment.is_some() {
+            let rewriter = mapping_index.as_ref().map(|index| index.rewriter(name));
+            let aligner = alignment.as_ref().map(|a| a.rewriter(name));
             let reader = BufReader::new(fs::File::open(p)?);
             let stats = samyama::snapshot::import_tenant_with_node_rewrite(
                 &mut *client.store_write().await,
@@ -515,10 +549,24 @@ async fn main() -> Result<(), Error> {
                 &dedup_keys,
                 args.iter().any(|a| a == "--dedup-allow-conflicts"),
                 merge_edges,
-                &|n| rewriter.apply(n),
+                &|n| {
+                    // A reviewed mapping first: the aligner leaves a node it stamped alone.
+                    if let Some(rw) = &rewriter {
+                        rw.apply(n);
+                    }
+                    if let Some(al) = &aligner {
+                        al.apply(n);
+                    }
+                },
             )?;
-            let rw = rewriter.stats();
-            eprint!("[mapping: {} stamped, {} relabelled, {} ambiguous] ", rw.stamped, rw.labels_added, rw.ambiguous);
+            if let Some(rw) = &rewriter {
+                let rw = rw.stats();
+                eprint!("[mapping: {} stamped, {} relabelled, {} ambiguous] ", rw.stamped, rw.labels_added, rw.ambiguous);
+            }
+            if let Some(al) = &aligner {
+                let al = al.stats();
+                eprint!("[alignment: {} stamped, {} ambiguous] ", al.stamped, al.ambiguous);
+            }
             stats
         } else if dedup_keys.is_empty() {
             client.import_snapshot("default", p).await?
@@ -630,6 +678,22 @@ async fn main() -> Result<(), Error> {
                 t0.elapsed().as_secs_f64()
             );
         }
+    }
+
+    // Merge-vs-Link: typed edges from the alignment's `link` rules, once every
+    // source (snapshots and direct loaders) is in, so merged nodes link once.
+    if let Some(a) = &alignment {
+        eprint!("Materializing alignment links... ");
+        let t0 = Instant::now();
+        let report = a.materialize_links(&mut *client.store_write().await)?;
+        let by_type: Vec<String> = report.edges.iter().map(|(t, n)| format!("{t}={n}")).collect();
+        eprintln!(
+            "{} edges [{}], {} already present, in {:.1}s",
+            report.total(),
+            by_type.join(", "),
+            report.existing,
+            t0.elapsed().as_secs_f64()
+        );
     }
 
     let import_elapsed = total_start.elapsed();

@@ -1,0 +1,112 @@
+# Supply chain: verifying what you downloaded
+
+**Verified against:** the release workflows after #2198. Releases before that carry attestations on the Docker image and the source SBOM only; see [Which releases](#which-releases).
+
+Every file a release publishes is built by a GitHub Actions workflow in this repository and carries a signed [in-toto](https://in-toto.io/) attestation: an [SLSA v1 build provenance](https://slsa.dev/spec/v1.0/provenance) statement naming the repository, the workflow, the commit and the runner that produced it, signed through [Sigstore](https://www.sigstore.dev/) with the workflow's own short-lived identity. There is no long-lived signing key to steal or rotate.
+
+A signature proves *who* built a file. Whether you accept it is a policy: the four checks below. `scripts/verify_release.py` applies the same policy to a whole release, and `.github/workflows/verify-release.yml` runs it after every publish and weekly.
+
+## What is attested
+
+| Artifact | Where | Signer workflow | Attestations |
+|---|---|---|---|
+| Server tarballs (`samyama-vX.Y.Z-<target>.tar.gz`) | GitHub Release | `tag-release.yml` | build provenance |
+| `.deb` and `.rpm` packages | GitHub Release | `tag-release.yml` | build provenance |
+| Source SBOM (`sbom-source.spdx.json`) | GitHub Release | `tag-release.yml` | SPDX SBOM |
+| Docker image `ghcr.io/samyama-ai/samyama-graph` | GHCR | `publish-docker.yml` | build provenance, SPDX SBOM |
+| Rust crates (`samyama`, `samyama-sdk`, …) | crates.io | `publish-crate.yml` | build provenance |
+| Python package `samyama` | PyPI | `publish-pypi.yml` | PEP 740 provenance, stored on PyPI |
+| TypeScript SDK `samyama-sdk` | npm | `publish-npm.yml` | npm provenance, stored on npm |
+
+The ECR Public mirror of the image carries no attestations: they are stripped when the image is copied (see `publish-docker.yml`). Verify the GHCR image; its digest is the same.
+
+## Verifying a file
+
+You need the [GitHub CLI](https://cli.github.com/) (`gh`), recent enough to have `gh attestation verify --source-digest`. Resolve the commit the release tag names once:
+
+```bash
+V=1.19.0
+COMMIT=$(gh api repos/samyama-ai/samyama-graph/commits/v$V --jq .sha)
+```
+
+A tarball, `.deb` or `.rpm`:
+
+```bash
+gh attestation verify samyama-v$V-x86_64-unknown-linux-gnu.tar.gz \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/tag-release.yml \
+  --source-digest "$COMMIT" \
+  --deny-self-hosted-runners
+```
+
+The Docker image (by tag or, better, by the digest you run):
+
+```bash
+gh attestation verify oci://ghcr.io/samyama-ai/samyama-graph:$V \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/publish-docker.yml \
+  --source-digest "$COMMIT" \
+  --deny-self-hosted-runners
+```
+
+A crate: cargo keeps the exact file it downloaded, so verify that one.
+
+```bash
+gh attestation verify ~/.cargo/registry/cache/index.crates.io-*/samyama-$V.crate \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/publish-crate.yml \
+  --source-digest "$COMMIT" \
+  --deny-self-hosted-runners
+```
+
+Add `--predicate-type https://spdx.dev/Document/v2.3` to check an SBOM attestation instead of the build provenance.
+
+### The policy, and why it pins the commit and not the tag
+
+| Check | Flag | What it rules out |
+|---|---|---|
+| The file's digest has an attestation | (always) | a file swapped after the build, or never built by CI |
+| Signed by this repository's release workflow | `--signer-workflow` | a valid signature from the wrong identity: another repository, or another workflow here |
+| Built from the commit the tag names | `--source-digest` | a build from a fork, a branch or an unreviewed commit |
+| Built on a GitHub-hosted runner | `--deny-self-hosted-runners` | a build on a machine nobody can vouch for |
+
+Do not pin `--source-ref`. `tag-release.yml` runs on the push to `main` that cuts the tag, so its attestations name `refs/heads/main`; the publish workflows run on the tag and name `refs/tags/vX.Y.Z`. Both name the same commit, and the commit is the claim that matters.
+
+### PyPI and npm
+
+These registries store their own provenance, and their own tools check it: PyPI shows it on each file's page and the [`pypi-attestations`](https://pypi.org/project/pypi-attestations/) tool verifies it; for npm, `npm audit signatures` in a project that depends on `samyama-sdk` checks registry signatures and provenance.
+
+## Verifying a whole release
+
+```bash
+python3 scripts/verify_release.py --version 1.19.0             # everything
+python3 scripts/verify_release.py --version 1.19.0 --only image # release | image | crates
+```
+
+It reports each artifact as verified, failed (with the reason) or not published (a crate crates.io does not have at that version), and exits 1 if anything failed. `verify-release.yml` runs it as the last job of `tag-release.yml`, `publish-docker.yml` and `publish-crate.yml`, every Monday against the latest release, and on demand. After `tag-release.yml` it also reports what changed in the dependencies since the previous release (`scripts/sbom_diff.py`).
+
+## The dependency list inside the binary
+
+Release binaries are built with [`cargo-auditable`](https://github.com/rust-secure-code/cargo-auditable), which embeds the crate list in a `.dep-v0` section. A scanner reads it from the binary alone, without the repository's `Cargo.lock`:
+
+```bash
+syft scan file:/usr/local/bin/samyama       # or: trivy rootfs, rust-audit-info
+```
+
+## The workflows that do the signing
+
+An attestation proves "this workflow ran". That is only as strong as what the workflow runs, so every action in `.github/workflows/` is pinned to a full commit SHA, CI fails a pull request that adds an unpinned one or a SHA that is not in the action's repository (`workflow-audit (zizmor)` in `ci.yml`), and Dependabot proposes pin updates weekly, for releases at least seven days old. The remaining workflow findings zizmor reports are tracked in #2482.
+
+## What this does not tell you
+
+Provenance says a file came from this source through this process. It does not say the source is free of bugs or vulnerabilities, and a maintainer who merges malicious code still gets valid provenance for it. Review, `cargo-deny` (advisories, licences, sources) and the CI gates are what speak to the code itself.
+
+## Which releases
+
+| Release | Attested |
+|---|---|
+| The first release that includes #2198, and later | everything in [What is attested](#what-is-attested) |
+| v1.9.0 – v1.18.0 | the Docker image (provenance and SBOM) and the source SBOM. Tarballs, packages and crates: none. PyPI and npm: whatever the registry shows for that version |
+| v1.8.0 and earlier | nothing |
+
+Measured 2026-12-04 with `gh attestation verify` against every release from v1.7.1 to v1.18.0.
