@@ -1588,6 +1588,7 @@ fn index_catalog_lists_every_kind_in_a_stable_order() {
             IndexDefinition::Hierarchy { .. } => 9,
             IndexDefinition::Projection { .. } => 10,
             IndexDefinition::Structure { .. } => 11,
+            IndexDefinition::UniqueConstraintUpsert { .. } => 12,
         })
         .collect();
     let mut sorted = kinds.clone();
