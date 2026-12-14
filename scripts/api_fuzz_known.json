@@ -1,4 +1,7 @@
 {
+  "POST /api/agent/schema/proposals": [
+    "ST202"
+  ],
   "DELETE /api/tenants/{id}": [
     "ST103"
   ],
