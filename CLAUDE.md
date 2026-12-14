@@ -32,6 +32,7 @@ cargo bench --bench graph_vector_hybrid_benchmark  # GraphRAG-shaped vector + tr
 cargo bench --bench vector_churn_benchmark -- --synthetic 100000x128 --cycles 20  # recall under insert/delete/update (--mode drift, --runbook)
 cargo bench --bench vector_scale_benchmark -- --dataset data/vdbb/cohere-1m --price-per-hour 0.40  # after scripts/download_vectordbbench_datasets.py; NDS-05 line
 cargo bench --bench biomedical_vectors       # concept/article level, type-filtered recall, memory, checkpoint size, recall delta per quantization (#1281)
+cargo bench --bench retrieval_quality_benchmark -- --dataset data/beir/scifact  # nDCG@10/recall@100: BM25, dense, client-side RRF; after scripts/prepare_beir_datasets.py
 cargo bench --bench graphalytics_benchmark     # LDBC Graphalytics algorithms
 cargo bench --bench mvcc_benchmark             # MVCC & arena allocation
 cargo bench --bench late_materialization_bench  # Late materialization traversal
