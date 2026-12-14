@@ -395,6 +395,13 @@ async fn main() -> Result<(), Error> {
     let hpo_snap = get_arg(&args, "--hpo-snap");
     let mondo_snap = get_arg(&args, "--mondo-snap");
     let combined_snapshot = get_arg(&args, "--combined-snapshot");
+    let serve_http = match arg_value(&args, "--serve-http") {
+        Ok(v) => v.cloned(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
     let skip_queries = args.iter().any(|a| a == "--skip-queries");
     // Optional cross-KG entity dedup (ADR-018): merge nodes sharing any of these
     // property keys within a label (e.g. Disease by mondo_id across ClinVar/OpenTargets/MONDO).
@@ -964,6 +971,9 @@ async fn main() -> Result<(), Error> {
     }
     if skip_queries {
         eprintln!("--skip-queries set; skipping query phase.");
+        if let Some(ref addr) = serve_http {
+            serve_federated_http(&client, addr).await?;
+        }
         return Ok(());
     }
 
@@ -1085,7 +1095,37 @@ async fn main() -> Result<(), Error> {
     eprintln!("Total time: {:.1}s", total_start.elapsed().as_secs_f64());
     eprintln!("========================================");
 
+    if let Some(ref addr) = serve_http {
+        serve_federated_http(&client, addr).await?;
+    }
+
     Ok(())
+}
+
+async fn serve_federated_http(client: &EmbeddedClient, addr: &str) -> Result<(), Error> {
+    let (host, port_str) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| format!("--serve-http needs HOST:PORT, got `{addr}`"))?;
+    if host.is_empty() {
+        return Err(format!("--serve-http needs non-empty HOST in `{addr}`").into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|e| format!("invalid port in --serve-http `{addr}`: {e}"))?;
+    {
+        let st = client.store_read().await;
+        eprintln!(
+            "Serving full federated store ({} nodes, {} edges) over HTTP at http://{}:{} ...",
+            st.all_nodes().len(),
+            st.edge_count(),
+            host,
+            port
+        );
+    }
+    samyama::http::HttpServer::new(client.store().clone(), port)
+        .with_bind_host(host)
+        .start()
+        .await
 }
 
 #[cfg(test)]
