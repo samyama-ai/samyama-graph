@@ -210,10 +210,16 @@ pub type ParseResult<T> = Result<T, ParseError>;
 /// start no token between them, so the rules that open with fixed keywords
 /// also have those opening words checked as whole words (`opening_keywords`).
 /// That runs only when such a rule matched, not on every attempt.
+///
+/// Walking every token is itself a few percent of a parse, so the walk runs
+/// only when `may_glue_keyword` finds a word that could hide a glued keyword.
 fn reject_glued_keyword(
     input: &str,
     pairs: &pest::iterators::Pairs<Rule>,
 ) -> Result<(), pest::error::Error<Rule>> {
+    if !may_glue_keyword(input) {
+        return Ok(());
+    }
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = input.as_bytes();
     for pair in pairs.clone().flatten() {
@@ -228,11 +234,9 @@ fn reject_glued_keyword(
                     &text[..end],
                     openings[0].join(" "),
                 );
-                let pos = pest::Position::new(input, pair.as_span().start())
-                    .expect("a token start is a char boundary");
                 return Err(pest::error::Error::new_from_pos(
                     pest::error::ErrorVariant::CustomError { message },
-                    pos,
+                    pair.as_span().start_pos(),
                 ));
             }
         }
@@ -254,13 +258,152 @@ fn reject_glued_keyword(
             &input[from..at],
             &input[from..at],
         );
-        let pos = pest::Position::new(input, at).expect("a token start is a char boundary");
         return Err(pest::error::Error::new_from_pos(
             pest::error::ErrorVariant::CustomError { message },
-            pos,
+            pair.as_span().start_pos(),
         ));
     }
     Ok(())
+}
+
+/// Whether `input` has a word a keyword could be glued into (#2359): one that
+/// opens with a grammar keyword and goes on (`RETURNtoFloat`, `ORDERBY`), or a
+/// number with letters after it (`10RETURN`). Only a keyword or a number can
+/// end a token inside a word, since every other token that starts with a word
+/// character takes the whole word, so a query with neither cannot have one.
+///
+/// It may say yes to a plain identifier (`asOf` opens with `AS`); the full
+/// check then decides.
+fn may_glue_keyword(input: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && word(bytes[i]) {
+            i += 1;
+        }
+        let run = &bytes[start..i];
+        if run[0].is_ascii_digit() {
+            if run.iter().any(|b| !b.is_ascii_digit()) {
+                return true;
+            }
+            continue;
+        }
+        // A keyword that is the whole word is not glued, so stop one short.
+        let mut node = 0;
+        for &b in &run[..run.len() - 1] {
+            let Some(slot) = keyword_slot(b) else { break };
+            node = usize::from(KEYWORD_TRIE.next[node][slot]);
+            if node == 0 {
+                break;
+            }
+            if KEYWORD_TRIE.ends[node] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The grammar's keywords as a trie over upper-case letters and `_`, built at
+/// compile time from `cypher.pest`, so a keyword added to the grammar is
+/// covered without a list to keep in step.
+///
+/// A keyword written as `^"OR" ~ !(ASCII_ALPHANUMERIC | "_")` already refuses
+/// to end inside a word, so it is in the trie but not marked as an end: that
+/// keeps `ORDER` and `INDEX` from looking glued. One-letter literals (`"e"` in
+/// a float, `"x"` in a hex integer, `"_"`) only follow digits, which the
+/// number rule above covers.
+struct KeywordTrie<const N: usize> {
+    next: [[u16; 27]; N],
+    ends: [bool; N],
+    len: usize,
+}
+
+const CYPHER_GRAMMAR: &[u8] = include_bytes!("cypher.pest");
+const KEYWORD_TRIE_LEN: usize = keyword_trie::<4096>(CYPHER_GRAMMAR).len;
+static KEYWORD_TRIE: KeywordTrie<KEYWORD_TRIE_LEN> = keyword_trie(CYPHER_GRAMMAR);
+
+fn keyword_slot(b: u8) -> Option<usize> {
+    match b {
+        b'a'..=b'z' => Some(usize::from(b - b'a')),
+        b'A'..=b'Z' => Some(usize::from(b - b'A')),
+        b'_' => Some(26),
+        _ => None,
+    }
+}
+
+const fn bytes_at(g: &[u8], i: usize, pat: &[u8]) -> bool {
+    if i + pat.len() > g.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < pat.len() {
+        if g[i + k] != pat[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+const fn keyword_trie<const N: usize>(g: &[u8]) -> KeywordTrie<N> {
+    const GUARD: &[u8] = b" ~ !(ASCII_ALPHANUMERIC | \"_\")";
+    let mut next = [[0u16; 27]; N];
+    let mut ends = [false; N];
+    let mut len = 1;
+    let mut i = 0;
+    while i < g.len() {
+        if bytes_at(g, i, b"//") {
+            while i < g.len() && g[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if g[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        let mut letters = true;
+        while g[j] != b'"' {
+            if g[j] == b'\\' {
+                letters = false;
+                j += 1;
+            } else if !(g[j].is_ascii_alphabetic() || g[j] == b'_') {
+                letters = false;
+            }
+            j += 1;
+        }
+        if letters && j - start >= 2 {
+            let mut node = 0;
+            let mut k = start;
+            while k < j {
+                let slot = if g[k] == b'_' {
+                    26
+                } else {
+                    (g[k].to_ascii_uppercase() - b'A') as usize
+                };
+                if next[node][slot] == 0 {
+                    next[node][slot] = len as u16;
+                    len += 1;
+                }
+                node = next[node][slot] as usize;
+                k += 1;
+            }
+            if !bytes_at(g, j + 1, GUARD) {
+                ends[node] = true;
+            }
+        }
+        i = j + 1;
+    }
+    KeywordTrie { next, ends, len }
 }
 
 /// The keyword sequences a rule can open with, longest first, for the rules
@@ -4035,6 +4178,27 @@ fn parse_function_call(pair: pest::iterators::Pair<Rule>) -> ParseResult<Express
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn may_glue_keyword_flags_glued_words_and_passes_plain_queries() {
+        // The PERF-18 query must stay on the fast path (#2359).
+        let plain = "MATCH (a:Person {name: $name})-[:KNOWS]->(b:Person) \
+                     WHERE b.age > 30 AND b.city IN ['Pune', 'Hyderabad'] \
+                     RETURN b.name, count(*) AS c ORDER BY c DESC, b.name LIMIT 10";
+        assert!(!super::may_glue_keyword(plain));
+        for glued in [
+            "RETURNtoFloat(a)",
+            "RETURN n ASx",
+            "RETURN n LIMIT10",
+            "WHERE n.x = 1RETURN n",
+            "RETURN n ORDERBY n.x",
+            "MATCH (n) DETACHDELETE n",
+            "WHERE n.s STARTS WITHx",
+        ] {
+            assert!(super::may_glue_keyword(glued), "{glued}");
+        }
+        assert!(super::KEYWORD_TRIE.len > 100, "keywords were read from the grammar");
+    }
+
     use super::*;
 
     #[test]
