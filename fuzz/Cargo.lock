@@ -3181,6 +3181,7 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest",
+ "ring",
  "rio_api",
  "rio_turtle",
  "rio_xml",
