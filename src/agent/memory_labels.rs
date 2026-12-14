@@ -75,7 +75,7 @@ pub fn memory_node_ids(store: &GraphStore) -> HashSet<NodeId> {
     MEMORY_LABELS
         .iter()
         .filter_map(|l| store.nodes_with_label(&Label::new(*l)))
-        .flat_map(|ids| ids.iter().copied())
+        .flat_map(|ids| ids.iter())
         .collect()
 }
 
