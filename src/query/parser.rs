@@ -194,6 +194,127 @@ impl ParseError {
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
+/// Refuse a keyword run into the word after it: `RETURNtoFloat(a)`, `n ASx`,
+/// `LIMIT10` (#2359).
+///
+/// The grammar matches each keyword as a literal and then skips whitespace, so
+/// it read `RETURNtoFloat(a)` as `RETURN toFloat(a)`. A whole-word check on
+/// every keyword in the grammar fixed that but cost a fifth of the parse
+/// (PERF-18, `parse/match_where_return` +20%): the parser tries many clauses
+/// at each position, and each try ran the check. This asks once, after the
+/// parse: does any token start in the middle of a word? A real identifier is
+/// one token from end to end, so only a keyword glued to what follows starts a
+/// token between two word characters.
+///
+/// Two keywords glued together -- `ORDERBY`, `DETACHDELETE`, `UNIONALL` --
+/// start no token between them, so the rules that open with fixed keywords
+/// also have those opening words checked as whole words (`opening_keywords`).
+/// That runs only when such a rule matched, not on every attempt.
+fn reject_glued_keyword(
+    input: &str,
+    pairs: &pest::iterators::Pairs<Rule>,
+) -> Result<(), pest::error::Error<Rule>> {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = input.as_bytes();
+    for pair in pairs.clone().flatten() {
+        if let Some(openings) = opening_keywords(pair.as_rule()) {
+            let text = pair.as_str();
+            if text.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !openings.iter().any(|words| opens_with_words(text, words))
+            {
+                let end = text.bytes().position(|b| !word(b)).unwrap_or(text.len());
+                let message = format!(
+                    "`{}` runs keywords together; expected `{}`",
+                    &text[..end],
+                    openings[0].join(" "),
+                );
+                let pos = pest::Position::new(input, pair.as_span().start())
+                    .expect("a token start is a char boundary");
+                return Err(pest::error::Error::new_from_pos(
+                    pest::error::ErrorVariant::CustomError { message },
+                    pos,
+                ));
+            }
+        }
+        let at = pair.as_span().start();
+        if at == 0 || at >= bytes.len() || !word(bytes[at - 1]) || !word(bytes[at]) {
+            continue;
+        }
+        let from = bytes[..at]
+            .iter()
+            .rposition(|&b| !word(b))
+            .map_or(0, |i| i + 1);
+        let to = bytes[at..]
+            .iter()
+            .position(|&b| !word(b))
+            .map_or(bytes.len(), |i| at + i);
+        let message = format!(
+            "`{}` runs the keyword `{}` into the word after it; put a space after `{}`",
+            &input[from..to],
+            &input[from..at],
+            &input[from..at],
+        );
+        let pos = pest::Position::new(input, at).expect("a token start is a char boundary");
+        return Err(pest::error::Error::new_from_pos(
+            pest::error::ErrorVariant::CustomError { message },
+            pos,
+        ));
+    }
+    Ok(())
+}
+
+/// The keyword sequences a rule can open with, longest first, for the rules
+/// whose opening keywords are followed by another keyword rather than by a
+/// token of their own (#2359).
+fn opening_keywords(rule: Rule) -> Option<&'static [&'static [&'static str]]> {
+    Some(match rule {
+        Rule::order_by_clause => &[&["ORDER", "BY"]],
+        Rule::optional_match_clause => &[&["OPTIONAL", "MATCH"]],
+        Rule::delete_clause => &[&["DETACH", "DELETE"], &["DELETE"]],
+        Rule::union_clause => &[&["UNION", "ALL"], &["UNION"]],
+        Rule::on_create_set => &[&["ON", "CREATE", "SET"]],
+        Rule::on_match_set => &[&["ON", "MATCH", "SET"]],
+        Rule::sgi_group_by => &[&["GROUP", "BY"]],
+        Rule::as_of_clause => &[&["AS", "OF"]],
+        Rule::comparison_op => &[&["STARTS", "WITH"], &["ENDS", "WITH"], &["CONTAINS"]],
+        Rule::load_csv_clause => &[&["LOAD", "CSV"]],
+        Rule::load_parquet_clause => &[&["LOAD", "PARQUET"]],
+        Rule::create_vector_index_stmt
+        | Rule::create_index_stmt
+        | Rule::create_point_index_stmt
+        | Rule::create_hierarchy_index_stmt
+        | Rule::create_structure_index_stmt
+        | Rule::create_graph_projection_stmt
+        | Rule::create_fulltext_index_stmt
+        | Rule::create_constraint_stmt => &[&["CREATE"]],
+        _ => return None,
+    })
+}
+
+/// Whether `text` opens with `words`, each a whole word, separated only by
+/// whitespace.
+fn opens_with_words(text: &str, words: &[&str]) -> bool {
+    let mut rest = text;
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            let trimmed = rest.trim_start();
+            if trimmed.len() == rest.len() {
+                return false;
+            }
+            rest = trimmed;
+        }
+        let end = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            .unwrap_or(rest.len());
+        if !rest[..end].eq_ignore_ascii_case(w) {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
+}
+
 /// Parse a Cypher query string into an AST
 /// Parse a query as a flat, ordered clause sequence.
 ///
@@ -206,6 +327,7 @@ fn parse_clause_pipeline(input: &str) -> ParseResult<Query> {
     use crate::query::ast::Clause;
 
     let pairs = CypherParser::parse(Rule::pipeline_query, input)?;
+    reject_glued_keyword(input, &pairs)?;
     let mut query = Query::new();
     query.needs_clause_pipeline = true;
 
@@ -596,7 +718,10 @@ fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
     }
 
     let pairs = match CypherParser::parse(Rule::query, input) {
-        Ok(pairs) => pairs,
+        Ok(pairs) => {
+            reject_glued_keyword(input, &pairs)?;
+            pairs
+        }
         // The established rules each encode one permitted clause order. A
         // query they all reject may still be valid Cypher — a write before a
         // `WITH`, two writes either side of a projection — so it gets one more
