@@ -6,10 +6,10 @@
   ],
   "envelope_status": "partial",
   "envelope_verdict": "pass",
-  "measured_at": "2026-12-07T06:35:40Z",
-  "run_id": "2026-12-07T06:35:40Z-1498eb3",
+  "measured_at": "2026-12-14T15:36:03Z",
+  "run_id": "2026-12-14T15:36:03Z-d9160ef",
   "host": "aws-r6a.4xlarge-spot",
-  "engine_commit": "1498eb3c638e06aae659684f48943aadef4c1008",
+  "engine_commit": "d9160eff6d3fc53bdeb795cdb3b37a1dab682e00",
   "edition": "opensource",
   "baseline_edition": "opensource",
   "note": "Compares against a stored baseline on the same host; refuses to compare across hosts."
