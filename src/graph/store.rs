@@ -93,6 +93,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use crate::agent::{AgentRuntime, tools::WebSearchTool};
 
+mod checkpoint;
+pub use checkpoint::{EntityRef, GraphDiff, LabelChange, PropertyChange, RollbackConflict, RollbackStats};
+
 // Add chrono dependency (local hack like in node.rs)
 mod chrono {
     pub struct Utc;
@@ -155,6 +158,21 @@ pub enum GraphError {
     /// no index can answer it with at most one node (#542).
     #[error("No unique constraint on :{label}({property})")]
     NoUniqueConstraint { label: String, property: String },
+
+    /// A checkpoint version that is not pinned: never taken, already
+    /// released, or already rolled back to (#2093).
+    #[error("Checkpoint {0} is not pinned")]
+    CheckpointNotPinned(u64),
+
+    /// A checkpoint operation the store cannot run in its present state, such
+    /// as one inside an open session transaction (#2093).
+    #[error("Checkpoint refused: {0}")]
+    CheckpointRefused(String),
+
+    /// `rollback_to` refused because another writer committed changes to
+    /// entities the rollback would undo. Carries the diff (#2093).
+    #[error("{0}")]
+    RollbackConflict(Box<RollbackConflict>),
 }
 
 pub type GraphResult<T> = Result<T, GraphError>;
@@ -1240,6 +1258,11 @@ pub struct GraphStore {
     /// the caller holds the writer's lock for as long as it is open.
     session_txn: Option<SessionTxn>,
 
+    /// Pinned checkpoints and what changed since the oldest of them (#2093).
+    /// Empty, and never consulted past one `is_pinned` check, while no
+    /// checkpoint is held.
+    checkpoints: checkpoint::Checkpoints,
+
     /// Free node IDs for reuse
     free_node_ids: Vec<u64>,
 
@@ -1351,6 +1374,12 @@ pub struct GraphStore {
 
     /// Structural manifold conventions & geometric index registry (#2035, #2036)
     pub structure_registry: Arc<crate::index::structure::StructureRegistry>,
+
+    /// The graph's node style (#2029) and where it came from: `header`,
+    /// `api` or `none`. Kept in memory; a snapshot export writes it into the
+    /// header, and an import replaces it.
+    icon_style: Option<crate::snapshot::icons::IconStyle>,
+    icon_style_source: &'static str,
 
     /// Named graph projections (ALGO-05): views kept for repeated analytics.
     /// In memory only; see `crate::graph::projection`.
@@ -1501,6 +1530,7 @@ impl GraphStore {
             node_last_commit: HashMap::new(),
             node_history: HashMap::new(),
             session_txn: None,
+            checkpoints: checkpoint::Checkpoints::default(),
             edge_last_commit: HashMap::new(),
             free_node_ids: Vec::new(),
             free_edge_ids: Vec::new(),
@@ -1521,6 +1551,8 @@ impl GraphStore {
             index_catalog_dirty: std::sync::atomic::AtomicBool::new(false),
             hierarchy_index: Arc::new(HierarchyIndexManager::new()),
             structure_registry: Arc::new(crate::index::structure::StructureRegistry::new()),
+            icon_style: None,
+            icon_style_source: "none",
             graph_projections: Arc::new(crate::graph::projection::GraphProjections::new()),
             features: Arc::new(crate::graph::feature::FeatureRegistry::new()),
             retention: Default::default(),
@@ -1559,6 +1591,13 @@ impl GraphStore {
         }
     }
 
+    /// Stop recording changes, dropping any not yet taken. For a caller that
+    /// enabled the log for one write only, such as a persisted rollback
+    /// (#2093).
+    pub fn disable_write_log(&mut self) {
+        self.write_log = None;
+    }
+
     /// Whether this store is recording changes.
     pub fn write_log_enabled(&self) -> bool {
         self.write_log.is_some()
@@ -1574,6 +1613,75 @@ impl GraphStore {
             Some(log) => std::mem::take(log),
             None => Vec::new(),
         }
+    }
+
+    /// Number of mutations currently in the write log. A handler can take this
+    /// before a statement and use [`Self::write_log_since`] afterwards to
+    /// describe only that statement, while leaving the log intact for storage.
+    pub fn write_log_len(&self) -> usize {
+        self.write_log.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Copy mutations appended since `start` without draining the log.
+    pub fn write_log_since(&self, start: usize) -> Vec<crate::graph::event::Mutation> {
+        self.write_log
+            .as_ref()
+            .and_then(|log| log.get(start..))
+            .unwrap_or_default()
+            .to_vec()
+    }
+
+    /// Discard mutations recorded after a statement checkpoint. Used only
+    /// after the corresponding session transaction has been rolled back.
+    pub fn truncate_write_log(&mut self, start: usize) {
+        if let Some(log) = &mut self.write_log {
+            log.truncate(start);
+        }
+    }
+
+    /// A node and its complete property map as they stood at an MVCC version.
+    /// During a session transaction this also sees entities deleted by that
+    /// transaction, whose ordinary MVCC history is removed by `delete_node`.
+    pub fn node_snapshot_at_version(
+        &self,
+        id: NodeId,
+        version: u64,
+    ) -> Option<(Node, PropertyMap)> {
+        if let Some((node, properties)) = self
+            .session_txn
+            .as_ref()
+            .and_then(|txn| txn.deleted_nodes.iter().find(|(node, _)| node.id == id))
+        {
+            return Some((node.clone(), properties.clone()));
+        }
+
+        let mut node = self.get_node_at_version(id, version)?;
+        let mut properties = self.node_properties_full(id);
+        if let Some(history) = self.node_history.get(&id) {
+            for entry in history.undo.iter().rev().take_while(|entry| entry.at() > version) {
+                if let NodeUndo::Property { key, old, .. } = entry {
+                    match old {
+                        Some(value) => { properties.insert(key.clone(), value.clone()); }
+                        None => { properties.remove(key); }
+                    }
+                }
+            }
+        }
+        node.properties = properties.clone();
+        Some((node, properties))
+    }
+
+    /// An edge as it stood at an MVCC version, including an edge deleted by
+    /// the open session transaction.
+    pub fn edge_snapshot_at_version(&self, id: EdgeId, version: u64) -> Option<Edge> {
+        if let Some(edge) = self
+            .session_txn
+            .as_ref()
+            .and_then(|txn| txn.deleted_edges.iter().find(|edge| edge.id == id))
+        {
+            return Some(edge.clone());
+        }
+        self.get_edge_at_version(id, version)
     }
 
     /// Set the ceiling this statement's writes are admitted against, and start
@@ -2143,7 +2251,7 @@ NodeDeleted { id, .. } => {
     /// from insertion so a transaction can reserve an id when it creates a
     /// node and insert the node at commit (#1200 step 4).
     fn allocate_node_id(&mut self) -> NodeId {
-        let node_id_u64 = if let Some(id) = self.free_node_ids.pop() {
+        let node_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_node_ids) {
             id
         } else {
             let id = self.next_node_id;
@@ -2284,7 +2392,7 @@ NodeDeleted { id, .. } => {
         properties: PropertyMap,
     ) -> NodeId {
         self.invalidate_statistics_cache();
-        let node_id_u64 = if let Some(id) = self.free_node_ids.pop() {
+        let node_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_node_ids) {
             id
         } else {
             let id = self.next_node_id;
@@ -2513,7 +2621,7 @@ NodeDeleted { id, .. } => {
     /// Properties should be set via `set_column_property()` for two-phase bulk loading.
     pub fn create_node_stub(&mut self, label: impl Into<Label>) -> NodeId {
         self.invalidate_statistics_cache();
-        let node_id_u64 = if let Some(id) = self.free_node_ids.pop() {
+        let node_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_node_ids) {
             id
         } else {
             let id = self.next_node_id;
@@ -2564,8 +2672,15 @@ NodeDeleted { id, .. } => {
     pub fn set_column_property(&mut self, node_id: NodeId, key: &str, value: PropertyValue) {
         self.bump_epoch();
         let idx = node_id.as_u64() as usize;
-        self.node_columns.set_property(idx, key, value.clone());
-        self.update_hierarchies_for_property(node_id, key, &value);
+        // The copy is for the hierarchy index alone. Without one it was a
+        // clone of every value written, a heap allocation per string, made
+        // to be dropped unread -- once per property on every bulk load (#329).
+        if self.hierarchy_index.is_empty() {
+            self.node_columns.set_property(idx, key, value);
+        } else {
+            self.node_columns.set_property(idx, key, value.clone());
+            self.update_hierarchies_for_property(node_id, key, &value);
+        }
     }
 
     /// Intern an edge type string → u16 index. Returns existing index if already interned.
@@ -2843,6 +2958,20 @@ NodeDeleted { id, .. } => {
         // For now, we'll just not return it in get_node_at_version if we had a flag.
         // Let's add a `deleted` flag to Node/Edge for true MVCC.
         
+        // While a checkpoint is pinned the node is kept whole, with the
+        // version it was born at, so `rollback_to` can put it back and
+        // `diff_since` can say what it was (#2093). Its history stays too: it
+        // is what turns the node as it is now into the node at the checkpoint,
+        // and no id is reused while a checkpoint is pinned, so no other node
+        // can inherit it.
+        let pinned = self.checkpoints.is_pinned();
+        if pinned {
+            let born = self.node_history.get(&id).and_then(|h| h.born);
+            if let Some(whole) = self.node_materialized(id) {
+                self.checkpoints.bury_node(self.current_version, born, whole);
+            }
+        }
+
         // Add to free list for reuse (In true MVCC, we only reuse after compaction/vacuum)
         self.free_node_ids.push(id.as_u64());
         // The id is reused: a materialized feature must not answer for the
@@ -2852,7 +2981,9 @@ NodeDeleted { id, .. } => {
         // to take it must not answer for this one's earlier states. A death
         // version is not recorded yet, so a snapshot loses a node deleted after
         // it (#1200).
-        self.node_history.remove(&id);
+        if !pinned {
+            self.node_history.remove(&id);
+        }
 
         // For this prototype, we'll keep the removal logic but wrap it in MVCC metadata if needed.
         // Actually, let's keep it simple: removal from the latest version effectively deletes it.
@@ -2879,12 +3010,16 @@ NodeDeleted { id, .. } => {
             }
             self.catalog.on_label_removed(label);
         }
-        let event = crate::graph::event::IndexEvent::NodeDeleted {
+        // Every property, wherever it is held: the row alone has been empty
+        // since #1188, so the event a subscriber received carried none (#2000).
+        let properties = self.node_properties_full(id);
+        // Built only for a subscriber; nothing local reads it.
+        let event = self.index_sender.as_ref().map(|_| crate::graph::event::IndexEvent::NodeDeleted {
             tenant_id: tenant_id.to_string(),
             id,
             labels: latest_node.labels.iter().cloned().collect(),
-            properties: latest_node.properties.clone(),
-        };
+            properties: properties.clone(),
+        });
 
         // Removed from the property index here, not on a channel: a delete the
         // index has not yet learned about hands the next lookup a node that is
@@ -2893,13 +3028,13 @@ NodeDeleted { id, .. } => {
         // Read with the column, not off the row: the row has been empty since
         // #1188, so the values were never removed at all, and a deleted node's
         // key stayed taken under its unique constraint (#542).
-        for (key, value) in &self.node_properties_full(id) {
+        for (key, value) in &properties {
             for label in &latest_node.labels {
                 self.property_index.index_remove(label, key, value, id);
                 self.property_index.constraint_remove(label, key, value, id);
             }
         }
-        if let Some(sender) = &self.index_sender {
+        if let (Some(sender), Some(event)) = (&self.index_sender, event) {
             let _ = sender.send(event);
         }
 
@@ -3207,7 +3342,7 @@ NodeDeleted { id, .. } => {
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
-        let edge_id_u64 = if let Some(id) = self.free_edge_ids.pop() {
+        let edge_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_edge_ids) {
             id
         } else {
             let id = self.next_edge_id;
@@ -3268,7 +3403,7 @@ NodeDeleted { id, .. } => {
             return Err(GraphError::InvalidEdgeTarget(target));
         }
 
-        let edge_id_u64 = if let Some(id) = self.free_edge_ids.pop() {
+        let edge_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_edge_ids) {
             id
         } else {
             let id = self.next_edge_id;
@@ -3374,7 +3509,7 @@ NodeDeleted { id, .. } => {
             return Err(GraphError::InvalidEdgeTarget(target));
         }
 
-        let edge_id_u64 = if let Some(id) = self.free_edge_ids.pop() {
+        let edge_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_edge_ids) {
             id
         } else {
             let id = self.next_edge_id;
@@ -3579,6 +3714,7 @@ NodeDeleted { id, .. } => {
             return;
         }
         let at = self.current_version;
+        self.checkpoints.touch_edge(at, edge_id);
         let old = self.edge_property(edge_id, key);
         let entry = EdgeUndo::Property { at, key: key.to_string(), old };
         self.edge_history.entry(edge_id).or_default().undo.push(entry);
@@ -3591,6 +3727,7 @@ NodeDeleted { id, .. } => {
             return;
         }
         let at = self.current_version;
+        self.checkpoints.touch_edge(at, edge_id);
         let old = self.edge_properties_merged(edge_id);
         self.edge_history.entry(edge_id).or_default().undo.push(EdgeUndo::Map { at, old });
     }
@@ -3600,6 +3737,7 @@ NodeDeleted { id, .. } => {
     fn note_edge_created(&mut self, edge_id: EdgeId) {
         self.admission_births.1 += 1;
         let current = self.current_version;
+        self.checkpoints.touch_edge(current, edge_id);
         if current != Self::FIRST_VERSION {
             let born = Some(current);
             self.edge_history.insert(edge_id, EdgeHistory { born, ..EdgeHistory::default() });
@@ -3717,6 +3855,13 @@ NodeDeleted { id, .. } => {
             }
         }
         self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
+        // Kept whole while a checkpoint is pinned, as `delete_node` keeps a
+        // node (#2093).
+        let pinned = self.checkpoints.is_pinned();
+        if pinned {
+            let born = self.edge_history.get(&id).and_then(|h| h.born);
+            self.checkpoints.bury_edge(self.current_version, born, edge.clone());
+        }
 
         // Collect catalog info
         let src_labels: Vec<Label> = self.get_node(edge.source).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
@@ -3762,7 +3907,11 @@ NodeDeleted { id, .. } => {
         // for a property it never had, and over one it was created with.
         self.edge_columns.clear_row(idx);
         // The id is reused; its next edge must not answer for this one's past.
-        self.edge_history.remove(&id);
+        // Not while a checkpoint is pinned: no id is reused then, and the
+        // history is what rebuilds the edge as it was (#2093).
+        if !pinned {
+            self.edge_history.remove(&id);
+        }
 
         // Update catalog triple stats
         self.catalog.on_edge_deleted(edge.source, &src_labels, &edge.edge_type, edge.target, &tgt_labels);
@@ -5406,16 +5555,12 @@ NodeDeleted { id, .. } => {
                 // both tiers, so large labels (e.g. Problem) are no longer left empty.
                 // Accept a numeric array as well as a Vector: an embedding written with
                 // whole numbers (`[1, 0, 0]`) is a list of integers, not a float vector.
-                let inline = self
-                    .get_node(nid)
-                    .and_then(|n| n.get_property(&key.property_key).and_then(|p| p.to_vector()));
-                let vec = match inline {
-                    Some(v) => Some(v),
-                    None => self
-                        .node_columns
-                        .get_property(nid.as_u64() as usize, &key.property_key)
-                        .to_vector(),
-                };
+                //
+                // One read through `node_property`, column first, as every other
+                // reader resolves a property (#2000).
+                let vec = self
+                    .node_property(nid, &key.property_key)
+                    .and_then(|p| p.to_vector());
                 if let Some(vec) = vec {
                     vectors.push((nid, vec));
                 }
@@ -5695,6 +5840,31 @@ NodeDeleted { id, .. } => {
     /// Get all label names in the graph
     pub fn all_labels(&self) -> Vec<&Label> {
         self.label_index.keys().collect()
+    }
+
+    /// The graph's node style (#2029), if it has one.
+    pub fn icon_style(&self) -> Option<&crate::snapshot::icons::IconStyle> {
+        self.icon_style.as_ref()
+    }
+
+    /// Where the style came from: `header`, `api`, or `none` when there is
+    /// no style.
+    pub fn icon_style_source(&self) -> &'static str {
+        if self.icon_style.is_some() {
+            self.icon_style_source
+        } else {
+            "none"
+        }
+    }
+
+    /// Replaces the graph's style. An empty style is no style.
+    pub fn set_icon_style(
+        &mut self,
+        style: Option<crate::snapshot::icons::IconStyle>,
+        source: &'static str,
+    ) {
+        self.icon_style = style.filter(|s| !s.is_empty());
+        self.icon_style_source = source;
     }
 
     /// Get all edge type names in the graph, sorted by name.
@@ -6032,6 +6202,7 @@ NodeDeleted { id, .. } => {
     }
 
     fn push_node_undo(&mut self, id: NodeId, entry: NodeUndo) {
+        self.checkpoints.touch_node(entry.at(), id);
         self.node_history.entry(id).or_default().undo.push(entry);
     }
 
@@ -6042,6 +6213,7 @@ NodeDeleted { id, .. } => {
         // statement's tally is kept (#1483). The *check* is at the call sites,
         // because `create_node*` returns a `NodeId` and cannot refuse.
         self.admission_births.0 += 1;
+        self.checkpoints.touch_node(self.current_version, id);
         if self.current_version > 1 {
             let born = Some(self.current_version);
             self.node_history.insert(id, NodeHistory { born, ..NodeHistory::default() });
@@ -6270,6 +6442,31 @@ NodeDeleted { id, .. } => {
             history.undo.retain(|e| e.at() != version);
         }
         self.edge_history.retain(|_, h| h.born.is_some() || !h.undo.is_empty());
+        // What a checkpoint recorded at this version describes writes that no
+        // longer happened (#2093). While one is pinned a deleted entity keeps
+        // its history, so the ones this transaction created and the rollback
+        // deleted would keep a birth at a version that is about to be reused.
+        self.checkpoints.forget_version(version);
+        if self.checkpoints.is_pinned() {
+            let dead: Vec<NodeId> = self
+                .node_history
+                .iter()
+                .filter(|(id, h)| h.born == Some(version) && self.get_node(**id).is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in dead {
+                self.node_history.remove(&id);
+            }
+            let dead: Vec<EdgeId> = self
+                .edge_history
+                .iter()
+                .filter(|(id, h)| h.born == Some(version) && self.get_edge(**id).is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in dead {
+                self.edge_history.remove(&id);
+            }
+        }
 
         self.current_version = version - 1;
         Ok(())
@@ -6574,6 +6771,12 @@ NodeDeleted { id, .. } => {
         // Old versions are invisible to every reader left, so dropping them
         // changes no data a query can see.
         self.bump_epoch_for_housekeeping();
+        // Never past a pinned checkpoint: its history lives only here, and
+        // `diff_since` and `rollback_to` read every entry after it (#2093).
+        let min_version = match self.checkpoints.oldest() {
+            Some(pinned) => min_version.min(pinned),
+            None => min_version,
+        };
         let mut nodes_pruned = 0usize;
         let mut edges_pruned = 0usize;
 
@@ -6640,6 +6843,8 @@ NodeDeleted { id, .. } => {
         self.snapshot_sources.clear();
         self.snapshot_sources_stale = false;
         self.structure_registry.clear();
+        self.icon_style = None;
+        self.icon_style_source = "none";
         self.nodes.clear();
         self.edge_type_table.clear();
         self.edge_type_to_id.clear();
@@ -6649,6 +6854,7 @@ NodeDeleted { id, .. } => {
         self.edge_history.clear();
         self.node_history.clear();
         self.session_txn = None;
+        self.checkpoints = checkpoint::Checkpoints::default();
         self.outgoing.clear();
         self.incoming.clear();
         self.buffer_edge_count = 0;
@@ -6953,6 +7159,17 @@ NodeDeleted { id, .. } => {
                 ops: spec.ops.iter().map(|o| o.name().to_string()).collect(),
             }
         }));
+        definitions.extend(self.graph_projections.list(self.data_changes()).into_iter().map(|projection| {
+            IndexDefinition::Projection {
+                name: projection.name,
+                node_label: projection.spec.node_label,
+                edge_type: projection.spec.edge_type,
+                weight_property: projection.spec.weight_property,
+            }
+        }));
+        definitions.extend(self.structure_registry.list().into_iter().map(|convention| {
+            IndexDefinition::Structure { convention }
+        }));
         // Sorted so two runs of the same DDL produce byte-identical records and
         // a diff of the catalog is a diff of the indexes, not of hash order.
         definitions.sort_by_key(|d| match d {
@@ -6989,6 +7206,12 @@ NodeDeleted { id, .. } => {
             IndexDefinition::Hierarchy { name, .. } => {
                 (9u8, name.clone(), String::new(), String::new())
             }
+            IndexDefinition::Projection { name, .. } => {
+                (10u8, name.clone(), String::new(), String::new())
+            }
+            IndexDefinition::Structure { convention } => {
+                (11u8, convention.name.clone(), String::new(), String::new())
+            }
         });
         IndexCatalog { definitions }
     }
@@ -7014,16 +7237,13 @@ NodeDeleted { id, .. } => {
         // `node.properties` indexes a graph built by CREATE and misses one that
         // was imported.
         let mut entries = Vec::new();
+        //
+        // Through `node_property`, column first: reading the row first indexed a
+        // value the row still held after a store write had replaced it in the
+        // column, so the index disagreed with every read (#2000).
         for node in self.get_nodes_by_label(label) {
-            if let Some(val) = node.get_property(property) {
-                entries.push((node.id, val.clone()));
-            } else {
-                let col_val = self
-                    .node_columns
-                    .get_property(node.id.as_u64() as usize, property);
-                if !col_val.is_null() {
-                    entries.push((node.id, col_val));
-                }
+            if let Some(val) = self.node_property(node.id, property) {
+                entries.push((node.id, val));
             }
         }
         let filled = entries.len();
@@ -7144,6 +7364,310 @@ NodeDeleted { id, .. } => {
         true
     }
 
+    /// Remove a uniqueness constraint while leaving its backing property index
+    /// in place. A later catalog diff decides whether that index was itself
+    /// introduced by the constraint and should also be dropped.
+    pub fn drop_unique_constraint(&mut self, label: &Label, property: &str) -> bool {
+        if !self.property_index.has_unique_constraint(label, property) {
+            return false;
+        }
+        self.bump_epoch();
+        self.property_index.drop_unique_constraint(label, property);
+        self.mark_index_catalog_changed();
+        true
+    }
+
+    /// Replace one index catalog family only if the live catalog still equals
+    /// `expected`. This prevents a partial apply or rollback from discarding a
+    /// concurrent schema change.
+    pub fn replace_schema_catalog(
+        &mut self,
+        expected: &crate::index::catalog::IndexCatalog,
+        target: &crate::index::catalog::IndexCatalog,
+    ) -> Result<(), String> {
+        use crate::index::catalog::IndexDefinition;
+        if &self.index_catalog() != expected {
+            return Err("schema catalog changed since the proposal was recorded".to_string());
+        }
+        let family = |definition: &IndexDefinition| match definition {
+            IndexDefinition::Property { .. } | IndexDefinition::UniqueConstraint { .. } => 0,
+            IndexDefinition::FullText { .. } => 1,
+            IndexDefinition::Vector { .. } | IndexDefinition::VectorParams { .. } | IndexDefinition::VectorKind { .. } => 2,
+            IndexDefinition::Point { .. } => 3,
+            IndexDefinition::Retention { .. } => 4,
+            IndexDefinition::Subgraph { .. } => 5,
+            IndexDefinition::Projection { .. } => 6,
+            IndexDefinition::Hierarchy { .. } => 7,
+            IndexDefinition::Structure { .. } => 8,
+        };
+        let changed_families: Vec<u8> = (0..=8)
+            .filter(|id| {
+                let definitions = |catalog: &crate::index::catalog::IndexCatalog| {
+                    catalog.definitions.iter().filter(|definition| family(definition) == *id).cloned().collect::<Vec<_>>()
+                };
+                definitions(expected) != definitions(target)
+            })
+            .collect();
+        if changed_families.len() != 1 || changed_families[0] > 8 {
+            return Err("this operation must change exactly one supported schema family".to_string());
+        }
+        // Some declarations (notably projections, hierarchy and structure
+        // metadata) are held outside the ordinary index managers. Mark the
+        // catalog before applying so persistence also records a partial state
+        // if a manager reports an unexpected failure after mutation.
+        self.mark_index_catalog_changed();
+
+        let property_pairs = |catalog: &crate::index::catalog::IndexCatalog| {
+            catalog.definitions.iter().filter_map(|definition| match definition {
+                IndexDefinition::Property { label, property } => Some((label.clone(), property.clone())),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        let unique_pairs = |catalog: &crate::index::catalog::IndexCatalog| {
+            catalog.definitions.iter().filter_map(|definition| match definition {
+                IndexDefinition::UniqueConstraint { label, property } => Some((label.clone(), property.clone())),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        if changed_families[0] == 0 {
+        let current_unique = unique_pairs(expected);
+        let target_properties = property_pairs(target);
+        let target_unique = unique_pairs(target);
+
+        // Constraints first: creating one also creates its backing property
+        // index, and validation fails before any destructive step is reached.
+        for (label, property) in target_unique.difference(&current_unique) {
+            self.create_unique_constraint(&Label::new(label), property)?;
+        }
+        let after_constraints = property_pairs(&self.index_catalog());
+        for (label, property) in target_properties.difference(&after_constraints) {
+            self.create_property_index(&Label::new(label), property);
+        }
+        for (label, property) in current_unique.difference(&target_unique) {
+            self.drop_unique_constraint(&Label::new(label), property);
+        }
+        let after_drops = property_pairs(&self.index_catalog());
+        for (label, property) in after_drops.difference(&target_properties) {
+            self.drop_property_index(&Label::new(label), property);
+        }
+        } else if changed_families[0] == 1 {
+            let named = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::FullText { name, label, property } => Some((name.clone(), (label.clone(), property.clone()))),
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<String, (String, String)>>()
+            };
+            let current = named(expected);
+            let desired = named(target);
+            for (name, old) in &current {
+                if desired.get(name) != Some(old) { self.drop_fulltext_index(name); }
+            }
+            for (name, (label, property)) in &desired {
+                if current.get(name) != Some(&(label.clone(), property.clone())) {
+                    self.create_fulltext_index(name, label, property);
+                }
+            }
+        } else if changed_families[0] == 3 {
+            let named = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Point { name, label, property } => Some((name.clone(), (label.clone(), property.clone()))),
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<String, (String, String)>>()
+            };
+            let current = named(expected);
+            let desired = named(target);
+            for (name, old) in &current {
+                if desired.get(name) != Some(old) { self.drop_point_index(name); }
+            }
+            for (name, (label, property)) in &desired {
+                if current.get(name) != Some(&(label.clone(), property.clone())) {
+                    self.create_point_index(name, label, property);
+                }
+            }
+        } else if changed_families[0] == 2 {
+            let vector_defs = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Vector { name, label, property, dimensions, metric, quantization } => {
+                        Some(((label.clone(), property.clone()), (name.clone(), *dimensions, *metric, *quantization)))
+                    }
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let current = vector_defs(expected);
+            let desired = vector_defs(target);
+            let params_for = |catalog: &crate::index::catalog::IndexCatalog, key: &(String, String)| {
+                catalog.definitions.iter().find_map(|definition| match definition {
+                    IndexDefinition::VectorParams { label, property, m, ef_construction, ef } if label == &key.0 && property == &key.1 => {
+                        Some(crate::vector::HnswParams { m: *m, ef_construction: *ef_construction, ef: *ef })
+                    }
+                    _ => None,
+                }).unwrap_or_default()
+            };
+            let kind_for = |catalog: &crate::index::catalog::IndexCatalog, key: &(String, String)| {
+                catalog.definitions.iter().find_map(|definition| match definition {
+                    IndexDefinition::VectorKind { label, property, kind } if label == &key.0 && property == &key.1 => Some(*kind),
+                    _ => None,
+                }).unwrap_or_default()
+            };
+            for (key, (name, dimensions, metric, quantization)) in &desired {
+                if let Some(name) = name {
+                    if desired.iter().any(|(other_key, (other_name, ..))| other_key != key && other_name.as_ref() == Some(name)) {
+                        return Err(format!("vector index name '{name}' is used by multiple definitions"));
+                    }
+                }
+                params_for(target, key).validate().map_err(|error| error.to_string())?;
+                kind_for(target, key).validate().map_err(|error| error.to_string())?;
+                if *dimensions == 0 { return Err("vector index dimensions must be positive".to_string()); }
+                let _ = (metric, quantization);
+            }
+            for key in current.keys().filter(|key| !desired.contains_key(*key)) {
+                self.drop_vector_index(&key.0, &key.1);
+            }
+            let mut rebuild = false;
+            for (key, (name, dimensions, metric, quantization)) in &desired {
+                if current.get(key) == Some(&(name.clone(), *dimensions, *metric, *quantization)) {
+                    self.vector_index.set_params(&key.0, &key.1, params_for(target, key)).map_err(|error| error.to_string())?;
+                    self.vector_index.set_kind(&key.0, &key.1, kind_for(target, key)).map_err(|error| error.to_string())?;
+                } else {
+                    self.drop_vector_index(&key.0, &key.1);
+                    self.create_vector_index_with_kind(
+                        name.as_deref(), &key.0, &key.1, *dimensions, *metric, *quantization,
+                        params_for(target, key), kind_for(target, key),
+                    ).map_err(|error| error.to_string())?;
+                    rebuild = true;
+                }
+            }
+            if rebuild { self.rebuild_vector_index(); }
+        } else if changed_families[0] == 4 {
+            let rules = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Retention { label, max_age_ms, max_records } => Some((
+                        label.clone(), crate::graph::retention::RetentionRule { max_age_ms: *max_age_ms, max_records: *max_records },
+                    )),
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let current = rules(expected);
+            let desired = rules(target);
+            for label in current.keys().filter(|label| !desired.contains_key(*label)) {
+                self.drop_retention(label);
+            }
+            for (label, rule) in &desired {
+                if current.get(label) != Some(rule) {
+                    self.set_retention(label, *rule);
+                }
+            }
+        } else if changed_families[0] == 5 {
+            let definitions = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Subgraph { name, labels, edge_types, predicates } => Some((
+                        name.clone(), crate::graph::subgraph::SubgraphDefinition {
+                            name: name.clone(), labels: labels.clone(), edge_types: edge_types.clone(),
+                            predicates: predicates.iter().cloned().collect(),
+                        },
+                    )),
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let current = definitions(expected);
+            let desired = definitions(target);
+            for (name, definition) in &desired {
+                if current.get(name) != Some(definition) {
+                    crate::graph::subgraph::SubgraphScope::compile(definition.clone())?;
+                }
+            }
+            for (name, definition) in &current {
+                if desired.get(name) != Some(definition) {
+                    self.drop_subgraph(name);
+                }
+            }
+            for (name, definition) in &desired {
+                if current.get(name) != Some(definition) {
+                    self.create_subgraph(definition.clone())?;
+                }
+            }
+        } else if changed_families[0] == 6 {
+            let definitions = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Projection { name, node_label, edge_type, weight_property } => Some((
+                        name.clone(), crate::graph::projection::ProjectionSpec {
+                            node_label: node_label.clone(), edge_type: edge_type.clone(), weight_property: weight_property.clone(),
+                        },
+                    )),
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let current = definitions(expected);
+            let desired = definitions(target);
+            for (name, spec) in &current {
+                if desired.get(name) != Some(spec) {
+                    self.graph_projections.drop_projection(name, true).map_err(|error| error.to_string())?;
+                }
+            }
+            for (name, spec) in &desired {
+                if current.get(name) != Some(spec) {
+                    self.graph_projections.create(self, name, spec.clone(), false).map_err(|error| error.to_string())?;
+                }
+            }
+            self.mark_index_catalog_changed();
+        } else if changed_families[0] == 7 {
+            let specs = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Hierarchy { name, edge_types, reverse, measure_label, measure_property, ops } => {
+                        let mut spec = crate::index::hierarchy::HierarchySpec::new(
+                            name.clone(), edge_types.iter().map(EdgeType::new).collect(),
+                        );
+                        spec.reverse = *reverse;
+                        if let Some(property) = measure_property {
+                            let parsed = ops.iter().filter_map(|name| crate::index::hierarchy::RollupOp::parse(name)).collect::<Vec<_>>();
+                            spec = spec.with_measure(measure_label.as_deref().map(Label::new), property.clone(), parsed);
+                        }
+                        Some((name.clone(), spec))
+                    }
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let current = specs(expected);
+            let desired = specs(target);
+            for name in current.keys().filter(|name| !desired.contains_key(*name)) {
+                self.hierarchy_index.drop_index(name).map_err(|error| error.to_string())?;
+            }
+            for (name, spec) in &desired {
+                if current.get(name) != Some(spec) {
+                    let manager = Arc::clone(&self.hierarchy_index);
+                    if current.contains_key(name) {
+                        manager.replace(self, spec.clone()).map_err(|error| error.to_string())?;
+                    } else {
+                        manager.create(self, spec.clone()).map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+            self.mark_index_catalog_changed();
+        } else {
+            let conventions = |catalog: &crate::index::catalog::IndexCatalog| {
+                catalog.definitions.iter().filter_map(|definition| match definition {
+                    IndexDefinition::Structure { convention } => Some((convention.name.clone(), convention.clone())),
+                    _ => None,
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let current = conventions(expected);
+            let desired = conventions(target);
+            for name in current.keys().filter(|name| !desired.contains_key(*name)) {
+                self.structure_registry.remove(name);
+            }
+            for (name, convention) in &desired {
+                if current.get(name) != Some(convention) {
+                    self.structure_registry.upsert(convention.clone());
+                }
+            }
+            self.mark_index_catalog_changed();
+        }
+        if &self.index_catalog() != target {
+            return Err("schema catalog did not match the requested target after restoration".to_string());
+        }
+        Ok(())
+    }
+
     /// Re-declare every index in `catalog` and build it from the rows already in
     /// the store (#1477).
     ///
@@ -7259,6 +7783,24 @@ NodeDeleted { id, .. } => {
                         });
                     }
                     hierarchies.push(spec);
+                }
+                IndexDefinition::Projection { name, node_label, edge_type, weight_property } => {
+                    let spec = crate::graph::projection::ProjectionSpec {
+                        node_label: node_label.clone(),
+                        edge_type: edge_type.clone(),
+                        weight_property: weight_property.clone(),
+                    };
+                    let projections = Arc::clone(&self.graph_projections);
+                    match projections.create(self, name, spec, false) {
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!("could not restore graph projection '{name}': {error}");
+                            report.failed += 1;
+                        }
+                    }
+                }
+                IndexDefinition::Structure { convention } => {
+                    self.structure_registry.upsert(convention.clone());
                 }
                 IndexDefinition::VectorParams { label, property, m, ef_construction, ef } => {
                     vector_params.push((
@@ -7559,6 +8101,16 @@ NodeDeleted { id, .. } => {
         Ok(())
     }
 
+    /// Drop the vector index declaration on `label.property_key`.
+    pub fn drop_vector_index(&self, label: &str, property_key: &str) -> bool {
+        let dropped = self.vector_index.drop_index(label, property_key);
+        if dropped {
+            self.bump_epoch();
+            self.mark_index_catalog_changed();
+        }
+        dropped
+    }
+
     /// The (label, property) a vector index name refers to, and every known name.
     pub fn resolve_vector_index(&self, name: &str) -> Option<(String, String)> {
         self.vector_index.resolve_name(name)
@@ -7821,11 +8373,23 @@ NodeDeleted { id, .. } => {
 
     /// Insert a recovered node (used during recovery from persistence)
     /// Unlike create_node(), this preserves the node's existing ID
-    pub fn insert_recovered_node(&mut self, node: Node) {
+    ///
+    /// The node's properties go to the column store, and the row it carried
+    /// in is left empty (#2000). Every store write keeps the column as the only
+    /// copy (#1188), but recovery put a restarted graph's every value in the
+    /// row, so after a restart the row was the main copy, not a legacy one,
+    /// and any reader that asked the column alone missed all of it. A stored
+    /// `Null` is no value at all, as on every setter (#952), so it is dropped.
+    pub fn insert_recovered_node(&mut self, mut node: Node) {
         self.bump_epoch();
         let node_id = node.id;
         self.structure_log.node_added(node_id);
         let idx = node_id.as_u64() as usize;
+        for (key, value) in std::mem::take(&mut node.properties) {
+            if !value.is_null() {
+                self.node_columns.set_property(idx, &key, value);
+            }
+        }
 
         // Ensure storage capacity
         if idx >= self.nodes.len() {
@@ -7906,8 +8470,12 @@ NodeDeleted { id, .. } => {
             self.edge_type_ids.resize(idx + 1, Self::EDGE_TYPE_UNSET);
         }
         self.edge_type_ids[idx] = type_id;
-        if !edge.properties.is_empty() {
-            self.edge_properties.insert(edge_id, edge.properties);
+        // Into the column, as every store write does since #545: the row map
+        // is left to `get_edge_properties_mut` alone (#2000).
+        for (key, value) in edge.properties {
+            if !value.is_null() {
+                self.edge_columns.set_property(idx, &key, value);
+            }
         }
 
         // Update edge type index
@@ -8096,6 +8664,8 @@ mod tests {
         // once X stops bumping.
         const EXEMPT: &[(&str, &str)] = &[
             ("enable_write_log", "recording flag; the writes it records bump on their own path"),
+            ("disable_write_log", "recording flag; turning it off changes no row (#2093)"),
+            ("truncate_write_log", "truncates audit bookkeeping after a rolled-back statement; it does not change graph data or query results"),
             ("begin_deferred_bulk_load", "raises the deferral counter; it changes when the held-back finish runs, not what any read returns -- every structure it holds back is guarded against being read short (#1807)"),
             ("take_write_log", "drains the journal; the data it describes is committed and already bumped"),
             ("set_write_admission", "stores the quota ceiling this statement is admitted under; it refuses writes, it does not change one (#1483)"),
@@ -8119,6 +8689,7 @@ mod tests {
             ("commit_session_transaction", "drops the rollback journal, keeping every write already applied and already bumped; rollback_session_transaction, which does change rows, bumps (#1200 step 6)"),
             ("add_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
             ("record_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
+            ("set_icon_style", "replaces the graph's display style, which only GET /api/icons and a snapshot export read; no query returns it, so no cached result can go stale (#2029)"),
         ];
 
         let src = std::fs::read_to_string(concat!(

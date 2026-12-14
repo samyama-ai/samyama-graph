@@ -342,7 +342,9 @@ jobs:
       - name: CH-DOC-EXEC -- the Cypher in our documentation parses
         # Byte-identical to the step inside `test`, so the two cannot drift into
         # disagreeing about what the gate is.
-        run: cargo run --release --example doc_check
+        run: |
+          cargo run --release --example doc_check -- \
+            --expect-tutorials application-developer.md,data-scientist.md,ai-agent-developer.md,dba.md
 
       # The second gate a documentation-only change can break, and the one
       # #1854 did not cover. CH-DOC-EXEC parses the Cypher in `*.md`;
@@ -760,7 +762,14 @@ jobs:
         # showing clause syntax rather than whole queries opt out with
         # ```cypher,ignore, and the opt-out count is printed so it cannot grow
         # unnoticed.
-        run: cargo run --release --example doc_check
+        #
+        # DX-07 (#1782). The four getting-started paths in docs/getting-started/
+        # run as tutorials: every block, in order, on one fresh graph. They are
+        # named here so a deleted or renamed role fails the gate instead of
+        # quietly leaving the count.
+        run: |
+          cargo run --release --example doc_check -- \
+            --expect-tutorials application-developer.md,data-scientist.md,ai-agent-developer.md,dba.md
 
       - name: CH-API — the OpenAPI document and the server describe one API
         id: ch_api
@@ -1273,7 +1282,7 @@ jobs:
         # each inside the function that needs it -- but without them installed
         # here the Arrow helper's suite `importorskip`s itself and reports as
         # passed while asserting nothing (#1097).
-        run: pip install pytest fastmcp pyarrow pandas
+        run: pip install pytest fastmcp pyyaml pyarrow pandas
       - name: python -- tests
         id: py_tests
         continue-on-error: true
@@ -1290,6 +1299,7 @@ jobs:
             tests/test_mcp_generators.py \
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
+            tests/test_samyama_mcp_launcher.py \
             tests/test_arrow_helper.py
 
       - name: SDKS -- every step above ran, and every one of them passed
@@ -2146,9 +2156,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          cargo llvm-cov report --lcov --output-path lcov.info
-          cargo llvm-cov report --cobertura --output-path cobertura.xml
+          # `--workspace` here as well as on the run: without it `report`
+          # covers the root package only, and a change under `crates/` would
+          # never reach the diff coverage below.
+          cargo llvm-cov report --workspace --lcov --output-path lcov.info
+          cargo llvm-cov report --workspace --cobertura --output-path cobertura.xml
           ls -la lcov.info cobertura.xml
+          {
+            echo "## Workspace line coverage (report-only, does not gate)"
+            echo
+            echo '```'
+            cargo llvm-cov report --workspace --summary-only | tail -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Diff coverage of the changed lines (report-only)
         if: ${{ !cancelled() }}
