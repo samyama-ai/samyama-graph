@@ -1022,6 +1022,10 @@ pub fn export(
         results: None,
         sources,
         structures: store.structure_registry.list(),
+        // The v2 export carries the graph's style (mod.rs); v3 has to as well.
+        // Defaulting to `None` here compiles and silently drops the style on
+        // every v3 export -- the exact loss #2029 embedded it to prevent.
+        icons: store.icon_style().cloned(),
     };
     let manifest = Manifest {
         layout: LAYOUT.to_string(),
