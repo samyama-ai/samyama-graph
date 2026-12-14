@@ -1,5 +1,6 @@
 pub mod common;
 pub mod constrained_path;
+pub mod remediation_cut;
 pub mod or_templates;
 pub mod cpu_fallback;
 #[cfg(feature = "gpu")]
@@ -41,6 +42,7 @@ pub mod split;
 pub mod contamination;
 
 pub use common::{GraphView, NodeId};
+pub use remediation_cut::{min_remediation_cut, CutError, CutNetwork, RemediationCut};
 pub use constrained_path::{
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
 };
