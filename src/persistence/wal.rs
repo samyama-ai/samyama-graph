@@ -359,6 +359,20 @@ impl Wal {
             self.open_new_file()?;
         }
 
+        // A disk that fails this write (#2208). `short-*` leaves the bytes a
+        // write that ran out of space part-way leaves: a length word promising
+        // a body, and half of it.
+        failpoint!(crate::failpoints::WAL_APPEND, |arg: Option<String>| {
+            if let Some(kind) = crate::failpoints::short_write(arg.as_deref()) {
+                if let Some(ref mut file) = self.current_file {
+                    let _ = file.write_all(&(data.len() as u32 | FORMAT_FLAG).to_le_bytes());
+                    let _ = file.write_all(&data[..data.len() / 2]);
+                }
+                return Err(WalError::Io(crate::failpoints::io_error(Some(kind))));
+            }
+            Err(WalError::Io(crate::failpoints::io_error(arg.as_deref())))
+        });
+
         // Write to file
         if let Some(ref mut file) = self.current_file {
             // Write length prefix (4 bytes)
@@ -387,6 +401,10 @@ impl Wal {
         if self.sync_mode {
             if let Some(ref mut file) = self.current_file {
                 file.flush()?;
+                // The barrier failing, as `fsync` does on a dying disk (#2208).
+                failpoint!(crate::failpoints::WAL_SYNC, |arg: Option<String>| {
+                    Err(WalError::Io(crate::failpoints::io_error(arg.as_deref())))
+                });
                 file.get_ref().sync_data()?;
             }
         }

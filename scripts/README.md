@@ -11,6 +11,7 @@ verification tools, and dataset helpers. The automated scripts are called from
 |---|---|---|
 | `api_stability.py` | Replays the recorded HTTP request/response contract and fails if it changes. CI runs `--check`; changing the contract requires an intentional re-record. | `python3 scripts/api_stability.py --check` |
 | `check_dockerfile_rust_pin.py` | Checks that the Rust version pinned by the Dockerfile satisfies the resolved dependencies. | `python3 scripts/check_dockerfile_rust_pin.py` |
+| `ci_breaking_change_ack.sh` | Run by the `semver` and `openapi-breaking` CI jobs after they find a breaking change: passes only if the pull request has the `breaking-change` label, read through the API so a re-run sees a label added later (#2205). | CI only (`PR`, `GH_TOKEN` and `GITHUB_REPOSITORY` set) |
 | `check_lint_ratchet.sh` | Prevents the Clippy warning count from exceeding its configured ceiling. | `scripts/check_lint_ratchet.sh 796` |
 | `check_thread_determinism.sh` | Compares openCypher TCK results across thread counts. CI supplies the TCK feature directory. | `scripts/check_thread_determinism.sh /path/to/tck/features` |
 | `adoption_report.py` | Records stars, forks and open issues from GitHub and downloads from crates.io, PyPI and npm for this repository, so growth shows as movement (DX-14, #1788). Package names come from the repo's manifests; a source that cannot be read is reported as unavailable or not published, never as 0. `--previous` adds the change in running totals since an earlier `--json` report. Needs no engine; `GITHUB_TOKEN` is optional. | `python3 scripts/adoption_report.py --json --out report.json` |
@@ -55,6 +56,7 @@ scripts/coverage.sh --lcov       # coverage/lcov.info
 |---|---|---|
 | `regression-test.sh` | Runs the broader regression sequence: tests, feature checks, example and benchmark builds, GPU smoke runs where available, Clippy, and formatting. `--quick` skips the longer stages. | `scripts/regression-test.sh --quick` |
 | `crash_consistency.py` | Force-kills the server during writes, restarts it, and reports whether acknowledged data survived consistently. This is a process-level probe, not an in-process unit test. | `python3 scripts/crash_consistency.py --cycles 50 --json out.json` |
+| `lazyfs_power_loss.py` | Runs the server on a LazyFS mount, then SIGKILLs it and discards every unsynced byte (a power cut), restarts it and checks that every write acknowledged under `SAMYAMA_FSYNC=1` survived. Linux and FUSE 3 only; the nightly runs it. See `docs/FAULT-INJECTION.md`. | `python3 scripts/lazyfs_power_loss.py --lazyfs ~/lazyfs --binary target/debug/samyama --cycles 25` |
 | `run_all_examples.sh` | Starts a local server and runs the example demos interactively or with `--batch`; `--port N` changes the server port. It clears its named demo data directories between examples. | `scripts/run_all_examples.sh --batch` |
 
 ### Live comparisons

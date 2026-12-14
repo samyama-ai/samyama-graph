@@ -33,14 +33,38 @@
 #[global_allocator]
 static GLOBAL: samyama::allocator::Shipped = samyama::allocator::SHIPPED;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::time::Instant;
 
+use flate2::read::GzDecoder;
 use samyama_sdk::{EmbeddedClient, SamyamaClient};
 use serde::Deserialize;
+
+fn snapshot_header_labels(path: &std::path::Path) -> Result<HashSet<String>, Error> {
+    let f = fs::File::open(path)?;
+    let dec = GzDecoder::new(f);
+    let mut rdr = BufReader::new(dec);
+    let mut first_line = String::new();
+    rdr.read_line(&mut first_line)?;
+    let v: serde_json::Value = serde_json::from_str(&first_line)?;
+    let mut out = HashSet::new();
+    if let Some(arr) = v.get("labels").and_then(|x| x.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.insert(s.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn rule_label(rule: &str) -> Option<&str> {
+    let head = rule.split_once('=').map(|(h, _)| h).unwrap_or(rule);
+    head.split_once('.').map(|(lbl, _)| lbl.trim())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -397,6 +421,7 @@ async fn main() -> Result<(), Error> {
     let hd_data = get_arg(&args, "--hd-data");
     let hs_data = get_arg(&args, "--hs-data");
     let study_refs = get_arg(&args, "--study-refs");
+    let mesh_tree = get_arg(&args, "--mesh-tree");
     let extra_snaps: Vec<(String, PathBuf)> = match parse_extra_snaps(&args) {
         Ok(v) => v,
         Err(e) => {
@@ -460,20 +485,66 @@ async fn main() -> Result<(), Error> {
     // (the vector index) that is never deferred.
     client.store_write().await.begin_deferred_bulk_load();
 
+    let mut total_merges_by_rule: HashMap<String, u64> = HashMap::new();
+    let mut total_carriers_by_rule: HashMap<String, u64> = HashMap::new();
+    let mut rules_seen_in_headers: HashSet<String> = HashSet::new();
+
     for (name, p) in &dedup_sources {
-        if dedup_keys.is_empty() {
+        let snap_labels = snapshot_header_labels(p).unwrap_or_default();
+        let active_keys: Vec<&str> = dedup_keys
+            .iter()
+            .copied()
+            .filter(|r| match rule_label(r) {
+                Some(lbl) if !lbl.is_empty() => snap_labels.contains(lbl),
+                _ => true,
+            })
+            .collect();
+        for &r in &active_keys {
+            rules_seen_in_headers.insert(r.to_string());
+        }
+
+        if active_keys.is_empty() {
             eprint!("Importing {} snapshot... ", name);
         } else {
-            eprint!("Importing {} snapshot (dedup)... ", name);
+            eprint!("Importing {} snapshot (dedup: {} active rules)... ", name, active_keys.len());
         }
         let t0 = Instant::now();
-        let stats = if dedup_keys.is_empty() {
+        let stats = if active_keys.is_empty() {
             client.import_snapshot("default", p).await?
         } else {
-            client.import_snapshot_merge_policy("default", p, &dedup_keys, args.iter().any(|a| a == "--dedup-allow-conflicts"), merge_edges).await?
+            client.import_snapshot_merge_policy(
+                "default",
+                p,
+                &active_keys,
+                args.iter().any(|a| a == "--dedup-allow-conflicts"),
+                merge_edges,
+            ).await?
         };
         eprintln!("{} edges deduplicated, {} parallel edges kept", stats.edges_deduplicated, stats.parallel_edges_kept);
-        eprintln!("{} candidate merges refused for conflicting identifiers", stats.merges_refused_conflicting);
+        eprintln!(
+            "{} candidate merges refused for conflicting identifiers (groups={}, largest_group={})",
+            stats.merges_refused_conflicting,
+            stats.merge_groups,
+            stats.largest_merge_group
+        );
+        if !stats.merges_by_key.is_empty() {
+            let breakdown: Vec<String> = stats
+                .merges_by_key
+                .iter()
+                .map(|(k, c)| format!("{k}:{c}"))
+                .collect();
+            eprintln!("  merges_by_key: {}", breakdown.join(", "));
+        }
+        for (k, c) in &stats.merges_by_key {
+            *total_merges_by_rule.entry(k.clone()).or_insert(0) += *c;
+        }
+        for unused in &stats.dedup_keys_unused {
+            *total_carriers_by_rule.entry(unused.key.clone()).or_insert(0) += unused.incoming_nodes_with_key;
+        }
+        for (k, c) in &stats.merges_by_key {
+            // Merged nodes also carried the rule
+            *total_carriers_by_rule.entry(k.clone()).or_insert(0) += *c;
+        }
         eprintln!(
             "{} nodes, {} edges, {} MERGED in {:.1}s",
             stats.node_count,
@@ -481,6 +552,20 @@ async fn main() -> Result<(), Error> {
             stats.merged_count,
             t0.elapsed().as_secs_f64()
         );
+    }
+
+    if !dedup_keys.is_empty() {
+        eprintln!("\n── Dedup Rule Ledger across {} snapshots (#221) ──", dedup_sources.len());
+        for &rule in &dedup_keys {
+            let m = total_merges_by_rule.get(rule).copied().unwrap_or(0);
+            let c = total_carriers_by_rule.get(rule).copied().unwrap_or(0);
+            if !rules_seen_in_headers.contains(rule) || (m == 0 && c == 0) {
+                eprintln!("  WARN [DEAD RULE] {rule}: 0 merges, 0 carrier nodes across all snapshots");
+            } else {
+                eprintln!("  rule {rule:<42} merges={m:>8}  carriers>={c:>9}");
+            }
+        }
+        eprintln!();
     }
 
     // ── Phase 2: Import bulk sources LAST, plain ──
@@ -695,6 +780,97 @@ async fn main() -> Result<(), Error> {
             bridge_count,
             bridge_start.elapsed().as_secs_f64()
         );
+
+        // Step 3 (optional): Wire official NLM MeSH descriptor IDs & IS_A hierarchy onto PubMed :MeSHTerm
+        // and AACT :MeSHDescriptor nodes from --mesh-tree TSV (mesh_id<TAB>name<TAB>parent_mesh_ids_csv).
+        if let Some(ref mt_path) = mesh_tree {
+            eprintln!("Wiring NLM MeSH hierarchy & descriptor IDs from {:?}...", mt_path);
+            let mt_start = Instant::now();
+            let mut name_to_mesh_nodes: HashMap<String, Vec<samyama_sdk::NodeId>> = HashMap::new();
+            for lbl in &["MeSHTerm", "MeSHDescriptor"] {
+                let mnodes = graph.get_nodes_by_label(&(*lbl).into());
+                for mn in &mnodes {
+                    let mut nm_opt: Option<String> = None;
+                    if let Some(samyama_sdk::PropertyValue::String(s)) = mn.get_property("name") {
+                        if !s.is_empty() {
+                            nm_opt = Some(s.clone());
+                        }
+                    }
+                    if nm_opt.is_none() {
+                        if let samyama_sdk::PropertyValue::String(s) =
+                            graph.node_columns.get_property(mn.id.as_u64() as usize, "name")
+                        {
+                            if !s.is_empty() {
+                                nm_opt = Some(s);
+                            }
+                        }
+                    }
+                    if let Some(nm) = nm_opt {
+                        name_to_mesh_nodes
+                            .entry(nm.trim().to_lowercase())
+                            .or_default()
+                            .push(mn.id);
+                    }
+                }
+            }
+            let mut uid_to_rep: HashMap<String, samyama_sdk::NodeId> = HashMap::new();
+            let mut parent_pairs: Vec<(String, String)> = Vec::new();
+            let mut tagged_mesh = 0u64;
+            if let Ok(file) = fs::File::open(mt_path) {
+                let rdr = BufReader::new(file);
+                for line in rdr.lines().map_while(Result::ok) {
+                    if line.starts_with('#') || line.trim().is_empty() {
+                        continue;
+                    }
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    if parts.len() < 3 {
+                        continue;
+                    }
+                    let uid = parts[0].trim().to_string();
+                    let nm = parts[1].trim().to_lowercase();
+                    let parents = parts[2].trim();
+                    let rep_id = if let Some(existing_ids) = name_to_mesh_nodes.get(&nm) {
+                        for &nid in existing_ids {
+                            graph.set_column_property(
+                                nid,
+                                "mesh_id",
+                                samyama_sdk::PropertyValue::String(uid.clone()),
+                            );
+                            tagged_mesh += 1;
+                        }
+                        existing_ids[0]
+                    } else {
+                        let nid = graph.create_node("MeSHTerm");
+                        if let Some(nmut) = graph.get_node_mut(nid) {
+                            nmut.set_property("mesh_id", uid.clone());
+                            nmut.set_property("name", parts[1].trim().to_string());
+                        }
+                        nid
+                    };
+                    uid_to_rep.insert(uid.clone(), rep_id);
+                    if !parents.is_empty() {
+                        for puid in parents.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            parent_pairs.push((uid.clone(), puid.to_string()));
+                        }
+                    }
+                }
+            }
+            let mut isa_edges = 0u64;
+            for (child_uid, parent_uid) in &parent_pairs {
+                if let (Some(&cid), Some(&pid)) = (uid_to_rep.get(child_uid), uid_to_rep.get(parent_uid)) {
+                    if cid != pid {
+                        let _ = graph.create_edge(cid, pid, "IS_A");
+                        isa_edges += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "  {} existing MeSH nodes tagged, {} MeSH IS_A hierarchy edges wired in {:.1}s",
+                tagged_mesh,
+                isa_edges,
+                mt_start.elapsed().as_secs_f64()
+            );
+        }
     }
 
     // ── Phase 3: Create indexes ──
@@ -747,6 +923,25 @@ async fn main() -> Result<(), Error> {
         "CREATE INDEX ON :ConditionOccurrence(snomed_code)",
         "CREATE INDEX ON :DrugExposure(rxnorm_code)",
         "CREATE INDEX ON :Measurement(loinc_code)",
+        // SGAF cross-KG & CellKG indexes (#323, #325, #326)
+        "CREATE INDEX ON :Drug(chembl_id)",
+        "CREATE INDEX ON :Drug(_sgaf_id)",
+        "CREATE INDEX ON :Gene(symbol)",
+        "CREATE INDEX ON :Gene(ensembl_id)",
+        "CREATE INDEX ON :Gene(_sgaf_id)",
+        "CREATE INDEX ON :Disease(mondo_id)",
+        "CREATE INDEX ON :Disease(_sgaf_id)",
+        "CREATE INDEX ON :Phenotype(hpo_id)",
+        "CREATE INDEX ON :MeSHTerm(mesh_id)",
+        "CREATE INDEX ON :MeSHDescriptor(mesh_id)",
+        "CREATE INDEX ON :SideEffect(umls_cui)",
+        "CREATE INDEX ON :CellState(dataset)",
+        "CREATE INDEX ON :CellState(lineage)",
+        "CREATE INDEX ON :CellType(cell_ontology_id)",
+        "CREATE INDEX ON :PerturbationRun(intervention_kind)",
+        "CREATE VECTOR INDEX cell_state_vec FOR (c:CellState) ON (c.state_vec) OPTIONS {dimensions: 55, similarity: 'cosine'}",
+        "CREATE HIERARCHY INDEX cell_lineage_hierarchy ON ()-[:IS_A]->()",
+        "CREATE HIERARCHY INDEX adverse_event_hierarchy ON ()-[:SUBCLASS_OF]->() MEASURE AdverseEvent.severity_weight AGGREGATE sum, max",
     ];
     let mut idx_ok = 0;
     for idx in indexes {

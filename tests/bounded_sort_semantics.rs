@@ -235,22 +235,96 @@ fn a_two_key_sort_agrees_with_sorting_everything() {
 fn a_bounded_sort_does_not_scale_with_the_rows_it_discards() {
     // The property the change is for. A top-20 over 400,000 rows should cost
     // about what a top-20 over 40,000 does plus the scan, not ten times.
+    //
+    // Measured as the fastest of RUNS, not a single run. The ratio divides by
+    // the 40,000-row time, which is tens of milliseconds, so a scheduling blip
+    // there moves the ratio more than a real regression would: this test
+    // failed on macOS at 42x, 43x and 53x against the 40x bar while the engine
+    // was not at fault. The minimum is the right estimator for "how fast can
+    // this go" -- interference can only inflate a sample, never deflate one --
+    // so taking it tightens the property instead of loosening it. Ten slow
+    // runs still read slow, and a real scaling regression still fails.
+    const RUNS: usize = 3;
     let time = |n: usize| -> f64 {
         let values: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
         let store = store_of(&values);
         let query =
             parse_query("MATCH (n:N) RETURN n.v AS v ORDER BY n.v DESC LIMIT 20").unwrap();
+        // Warm the store's caches once, outside every timed run.
         let _ = QueryExecutor::new(&store).execute(&query).unwrap();
-        let started = std::time::Instant::now();
-        let out = QueryExecutor::new(&store).execute(&query).unwrap();
-        assert_eq!(out.records.len(), 20);
-        started.elapsed().as_secs_f64()
+        (0..RUNS)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let out = QueryExecutor::new(&store).execute(&query).unwrap();
+                assert_eq!(out.records.len(), 20);
+                started.elapsed().as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
     };
     let small = time(40_000);
     let large = time(400_000);
     assert!(
         large < small * 40.0,
-        "10x the rows cost {:.1}x the time ({small:.4}s -> {large:.4}s)",
+        "10x the rows cost {:.1}x the time (best of {RUNS}: {small:.4}s -> {large:.4}s). \
+         A ratio near the bar with a small first number is usually measurement \
+         noise; one far above it is the bounded sort scaling with discarded rows.",
         large / small
     );
+}
+
+/// `(seq, v)` per row, so a test can see *which* of a tied set came back.
+fn run_rows(store: &GraphStore, cypher: &str) -> Vec<(i64, Option<i64>)> {
+    let query = parse_query(cypher).expect("query should parse");
+    QueryExecutor::new(store)
+        .execute(&query)
+        .expect("query should run")
+        .records
+        .iter()
+        .map(|r| {
+            let seq = match r.get("s") {
+                Some(Value::Property(PropertyValue::Integer(n))) => *n,
+                other => panic!("{other:?}"),
+            };
+            let v = match r.get("v") {
+                Some(Value::Property(PropertyValue::Integer(n))) => Some(*n),
+                Some(Value::Property(PropertyValue::Null)) | Some(Value::Null) | None => None,
+                other => panic!("{other:?}"),
+            };
+            (seq, v)
+        })
+        .collect()
+}
+
+#[test]
+fn a_bounded_sort_keeps_the_same_tied_rows_as_sorting_everything() {
+    // The top-k is fed in small batches and trimmed many times (#2275). Which
+    // rows of a tied set survive must not depend on where those trims fall:
+    // the answer is the first k rows of the unbounded sort, which breaks a
+    // tie by input order. Three values and nulls, so every cut falls inside
+    // a tie, and nulls (greatest) lead under DESC and trail under ASC.
+    let values: Vec<Option<i64>> = (0..N as i64)
+        .map(|i| if i % 11 == 0 { None } else { Some(i % 3) })
+        .collect();
+    let store = store_of(&values);
+    for order in ["DESC", "ASC"] {
+        let all = run_rows(&store, &format!("MATCH (n:N) RETURN n.seq AS s, n.v AS v ORDER BY v {order}"));
+        assert_eq!(all.len(), N);
+        for (skip, limit) in [(0usize, 10usize), (0, 5_000), (37, 25), (4_090, 20), (70_000, 10)] {
+            let got = run_rows(
+                &store,
+                &format!("MATCH (n:N) RETURN n.seq AS s, n.v AS v ORDER BY v {order} SKIP {skip} LIMIT {limit}"),
+            );
+            assert_eq!(got, all[skip..skip + limit].to_vec(), "{order} SKIP {skip} LIMIT {limit}");
+        }
+    }
+}
+
+#[test]
+fn a_bounded_distinct_agrees_with_sorting_everything() {
+    let values: Vec<Option<i64>> = (0..N as i64).map(|i| Some((i * 7919) % 1_000)).collect();
+    let store = store_of(&values);
+    let all = run(&store, "MATCH (n:N) RETURN DISTINCT n.v AS v ORDER BY v DESC");
+    assert_eq!(all.len(), 1_000);
+    let top = run(&store, "MATCH (n:N) RETURN DISTINCT n.v AS v ORDER BY v DESC SKIP 3 LIMIT 10");
+    assert_eq!(top, all[3..13].to_vec());
 }

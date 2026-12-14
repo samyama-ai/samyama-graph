@@ -17,6 +17,11 @@ COPY src ./src
 COPY crates ./crates
 COPY benches ./benches
 COPY examples ./examples
+# `[[test]]` entries in the root Cargo.toml name files under tests/, and cargo
+# refuses to parse the manifest when a declared target is missing -- before it
+# compiles anything. Copying the whole directory rather than the two files
+# #2432 added, because the next `[[test]]` would break the image again (#2478).
+COPY tests ./tests
 
 # Build the application — cache mounts keep the Cargo registry and build
 # artifacts across rebuilds so only changed crates recompile (~2 min vs ~15 min).
@@ -52,9 +57,12 @@ EXPOSE 8080
 # Set environment variables
 ENV RUST_LOG=info
 
-# Healthcheck via HTTP status endpoint
+# Healthcheck from the binary itself (#2202): no shell, no curl. Unlike
+# `curl -sf`, it counts a 401 from a server with --auth-file as up, and a
+# server degraded by a failed write as down. Set SAMYAMA_HEALTHCHECK_TOKEN to
+# have it read the status through authentication.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -sf http://localhost:8080/api/status || exit 1
+    CMD ["samyama", "healthcheck"]
 
 # Run the server, binding to 0.0.0.0 so it's reachable from outside the container
 CMD ["samyama", "--host", "0.0.0.0"]

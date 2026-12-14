@@ -64,6 +64,44 @@ indicators (both malaria series, leprosy, yaws) have no reports
 carry several values per country and year with no breakdown recorded, so the
 catalog asks for ranges and extremes rather than a single value.
 
+**Fixed in the loader, not yet in the published snapshot.** Two of these
+caveats came from `examples/common/surveillance_common.rs`, not from WHO:
+
+- **The 64 countries without a region.** They had none because
+  `country_regions.json` left them out, although the GHO country list gives
+  each one's region as `ParentCode`. The loader now falls back to it. A rebuild
+  leaves 6 countries without a region, and WHO gives none for those (Hong Kong,
+  Macao, Kosovo, Pristina, the Channel Islands, the former Serbia and
+  Montenegro).
+- **The unattributed reports.** All 2,323 are WHO-region, world and
+  income-group aggregates, not country reports. The same is true of 550
+  `VaccineCoverage` and 14,647 `HealthIndicator` rows. Every report, coverage
+  and indicator row now carries:
+  - `scope`: `country`, `who_region`, `global`, `income_group` or
+    `other_aggregate`;
+  - `area_code`;
+  - for a WHO region, a link from its `Region`.
+
+  Filter on `scope = 'country'` to average over countries only.
+- **The repeated health indicators.** They are GHO's breakdowns: India's 2021
+  life expectancy is one value each for both sexes, male and female. Each
+  row now carries `breakdown` (`SEX=SEX_MLE`), and its id ends in the
+  breakdown, so the three are told apart.
+- **The cholera labels are not swapped.** GHO's own names are right
+  (`CHOLERA_0000000001` = cases). But 2,253 of the 2,469 case records give
+  the number only as text (`Value`), with `NumericValue` empty, and the loader
+  read `NumericValue` alone. It now falls back to a `Value` that is a plain
+  number. Run on GHO's data, cases span 1949–2016 with 2,469 reports, not
+  2011–2016 with 216.
+
+The four silent diseases are not a loader defect: GHO returns no records for
+`MALARIA001` or `MALARIA002`, and no answer for `NTD_LEPROSY0001` or
+`NTD_YAWS1`.
+
+The asset above predates the fix. `sv_unregioned` and
+`sv_unattributed_reports` keep their current answers until it is rebuilt and
+re-published.
+
 ## Data & license
 
 Source: [WHO Global Health Observatory](https://www.who.int/data/gho). Snapshot

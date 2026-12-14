@@ -93,6 +93,128 @@ jobs:
           path: ${{ runner.temp }}/sweep/logs/
           retention-days: 14
 
+  # The flake hunt (#2205, #2120). The whole workspace suite, repeated under
+  # `cargo nextest run --stress-duration`: each test in its own process, run
+  # again and again for two hours, so a test that depends on scheduling, on
+  # timing or on what else is running fails here, on a schedule, instead of on
+  # somebody's pull request. The `stress` profile has `retries = 0`.
+  #
+  # Dev profile, like the PR lane: the flakes worth finding are the ones the
+  # PR lane can hit.
+  stress:
+    name: stress (nextest --stress-duration, flake hunt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-stress
+
+      - uses: taiki-e/install-action@v2.90.6
+        with:
+          tool: cargo-nextest@0.9.151
+
+      - name: Build the test binaries
+        # Separately, so the stress clock below measures runs and not a build.
+        run: cargo nextest run --workspace --profile stress --no-run
+
+      - name: Run the suite repeatedly
+        # Each iteration is one complete run of every test; the JUnit report
+        # names a failure's iteration as `@stress-N`.
+        run: cargo nextest run --workspace --profile stress --stress-duration 120m
+
+      - name: Keep the JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stress-junit
+          path: target/nextest/stress/junit.xml
+          retention-days: 30
+          if-no-files-found: warn
+
+  # Fault injection at nightly depth (#2208). The PR job (`fault-injection` in
+  # ci.yml) runs a dozen simulation seeds and a few dozen corruption cases;
+  # this runs a thousand seeds from a base that changes every night, so each
+  # night covers schedules no earlier night did, and then the power-loss probe,
+  # which needs a FUSE file system and a real server process and so has no
+  # place on a PR. A failure prints the seed that replays it; see
+  # docs/FAULT-INJECTION.md.
+  fault-injection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev \
+            g++ libfuse3-dev libfuse3-3 fuse3
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-fault-injection
+
+      - name: Failpoints and a thousand network-simulation seeds
+        env:
+          SAMYAMA_SIM_SEEDS: "1000"
+          SAMYAMA_SIM_SEED_BASE: ${{ github.run_id }}
+        run: >-
+          cargo test --features failpoints
+          --test failpoint_recovery --test net_fault_simulation
+          -- --test-threads=1
+
+      - name: Corrupted WAL and .sgsnap files, five thousand cases a shape
+        if: always()
+        env:
+          SAMYAMA_CORRUPTION_CASES: "5000"
+        run: cargo test --test corrupt_files_give_typed_errors
+
+      - name: Build LazyFS
+        if: always()
+        # Pinned to a release tag: the probe's verdict should change because
+        # the engine did, not because the file system under it moved.
+        run: |
+          git clone --depth 1 --branch 0.3.1 https://github.com/dsrhaslab/lazyfs.git "$RUNNER_TEMP/lazyfs"
+          (cd "$RUNNER_TEMP/lazyfs/libs/libpcache" && ./build.sh)
+          (cd "$RUNNER_TEMP/lazyfs/lazyfs" && ./build.sh)
+          echo user_allow_other | sudo tee -a /etc/fuse.conf
+
+      - name: Power loss under LazyFS
+        if: always()
+        run: |
+          cargo build --bin samyama
+          python3 scripts/lazyfs_power_loss.py --lazyfs "$RUNNER_TEMP/lazyfs" \
+            --binary target/debug/samyama --cycles 25 --control 3 \
+            --seed ${{ github.run_id }} --json "$RUNNER_TEMP/lazyfs-power-loss.json"
+
+      - name: Upload the power-loss report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazyfs-power-loss
+          path: ${{ runner.temp }}/lazyfs-power-loss.json
+          if-no-files-found: ignore
+          retention-days: 30
+
   # The Python extension, built and then actually imported.
   #
   # ci.yml runs `cargo check` on `sdk/python` and deliberately does not select
@@ -138,6 +260,7 @@ jobs:
             tests/test_embedded.py tests/test_vector.py \
             tests/test_async_client.py tests/test_notebook_magic.py \
             tests/test_connection.py tests/test_stream.py \
+            tests/test_nlq_embedded.py \
             | tee /tmp/pytest.out
           if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
             echo "::error::a suite skipped. These tests exist because the thing \
