@@ -146,6 +146,8 @@ what it is scored against. A write task is scored by postcondition queries on
 the graph the agent leaves. An episode that changed the graph is undone at the
 next `reset`, and the same seed draws the same tasks, so a run repeats exactly.
 The tasks file format is in the `env` module documentation.
+From Python it is `samyama.SamyamaEnv`, with `reset` and `step` returning
+Gymnasium's tuples; see [`sdk/python/README.md`](../../sdk/python/README.md).
 
 `env.record()` gives the episode as one line of a trace file: its task, its
 actions, its reward and the snapshot's SHA-256. Anyone with the same snapshot
