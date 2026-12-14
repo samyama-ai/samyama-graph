@@ -215,7 +215,9 @@ pub fn archive_episodes_in(
         payloads.push((id, moved));
     }
     let mut bytes = Vec::new();
-    crate::snapshot::export_tenant(&file_store, &mut bytes)
+    // The archive is memory and nothing else, so it is written with memory
+    // included: a default export would leave every record out (#2242).
+    crate::snapshot::export_tenant_with_options(&file_store, &mut bytes, &MEMORY_INCLUDED)
         .map_err(|e| format!("could not encode the archive: {e}"))?;
 
     // A name not taken yet: two runs in one minute must not overwrite.
@@ -589,12 +591,17 @@ pub async fn run_retention(
 
 // ------------------------------------------------------------- snapshots --
 
-/// Every label agent memory writes.
+/// How a memory archive or backup is written: as a v2 snapshot with agent
+/// memory included, since memory is all it holds (#2242).
+const MEMORY_INCLUDED: crate::snapshot::WriteOptions = crate::snapshot::WriteOptions {
+    compression_level: crate::snapshot::DEFAULT_SNAPSHOT_COMPRESSION,
+    version: crate::snapshot::format::SNAPSHOT_VERSION,
+    include_agent_memory: true,
+};
+
+/// Every label agent memory writes: the one memory label list (#2242).
 pub fn memory_labels() -> impl Iterator<Item = &'static str> {
-    labels::ALL
-        .iter()
-        .copied()
-        .chain(std::iter::once(DECISION_LABEL))
+    crate::agent::memory_labels::MEMORY_LABELS.iter().copied()
 }
 
 /// Write `tenant`'s memory -- its memory nodes and the edges between them --
@@ -647,7 +654,7 @@ pub fn snapshot_memory(
         }
     }
     let mut bytes = Vec::new();
-    crate::snapshot::export_tenant(&copy, &mut bytes)
+    crate::snapshot::export_tenant_with_options(&copy, &mut bytes, &MEMORY_INCLUDED)
         .map_err(|e| format!("could not encode the memory snapshot: {e}"))?;
     let (stamp, _) = stamps(now);
     let path = snapshots.join(format!("{tenant}-memory-{stamp}.sgsnap"));

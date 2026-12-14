@@ -47,18 +47,18 @@
 //!
 //! ## Labels
 //!
-//! The labels are in [`labels`], in one place. They belong in the single
-//! memory label list of #2242 (`memory_labels::MEMORY_LABELS`), so that export
-//! leaves them out and the publish gate refuses them; until that list is on
-//! `dev`, nothing excludes them.
+//! The labels are in [`labels`], in one place, and every one of them is in
+//! the single memory label list of #2242
+//! ([`crate::agent::memory_labels::MEMORY_LABELS`]), so export leaves them out
+//! unless asked and the publish gate refuses them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyMap, PropertyValue};
 use crate::persistence::PersistedWriter;
 
-/// The labels and relationship types this module writes. One place, so that
-/// moving them into the shared memory label list (#2242) is one change.
+/// The labels and relationship types this module writes. Each label is also
+/// in the shared memory label list (#2242), which names these constants.
 pub mod labels {
     /// One interaction: what was said or observed, in one session.
     pub const EPISODE: &str = "AgentEpisode";

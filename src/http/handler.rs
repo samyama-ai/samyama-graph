@@ -2065,6 +2065,17 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         result_stats.misses().to_string(),
     );
 
+    // Agent memory per label, from the one memory label list (#2242), so the
+    // share of the graph that is memory -- left out of exports by default --
+    // is visible. Only labels with nodes are listed.
+    out.push_str(
+        "# HELP samyama_agent_memory_nodes Nodes of one agent-memory label.\n\
+         # TYPE samyama_agent_memory_nodes gauge\n",
+    );
+    for (label, count) in crate::agent::memory_labels::memory_node_counts(&store_guard) {
+        out.push_str(&format!("samyama_agent_memory_nodes{{label=\"{label}\"}} {count}\n"));
+    }
+
     // Per-index, because "indexes cost 4 GB" and "this one index costs 4 GB"
     // lead to different actions.
     out.push_str("# HELP samyama_index_bytes Resident bytes of one index.\n");
@@ -4139,22 +4150,42 @@ pub async fn import_json_handler(
 
 // ==================== Snapshot Handlers ====================
 
-/// POST /api/snapshot/export — export a .sgsnap snapshot
-/// Query parameters for snapshot export.
-#[derive(Deserialize, Default)]
+/// Query parameters of `POST /api/snapshot/export`.
+#[derive(Debug, Default, Deserialize)]
 pub struct SnapshotExportParams {
     /// The `.sgsnap` version to write: 2 (gzip JSON lines, the default) or 3
     /// (Parquet, #1099).
     #[serde(default)]
     pub version: Option<u32>,
+    /// Write agent memory too, for a full backup (#2242). Off by default:
+    /// memory can hold personal data and is left out of an ordinary export.
+    #[serde(default)]
+    pub include_agent_memory: bool,
 }
 
+/// POST /api/snapshot/export — export a .sgsnap snapshot
+///
+/// Agent memory is left out unless `?include_agent_memory=true` (#2242); the
+/// loss header and the file's own `dropped` list say how much was left out.
 pub async fn export_snapshot_handler(
     State(state): State<AppState>,
-    Query(params): Query<SnapshotExportParams>,
+    params: Result<Query<SnapshotExportParams>, axum::extract::rejection::QueryRejection>,
 ) -> impl IntoResponse {
+    // A value that is not a boolean is refused by name, as JSON, rather than
+    // read as "no" and handed back an export that silently lacks the memory.
+    let params = match params {
+        Ok(Query(p)) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid export parameters: {}", e.body_text()) })),
+            )
+                .into_response()
+        }
+    };
     let opts = crate::snapshot::WriteOptions {
         version: params.version.unwrap_or(crate::snapshot::format::SNAPSHOT_VERSION),
+        include_agent_memory: params.include_agent_memory,
         ..Default::default()
     };
     if !crate::snapshot::WRITABLE_VERSIONS.contains(&opts.version) {

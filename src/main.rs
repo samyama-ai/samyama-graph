@@ -804,8 +804,20 @@ fn cmd_pii_scan(argv: &[String]) -> i32 {
                         f.samples.join(", ")
                     );
                 }
+                // Agent memory refuses publication whatever the waivers say
+                // (#2242): the label is what it is, so there is nothing to
+                // accept as a false positive.
+                for (label, n) in &report.agent_memory {
+                    println!(
+                        "  REFUSED   agent memory  {label:<34} {n} node(s) -- export without \
+                         include_agent_memory before publishing"
+                    );
+                }
+                if report.agent_memory_nodes() > 0 {
+                    worst = worst.max(1);
+                }
                 if report.is_clean() {
-                    println!("  clean -- no identifier patterns found");
+                    println!("  clean -- no identifier patterns and no agent memory found");
                 }
                 if !t.unwaived.is_empty() {
                     worst = worst.max(1);
@@ -1073,13 +1085,14 @@ fn cmd_convert(argv: &[String]) -> i32 {
              \x20                      [--missing-endpoints fail|placeholder|drop]\n\
              \x20                      [--report report.json] [--require-lossless]\n\
              \x20                      [--mapping mapping.yaml | --preset generic|skos|owl|samyama]\n\
-             \x20                      [--sgsnap-version 2|3]\n\
+             \x20                      [--sgsnap-version 2|3] [--include-agent-memory]\n\
              \x20      samyama convert --formats\n\n\
              The format comes from each file's extension; --from / --to override it.\n\
              A path with no extension is a CSV directory.\n\
              RDF input is mapped by --mapping or --preset (default: generic).\n\
              A .sgsnap output is written as v2 (gzip JSON lines) unless --sgsnap-version 3\n\
-             asks for the Parquet layout; any version is read.\n\n{}",
+             asks for the Parquet layout; any version is read.\n\
+             Agent memory is left out of every output unless --include-agent-memory.\n\n{}",
             convert::format_matrix()
         );
     };
@@ -1106,6 +1119,7 @@ fn cmd_convert(argv: &[String]) -> i32 {
     let mut positional = Vec::new();
     let mut values = std::collections::HashMap::new();
     let mut require_lossless = false;
+    let mut include_agent_memory = false;
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
@@ -1122,6 +1136,9 @@ fn cmd_convert(argv: &[String]) -> i32 {
             }
         } else if a == "--require-lossless" {
             require_lossless = true;
+            i += 1;
+        } else if a == "--include-agent-memory" {
+            include_agent_memory = true;
             i += 1;
         } else if a.starts_with("--") {
             eprintln!("convert: unknown option {a}");
@@ -1235,7 +1252,13 @@ fn cmd_convert(argv: &[String]) -> i32 {
         eprintln!("convert: --sgsnap-version applies to .sgsnap output, not {to}");
         return 2;
     }
-    let opts = Options { on_missing_endpoint, require_lossless: false, mapping, sgsnap_version };
+    let opts = Options {
+        on_missing_endpoint,
+        require_lossless: false,
+        mapping,
+        sgsnap_version,
+        include_agent_memory,
+    };
     let file = match std::fs::File::open(input) {
         Ok(f) => f,
         Err(e) => {
@@ -2018,6 +2041,24 @@ fn cmd_catalog_gate(argv: &[String]) -> i32 {
                 return 66;
             }
         };
+        // A snapshot carrying agent memory is never published, however it was
+        // exported (#2242): the header lists every label in the file.
+        if let Ok(h) = &header {
+            let memory: Vec<&str> = h
+                .labels
+                .iter()
+                .map(String::as_str)
+                .filter(|l| samyama::agent::memory_labels::is_memory_label(l))
+                .collect();
+            if !memory.is_empty() {
+                v.reasons.push(format!(
+                    "{snap} holds agent memory ({}), which is never published; \
+                     export it without --include-agent-memory",
+                    memory.join(", ")
+                ));
+                v.publishable = false;
+            }
+        }
         let linked = match header {
             Err(e) => Err(format!("cannot read the header of {snap}: {e}")),
             Ok(h) => match h.queries {
