@@ -614,6 +614,17 @@ impl CommandHandler {
 
         // Execute query with appropriate method
         let result = if is_write_query {
+            // The caller's role and tenant are checked before anything is
+            // answered, a replayed reply included: a replay must not hand a
+            // write's reply to a credential that may not run the write (#2176).
+            if let Some(user) = auth {
+                if let Err(e) = user.authorize_statement(
+                    &graph_name,
+                    self.query_engine.statement_is_write(&query_str),
+                ) {
+                    return RespValue::Error(format!("ERR {e}"));
+                }
+            }
             // A retry of a keyed write that committed is answered under the
             // read lock: without queueing behind writers, and without being
             // refused when writes are (#2176).
@@ -641,12 +652,6 @@ impl CommandHandler {
                     crate::persistence::health::refusal()
                 ));
             }
-        if let Some(user) = auth {
-            if let Err(e) = user.authorize_statement(&graph_name, self.query_engine.statement_is_write(&query_str)) {
-                return RespValue::Error(format!("ERR {e}"));
-            }
-        }
-
         // Stages of the command's trace (#2077), as on HTTP.
         let mut store_guard = {
             use tracing::Instrument;

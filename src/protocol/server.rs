@@ -2183,5 +2183,56 @@ mod tests {
             assert_eq!(count(&handler, &store, "Durable").await, 1);
             assert_eq!(count(&handler, &store, "InTx").await, 1);
         }
+
+        /// A replay is answered only to a credential that may run the write:
+        /// a read-only one gets the refusal, not the first caller's reply.
+        #[tokio::test]
+        async fn a_replay_is_refused_to_a_credential_that_may_not_write() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let c = creds(&[
+                &format!("svc:{TEST_DIGEST}"),
+                &format!("ro:{TEST_DIGEST}:roles=read"),
+            ]);
+            let q = cmd(&[
+                "GRAPH.QUERY",
+                "default",
+                "CREATE (n:Order {id: 1}) RETURN n.id",
+                "IDEMPOTENCY_KEY",
+                "o-1",
+            ]);
+            let mut writer = ConnTxn::default();
+            respond(
+                &handler,
+                &cmd(&["AUTH", "svc", "test"]),
+                &store,
+                &mut writer,
+                Some(&c),
+            )
+            .await;
+            let first = respond(&handler, &q, &store, &mut writer, Some(&c)).await;
+            assert!(!is_error(&first), "{first:?}");
+
+            let mut reader = ConnTxn::default();
+            respond(
+                &handler,
+                &cmd(&["AUTH", "ro", "test"]),
+                &store,
+                &mut reader,
+                Some(&c),
+            )
+            .await;
+            let r = respond(&handler, &q, &store, &mut reader, Some(&c)).await;
+            assert!(
+                matches!(&r, RespValue::Error(e) if e.contains("Write")),
+                "a read-only credential was answered {r:?}"
+            );
+            assert_eq!(
+                respond(&handler, &q, &store, &mut writer, Some(&c)).await,
+                first
+            );
+        }
     }
 }
