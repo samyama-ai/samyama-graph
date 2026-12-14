@@ -4342,6 +4342,7 @@ name = "samyama-convert"
 version = "1.17.0"
 dependencies = [
  "samyama",
+ "samyama-observability",
  "serde",
  "tempfile",
  "thiserror 1.0.69",
@@ -4372,6 +4373,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "samyama-observability"
+version = "1.17.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
 name = "samyama-optimization"
 version = "1.17.0"
 dependencies = [
@@ -4381,6 +4392,7 @@ dependencies = [
  "rand_distr 0.4.3",
  "rayon",
  "serde",
+ "serde_json",
  "tracing",
 ]
 
