@@ -303,3 +303,53 @@ jobs:
             done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # API-04 (#2268): every value type round-trips through every SDK, against a
+  # running server.
+  #
+  # The three suites share `sdk/fixtures/value_types.json` (#1728), but the
+  # halves that talk to an engine run only when `SAMYAMA_URL` names one, and no
+  # job ever set it: ci.yml runs the TypeScript decoding tests with the engine
+  # half skipped, and `python-extension` above does not select
+  # `test_value_types.py`. `scripts/sdk_round_trip.py` starts a throwaway
+  # server, points all three at it, and fails on a skip as well as a failure.
+  sdk-round-trip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-sdk-round-trip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build the server
+        run: cargo build --release --bin samyama
+
+      - name: Build and install the Python extension
+        working-directory: sdk/python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet maturin pytest
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+      - name: Every SDK against the server
+        run: |
+          python3 scripts/sdk_round_trip.py \
+            --bin target/release/samyama \
+            --python sdk/python/.venv/bin/python \
+            --json "${{ runner.temp }}/sdk_round_trip.json"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-round-trip
+          path: ${{ runner.temp }}/sdk_round_trip.json
+          retention-days: 30
