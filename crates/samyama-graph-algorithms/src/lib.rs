@@ -1,5 +1,7 @@
 pub mod common;
 pub mod constrained_path;
+pub mod remediation_cut;
+pub mod or_templates;
 pub mod cpu_fallback;
 #[cfg(feature = "gpu")]
 pub mod gpu_dispatch;
@@ -11,6 +13,7 @@ pub mod pagerank;
 pub mod guided_path;
 pub mod incremental;
 pub mod frontier;
+pub mod graphrag;
 pub mod progress;
 pub mod community;
 pub mod pathfinding;
@@ -39,6 +42,7 @@ pub mod split;
 pub mod contamination;
 
 pub use common::{GraphView, NodeId};
+pub use remediation_cut::{min_remediation_cut, CutError, CutNetwork, RemediationCut};
 pub use constrained_path::{
     constrained_shortest_path, constrained_shortest_path_search, ConstrainedPath, ConstrainedPathError, ConstrainedSearch,
 };
@@ -48,7 +52,7 @@ pub use guided_path::{guided_shortest_path, GuidedPath};
 pub use incremental::{
     IncrementalDegree, IncrementalPageRank, IncrementalPageRankError, IncrementalWcc, RESIDUAL_TOLERANCE,
 };
-pub use community::{weakly_connected_components, WccResult, strongly_connected_components, SccResult};
+pub use community::{weakly_connected_components, weakly_connected_component_labels, WccResult, strongly_connected_components, SccResult};
 pub use pathfinding::{bfs, dijkstra, bfs_all_shortest_paths, PathResult};
 pub use flow::{edmonds_karp, FlowResult};
 pub use mst::{prim_mst, MSTResult};

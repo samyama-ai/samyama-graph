@@ -441,6 +441,7 @@ fn boot(dir: &Path) -> Server {
         persistence: Some(pm.clone()),
         snapshot_key: None,
         transactions: Default::default(),
+        query_catalogs: Default::default(),
     };
     Server { state, pm }
 }
