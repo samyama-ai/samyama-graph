@@ -7,6 +7,7 @@
   <p align="center">
     <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.19.0-blue" alt="Version"></a>
     <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
     <a href="https://graph.samyama.cloud/book/"><img src="https://img.shields.io/badge/book-read_the_docs-orange" alt="Book"></a>
     <a href="https://chat.whatsapp.com/Jjjkb3uWRDi1YMdfffaD9d"><img src="https://img.shields.io/badge/community-WhatsApp-25D366?logo=whatsapp&logoColor=white" alt="WhatsApp Community"></a>
@@ -49,9 +50,20 @@ services:
       # Lets the hosted visualizer (step 4) call this server from your browser.
       SAMYAMA_CORS_ORIGINS: https://graph.samyama.cloud
     volumes:
-      - samyama-data:/app/samyama_data
+      - samyama-data:/data
 volumes:
   samyama-data:
+```
+
+The image runs as a non-root user (UID 65532) with no shell, and keeps its data
+in `/data`. **Upgrading from an image that ran as root** (1.18 and earlier, whose
+data lived in `/app/samyama_data`): point the volume at `/data` as above and hand
+its files to that user once, or the server refuses to start with
+`cannot open the data directory /data ... Permission denied`:
+
+```bash
+docker volume ls | grep samyama-data   # compose prefixes the folder name: <folder>_samyama-data
+docker run --rm -v <that-volume>:/data busybox chown -R 65532:65532 /data
 ```
 
 **2 — Start it**
@@ -132,6 +144,12 @@ GRAPH.QUERY mydb "MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name"
 Any Redis client also works over RESP on port 6379. Details:
 [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
 [Rust](crates/samyama-sdk/README.md).
+
+**Next, a path for your role** — each a short tutorial whose every query CI runs:
+[application developer](docs/getting-started/application-developer.md) ·
+[data scientist](docs/getting-started/data-scientist.md) ·
+[AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
+[DBA](docs/getting-started/dba.md).
 
 ## Two demos
 
@@ -258,14 +276,15 @@ self-contained, LDBC needs a data download.
 | openCypher TCK | 3,845 / 3,847 evaluated scenarios, 98.7% corpus coverage (2026-09-15) |
 | LDBC SNB Interactive (SF1) | 21/21 complete, 21/21 return rows (`CH-BENCH-LDBC`) |
 | LDBC SNB BI (SF1) | 20/20 complete, 0 timeouts (`CH-BENCH-LDBC`) |
-| LDBC Graphalytics | 12/12 agree with the LDBC reference (`CH-BENCH-GALX`) |
+| LDBC Graphalytics | 22/22 agree with the LDBC reference at S and M, up to 129M edges (`CH-BENCH-GALX`; see docs/BENCHMARKS.md) |
 | HIER (subsumption and roll-up) | Latest: **108/108 agree** — `benches/hier/results/PROVENANCE.json`, engine commit `30d0731` with `"dirty": true`, so it is not a reproducible commit; 4 further corpus queries are specified but uncontrolled and are not in that denominator. Covers ground LDBC and FinBench do not |
 | Memory | 200 resident bytes per edge on SNB SF10, 176M edges (`CH-MEM-01`, against a 256 B/edge target) |
 | Cross-KG biomedical | 96 / 100 queries return real data, measured 2026-04-02 — the first demo above |
 
 These run in-tree; LDBC certification is a formal third-party process we have not
 been through. Full results, provenance and caveats:
-**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. Tests, coverage, CI gates and
+fault injection on one page: **[docs/QUALITY.md](docs/QUALITY.md)**.
 
 ## Knowledge graphs
 
@@ -355,9 +374,11 @@ and disaster recovery, ADMIN commands, and Ed25519 signed license tokens.
 |----------|------|
 | **The Book** | [graph.samyama.cloud/book](https://graph.samyama.cloud/book/) |
 | All documentation | [docs/README.md](docs/README.md) |
+| Getting started, by role | [docs/getting-started/](docs/getting-started/README.md) |
 | Examples and loaders — 127 programs, 19 domain demos, 15 data loaders | [examples/README.md](examples/README.md) |
 | Cypher compatibility | [docs/CYPHER-COMPATIBILITY.md](docs/CYPHER-COMPATIBILITY.md) |
 | Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
+| Quality card — tests, coverage, CI gates, QA results | [docs/QUALITY.md](docs/QUALITY.md) |
 | Knowledge graph catalog | [docs/KG-CATALOG.md](docs/KG-CATALOG.md) |
 | Security, auth, TLS and data handling | [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md) |
 | Migrating from Neo4j | [docs/MIGRATING-FROM-NEO4J.md](docs/MIGRATING-FROM-NEO4J.md) |
