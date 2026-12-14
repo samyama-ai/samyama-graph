@@ -92,11 +92,23 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("pii-scan") => std::process::exit(cmd_pii_scan(&argv)),
         Some("queries") => std::process::exit(cmd_queries(&argv)),
         Some("snapshot-read-only") => std::process::exit(cmd_snapshot_read_only(&argv)),
+        Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
         _ => {}
     }
+
+    // The runtime profile and RocksDB budget (#2374), resolved before anything
+    // else runs so a bad value stops the process at once, with status 2 like
+    // the other usage errors, rather than after the demos have printed.
+    let budget = match samyama::persistence::budget::resolve(&argv, |k| std::env::var(k).ok()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(2);
+        }
+    };
 
     println!("Samyama Graph Database v{}", samyama::version());
     println!("==========================================");
@@ -110,7 +122,7 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     println!("Try: GRAPH.QUERY default \"MATCH (n) RETURN labels(n), count(n)\"");
     println!();
 
-    start_server().await;
+    start_server(budget).await;
     // Spans still waiting in the export batch (#2077).
     samyama::logging::shutdown();
 }
@@ -381,6 +393,151 @@ fn cmd_snapshot_read_only(argv: &[String]) -> i32 {
                     "no longer read-only; any linked results were unlinked"
                 }
             );
+            0
+        }
+        Err(e) => {
+            eprintln!("could not rewrite {snapshot}: {e}");
+            74
+        }
+    }
+}
+
+/// `samyama snapshot-icons <snapshot.sgsnap> --init | --from <style.json> | --clear`
+///
+/// Writes the graph's node style into the header (#2029), the same way
+/// `snapshot-read-only` does: only the header is rewritten. `--init` gives
+/// every label in the header's schema today's default colour and icon, keeping
+/// any label the style already has, so running it again after labels are added
+/// never moves the others. `--from` writes the given `samyama.icons/1` style,
+/// refusing it if anything in it is invalid. `--clear` removes the style.
+fn cmd_snapshot_icons(argv: &[String]) -> i32 {
+    use samyama::snapshot::icons::{IconStyle, MAX_STYLE_BYTES};
+    const USAGE: &str =
+        "usage: samyama snapshot-icons <snapshot.sgsnap> --init | --from <style.json> | --clear";
+    let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let init = argv.iter().any(|a| a == "--init");
+    let clear = argv.iter().any(|a| a == "--clear");
+    let from = argv
+        .iter()
+        .position(|a| a == "--from")
+        .map(|i| argv.get(i + 1));
+    if usize::from(init) + usize::from(clear) + usize::from(from.is_some()) != 1 {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let given = match from {
+        None => None,
+        Some(None) => {
+            eprintln!("{USAGE}");
+            return 64;
+        }
+        Some(Some(path)) => {
+            let read = std::fs::metadata(path)
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    if m.len() > MAX_STYLE_BYTES as u64 {
+                        Err(format!(
+                            "{} bytes; a style may be at most {MAX_STYLE_BYTES}",
+                            m.len()
+                        ))
+                    } else {
+                        std::fs::read(path).map_err(|e| e.to_string())
+                    }
+                })
+                .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+            let raw: serde_json::Value = match read {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 66;
+                }
+            };
+            match IconStyle::strict(&raw) {
+                Ok(s) => Some(s),
+                Err(problems) => {
+                    eprintln!("{path} is not a valid style; nothing was written:");
+                    for p in problems {
+                        eprintln!("  {p}");
+                    }
+                    return 65;
+                }
+            }
+        }
+    };
+
+    let mut report = None;
+    let rewritten = rewrite_header(snapshot, |h| {
+        let names = |key: &str| -> Vec<String> {
+            let mut v: Vec<String> = h
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort_unstable();
+            v
+        };
+        let (labels, edge_types) = (names("labels"), names("edge_types"));
+        let style = if clear {
+            None
+        } else if init {
+            let existing = h.get("icons").map(IconStyle::read);
+            Some(IconStyle::initial(&labels, existing.as_ref()))
+        } else {
+            given
+        };
+        match style {
+            None => {
+                h.remove("icons");
+            }
+            Some(s) => {
+                let json = serde_json::to_value(&s)?;
+                let size = serde_json::to_vec(&json)?.len();
+                if size > MAX_STYLE_BYTES {
+                    return Err(format!(
+                        "the style would be {size} bytes; at most {MAX_STYLE_BYTES} are allowed"
+                    )
+                    .into());
+                }
+                report = Some(s.report("header", &labels, &edge_types));
+                h.insert("icons".into(), json);
+            }
+        }
+        Ok(())
+    });
+    match rewritten {
+        Ok(_) => {
+            match report {
+                None => println!("{snapshot}: style removed"),
+                Some(r) => {
+                    println!(
+                        "{snapshot}: style written; {} of {} labels styled",
+                        r.styled,
+                        r.styled + r.unstyled.len()
+                    );
+                    if !r.unstyled.is_empty() {
+                        println!("  unstyled: {}", r.unstyled.join(", "));
+                    }
+                    if !r.unknown_labels.is_empty() {
+                        println!(
+                            "  not in this snapshot's schema (ignored on import): {}",
+                            r.unknown_labels.join(", ")
+                        );
+                    }
+                    if !r.unknown_edge_types.is_empty() {
+                        println!(
+                            "  relationship types not in the schema (ignored on import): {}",
+                            r.unknown_edge_types.join(", ")
+                        );
+                    }
+                }
+            }
             0
         }
         Err(e) => {
@@ -852,10 +1009,13 @@ fn cmd_convert(argv: &[String]) -> i32 {
              \x20                      [--missing-endpoints fail|placeholder|drop]\n\
              \x20                      [--report report.json] [--require-lossless]\n\
              \x20                      [--mapping mapping.yaml | --preset generic|skos|owl|samyama]\n\
+             \x20                      [--sgsnap-version 2|3]\n\
              \x20      samyama convert --formats\n\n\
              The format comes from each file's extension; --from / --to override it.\n\
              A path with no extension is a CSV directory.\n\
-             RDF input is mapped by --mapping or --preset (default: generic).\n\n{}",
+             RDF input is mapped by --mapping or --preset (default: generic).\n\
+             A .sgsnap output is written as v2 (gzip JSON lines) unless --sgsnap-version 3\n\
+             asks for the Parquet layout; any version is read.\n\n{}",
             convert::format_matrix()
         );
     };
@@ -870,7 +1030,15 @@ fn cmd_convert(argv: &[String]) -> i32 {
     }
 
     // Flags that take a value, and the positional arguments around them.
-    const VALUED: [&str; 6] = ["--from", "--to", "--missing-endpoints", "--report", "--mapping", "--preset"];
+    const VALUED: [&str; 7] = [
+        "--from",
+        "--to",
+        "--missing-endpoints",
+        "--report",
+        "--mapping",
+        "--preset",
+        "--sgsnap-version",
+    ];
     let mut positional = Vec::new();
     let mut values = std::collections::HashMap::new();
     let mut require_lossless = false;
@@ -989,7 +1157,21 @@ fn cmd_convert(argv: &[String]) -> i32 {
 
     // Losses are judged here, after writing, so exit 1 means "converted, and
     // something was dropped" -- the report is still written.
-    let opts = Options { on_missing_endpoint, require_lossless: false, mapping };
+    let sgsnap_version = match values.get("--sgsnap-version").copied() {
+        None => None,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if samyama::snapshot::WRITABLE_VERSIONS.contains(&n) => Some(n),
+            _ => {
+                eprintln!("convert: --sgsnap-version is 2 or 3, not {v:?}");
+                return 2;
+            }
+        },
+    };
+    if sgsnap_version.is_some() && to != Format::Sgsnap {
+        eprintln!("convert: --sgsnap-version applies to .sgsnap output, not {to}");
+        return 2;
+    }
+    let opts = Options { on_missing_endpoint, require_lossless: false, mapping, sgsnap_version };
     let file = match std::fs::File::open(input) {
         Ok(f) => f,
         Err(e) => {
@@ -2199,7 +2381,7 @@ fn load_graphalytics_dataset(
     true
 }
 
-async fn start_server() {
+async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     let (mut graph, rx) = GraphStore::with_async_indexing();
 
     let mut config = ServerConfig::default();
@@ -2424,6 +2606,16 @@ async fn start_server() {
         .position(|a| a == "--demo")
         .and_then(|pos| std::env::args().nth(pos + 1));
 
+    // Logged once, here, where it is known whether RocksDB is opened at all.
+    if config.data_path.is_some() {
+        println!("{}", budget.describe());
+    } else {
+        println!(
+            "runtime profile {}: --ephemeral, so no RocksDB is opened and its budget does not apply",
+            budget.profile
+        );
+    }
+
     // Initialize persistence FIRST (before loading data)
     // A data directory that cannot be opened stops the server. It used to
     // print the error and carry on with persistence off: the process answered
@@ -2455,7 +2647,7 @@ async fn start_server() {
         }
     };
     let persistence = if let Some(path) = &config.data_path {
-        match samyama::PersistenceManager::new(path) {
+        match samyama::PersistenceManager::with_budget(path, &budget.storage) {
             Ok(pm) => {
                 if cdc_retention > 0 {
                     pm.set_cdc_retention(cdc_retention);
@@ -2586,6 +2778,30 @@ async fn start_server() {
             }
         }
     }
+
+    // The agent_memory/ folder (#2244): a file a crash left without its
+    // `.committed` marker is removed before anything reads the folder. It is
+    // not created here -- only by the first file written to it -- and
+    // `--ephemeral` has no data path, so no folder at all.
+    let agent_memory_dir = samyama::agent::memory_dir::AgentMemoryDir::for_data_path(
+        config.data_path.as_deref().map(std::path::Path::new),
+    );
+    if let Some(dir) = &agent_memory_dir {
+        match dir.remove_uncommitted() {
+            Ok(c) if !c.uncommitted.is_empty() || !c.orphan_markers.is_empty() => println!(
+                "[agent-memory] Removed {} uncommitted file(s) and {} orphan marker(s) from {}",
+                c.uncommitted.len(),
+                c.orphan_markers.len(),
+                dir.root().display()
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "[agent-memory] Start-up cleanup of {} failed: {e}",
+                dir.root().display()
+            ),
+        }
+    }
+    samyama::agent::memory_dir::set_server_dir(agent_memory_dir.clone());
 
     println!("\nGraph Statistics:");
     println!("  Total nodes: {}", graph.node_count());
@@ -2754,6 +2970,65 @@ async fn start_server() {
             "default".to_string(),
             std::time::Duration::from_secs(retention_every),
         );
+    }
+
+    // Agent memory lifetime (#2244): every `--agent-memory-interval-mins`
+    // (or `SAMYAMA_AGENT_MEMORY_INTERVAL_MINS`) minutes, each tenant's memory
+    // is snapshotted to agent_memory/snapshots/ and its retention applied.
+    // Off unless set, because retention deletes idle episodes; it needs a
+    // data path, so `--ephemeral` never runs it.
+    let agent_memory_every: u64 = {
+        let args: Vec<String> = std::env::args().collect();
+        let raw = args
+            .iter()
+            .position(|a| a == "--agent-memory-interval-mins")
+            .map(|i| args.get(i + 1).cloned().unwrap_or_default())
+            .or_else(|| std::env::var("SAMYAMA_AGENT_MEMORY_INTERVAL_MINS").ok());
+        match raw {
+            None => 0,
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!("FATAL: --agent-memory-interval-mins expects a whole number of minutes, got {v:?}");
+                    std::process::exit(1);
+                }
+            },
+        }
+    };
+    if let (true, Some(dir)) = (agent_memory_every > 0, agent_memory_dir.clone()) {
+        let writer =
+            samyama::persistence::PersistedWriter::new(Arc::clone(&store), persistence.clone());
+        let tenants = Arc::clone(&shared_tenants);
+        tokio::spawn(async move {
+            let mut every =
+                tokio::time::interval(std::time::Duration::from_secs(agent_memory_every * 60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                for (tenant, result) in
+                    samyama::agent::lifetime::run_scheduled_pass(&writer, &dir, &tenants).await
+                {
+                    match result {
+                        Ok(r)
+                            if !r.retained.deleted.is_empty()
+                                || r.retained.archived.file.is_some() =>
+                        {
+                            tracing::info!(
+                                tenant = %tenant,
+                                archived = r.retained.archived.episodes.len(),
+                                deleted = r.retained.deleted.len(),
+                                pruned_files = r.pruned_files.len(),
+                                "agent memory lifetime pass"
+                            )
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(tenant = %tenant, "agent memory lifetime pass failed: {e}")
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // Start HTTP server for Visualizer API (port from --http-port, default 8080)

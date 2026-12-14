@@ -943,7 +943,13 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
 pub const KNOWN_OTHER_PROCEDURES: &[&str] =
-    &["ai.rag.retrieve", "ai.rag.withheld", "ai.rag.verify_or_refuse", "eval.verifyClaim"];
+    &[
+        "ai.rag.retrieve",
+        "ai.rag.withheld",
+        "ai.rag.verify_or_refuse",
+        "eval.checkConsistency",
+        "eval.verifyClaim",
+    ];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
@@ -2452,7 +2458,10 @@ impl QueryPlanner {
                     continue;
                 }
             }
-            if Self::can_pushdown_match(match_clause, &known_vars) && operator.is_some() {
+            if Self::can_pushdown_match(match_clause, &known_vars)
+                && !Self::prefers_anchored_join(match_clause, &known_vars)
+                && operator.is_some()
+            {
                 let upstream = operator.take().unwrap();
                 let (current_op, new_vars) = self.plan_pushed_down_match(
                     match_clause,
@@ -4290,6 +4299,38 @@ impl QueryPlanner {
             )?));
         }
 
+        if call_clause.procedure_name == super::consistency_ops::NAME {
+            // One optional map of rules (EVAL-08, #1737), read once here so a
+            // mistyped rule is refused before anything runs.
+            let config = match call_clause.arguments.as_slice() {
+                [] => PropertyValue::Null,
+                [arg] => match super::operator::eval_expression(arg, &super::Record::new(), store)? {
+                    super::Value::Property(p) => p,
+                    _ => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{}: takes one map of rules",
+                            super::consistency_ops::NAME
+                        )))
+                    }
+                },
+                _ => {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "{}: takes one map of rules, e.g. `{{label: 'Person', temporal: [['born', 'died']]}}`",
+                        super::consistency_ops::NAME
+                    )))
+                }
+            };
+            let rules = super::consistency_ops::Rules::from_config(&config)?;
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(
+                super::consistency_ops::ConsistencyCheckOperator::new(rules, &yields)?,
+            ));
+        }
+
         if call_clause.procedure_name == super::claim_ops::NAME {
             // (claims, options) (EVAL-07, #1731), read once here so a
             // malformed claim is refused before anything runs.
@@ -5148,7 +5189,8 @@ impl QueryPlanner {
             // which counts parallel relationships correctly. The enumerator's
             // plan closes it with an ExpandInto behind relationship-uniqueness
             // Filters, which its TrieJoin rewrite cannot merge across, so with
-            // the graph-native planner on (the default since #1729) cyclic
+            // the graph-native planner on (the default from #1729 until
+            // v1.18.0, opt-in since) cyclic
             // patterns lost their worst-case-optimal join (#2249, PERF-07).
             // Until the enumerator's TrieJoin binds relationships with their
             // multiplicity, a cycle goes to the planner that plans it right.
@@ -11615,6 +11657,45 @@ impl QueryPlanner {
             op = Box::new(FilterOperator::new(op, wc.predicate.clone()));
         }
         (op, new_vars)
+    }
+
+    /// A clause that hangs off one bound variable but has its own anchor at the
+    /// far end is cheaper planned on its own and hash-joined than chained.
+    ///
+    /// Chained, the walk from the bound end runs once per upstream row and
+    /// only meets the anchor's predicate at the last hop. SNB BI-9 at SF1:
+    /// `MATCH (f)-[:CONTAINER_OF]->(p2:Post)-[:HAS_TAG]->(t2:Tag {name: ...})`
+    /// after 4,058 upstream rows expanded 266,097 posts and checked 870,866
+    /// tags to keep 332 rows (95% of the query). From `t2` the same clause is
+    /// 328 posts, joined on `f` (#2248).
+    ///
+    /// Only for a plain path of two or more single hops whose far end is
+    /// labelled and pinned by a literal property map: one hop is an expand
+    /// either way, and a far end without its own predicate has nothing better
+    /// to start from than the bound end.
+    fn prefers_anchored_join(match_clause: &MatchClause, known_vars: &HashSet<String>) -> bool {
+        if match_clause.optional || match_clause.pattern.paths.len() != 1 {
+            return false;
+        }
+        let path = &match_clause.pattern.paths[0];
+        if path.path_variable.is_some()
+            || !matches!(path.path_type, PathType::Normal)
+            || path.segments.len() < 2
+            || path.segments.iter().any(|s| s.edge.length.is_some())
+        {
+            return false;
+        }
+        let bound = |n: &NodePattern| n.variable.as_ref().is_some_and(|v| known_vars.contains(v));
+        let anchored = |n: &NodePattern| {
+            !bound(n)
+                && !n.labels.is_empty()
+                && n.properties.as_ref().is_some_and(|p| !p.is_empty())
+        };
+        let last = &path.segments.last().unwrap().node;
+        // A bound variable anywhere else already sends the clause to a join:
+        // `can_pushdown_match` runs first and declines it.
+        let (near, far) = if bound(&path.start) { (&path.start, last) } else { (last, &path.start) };
+        bound(near) && anchored(far)
     }
 
     fn can_pushdown_match(match_clause: &MatchClause, known_vars: &HashSet<String>) -> bool {

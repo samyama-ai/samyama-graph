@@ -216,6 +216,16 @@ pub const ALGORITHM_CATALOG: &[AlgorithmEntry] = &[
         // The path and its totals, then the result envelope (OPT-09, #2265).
         &["path", "cost", "resource", "objective", "feasible", "gap", "iterations", "total_time_ms"],
     ),
+    // The cheapest set of nodes and relationships separating sources from
+    // targets: the attack-graph remediation cut (OPT-06, #2213). A read: it
+    // returns the cut and its cost with the result envelope, one row even
+    // when nothing that can be cut separates them, and changes nothing.
+    read(
+        "algo.or.remediationCut",
+        &[],
+        Optimization,
+        &["nodes", "relationships", "cost", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
     // Five more graph-native templates (OPT-06, #1770), each a read that
     // returns one row: its answer and the result envelope. `gap` is 0 when
     // the answer is proven optimal and null when it is the best found.
@@ -549,6 +559,14 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
         key("k", T::Integer, D::Integer(2)),
         key("seed", T::Integer, D::Integer(42)),
     ]),
+    ("algo.or.remediationCut", &[
+        pos("sources", T::List, true),
+        pos("targets", T::List, true),
+        opt("nodeCost", T::String),
+        opt("edgeCost", T::String),
+        LABEL,
+        EDGE_TYPE,
+    ]),
     ("algo.or.facilityLocation", &[
         cfg("facilityLabel", T::String, true),
         cfg("customerLabel", T::String, true),
@@ -796,6 +814,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("algo.or.assignment", "Pairs worker nodes with task nodes along the relationships between them, as many pairs as possible at least total cost (Hungarian algorithm)."),
     ("algo.or.minCostFlow", "Moves every node's supply to the nodes with demand along relationships within their capacities, at least total cost."),
     ("algo.or.constrainedShortestPath", "The cheapest source-to-target path whose resource property sums to at most maxResource; cost is the hop count without a cost property."),
+    ("algo.or.remediationCut", "The cheapest set of nodes and relationships whose removal leaves no path from the sources to the targets; nodeCost and edgeCost name what each cut costs, and one without it cannot be cut."),
     ("algo.split", "Assigns each node to train, validation or test so that related nodes (a component, a community, a source, or a time window) land in the same split."),
     ("algo.splitLeakage", "The pairs of related nodes that a split put in different splits, each with the reason they count as a leak."),
     ("algo.graphRag", "GraphRAG retrieval in one call: a vector search for the k nodes nearest the question, then the graph around them (local hops, their Louvain communities, or both)."),

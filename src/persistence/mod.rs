@@ -50,6 +50,7 @@
 //! used to say the WAL was written first and replayed on start-up; neither has
 //! been true (#1592).
 
+pub mod budget;
 pub mod cdc;
 pub mod format;
 pub mod health;
@@ -58,11 +59,13 @@ pub mod tenant;
 pub mod wal;
 pub mod writer;
 
+pub use budget::{RuntimeBudget, RuntimeProfile, StorageBudgetConfig};
 pub use storage::{PersistentStorage, StallStats, StorageError, StorageResult};
 pub use tenant::{
     ConnectionSlot, ResourceQuotas, ResourceUsage, Tenant, TenantError, TenantManager, TenantResult,
     AutoEmbedConfig, NLQConfig, AgentConfig, ToolConfig, LLMProvider,
 };
+pub use tenant::MemoryLifetime;
 pub use cdc::{ChangePage, ChangeReadError};
 pub use wal::{Wal, WalEntry, WalError, WalResult};
 pub use writer::{PersistedWriteError, PersistedWriter};
@@ -111,8 +114,17 @@ struct Before {
 }
 
 impl PersistenceManager {
-    /// Create a new persistence manager
+    /// Create a new persistence manager with the `server` storage budget.
     pub fn new(base_path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
+        Self::with_budget(base_path, &StorageBudgetConfig::server())
+    }
+
+    /// Create a persistence manager whose RocksDB is opened within `budget`
+    /// (#2374).
+    pub fn with_budget(
+        base_path: impl AsRef<Path>,
+        budget: &StorageBudgetConfig,
+    ) -> Result<Self, PersistenceError> {
         let base_path = base_path.as_ref().to_path_buf();
 
         // Which format wrote this directory, asked before anything is created
@@ -132,7 +144,7 @@ impl PersistenceManager {
         info!("Initializing persistence manager at: {:?}", base_path);
 
         // Initialize storage
-        let storage = PersistentStorage::open(&storage_path)?;
+        let storage = PersistentStorage::open_with_budget(&storage_path, budget)?;
         info!("Storage initialized");
 
         // Initialize WAL
@@ -141,6 +153,9 @@ impl PersistenceManager {
 
         // Initialize tenant manager
         let tenants = TenantManager::new();
+        tenants.set_agent_memory_dir(crate::agent::memory_dir::AgentMemoryDir::for_data_path(
+            Some(&base_path),
+        ));
         info!("Tenant manager initialized");
 
         // Stamped only now, once both stores opened: a directory is marked as
@@ -491,6 +506,50 @@ impl PersistenceManager {
                 disk_matches_memory: false,
             }),
         }
+    }
+
+    /// Roll `store` back to checkpoint `version` and persist the rollback (#2093).
+    ///
+    /// A rollback is a write: it runs with the store's write log on, and what
+    /// it journals goes through [`Self::apply_mutations`] like any statement.
+    /// The log is left as it was found, on or off. If the persist fails the
+    /// rollback stays in memory, which no longer matches the disk, so the
+    /// server is marked degraded (`health::mark_degraded`) and the error says
+    /// so. A refused rollback (`GraphError::RollbackConflict`, an unpinned
+    /// checkpoint) changes nothing and persists nothing.
+    pub fn rollback_to(
+        &self,
+        tenant: &str,
+        store: &mut GraphStore,
+        version: u64,
+    ) -> Result<crate::graph::RollbackStats, String> {
+        use crate::graph::event::Mutation;
+        let was_logging = store.write_log_enabled();
+        if !was_logging {
+            store.enable_write_log();
+        }
+        let outcome = store.rollback_to(version);
+        let mutations: Vec<Mutation> = store
+            .take_write_log()
+            .into_iter()
+            .map(|m| match m {
+                Mutation::NodeUpserted(id) if store.get_node(id).is_none() => Mutation::NodeDeleted(id),
+                Mutation::EdgeUpserted(id) if store.get_edge(id).is_none() => Mutation::EdgeDeleted(id),
+                m => m,
+            })
+            .collect();
+        if !was_logging {
+            store.disable_write_log();
+        }
+        let stats = outcome.map_err(|e| e.to_string())?;
+        if let Err(e) = self.apply_mutations(tenant, store, &mutations) {
+            let reason = format!(
+                "rollback to checkpoint {version} applied in memory but could not be persisted: {e}"
+            );
+            health::mark_degraded(reason.clone());
+            return Err(reason);
+        }
+        Ok(stats)
     }
 
     /// Persist a statement's changes, as recorded by [`GraphStore::take_write_log`] (#1094).
