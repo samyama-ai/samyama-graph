@@ -317,6 +317,30 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
         ],
+        // #1716. The router these probes run against has no credentials and no
+        // audit log, which is the state each of these routes refuses in: the
+        // two lookup/revert routes want an authenticated Admin (401) and the
+        // proposal route wants `--audit-log` (503). Both are documented, so the
+        // refusal path is what gets probed here; the applied-and-reverted round
+        // trip is covered in `http::server::cov_tests`, which can configure a
+        // log and an Admin.
+        ("GET", "/api/agent/changes/{id}") => {
+            vec![bare("no credential", "/api/agent/changes/nope")]
+        }
+        ("POST", "/api/agent/changes/{id}/revert") => {
+            vec![bare("no credential", "/api/agent/changes/nope/revert")]
+        }
+        ("POST", "/api/agent/schema/proposals") => vec![
+            json(
+                "audit logging disabled",
+                "/api/agent/schema/proposals",
+                r#"{"agent_id": "a", "statement": "CREATE INDEX ON :P(name)", "rationale": "why"}"#,
+            ),
+            json("broken JSON", "/api/agent/schema/proposals", BROKEN),
+        ],
+        ("POST", "/api/agent/schema/proposals/{id}/apply") => {
+            vec![bare("no credential", "/api/agent/schema/proposals/nope/apply")]
+        }
         ("POST", "/api/nlq") => vec![
             json("no fields", "/api/nlq", r#"{}"#),
             json("broken JSON", "/api/nlq", BROKEN),
@@ -325,6 +349,19 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/hierarchies/{name}/cues") => vec![
             json("unknown hierarchy", "/api/hierarchies/nope/cues", r#"{}"#),
             json("broken JSON", "/api/hierarchies/nope/cues", BROKEN),
+        ],
+        ("GET", "/api/icons") => vec![
+            bare("get", "/api/icons"),
+            bare("another graph", "/api/icons?graph=other"),
+        ],
+        ("PUT", "/api/icons") => vec![
+            json("empty style", "/api/icons", r#"{}"#),
+            json(
+                "bad colour",
+                "/api/icons",
+                r##"{"nodes": {"A": {"color": "red"}}}"##,
+            ),
+            json("broken JSON", "/api/icons", BROKEN),
         ],
         ("GET", "/api/structure") => vec![bare("get", "/api/structure")],
         ("PUT", "/api/structure") => vec![

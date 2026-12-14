@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""The release verifier must fail for every reason a release can be unverifiable.
+
+A verifier that passes when nothing was checked is worse than none. The cases
+that matter: an installable asset with no attestation, the wrong signer or
+commit (the policy is in the command, so the command is what is checked), a
+tag that cannot be resolved, and an empty selection. A crate crates.io does not
+have is reported, not failed: publish-crate.yml's own run is red for that.
+
+Offline: `gh`, `curl` and crates.io are replaced by fakes.
+Run: python3 scripts/test_verify_release.py
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import verify_release as v  # noqa: E402
+
+COMMIT = "fb00fac1f92d0208e2166dcdbfdef804758d82fb"
+ASSETS = [
+    "samyama-v1.19.0-x86_64-unknown-linux-gnu.tar.gz",
+    "samyama-v1.19.0-x86_64-unknown-linux-gnu.tar.gz.sha256",
+    "samyama_1.19.0-1_amd64.deb", "samyama_1.19.0-1_amd64.deb.sha256",
+    "samyama-1.19.0-1.x86_64.rpm", "samyama-1.19.0-1.x86_64.rpm.sha256",
+    "sbom-source.spdx.json",
+]
+
+
+class Fake:
+    """Answers the commands verify_release.py runs; records every one."""
+
+    def __init__(self, failing: set[str] = frozenset(), tag_ok: bool = True):
+        self.failing, self.tag_ok, self.calls = failing, tag_ok, []
+
+    def __call__(self, cmd: list[str]) -> tuple[int, str]:
+        self.calls.append(cmd)
+        if cmd[:2] == ["gh", "api"]:
+            return (0, COMMIT) if self.tag_ok else (1, "HTTP 404: Not Found")
+        if cmd[:3] == ["gh", "release", "view"]:
+            return 0, "\n".join(ASSETS)
+        if cmd[:3] == ["gh", "release", "download"] or cmd[0] == "curl":
+            return 0, ""
+        if cmd[:3] == ["gh", "attestation", "verify"]:
+            name = Path(cmd[3]).name if not cmd[3].startswith("oci://") else cmd[3]
+            if any(f in name for f in self.failing):
+                return 1, "Loading...\nError: HTTP 404: Not Found (https://api.github.com/...)"
+            return 0, "[]"
+        raise AssertionError(f"unexpected command {cmd}")
+
+    def verified(self) -> list[str]:
+        return [c[3] for c in self.calls if c[:3] == ["gh", "attestation", "verify"]]
+
+
+def all_published(name: str, version: str) -> bool:
+    return True
+
+
+def main_rc(argv: list[str], fake: Fake, published=all_published, summary: Path | None = None) -> int:
+    extra = ["--summary", str(summary)] if summary else []
+    return v.main(["--version", "1.19.0", *argv, *extra], runner=fake, published=published)
+
+
+def test_only_installable_assets_are_subjects():
+    got = v.installable_assets(ASSETS)
+    assert got == sorted(["samyama-v1.19.0-x86_64-unknown-linux-gnu.tar.gz",
+                          "samyama_1.19.0-1_amd64.deb", "samyama-1.19.0-1.x86_64.rpm"]), got
+
+
+def test_crate_list_is_read_from_publish_crate_yml():
+    yml = (HERE.parent / ".github/workflows/publish-crate.yml").read_text()
+    got = v.crate_names(yml)
+    assert got[0] == "samyama-gpu" and "samyama" in got and got[-1] == "samyama-cli", got
+    assert len(got) == 7, got
+
+
+def test_command_carries_the_whole_policy():
+    ch = v.Check("image", "oci://x:1", "x", "publish-docker.yml")
+    cmd = v.verify_command(ch, COMMIT)
+    s = " ".join(cmd)
+    for want in ("--repo samyama-ai/samyama-graph",
+                 "--signer-workflow samyama-ai/samyama-graph/.github/workflows/publish-docker.yml",
+                 f"--source-digest {COMMIT}", "--predicate-type https://slsa.dev/provenance/v1",
+                 "--deny-self-hosted-runners"):
+        assert want in s, (want, s)
+    # The ref differs by workflow (refs/heads/main vs refs/tags/v*); pinning it
+    # would reject good tag-release.yml attestations.
+    assert "--source-ref" not in cmd
+
+
+def test_everything_verified_exits_zero_and_writes_the_summary():
+    fake = Fake()
+    with tempfile.TemporaryDirectory() as td:
+        summary = Path(td) / "summary.md"
+        assert main_rc([], fake, summary=summary) == 0
+        text = summary.read_text()
+    assert "0 failed" in text and "✅" in text, text
+    subjects = fake.verified()
+    # 3 installable + source SBOM + image provenance + image SBOM + 7 crates
+    assert len(subjects) == 13, subjects
+    assert not any(s.endswith(".sha256") for s in subjects), subjects
+
+
+def test_one_unattested_asset_fails_the_run():
+    assert main_rc(["--only", "release"], Fake(failing={".deb"})) == 1
+
+
+def test_404_reads_as_no_attestation():
+    ch = v.Check("release", "/tmp/a.deb", "a.deb", "tag-release.yml")
+    r = v.verify_subject(ch, COMMIT, Fake(failing={".deb"}))
+    assert r.status == "failed" and "no attestation" in r.detail, r
+
+
+def test_unpublished_crate_is_reported_not_failed():
+    missing = {"samyama", "samyama-cli"}
+    fake = Fake()
+    with tempfile.TemporaryDirectory() as td:
+        summary = Path(td) / "s.md"
+        rc = main_rc(["--only", "crates"], fake, published=lambda n, ver: n not in missing, summary=summary)
+        text = summary.read_text()
+    assert rc == 0, rc
+    assert "2 not published" in text, text
+    assert len(fake.verified()) == 5, fake.verified()
+
+
+def test_unpublished_crate_does_not_hide_a_failed_one():
+    rc = main_rc(["--only", "crates"], Fake(failing={"samyama-gpu"}),
+                 published=lambda n, ver: n != "samyama-cli")
+    assert rc == 1, rc
+
+
+def test_only_image_touches_nothing_else():
+    fake = Fake()
+    assert main_rc(["--only", "image"], fake) == 0
+    assert not any(c[:3] == ["gh", "release", "view"] or c[0] == "curl" for c in fake.calls), fake.calls
+    assert len(fake.verified()) == 2
+
+
+def test_unresolvable_tag_fails():
+    assert main_rc([], Fake(tag_ok=False)) == 1
+
+
+def test_every_crate_unpublished_is_reported_not_failed():
+    # A release whose crates all failed to publish: publish-crate.yml is the red
+    # run; this one reports seven "not published" rows rather than a second red.
+    fake = Fake()
+    assert main_rc(["--only", "crates"], fake, published=lambda n, ver: False) == 0
+    assert fake.verified() == []
+
+
+def test_a_release_with_nothing_installable_fails():
+    # Nothing to check is not the same as everything checked.
+    global ASSETS
+    saved, ASSETS = ASSETS, ["notes.txt"]
+    try:
+        assert main_rc(["--only", "release"], Fake()) == 1
+    finally:
+        ASSETS = saved
+
+
+def test_bad_version_is_usage_error():
+    assert v.main(["--version", "v1.19.0"], runner=Fake(), published=all_published) == 2
+
+
+if __name__ == "__main__":
+    ok = True
+    for name, fn in sorted((n, f) for n, f in globals().items() if n.startswith("test_")):
+        try:
+            fn()
+            print(f"ok   {name}")
+        except Exception as e:  # an exception is a failure too, not a crash of the runner
+            ok = False
+            print(f"FAIL {name}  -- {type(e).__name__}: {e}")
+    print("\nPASS" if ok else "\nFAIL")
+    sys.exit(0 if ok else 1)
