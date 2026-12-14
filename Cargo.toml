@@ -6,6 +6,7 @@ members = [
     "crates/samyama-convert",
     "crates/samyama-gpu",
     "crates/samyama-cli",
+    "crates/samyama-observability",
 ]
 exclude = ["sdk/python"]
 
@@ -238,6 +239,10 @@ quick-xml = "0.37"
 # than telling the client to skip verification. A test that disabled
 # verification would pass against a server offering no TLS at all.
 rcgen = "0.14"
+# The edge MQTT bridge (#2217, examples/edge_iot_bridge.rs). An example's
+# dependency only: the server binary does not speak MQTT. No TLS: the bridge
+# runs beside a broker on the same gateway.
+rumqttc = { version = "0.25.1", default-features = false }
 # Deterministic network simulation of the HTTP client-server path (#2208):
 # partitions, held links and server crashes on a schedule fixed by one seed.
 turmoil = "0.7.2"
@@ -268,6 +273,10 @@ test = true
 
 [[example]]
 name = "property_bridge"
+test = true
+
+[[example]]
+name = "edge_iot_bridge"
 test = true
 
 [[example]]
@@ -386,6 +395,14 @@ harness = false
 name = "vector_scale_benchmark"
 harness = false
 
+# Vector search at biomedical scale (#1281): concept- and article-level
+# embeddings, type-filtered search, memory, checkpoint size and the recall
+# cost of each quantization. Its pure logic is in
+# benches/biomedical_vector_common, tested by tests/biomedical_vectors.rs.
+[[bench]]
+name = "biomedical_vectors"
+harness = false
+
 [[bench]]
 name = "vector_distance"
 harness = false
@@ -479,6 +496,13 @@ harness = false
 name = "sort_topn"
 harness = false
 
+# Retrieval quality on BEIR / MS MARCO (#1988): nDCG@10, recall@100 and
+# latency for BM25, dense and client-side RRF. Its metrics and parsing are in
+# benches/retrieval_common, tested by tests/retrieval_quality_metrics.rs.
+[[bench]]
+name = "retrieval_quality_benchmark"
+harness = false
+
 [[bench]]
 name = "filtered_ann_benchmark"
 harness = false
@@ -491,4 +515,8 @@ harness = false
 
 [[bench]]
 name = "hybrid_retrieval_benchmark"
+harness = false
+
+[[bench]]
+name = "checkpoint_rollback_benchmark"
 harness = false

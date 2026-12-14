@@ -399,7 +399,7 @@ paths:
                           type: string
                           enum: [centrality, community, path, link_prediction, similarity,
                                  structure, graph_metric, temporal, embedding, sampling,
-                                 optimization, dataset]
+                                 optimization, dataset, retrieval]
                         description:
                           type: string
                           description: What the algorithm computes, in one sentence.
@@ -1180,6 +1180,135 @@ paths:
                 token: 3f9c2a7be41d0c58-42
                 changed: false
 
+  /api/cdc/events:
+    get:
+      operationId: getChangeEvents
+      summary: What changed, after an offset (change data capture)
+      description: |
+        The committed change events of one tenant, oldest first (#2025):
+        `node_created`, `node_deleted`, `edge_created`, `edge_deleted`,
+        `label_added`, `label_removed`, `property_set`, `property_removed`,
+        and `graph_dropped`. Each has a per-tenant `offset` that only grows,
+        survives restarts and never restarts; keep the `next` of the last
+        page and send it back as `after`. Events of one committed write share
+        a `tx` number and the last one carries `commit: true`. A rolled-back
+        transaction or a failed statement emits nothing.
+
+        Events are written in the same storage batch as the rows they
+        describe, so the feed and the data agree after a crash. The newest
+        `--cdc-retention` events per tenant are kept; asking for an offset
+        older than that is answered 410 with the oldest offset still held.
+        The feed is off unless the server was started with `--cdc-retention`
+        (or `SAMYAMA_CDC_RETENTION`), and needs a data directory; otherwise
+        404. Compare `GET /api/changes`, which says only whether anything
+        changed.
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: Return events with offsets above this. 0, the default, is the beginning.
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          description: Most events to return; capped at 1000.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: graph
+          in: query
+          required: false
+          description: The tenant. A credential bound to a tenant may read only that one.
+          schema:
+            type: string
+            default: default
+        - name: wait
+          in: query
+          required: false
+          description: |
+            Seconds to hold the request open when there is no event yet,
+            answering as soon as one is committed (a long poll). At most 30.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 30
+            default: 0
+      responses:
+        '200':
+          description: A page of events
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeEventsResponse'
+              example:
+                graph: default
+                events:
+                  - offset: 41
+                    tx: 17
+                    tenant: default
+                    ts: 1764060000000
+                    op: property_set
+                    entity: node
+                    id: 3
+                    key: age
+                    old: 36
+                    value: 37
+                    commit: true
+                next: 41
+                oldest: 1
+                latest: 41
+                more: false
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: The credential is bound to another tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Change data capture is off, or the server has no data directory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: |
+            Events after `after` have been trimmed. The reader has missed
+            changes: rebuild from the graph and resume from `latest`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, after, oldest, latest]
+                properties:
+                  error:
+                    type: string
+                  after:
+                    type: integer
+                  oldest:
+                    type: integer
+                    description: The oldest offset still held.
+                  latest:
+                    type: integer
+                    description: The newest offset written.
+        '500':
+          description: The feed could not be read from storage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/tenants:
     get:
       operationId: listTenants
@@ -1428,7 +1557,21 @@ paths:
     post:
       operationId: exportSnapshot
       summary: Export a tenant as a portable .sgsnap snapshot
+      parameters:
+        - name: version
+          in: query
+          required: false
+          description: >
+            The .sgsnap version to write. 2 (the default) is gzip-compressed JSON
+            lines; 3 is a tar archive of Parquet files, one per label and per
+            edge type, plus a JSON manifest. Import reads either.
+          schema:
+            type: integer
+            enum: [2, 3]
+            default: 2
       responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '200':
           description: The snapshot bytes
           content:
@@ -1446,6 +1589,13 @@ paths:
         bytes directly is the mistake this description exists to prevent. Import
         merges into the target tenant rather than replacing it, unless
         `replace_key` is given.
+
+        An optional second part, `queries`, carries the `.sgqueries` catalog the
+        snapshot's header links. It is checked against the header's SHA-256
+        before anything is written and loaded for the graph. Every import drops
+        the graph's previous catalog, and the response's `queries` says whether
+        the header links one and whether it was loaded: `linked: true,
+        loaded: false` means the client should ask for the file.
       parameters:
         - name: replace_key
           in: query
@@ -1471,11 +1621,236 @@ paths:
                 file:
                   type: string
                   format: binary
+                queries:
+                  type: string
+                  format: binary
+                  description: The `.sgqueries` file the header links
       responses:
         '400':
           $ref: '#/components/responses/BadRequest'
+        '409':
+          description: >-
+            `catalog_mismatch`: the `queries` part is not the catalog the
+            header names (`expected`, `got`), or the header names none.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
         '200':
-          description: The snapshot was imported
+          description: >
+            The snapshot was imported. `icons` reports the style the header
+            carried (#2029), which replaces the graph's style; a header without
+            one clears it.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queries:
+                    $ref: '#/components/schemas/CatalogLinkState'
+                  icons:
+                    $ref: '#/components/schemas/IconReport'
+
+  /api/queries/import:
+    post:
+      operationId: importQueryCatalog
+      summary: Load a .sgqueries catalog for a graph
+      description: >
+        Replaces the graph's catalog. Held in memory: a restart drops it.
+        Refused whole if any entry's query writes, is assembled by string
+        substitution, or declares parameters that do not match it. Needs write
+        permission.
+      parameters:
+        - $ref: '#/components/parameters/Graph'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                graph:
+                  type: string
+                  enum: [default]
+                  description: The same as the `graph` query parameter.
+      responses:
+        '200':
+          description: Loaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  loaded: {type: integer}
+                  replaced: {type: boolean}
+                  sha256: {type: string}
+                  by_difficulty:
+                    type: object
+                    properties:
+                      easy: {type: integer}
+                      medium: {type: integer}
+                      hard: {type: integer}
+                  with_params: {type: integer}
+        '400':
+          description: Not a catalog, or a refused entry (`invalid_catalog`), or no file
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
+        '413':
+          description: The catalog is larger than the server accepts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
+
+  /api/queries:
+    get:
+      operationId: listQueries
+      summary: List and search the graph's catalog entries
+      description: >
+        `q` keeps entries whose question, or one of whose paraphrases,
+        contains every word of it, case-insensitively. Each entry carries its parameters, so a client
+        can draw a form without a second request.
+      parameters:
+        - name: q
+          in: query
+          schema: {type: string}
+        - name: difficulty
+          in: query
+          schema: {type: string, enum: [easy, medium, hard]}
+        - $ref: '#/components/parameters/Graph'
+      responses:
+        '200':
+          description: The matching entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: {type: integer}
+                  sha256: {type: string}
+                  results:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CatalogEntrySummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: '`no_catalog`: the graph has no catalog loaded'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
+
+  /api/queries/{id}:
+    get:
+      operationId: getQuery
+      summary: One catalog entry, with its Cypher and work ceiling
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+        - $ref: '#/components/parameters/Graph'
+      responses:
+        '200':
+          description: The entry
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CatalogEntrySummary'
+                  - type: object
+                    properties:
+                      cypher: {type: string}
+                      work: {type: [integer, 'null']}
+                      work_ceiling: {type: [integer, 'null']}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: '`no_catalog`, or `query_not_found`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
+
+  /api/queries/{id}/run:
+    post:
+      operationId: runQuery
+      summary: Run a catalog entry with bound parameter values
+      description: >
+        Values are bound, never substituted into the query. Every declared
+        parameter needs a value (`param_missing`); the sample is not used in
+        its place. The run is held to the entry's work ceiling, and at most
+        10,000 rows are returned (`truncated`).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                params:
+                  type: object
+                  additionalProperties: true
+                graph:
+                  type: string
+                  enum: [default]
+                  default: default
+                  description: >
+                    This build serves one graph, `default`; any other name is
+                    refused with 400.
+      responses:
+        '200':
+          description: The result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  columns: {type: array, items: {type: string}}
+                  rows: {type: array, items: {type: array, items: {}}}
+                  row_count: {type: integer}
+                  truncated: {type: boolean}
+                  work: {type: [integer, 'null']}
+                  work_ceiling: {type: [integer, 'null']}
+                  source: {type: string, enum: [computed]}
+        '400':
+          description: >-
+            `param_missing` (`param`), `param_unknown` (`param`, `declared`),
+            `param_type` (`param`, `expected`, `got`), `param_not_allowed`
+            (`param`, `allowed`), `query_error`, or a body that is not the
+            declared JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
+        '404':
+          description: '`no_catalog`, or `query_not_found`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
+        '422':
+          description: >-
+            `work_ceiling` (`limit`, `params`): the values make the template do
+            more work than its ceiling. Or `invalid_entry`: the entry cannot be
+            run, for instance it records no work.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogError'
 
   /api/enrich/policy:
     post:
@@ -1670,18 +2045,102 @@ paths:
                   report:
                     type: object
                     properties:
-                      nodes_processed:
-                        type: integer
-                      properties_removed:
-                        type: integer
-                      edges_removed:
-                        type: integer
-                      nodes_removed:
-                        type: integer
+                      nodes_processed: {type: integer}
+                      properties_removed: {type: integer}
+                      edges_removed: {type: integer}
+                      nodes_removed: {type: integer}
         '400':
           $ref: '#/components/responses/BadRequest'
         '503':
           description: Writes are refused because persistence is degraded
+
+  /api/agent/changes/{id}:
+    get:
+      operationId: getAgentChange
+      summary: Retrieve an audited agent change
+      description: Returns the recorded statement, agent attribution, affected entities, and before/after snapshots. Requires an authenticated Admin and `--audit-log`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Audited change found
+          content:
+            application/json:
+              schema: {type: object}
+        '401': {description: Authenticated Admin required}
+        '404': {description: Agent change not found}
+        '503': {description: Audit logging is disabled}
+
+  /api/agent/changes/{id}/revert:
+    post:
+      operationId: revertAgentChange
+      summary: Revert an audited agent change
+      description: Reverts a recorded agent change only if its affected graph state has not changed since the write. Requires an authenticated Admin and `--audit-log`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Change reverted
+          content:
+            application/json:
+              schema: {type: object}
+        '401': {description: Authenticated Admin required}
+        '404': {description: Agent change not found}
+        '409': {description: Affected graph state changed after the original write}
+        '503': {description: Audit logging is disabled or writes are unavailable}
+
+  /api/agent/schema/proposals:
+    post:
+      operationId: proposeAgentSchemaChange
+      summary: Submit a schema change proposal
+      description: Records a supported schema DDL proposal and its catalog diff. Applying the proposal is a separate Admin action. Requires `--audit-log`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agent_id, statement, rationale]
+              properties:
+                agent_id: {type: string, minLength: 1, maxLength: 128}
+                statement: {type: string}
+                rationale: {type: string, minLength: 1, maxLength: 2000}
+      responses:
+        '200':
+          description: Proposal recorded
+          content:
+            application/json:
+              schema: {type: object}
+        '400': {description: Invalid proposal or unsupported DDL}
+        '503': {description: Audit logging is disabled}
+
+  /api/agent/schema/proposals/{id}/apply:
+    post:
+      operationId: applyAgentSchemaProposal
+      summary: Apply an approved schema proposal
+      description: Applies a recorded proposal after an authenticated Admin approves it, provided the catalog has not changed since proposal time. Requires `--audit-log`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Proposal applied and an audited schema change recorded
+          content:
+            application/json:
+              schema: {type: object}
+        '401': {description: Authenticated Admin required}
+        '403': {description: Admin role required}
+        '404': {description: Schema proposal not found}
+        '409': {description: Schema catalog changed since proposal time}
+        '503': {description: Audit logging is disabled or writes are unavailable}
   /api/nlq:
     post:
       operationId: naturalLanguageQuery
@@ -1758,6 +2217,24 @@ paths:
                   model:
                     type: string
                     description: The model the call was priced for.
+                  cached:
+                    type: boolean
+                    description: >
+                      True when the translation came from the translation cache
+                      (AI-13): no model was called and no tokens were spent.
+                  decoding:
+                    type: string
+                    enum: [json_schema, schema_ignored, unconstrained, cached]
+                    description: >
+                      How the model was held to its answer (EVAL-09).
+                      `json_schema`: the provider was sent a JSON Schema and the
+                      model answered in it. `schema_ignored`: a schema was sent
+                      and the model answered with text anyway. `unconstrained`:
+                      the provider takes no schema (the Claude Code CLI, the
+                      mock). `cached`: no model was called. In every case the
+                      Cypher has been through the engine's parser and is one
+                      read-only statement; the schema constrains the answer's
+                      envelope, not the Cypher grammar.
         '400':
           description: NLQ disabled or generation error
           content:
@@ -1913,6 +2390,99 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /api/icons:
+    get:
+      operationId: getIcons
+      summary: The graph's node style (icons, colours, captions)
+      description: >
+        The style (`samyama.icons/1`) the last snapshot import loaded from its
+        header, or the last one set with `PUT`. A graph with no style answers
+        with empty `nodes` and `edges` and `source: none`; clients then draw
+        every label by their own rules. The next snapshot export writes this
+        style into the header.
+      parameters:
+        - name: graph
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+          description: Target graph/tenant name
+      responses:
+        '200':
+          description: The graph's style
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IconStyleResponse'
+        '400':
+          description: A graph other than the one this build serves
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The subject may not read this graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      operationId: putIcons
+      summary: Replace the graph's node style
+      description: >
+        Replaces the whole style; `format` may be left out. Unlike a snapshot
+        import, which skips an invalid entry with a warning, any mistake refuses
+        the body and changes nothing. Labels the graph does not have yet are
+        kept and listed in `icons.unknown_labels`. An empty style clears it. At
+        most 64 KiB and 1024 entries. Requires write access to the graph.
+      parameters:
+        - name: graph
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+          description: Target graph/tenant name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IconStyle'
+      responses:
+        '200':
+          description: The style after the replacement, and what it covers
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/IconStyleResponse'
+                  - type: object
+                    properties:
+                      icons:
+                        $ref: '#/components/schemas/IconReport'
+        '400':
+          description: >
+            `invalid_style`: the body is not JSON or not a valid style; `problems`
+            lists every mistake
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IconStyleError'
+        '403':
+          description: The subject may not write to this graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: '`style_too_large`: the body is over 64 KiB'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IconStyleError'
 
   /api/structure:
     get:
@@ -2129,6 +2699,18 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
 components:
+  parameters:
+    Graph:
+      name: graph
+      in: query
+      description: >
+        Target graph. This build serves one graph, `default`; any other name
+        is refused with 400, as `/api/query` refuses it. The enum widens when
+        more than one graph is served.
+      schema:
+        type: string
+        enum: [default]
+        default: default
   responses:
     BadRequest:
       description: |
@@ -2141,6 +2723,95 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
   schemas:
+    IconStyle:
+      type: object
+      description: >
+        A graph's node style, `samyama.icons/1` (#2029). Every field of an entry
+        is optional; a label left out is drawn by the client's own rules.
+      properties:
+        format:
+          type: string
+          enum: [samyama.icons/1]
+        nodes:
+          type: object
+          description: Keyed by node label.
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            properties:
+              color:
+                type: string
+                pattern: '^#[0-9A-Fa-f]{6}$'
+              icon:
+                type: string
+                pattern: '^lucide:[A-Za-z0-9]{1,64}$'
+                description: An icon name, never image data.
+              caption:
+                type: string
+                maxLength: 128
+                description: The property shown as the node's text.
+        edges:
+          type: object
+          description: Keyed by relationship type.
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            properties:
+              color:
+                type: string
+                pattern: '^#[0-9A-Fa-f]{6}$'
+      example:
+        format: samyama.icons/1
+        nodes:
+          Country: { color: '#2563EB', icon: 'lucide:Flag', caption: name }
+        edges:
+          IN_REGION: { color: '#94A3B8' }
+    IconStyleResponse:
+      allOf:
+        - $ref: '#/components/schemas/IconStyle'
+        - type: object
+          properties:
+            source:
+              type: string
+              enum: [header, api, none]
+              description: >
+                Where the style came from: a snapshot header, `PUT /api/icons`,
+                or nowhere (no style).
+    IconReport:
+      type: object
+      description: What a style covers of the graph's schema.
+      properties:
+        source:
+          type: string
+          enum: [header, api, none]
+        styled:
+          type: integer
+        unstyled:
+          type: array
+          items: { type: string }
+        unknown_labels:
+          type: array
+          items: { type: string }
+        unknown_edge_types:
+          type: array
+          items: { type: string }
+        warnings:
+          type: array
+          items: { type: string }
+          description: Entries or fields skipped on import, and why.
+    IconStyleError:
+      type: object
+      properties:
+        code:
+          type: string
+          enum: [invalid_style, style_too_large]
+        error:
+          type: string
+        problems:
+          type: array
+          items: { type: string }
+        limit:
+          type: integer
     QueryRequest:
       type: object
       required:
@@ -2334,6 +3005,77 @@ components:
           additionalProperties: true
           description: Edge properties
 
+    ChangeEventsResponse:
+      type: object
+      required: [graph, events, next, oldest, latest, more]
+      properties:
+        graph:
+          type: string
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChangeEvent'
+        next:
+          type: integer
+          description: The offset of the last event returned, or `after` when none was. Send it as `after` next time.
+        oldest:
+          type: integer
+          description: The oldest offset still held.
+        latest:
+          type: integer
+          description: The newest offset written; 0 when none ever was.
+        more:
+          type: boolean
+          description: Whether events after `next` are already waiting.
+    ChangeEvent:
+      type: object
+      required: [offset, tx, tenant, ts, op]
+      properties:
+        offset:
+          type: integer
+        tx:
+          type: integer
+          description: The committed write this event belongs to.
+        tenant:
+          type: string
+        ts:
+          type: integer
+          description: Commit time, milliseconds since the Unix epoch.
+        op:
+          type: string
+          enum: [node_created, node_deleted, edge_created, edge_deleted, label_added, label_removed, property_set, property_removed, graph_dropped]
+        commit:
+          type: boolean
+          description: Present and true on the last event of a committed write.
+        id:
+          type: integer
+          description: The node or edge id.
+        entity:
+          type: string
+          enum: [node, edge]
+          description: On property events, which kind of entity.
+        labels:
+          type: array
+          items:
+            type: string
+        type:
+          type: string
+          description: An edge's relationship type.
+        source:
+          type: integer
+        target:
+          type: integer
+        properties:
+          type: object
+          description: The whole entity on create, and what was deleted on delete.
+        label:
+          type: string
+        key:
+          type: string
+        value:
+          description: The property's new value.
+        old:
+          description: The property's previous value; null when it was absent.
     ChangesResponse:
       type: object
       required: [token, changed]
@@ -2562,6 +3304,56 @@ components:
         error:
           type: string
           description: Error message
+
+    CatalogError:
+      description: >-
+        An `ErrorResponse` with a stable `code` and the fields that name what
+        was wrong (#2026).
+      allOf:
+        - $ref: '#/components/schemas/ErrorResponse'
+        - type: object
+          properties:
+            code:
+              type: string
+              enum: [param_missing, param_unknown, param_type, param_not_allowed,
+                     work_ceiling, invalid_entry, query_error, query_not_found,
+                     no_catalog, catalog_mismatch, invalid_catalog, bad_upload]
+            param: {type: string}
+            declared: {type: array, items: {type: string}}
+            expected: {}
+            got: {}
+            allowed: {type: array, items: {}}
+            limit: {type: integer}
+            params: {type: object}
+
+    CatalogEntrySummary:
+      type: object
+      properties:
+        id: {type: string}
+        question: {type: string}
+        paraphrases: {type: array, items: {type: string}}
+        difficulty: {type: string}
+        unanswerable: {type: boolean}
+        params:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              type: {type: string, enum: [int, float, string, bool]}
+              sample: {}
+              enum_values: {type: [array, 'null'], items: {}}
+
+    CatalogLinkState:
+      type: object
+      description: >-
+        `linked: false` is a snapshot whose header names no catalog.
+        `linked: true, loaded: false` means the client should ask for the file.
+      properties:
+        linked: {type: boolean}
+        expected_file: {type: [string, 'null']}
+        sha256: {type: [string, 'null']}
+        loaded: {type: boolean}
 
     Tenant:
       type: object
