@@ -44,7 +44,7 @@ fn every_variant() -> Vec<(&'static str, PropertyValue)> {
                 PropertyValue::Boolean(false),
             ]),
         ),
-        ("map", PropertyValue::Map(map)),
+        ("map", PropertyValue::Map(Box::new(map))),
         ("vector", PropertyValue::Vector(vec![0.25, -0.5, 1.0])),
         (
             "duration",
@@ -75,7 +75,7 @@ fn every_variant() -> Vec<(&'static str, PropertyValue)> {
                 secs: 1_437_514_832,
                 nanos: 999_999_999,
                 offset_seconds: 3600,
-                zone: Some("Europe/London".to_string()),
+                zone: Some("Europe/London".into()),
             },
         ),
     ]

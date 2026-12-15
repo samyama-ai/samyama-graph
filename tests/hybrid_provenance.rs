@@ -51,7 +51,7 @@ const CALL: &str = "CALL db.hybrid.search('doc_text', 'aspirin', 'doc_emb', [1.0
 
 fn provenance(r: &Record) -> HashMap<String, PropertyValue> {
     match r.get("provenance") {
-        Some(Value::Property(PropertyValue::Map(m))) => m.clone(),
+        Some(Value::Property(PropertyValue::Map(m))) => (**m).clone(),
         other => panic!("provenance: {other:?}"),
     }
 }
@@ -152,7 +152,7 @@ fn provenance_agrees_with_the_row() {
         ]
         .into_iter()
         .collect();
-        assert_eq!(p["index"], PropertyValue::Map(index));
+        assert_eq!(p["index"], PropertyValue::Map(Box::new(index)));
     }
 }
 

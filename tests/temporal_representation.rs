@@ -40,7 +40,7 @@ fn every_temporal_type_survives_serialization() {
             secs: 1_437_514_832,
             nanos: 142_000_000,
             offset_seconds: 3600,
-            zone: Some("Europe/London".to_string()),
+            zone: Some("Europe/London".into()),
         },
         P::ZonedDateTime { secs: 0, nanos: 0, offset_seconds: 0, zone: None },
     ];
@@ -112,7 +112,7 @@ fn a_zoned_datetime_renders_in_its_own_offset() {
         secs: 1_437_514_832,
         nanos: 0,
         offset_seconds: 3600,
-        zone: Some("Europe/London".to_string()),
+        zone: Some("Europe/London".into()),
     };
     assert_eq!(z.to_cypher_string(), "2015-07-21T22:40:32+01:00[Europe/London]");
 

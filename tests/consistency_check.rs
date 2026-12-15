@@ -382,7 +382,7 @@ fn rules_come_from_a_parameter_too() {
     );
     params.insert(
         "rules".to_string(),
-        samyama::graph::PropertyValue::Map(rules),
+        samyama::graph::PropertyValue::Map(Box::new(rules)),
     );
     let r = QueryEngine::new()
         .execute_with_params(

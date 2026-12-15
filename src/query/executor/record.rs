@@ -1534,7 +1534,7 @@ fn temporal_component(v: &PropertyValue, property: &str) -> PropertyValue {
             PropertyValue::String(crate::graph::property::fmt_offset(o))
         }),
         "timezone" => match zone {
-            Some(z) => PropertyValue::String(z),
+            Some(z) => PropertyValue::String(z.into_string()),
             None => offset.map_or(PropertyValue::Null, |o| {
                 PropertyValue::String(crate::graph::property::fmt_offset(o))
             }),

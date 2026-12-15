@@ -836,7 +836,7 @@ fn generated_marker() -> PropertyValue {
     let mut m: HashMap<String, PropertyValue> = HashMap::new();
     m.insert("created".into(), PropertyValue::Boolean(true));
     m.insert("properties".into(), PropertyValue::Array(Vec::new()));
-    PropertyValue::Map(m)
+    PropertyValue::Map(Box::new(m))
 }
 
 /// Write Tier-C candidate edges from each `source_label` node to its nearest

@@ -15,17 +15,27 @@
 use samyama::graph::{Node, PropertyValue};
 use samyama::query::executor::{Record, Value};
 
-/// Set by `Property(PropertyValue)`, which is as small as `Value` can be
-/// without shrinking `PropertyValue` itself.
+/// Every scalar cell in a record, column, hash-join table, `GROUP BY` state
+/// and sort buffer is one (#2490). It was 56 bytes, set by an inline `HashMap`
+/// in `Map` and a `String` zone in `ZonedDateTime`; both are boxed now, so the
+/// widest inline payload is a 24-byte `String`.
 #[test]
-fn a_value_is_no_wider_than_a_property_value() {
+fn a_property_value_is_32_bytes() {
+    assert_eq!(std::mem::size_of::<PropertyValue>(), 32);
+}
+
+/// `Property(PropertyValue)` must not be what sets `Value`'s width. Since
+/// #2490 it is `EdgeRef` and `Path` that do; shrinking `Value` further is a
+/// matter of boxing those, not of `PropertyValue`.
+#[test]
+fn a_value_is_no_narrower_than_a_property_value() {
     let value = std::mem::size_of::<Value>();
     let property = std::mem::size_of::<PropertyValue>();
-    assert_eq!(
-        value, property,
-        "Value is {value} bytes against PropertyValue's {property} — some other \
-         variant has grown past it. `Value::Node` and `Value::Edge` are boxed \
-         deliberately (#570); check nothing has unboxed them."
+    assert!(
+        value >= property && value <= property + 24,
+        "Value is {value} bytes against PropertyValue's {property}. `Value::Node` \
+         and `Value::Edge` are boxed deliberately (#570); check nothing has \
+         unboxed them."
     );
 }
 

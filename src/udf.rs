@@ -390,7 +390,7 @@ fn plain(v: &Value) -> Result<PropertyValue, &'static str> {
             .iter()
             .map(|(k, v)| plain(v).map(|v| (k.clone(), v)))
             .collect::<Result<HashMap<_, _>, _>>()
-            .map(PropertyValue::Map),
+            .map(|m| PropertyValue::Map(Box::new(m))),
         Value::Node(..) | Value::NodeRef(_) => Err("a node"),
         Value::Edge(..) | Value::EdgeRef(..) => Err("a relationship"),
         Value::Path { .. } => Err("a path"),

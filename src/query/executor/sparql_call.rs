@@ -45,7 +45,7 @@ impl SparqlCallOperator {
             .map_err(|e| ExecutionError::RuntimeError(format!("rdf.sparql: {e}")))?;
         let row = |m: HashMap<String, PropertyValue>| {
             let mut r = Record::new();
-            r.bind("row".to_string(), Value::Property(PropertyValue::Map(m)));
+            r.bind("row".to_string(), Value::Property(PropertyValue::Map(Box::new(m))));
             r
         };
         match results {

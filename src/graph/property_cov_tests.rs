@@ -17,17 +17,17 @@ fn zoned(secs: i64, offset_seconds: i32, zone: Option<&str>) -> PropertyValue {
         secs,
         nanos: 0,
         offset_seconds,
-        zone: zone.map(str::to_string),
+        zone: zone.map(Into::into),
     }
 }
 
 fn map(pairs: &[(&str, PropertyValue)]) -> PropertyValue {
-    PropertyValue::Map(
+    PropertyValue::Map(Box::new(
         pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
-    )
+    ))
 }
 
 #[test]
@@ -175,9 +175,11 @@ fn approx_heap_bytes_walks_containers() {
     );
     let key = std::string::String::from("k");
     let expected_map = key.capacity() + std::mem::size_of::<PropertyValue>() + 16;
-    let m = Map([(key, String(std::string::String::with_capacity(16)))]
-        .into_iter()
-        .collect());
+    let m = Map(Box::new(
+        [(key, String(std::string::String::with_capacity(16)))]
+            .into_iter()
+            .collect(),
+    ));
     assert_eq!(m.approx_heap_bytes(), expected_map);
 }
 
@@ -365,5 +367,5 @@ fn from_collections() {
     let mut hm = HashMap::new();
     hm.insert("k".to_string(), PropertyValue::Boolean(true));
     let m: PropertyValue = hm.clone().into();
-    assert_eq!(m, PropertyValue::Map(hm));
+    assert_eq!(m, PropertyValue::Map(Box::new(hm)));
 }

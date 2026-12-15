@@ -169,7 +169,7 @@ pub fn json_to_property(val: &serde_json::Value) -> PropertyValue {
                                 secs: sec,
                                 nanos: obj.get("nanos").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                                 offset_seconds: obj.get("offset").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                zone: obj.get("zone").and_then(|v| v.as_str()).map(|z| z.to_string()),
+                                zone: obj.get("zone").and_then(|v| v.as_str()).map(Into::into),
                             };
                         }
                     }
@@ -223,7 +223,7 @@ pub fn json_to_property(val: &serde_json::Value) -> PropertyValue {
                 .iter()
                 .map(|(k, v)| (k.clone(), json_to_property(v)))
                 .collect();
-            PropertyValue::Map(map)
+            PropertyValue::Map(Box::new(map))
         }
     }
 }
@@ -246,11 +246,11 @@ pub fn json_into_property(val: serde_json::Value) -> PropertyValue {
         serde_json::Value::Object(obj)
             if obj.get("__type").and_then(|v| v.as_str()).is_none() =>
         {
-            PropertyValue::Map(
+            PropertyValue::Map(Box::new(
                 obj.into_iter()
                     .map(|(k, v)| (k, json_into_property(v)))
                     .collect(),
-            )
+            ))
         }
         other => json_to_property(&other),
     }
@@ -296,14 +296,14 @@ mod tests {
                 zone: Some("America/New_York".into()),
             },
             PropertyValue::Array(vec![PropertyValue::Integer(1), PropertyValue::Date(2)]),
-            PropertyValue::Map(
+            PropertyValue::Map(Box::new(
                 [
                     ("k".to_string(), PropertyValue::String("v".into())),
                     ("when".to_string(), PropertyValue::Date(3)),
                 ]
                 .into_iter()
                 .collect(),
-            ),
+            )),
             PropertyValue::Vector(vec![0.25, -1.5, 3.0]),
             PropertyValue::Duration { months: 14, days: 3, seconds: 3_600, nanos: 5 },
         ];
