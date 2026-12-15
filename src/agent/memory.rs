@@ -3,11 +3,11 @@
 use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::persistence::PersistedWriter;
 
-/// `AgentDecision` is agent memory, so it belongs in the single memory label
-/// list (#2242) once that exists -- export exclusion and the publish gate read
-/// that list, and a decision's `rationale` is free text a tenant would not want
-/// in a published snapshot. Until then this label is not excluded from either.
-pub const DECISION_LABEL: &str = "AgentDecision";
+/// `AgentDecision` is agent memory: it is in the single memory label list
+/// (`memory_labels`, #2242), so export leaves it out by default and the publish
+/// gate refuses it -- a decision's `rationale` is free text a tenant would not
+/// want in a published snapshot.
+pub const DECISION_LABEL: &str = super::memory_labels::AGENT_DECISION;
 pub const CAUSED_BY: &str = "CAUSED_BY";
 pub const EVIDENCED_BY: &str = "EVIDENCED_BY";
 
@@ -192,7 +192,7 @@ fn trace_steps(store: &GraphStore, trace_id: &str) -> Vec<DecisionStep> {
     };
     let mut steps = nodes
         .iter()
-        .filter_map(|&node_id| read_step(store, node_id))
+        .filter_map(|node_id| read_step(store, node_id))
         .filter(|step| step.trace_id == trace_id)
         .collect::<Vec<_>>();
     steps.sort_by_key(|step| (step.step_order, step.node_id));
