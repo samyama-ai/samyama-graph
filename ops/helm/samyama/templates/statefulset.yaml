@@ -35,6 +35,9 @@ spec:
         - name: samyama
           image: {{ include "samyama.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The image has no ENTRYPOINT: its CMD is the whole command line,
+          # binary included, and `args` alone would replace it with flags.
+          command: ["/usr/local/bin/samyama"]
           args:
             - --host
             - 0.0.0.0
