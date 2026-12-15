@@ -275,40 +275,71 @@ fn reject_glued_keyword(
 /// It may say yes to a plain identifier (`asOf` opens with `AS`); the full
 /// check then decides.
 fn may_glue_keyword(input: &str) -> bool {
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if !word(bytes[i]) {
-            i += 1;
+        let class = WORD_CLASS[usize::from(bytes[i])];
+        i += 1;
+        if class == NOT_WORD {
             continue;
         }
-        let start = i;
-        while i < bytes.len() && word(bytes[i]) {
-            i += 1;
-        }
-        let run = &bytes[start..i];
-        if run[0].is_ascii_digit() {
-            if run.iter().any(|b| !b.is_ascii_digit()) {
-                return true;
+        if class == DIGIT {
+            while i < bytes.len() {
+                match WORD_CLASS[usize::from(bytes[i])] {
+                    NOT_WORD => break,
+                    DIGIT => i += 1,
+                    _ => return true,
+                }
             }
             continue;
         }
-        // A keyword that is the whole word is not glued, so stop one short.
-        let mut node = 0;
-        for &b in &run[..run.len() - 1] {
-            let Some(slot) = keyword_slot(b) else { break };
-            node = usize::from(KEYWORD_TRIE.next[node][slot]);
-            if node == 0 {
+        // Walk the keyword trie along the word. A keyword that ends with
+        // more of the word still to come is a keyword glued to the rest; one
+        // that is the whole word is not.
+        let mut node = usize::from(KEYWORD_TRIE.next[0][usize::from(class - LETTER)]);
+        while i < bytes.len() {
+            let class = WORD_CLASS[usize::from(bytes[i])];
+            if class == NOT_WORD {
                 break;
             }
-            if KEYWORD_TRIE.ends[node] {
-                return true;
+            if node != 0 {
+                if KEYWORD_TRIE.ends[node] {
+                    return true;
+                }
+                node = if class == DIGIT {
+                    0
+                } else {
+                    usize::from(KEYWORD_TRIE.next[node][usize::from(class - LETTER)])
+                };
             }
+            i += 1;
         }
     }
     false
 }
+
+const NOT_WORD: u8 = 0;
+const DIGIT: u8 = 1;
+/// `LETTER + slot` for a letter (slot 0..=25) or `_` (slot 26), as in the trie.
+const LETTER: u8 = 2;
+
+/// Each byte's class for `may_glue_keyword`: one table load per byte, which
+/// is what keeps the scan inside the PERF-18 budget.
+static WORD_CLASS: [u8; 256] = {
+    let mut table = [NOT_WORD; 256];
+    let mut b = 0;
+    while b < 256 {
+        table[b] = match b as u8 {
+            b'0'..=b'9' => DIGIT,
+            b'A'..=b'Z' => LETTER + (b as u8 - b'A'),
+            b'a'..=b'z' => LETTER + (b as u8 - b'a'),
+            b'_' => LETTER + 26,
+            _ => NOT_WORD,
+        };
+        b += 1;
+    }
+    table
+};
 
 /// The grammar's keywords as a trie over upper-case letters and `_`, built at
 /// compile time from `cypher.pest`, so a keyword added to the grammar is
@@ -328,15 +359,6 @@ struct KeywordTrie<const N: usize> {
 const CYPHER_GRAMMAR: &[u8] = include_bytes!("cypher.pest");
 const KEYWORD_TRIE_LEN: usize = keyword_trie::<4096>(CYPHER_GRAMMAR).len;
 static KEYWORD_TRIE: KeywordTrie<KEYWORD_TRIE_LEN> = keyword_trie(CYPHER_GRAMMAR);
-
-fn keyword_slot(b: u8) -> Option<usize> {
-    match b {
-        b'a'..=b'z' => Some(usize::from(b - b'a')),
-        b'A'..=b'Z' => Some(usize::from(b - b'A')),
-        b'_' => Some(26),
-        _ => None,
-    }
-}
 
 const fn bytes_at(g: &[u8], i: usize, pat: &[u8]) -> bool {
     if i + pat.len() > g.len() {
