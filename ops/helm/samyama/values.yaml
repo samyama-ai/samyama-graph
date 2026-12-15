@@ -3,6 +3,7 @@
 image:
   repository: ghcr.io/samyama-ai/samyama-graph
   # Empty: the chart's appVersion, which is the release the chart came from.
+  # v1.18.0 or later: the probes run `samyama healthcheck`.
   tag: ""
   pullPolicy: IfNotPresent
 

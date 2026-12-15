@@ -7,8 +7,12 @@ name: Helm chart
 # write to.
 #
 # Called by ci.yml when ops/helm/ or this file changes; by hand for any image
-# tag. It installs a published image (the chart's appVersion by default), not
-# the pull request's build: the chart is what is under test.
+# tag. It installs a published image, not the pull request's build: the chart
+# is what is under test. With no tag it installs the newest release, not the
+# chart's appVersion: on dev, appVersion is the version of record, which lags
+# the releases (the bump lands on the release branch), and can name an image
+# older than the chart supports (the probes need v1.18.0's `samyama
+# healthcheck`). A chart shipped with release X has appVersion X.
 #
 # kind, kubectl and helm come with GitHub's ubuntu-24.04 image, so no
 # third-party action is involved.
@@ -56,12 +60,22 @@ jobs:
       - name: Create the cluster
         run: kind create cluster --name samyama --wait 120s
 
+      - name: Image tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+            TAG=${TAG#v}
+          fi
+          echo "installing ghcr.io/samyama-ai/samyama-graph:$TAG"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
       - name: Install, and wait until ready
         run: |
           set -euo pipefail
-          args=()
-          [ -z "$TAG" ] || args+=(--set "image.tag=$TAG")
-          helm install sg "$CHART" "${args[@]}" --wait --timeout 5m
+          helm install sg "$CHART" --set "image.tag=$TAG" --wait --timeout 5m
           kubectl get pods,pvc -o wide
 
       - name: It answers, through the Service

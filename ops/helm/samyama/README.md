@@ -3,7 +3,8 @@
 One Samyama server on Kubernetes: RESP on 6379, HTTP on 8080, the graph on a
 persistent volume. The image is the release's own
 (`ghcr.io/samyama-ai/samyama-graph:<appVersion>`), so a chart from release X
-installs release X.
+installs release X. Images older than v1.18.0 will not work: the probes run
+`samyama healthcheck`, which v1.18.0 added.
 
 ```bash
 helm install sg ops/helm/samyama
