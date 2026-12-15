@@ -2,6 +2,7 @@
 
 pub mod server;
 pub mod cdc;
+pub mod grants;
 pub mod handler;
 pub mod optimize;
 pub mod queries;

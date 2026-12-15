@@ -116,6 +116,7 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/tx/begin") => vec![bare("begin", "/api/tx/begin")],
         ("POST", "/api/tx/{id}/commit") => vec![bare("unknown id", "/api/tx/nope/commit")],
         ("POST", "/api/tx/{id}/rollback") => vec![bare("unknown id", "/api/tx/nope/rollback")],
+        ("GET", "/api/requests/{key}") => vec![bare("unknown key", "/api/requests/nope")],
         ("GET", "/api/schema") => vec![
             bare("schema", "/api/schema"),
             bare("unknown subgraph", "/api/schema?subgraph=nope"),
@@ -267,7 +268,12 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/vector-search", r#"{}"#),
             json("broken JSON", "/api/vector-search", BROKEN),
         ],
-        ("POST", "/api/snapshot/export") => vec![bare("export", "/api/snapshot/export")],
+        ("POST", "/api/snapshot/export") => vec![
+            bare("export", "/api/snapshot/export"),
+            // #2242: a full backup, and a value that is not a boolean.
+            bare("with agent memory", "/api/snapshot/export?include_agent_memory=true"),
+            bare("a flag that is not a boolean", "/api/snapshot/export?include_agent_memory=yes"),
+        ],
         ("POST", "/api/snapshot/import") => vec![raw(
             "not multipart",
             "/api/snapshot/import",
@@ -377,6 +383,21 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/structure/cues", r#"{}"#),
             json("broken JSON", "/api/structure/cues", BROKEN),
         ],
+        // #2216: the test server requires no credentials, so there is nobody
+        // to be Admin and both answer the documented 403.
+        ("POST", "/api/auth/grants") => vec![
+            json(
+                "caveats",
+                "/api/auth/grants",
+                r#"{"exp": 4102444800, "tenants": ["default"], "ops": ["read"]}"#,
+            ),
+            json("an unknown caveat", "/api/auth/grants", r#"{"nope": 1}"#),
+            json("broken JSON", "/api/auth/grants", BROKEN),
+        ],
+        ("POST", "/api/auth/grants/{id}/revoke") => vec![bare(
+            "an id",
+            "/api/auth/grants/0123456789abcdef0123456789abcdef/revoke",
+        )],
         _ => return None,
     };
     Some(p)
