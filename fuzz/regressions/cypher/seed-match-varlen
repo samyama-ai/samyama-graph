@@ -1,0 +1,1 @@
+MATCH (n:Person)-[:KNOWS*1..3]->(m) WHERE n.age > 30 AND m.name STARTS WITH "A" RETURN m.name, count(*) ORDER BY m.name LIMIT 5
