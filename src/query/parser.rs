@@ -3171,7 +3171,7 @@ fn parse_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<PropertyValue> 
                         map.insert(key, val);
                     }
                 }
-                return Ok(PropertyValue::Map(map));
+                return Ok(PropertyValue::Map(Box::new(map)));
             }
             _ => {}
         }

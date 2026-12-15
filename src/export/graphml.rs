@@ -507,7 +507,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("k".to_string(), PropertyValue::Array(vec![PropertyValue::Null, PropertyValue::Boolean(true)]));
         g.set_node_property("default", n, "arr", PropertyValue::Array(vec![PropertyValue::Integer(1), PropertyValue::Float(0.5), PropertyValue::String("s".into())])).unwrap();
-        g.set_node_property("default", n, "map", PropertyValue::Map(m)).unwrap();
+        g.set_node_property("default", n, "map", PropertyValue::Map(Box::new(m))).unwrap();
         g.set_node_property("default", n, "vec", PropertyValue::Vector(vec![1.0])).unwrap();
         g.set_node_property("default", n, "when", PropertyValue::Date(0)).unwrap();
         g.set_node_property(

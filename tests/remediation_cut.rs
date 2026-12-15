@@ -212,7 +212,7 @@ fn sources_targets_and_config_can_be_parameters() {
     let mut config = HashMap::new();
     config.insert("nodeCost".to_string(), PropertyValue::String("fix_hours".into()));
     config.insert("edgeCost".to_string(), PropertyValue::String("close_hours".into()));
-    params.insert("config".to_string(), PropertyValue::Map(config));
+    params.insert("config".to_string(), PropertyValue::Map(Box::new(config)));
     let batch = QueryEngine::new()
         .execute_with_params(
             "CALL algo.or.remediationCut($entry, $jewels, $config) YIELD cost RETURN cost",

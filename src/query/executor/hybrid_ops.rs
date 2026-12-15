@@ -547,7 +547,7 @@ fn to_property(value: Value) -> Option<PropertyValue> {
             .into_iter()
             .map(|(k, v)| to_property(v).map(|p| (k, p)))
             .collect::<Option<HashMap<_, _>>>()
-            .map(PropertyValue::Map),
+            .map(|m| PropertyValue::Map(Box::new(m))),
         _ => None,
     }
 }
@@ -634,7 +634,7 @@ pub fn request_from_args(
 
     let config = match values.get(4) {
         None | Some(PropertyValue::Null) => HashMap::new(),
-        Some(PropertyValue::Map(m)) => m.clone(),
+        Some(PropertyValue::Map(m)) => (**m).clone(),
         Some(other) => {
             return Err(bad(format!(
                 "the last argument must be a config map, got {other:?}"
@@ -853,7 +853,7 @@ pub fn provenance(
         ("vectorRank", int_or_null(hit.vector.map(|v| v.0))),
         ("seedId", PropertyValue::Integer(hit.seed.as_u64() as i64)),
         ("hops", PropertyValue::Integer(hit.hops as i64)),
-        ("index", PropertyValue::Map(index)),
+        ("index", PropertyValue::Map(Box::new(index))),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -935,11 +935,11 @@ impl HybridSearchOperator {
                 )),
                 "hops" => Value::Property(PropertyValue::Integer(hit.hops as i64)),
                 "seed" => Value::NodeRef(hit.seed),
-                "provenance" => Value::Property(PropertyValue::Map(match &self.req {
+                "provenance" => Value::Property(PropertyValue::Map(Box::new(match &self.req {
                     Some(req) => provenance(store, req, &hit),
                     None => HashMap::new(),
-                })),
-                _ => Value::Property(PropertyValue::Map(self.timings.to_map())),
+                }))),
+                _ => Value::Property(PropertyValue::Map(Box::new(self.timings.to_map()))),
             };
             r.bind(var.clone(), value);
         }

@@ -65,7 +65,7 @@ pub fn property_from_json(v: &serde_json::Value) -> Result<PropertyValue, String
             for (k, v) in fields {
                 map.insert(k.clone(), property_from_json(v)?);
             }
-            PropertyValue::Map(map)
+            PropertyValue::Map(Box::new(map))
         }
     })
 }

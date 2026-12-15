@@ -125,10 +125,13 @@ pub enum PropertyValue {
         secs: i64,
         nanos: u32,
         offset_seconds: i32,
-        zone: Option<String>,
+        zone: Option<ZoneName>,
     },
     Array(Vec<PropertyValue>),
-    Map(HashMap<String, PropertyValue>),
+    /// Boxed so the 48-byte `HashMap` does not set the width of every scalar
+    /// (#2490). Maps are a small fraction of values; the pointer chase is paid
+    /// only by them.
+    Map(Box<PropertyMap>),
     Vector(Vec<f32>),
     /// Duration with months, days, seconds, nanos components (ISO 8601)
     Duration {
@@ -716,7 +719,7 @@ impl PropertyValue {
             }
             PropertyValue::Map(map) => {
                 let mut json_map = serde_json::Map::new();
-                for (k, v) in map {
+                for (k, v) in map.iter() {
                     json_map.insert(k.clone(), v.to_json());
                 }
                 serde_json::Value::Object(json_map)
@@ -1034,7 +1037,7 @@ impl From<Vec<PropertyValue>> for PropertyValue {
 
 impl From<HashMap<String, PropertyValue>> for PropertyValue {
     fn from(map: HashMap<String, PropertyValue>) -> Self {
-        PropertyValue::Map(map)
+        PropertyValue::Map(Box::new(map))
     }
 }
 
@@ -1046,6 +1049,106 @@ impl From<Vec<f32>> for PropertyValue {
 
 /// Property map for storing node and edge properties
 pub type PropertyMap = HashMap<String, PropertyValue>;
+
+/// The IANA zone name of a [`PropertyValue::ZonedDateTime`], e.g.
+/// `Europe/Paris`.
+///
+/// One pointer wide, so a zoned value fits beside its instant and offset in
+/// the 32 bytes every `PropertyValue` is held to (#2490). An inline `String`
+/// was 24 bytes and made the whole enum 56. Zone names are rare and short, so
+/// the extra indirection is paid only when one is rendered or compared.
+///
+/// Serialised exactly as the `String` it replaced, so stored data and the
+/// wire format are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+// `Box<str>` is two words wide, and the zoned variant would no longer fit in
+// 32 bytes. The double indirection is the point.
+#[allow(clippy::box_collection)]
+pub struct ZoneName(Box<String>);
+
+impl ZoneName {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn into_string(self) -> String {
+        *self.0
+    }
+}
+
+impl std::ops::Deref for ZoneName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for ZoneName {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::borrow::Borrow<str> for ZoneName {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for ZoneName {
+    fn from(s: String) -> Self {
+        ZoneName(Box::new(s))
+    }
+}
+
+impl From<&str> for ZoneName {
+    fn from(s: &str) -> Self {
+        ZoneName(Box::new(s.to_owned()))
+    }
+}
+
+impl From<&String> for ZoneName {
+    fn from(s: &String) -> Self {
+        ZoneName(Box::new(s.clone()))
+    }
+}
+
+impl From<ZoneName> for String {
+    fn from(z: ZoneName) -> Self {
+        z.into_string()
+    }
+}
+
+impl PartialEq<str> for ZoneName {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for ZoneName {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for ZoneName {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl fmt::Display for ZoneName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+// Every record binding, hash-join and GROUP BY entry, sort buffer and column
+// cell pays this width (#2490). 32 is the 24-byte `String` payload plus the
+// tag; a variant that grows past it widens all of them. Box it instead.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<PropertyValue>() == 32);
 
 #[cfg(test)]
 mod tests {
@@ -1119,7 +1222,7 @@ mod tests {
             P::LocalDateTime { secs: 1_437_514_832, nanos: 142 },
             P::ZonedDateTime { secs: 1, nanos: 2, offset_seconds: -3600, zone: Some("Europe/Paris".into()) },
             P::Array(vec![P::Date(16_637), P::Integer(1)]),
-            P::Map(pm),
+            P::Map(Box::new(pm)),
             P::Vector(vec![0.25, -1.0]),
             P::Duration { months: 1, days: 2, seconds: 3, nanos: 4 },
             P::Null,
@@ -1205,7 +1308,7 @@ mod tests {
         assert_eq!(PropertyValue::Boolean(true).type_name(), "Boolean");
         assert_eq!(PropertyValue::DateTime(1234567890).type_name(), "DateTime");
         assert_eq!(PropertyValue::Array(vec![]).type_name(), "Array");
-        assert_eq!(PropertyValue::Map(HashMap::new()).type_name(), "Map");
+        assert_eq!(PropertyValue::Map(Box::default()).type_name(), "Map");
         assert_eq!(PropertyValue::Vector(vec![0.1]).type_name(), "Vector");
         assert_eq!(PropertyValue::Null.type_name(), "Null");
     }
@@ -1257,7 +1360,7 @@ mod tests {
             "key".to_string(),
             PropertyValue::String("value".to_string()),
         );
-        let map_prop = PropertyValue::Map(map);
+        let map_prop = PropertyValue::Map(Box::new(map));
         assert!(map_prop.as_map().unwrap().contains_key("key"));
     }
 
@@ -1397,8 +1500,8 @@ mod tests {
         m1.insert("a".to_string(), PropertyValue::Integer(1));
         let mut m2 = HashMap::new();
         m2.insert("a".to_string(), PropertyValue::Integer(2));
-        let pv1 = PropertyValue::Map(m1);
-        let pv2 = PropertyValue::Map(m2);
+        let pv1 = PropertyValue::Map(Box::new(m1));
+        let pv2 = PropertyValue::Map(Box::new(m2));
         assert!(pv1 < pv2);
     }
 
@@ -1408,8 +1511,8 @@ mod tests {
         m1.insert("a".to_string(), PropertyValue::Integer(1));
         let mut m2 = HashMap::new();
         m2.insert("b".to_string(), PropertyValue::Integer(1));
-        let pv1 = PropertyValue::Map(m1);
-        let pv2 = PropertyValue::Map(m2);
+        let pv1 = PropertyValue::Map(Box::new(m1));
+        let pv2 = PropertyValue::Map(Box::new(m2));
         assert!(pv1 < pv2); // "a" < "b"
     }
 
@@ -1420,8 +1523,8 @@ mod tests {
         let mut m2 = HashMap::new();
         m2.insert("a".to_string(), PropertyValue::Integer(1));
         m2.insert("b".to_string(), PropertyValue::Integer(2));
-        let pv1 = PropertyValue::Map(m1);
-        let pv2 = PropertyValue::Map(m2);
+        let pv1 = PropertyValue::Map(Box::new(m1));
+        let pv2 = PropertyValue::Map(Box::new(m2));
         assert!(pv1 < pv2); // fewer keys is less
     }
 
@@ -1531,12 +1634,12 @@ mod tests {
 
         let hash1 = {
             let mut h = DefaultHasher::new();
-            PropertyValue::Map(m1).hash(&mut h);
+            PropertyValue::Map(Box::new(m1)).hash(&mut h);
             h.finish()
         };
         let hash2 = {
             let mut h = DefaultHasher::new();
-            PropertyValue::Map(m2).hash(&mut h);
+            PropertyValue::Map(Box::new(m2)).hash(&mut h);
             h.finish()
         };
         assert_eq!(hash1, hash2);
@@ -1759,7 +1862,7 @@ mod tests {
     fn test_display_map() {
         let mut map = HashMap::new();
         map.insert("key".to_string(), PropertyValue::Integer(42));
-        let pv = PropertyValue::Map(map);
+        let pv = PropertyValue::Map(Box::new(map));
         let s = format!("{}", pv);
         assert!(s.contains("key: 42"));
     }
@@ -1874,7 +1977,7 @@ mod tests {
             PropertyValue::String("Alice".to_string()),
         );
         map.insert("age".to_string(), PropertyValue::Integer(30));
-        let json = PropertyValue::Map(map).to_json();
+        let json = PropertyValue::Map(Box::new(map)).to_json();
         assert_eq!(json["name"], serde_json::json!("Alice"));
         assert_eq!(json["age"], serde_json::json!(30));
     }
