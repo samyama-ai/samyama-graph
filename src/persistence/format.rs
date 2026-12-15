@@ -154,8 +154,23 @@ pub fn stamp(base: &Path, found: Found) -> Result<(), FormatError> {
         "format = {FORMAT_VERSION}\nwritten_by = {}\n",
         env!("CARGO_PKG_VERSION")
     );
-    std::fs::write(&tmp, text).map_err(|e| io(&tmp, e))?;
-    std::fs::rename(&tmp, &file).map_err(|e| io(&file, e))
+    // Synced before the rename and the directory after it: without both, a
+    // power cut can keep the rename and lose the contents, leaving an empty
+    // file that `check` then refuses, and the server does not start (#2566).
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        f.sync_all()
+    })();
+    written.map_err(|e| io(&tmp, e))?;
+    std::fs::rename(&tmp, &file).map_err(|e| io(&file, e))?;
+    // Unix only, as in `snapshot::persist`: Windows cannot open a directory
+    // as a file (#1696), and NTFS journals the rename itself.
+    #[cfg(unix)]
+    std::fs::File::open(base)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io(base, e))?;
+    Ok(())
 }
 
 #[cfg(test)]
