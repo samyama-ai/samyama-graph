@@ -1,0 +1,14 @@
+Samyama {{ .Chart.AppVersion }} is starting as {{ include "samyama.fullname" . }}-0.
+
+  kubectl port-forward svc/{{ include "samyama.fullname" . }} {{ .Values.ports.http }}:{{ .Values.ports.http }} {{ .Values.ports.resp }}:{{ .Values.ports.resp }}
+  curl http://127.0.0.1:{{ .Values.ports.http }}/api/status
+  redis-cli -p {{ .Values.ports.resp }} GRAPH.QUERY default "MATCH (n) RETURN count(n)"
+{{- if not .Values.auth.existingSecret }}
+
+WARNING: authentication is off. Anyone who can reach this Service can read the
+graph and run DELETE. Set auth.existingSecret (see the chart's README).
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence is off. The graph is lost when the pod is.
+{{- end }}

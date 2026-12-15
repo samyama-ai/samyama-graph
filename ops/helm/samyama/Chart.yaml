@@ -1,0 +1,17 @@
+apiVersion: v2
+name: samyama
+description: >-
+  Samyama Graph Database as a single-node server on Kubernetes: RESP on 6379,
+  HTTP on 8080, data on a persistent volume.
+type: application
+# Both follow the workspace version of record. prepare-release.yml bumps them
+# and tests/version_consistency.rs fails if either drifts.
+version: 1.17.0
+appVersion: "1.17.0"
+home: https://github.com/samyama-ai/samyama-graph
+sources:
+  - https://github.com/samyama-ai/samyama-graph
+keywords:
+  - graph-database
+  - cypher
+  - knowledge-graph
