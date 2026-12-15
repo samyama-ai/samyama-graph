@@ -59,6 +59,8 @@ class LazyFS:
         self.fifo = work / "faults.fifo"
         self.done = work / "faults_completed.fifo"
         self.config = work / "lazyfs.toml"
+        self.log = work / "lazyfs.log"
+        self.output = work / "lazyfs.out"
         self.proc: subprocess.Popen | None = None
         for d in (self.mnt, self.root):
             d.mkdir(parents=True, exist_ok=True)
@@ -71,29 +73,50 @@ class LazyFS:
             "[cache.simple]\n"
             'custom_size="1GB"\n'
             "blocks_per_page=1\n"
-            "[file system]\n"
+            # `filesystem`, one word: a TOML section name cannot hold a space, and
+            # LazyFS aborts on the parse error before it mounts (#2556).
+            "[filesystem]\n"
             "log_all_operations=false\n"
-            f'logfile="{work / "lazyfs.log"}"\n',
+            f'logfile="{self.log}"\n',
             encoding="utf-8",
         )
 
     def mount(self) -> None:
         script = self.checkout / "lazyfs" / "scripts" / "mount-lazyfs.sh"
-        self.proc = subprocess.Popen(
-            [str(script), "-c", str(self.config), "-m", str(self.mnt), "-r", str(self.root), "-f"],
-            cwd=self.checkout / "lazyfs",
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        # LazyFS reports a bad config on stderr and exits before it opens its own
+        # log, so its output is kept: a mount failure must say why (#2556).
+        with open(self.output, "wb") as out:
+            self.proc = subprocess.Popen(
+                [str(script), "-c", str(self.config), "-m", str(self.mnt), "-r", str(self.root),
+                 "-f"],
+                cwd=self.checkout / "lazyfs",
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         end = time.time() + 30
         while time.time() < end:
             if os.path.ismount(self.mnt) and self.fifo.exists():
                 return
             if self.proc.poll() is not None:
-                raise RuntimeError("LazyFS exited while mounting; see its log")
+                raise RuntimeError(f"LazyFS exited while mounting (code {self.proc.returncode}):\n"
+                                   f"{self.tail()}")
             time.sleep(0.1)
-        raise RuntimeError("LazyFS did not mount within 30 s")
+        raise RuntimeError(f"LazyFS did not mount within 30 s:\n{self.tail()}")
+
+    def tail(self, lines: int = 20) -> str:
+        """The last lines LazyFS printed, for an error message."""
+        try:
+            text = self.output.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "(no output)"
+        return "\n".join(text.splitlines()[-lines:]) or "(no output)"
+
+    def keep_logs(self, beside: Path) -> None:
+        """Copy LazyFS's output and log next to the report, for the run's artifact."""
+        for src in (self.output, self.log):
+            if src.exists():
+                shutil.copyfile(src, beside.with_name(f"{beside.stem}.{src.name}"))
 
     def clear_cache(self) -> None:
         """Drop every unsynced byte, and wait until LazyFS says it has."""
@@ -225,9 +248,9 @@ def main() -> int:
     rng = random.Random(a.seed)
     work = Path(tempfile.mkdtemp(prefix="samyama-lazyfs-"))
     fs = LazyFS(Path(a.lazyfs).resolve(), work)
-    fs.mount()
     results = []
     try:
+        fs.mount()
         plan = [True] * a.cycles + [False] * a.control
         for c, fsync in enumerate(plan, start=1):
             r = one_cycle(fs, c, rng, fsync, a.min_delay, a.max_delay)
@@ -235,6 +258,8 @@ def main() -> int:
             print(f"  cycle {c}: {r}", file=sys.stderr)
     finally:
         fs.unmount()
+        if a.json:
+            fs.keep_logs(Path(a.json))
         shutil.rmtree(work, ignore_errors=True)
 
     judged = [r for r in results if r["fsync"]]

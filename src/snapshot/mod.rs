@@ -101,7 +101,17 @@ pub fn export_tenant(
     export_tenant_with_compression(store, writer, DEFAULT_SNAPSHOT_COMPRESSION)
 }
 
-/// How [`write_file`] writes.
+/// How an export, or [`write_file`], writes.
+///
+/// **Agent memory is left out unless asked for** (#2242). Memory -- the labels
+/// in [`crate::agent::memory_labels::MEMORY_LABELS`] -- shares the tenant with
+/// the domain data and can hold user conversations and agent decisions, which
+/// is personal data in a file that is easy to hand on. A default export is the
+/// knowledge graph alone: memory nodes are not written, and neither is any
+/// relationship that touches one, so a data node linked to memory exports
+/// cleanly without the link. What was left out is counted in the header's
+/// `dropped` list ([`AGENT_MEMORY_NODES`], [`AGENT_MEMORY_EDGES`]). A full
+/// backup sets `include_agent_memory`. Both format versions follow the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteOptions {
     /// gzip level, 0-9. See [`DEFAULT_SNAPSHOT_COMPRESSION`]. A v3 file is
@@ -110,11 +120,76 @@ pub struct WriteOptions {
     /// The format version to write: 2 (gzip JSON lines, the default) or 3
     /// (Parquet, [`v3`]). Anything else is refused by the export.
     pub version: u32,
+    /// Write agent memory as well: for a full backup that must lose nothing.
+    pub include_agent_memory: bool,
 }
 
 impl Default for WriteOptions {
     fn default() -> Self {
-        Self { compression_level: DEFAULT_SNAPSHOT_COMPRESSION, version: SNAPSHOT_VERSION }
+        Self {
+            compression_level: DEFAULT_SNAPSHOT_COMPRESSION,
+            version: SNAPSHOT_VERSION,
+            include_agent_memory: false,
+        }
+    }
+}
+
+/// `dropped` row naming the agent-memory nodes an export left out (#2242).
+pub const AGENT_MEMORY_NODES: &str = "agent_memory_nodes";
+/// `dropped` row naming the relationships left out with them.
+pub const AGENT_MEMORY_EDGES: &str = "agent_memory_edges";
+
+/// The agent-memory nodes an export leaves out (#2242): empty when memory is
+/// included or there is none. One rule for every writer -- v2, v3 -- so the
+/// formats cannot disagree about what a default export holds.
+pub(crate) struct MemoryFilter {
+    ids: HashSet<NodeId>,
+}
+
+impl MemoryFilter {
+    pub(crate) fn new(store: &GraphStore, include_agent_memory: bool) -> Self {
+        let ids = if include_agent_memory {
+            HashSet::new()
+        } else {
+            crate::agent::memory_labels::memory_node_ids(store)
+        };
+        Self { ids }
+    }
+
+    /// Is `id` a memory node this export leaves out?
+    pub(crate) fn excludes(&self, id: NodeId) -> bool {
+        !self.ids.is_empty() && self.ids.contains(&id)
+    }
+
+    /// Is a relationship from `src` to `tgt` left out with the memory?
+    pub(crate) fn excludes_edge(&self, src: NodeId, tgt: NodeId) -> bool {
+        self.excludes(src) || self.excludes(tgt)
+    }
+
+    /// The `dropped` rows for what was left out: none when nothing was.
+    pub(crate) fn dropped(&self, edges_left_out: u64) -> Vec<crate::snapshot::format::Dropped> {
+        let mut out = Vec::new();
+        if !self.ids.is_empty() {
+            out.push(crate::snapshot::format::Dropped {
+                what: AGENT_MEMORY_NODES.to_string(),
+                count: self.ids.len() as u64,
+                detail: "Agent memory (decisions, episodes, facts, rules, agent questions and \
+                         tools, extraction telemetry) is left out of an export unless it is \
+                         asked for, because it can hold personal data. Export with \
+                         include_agent_memory for a full backup."
+                    .to_string(),
+            });
+        }
+        if edges_left_out > 0 {
+            out.push(crate::snapshot::format::Dropped {
+                what: AGENT_MEMORY_EDGES.to_string(),
+                count: edges_left_out,
+                detail: "Relationships with agent memory at either end are left out with it; \
+                         the data nodes they joined are exported without them."
+                    .to_string(),
+            });
+        }
+        out
     }
 }
 
@@ -132,8 +207,10 @@ pub fn export_tenant_with_options(
     opts: &WriteOptions,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
     match opts.version {
-        SNAPSHOT_VERSION => export_tenant_with_compression(store, writer, opts.compression_level),
-        v3::VERSION => v3::export(store, writer),
+        SNAPSHOT_VERSION => {
+            export_v2(store, writer, opts.compression_level, opts.include_agent_memory)
+        }
+        v3::VERSION => v3::export_with(store, writer, opts.include_agent_memory),
         other => Err(format!(
             "unsupported snapshot version {other} to write: expected {} or {}",
             SNAPSHOT_VERSION,
@@ -148,7 +225,7 @@ pub fn export_tenant_v3(
     store: &GraphStore,
     writer: impl Write,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
-    v3::export(store, writer)
+    v3::export_with(store, writer, false)
 }
 
 /// Write `store` to `path` as a `.sgsnap`, from any `GraphStore`, with no
@@ -297,10 +374,22 @@ pub fn export_tenant_with_compression(
     writer: impl Write,
     compression_level: u32,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
-    // `snapshot__io` (#2219): every export passes here, encrypted ones too.
+    export_v2(store, writer, compression_level, false)
+}
+
+/// The v2 export every v2 entry point calls, agent memory left out unless
+/// `include_agent_memory` (#2242).
+fn export_v2(
+    store: &GraphStore,
+    writer: impl Write,
+    compression_level: u32,
+    include_agent_memory: bool,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    // `snapshot__io` (#2219): every v2 export passes here, encrypted ones too.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: writer, bytes: 0 };
-    let out = export_tenant_counted(store, &mut counted, compression_level);
+    let memory = MemoryFilter::new(store, include_agent_memory);
+    let out = export_tenant_counted(store, &mut counted, compression_level, &memory);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Export, counted.bytes, started);
     out
 }
@@ -334,9 +423,21 @@ fn export_tenant_counted(
     store: &GraphStore,
     writer: impl Write,
     compression_level: u32,
+    memory: &MemoryFilter,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
-    let nodes = store.all_nodes();
-    let full_edges = store.all_edges(); // Full Edge objects (may be empty for stub-loaded)
+    // Agent memory, unless asked for (#2242): these nodes are not written, and
+    // neither is any relationship with one of them at either end.
+    let all_nodes = store.all_nodes();
+    let nodes: Vec<&crate::graph::Node> =
+        all_nodes.iter().copied().filter(|n| !memory.excludes(n.id)).collect();
+    let all_full_edges = store.all_edges(); // Full Edge objects (may be empty for stub-loaded)
+    // Every full edge id, kept or not, so a memory edge is never mistaken for
+    // an adjacency-only one below.
+    let full_edge_ids = EdgeIdSet::from_ids(all_full_edges.iter().map(|e| e.id.as_u64()));
+    let (full_edges, memory_full_edges): (Vec<_>, Vec<_>) = all_full_edges
+        .into_iter()
+        .partition(|e| !memory.excludes_edge(e.source, e.target));
+    let mut memory_edge_count = memory_full_edges.len() as u64;
 
     // Collect unique labels
     let mut label_set: HashSet<String> = HashSet::new();
@@ -350,32 +451,27 @@ fn export_tenant_counted(
     let mut edge_type_set: HashSet<String> = HashSet::new();
     let mut adjacency_edge_count: u64 = 0;
 
-    // Collect full edge IDs to avoid double-counting
-    let full_edge_ids = EdgeIdSet::from_ids(full_edges.iter().map(|e| e.id.as_u64()));
-
-    // Count adjacency-only (stub) edges
-    for node in &nodes {
+    // Count adjacency-only (stub) edges, over every node: one out of or into
+    // a memory node is left out and counted as such (#2242).
+    for node in &all_nodes {
         let idx = node.id.as_u64() as usize;
-        // Frozen outgoing neighbors
+        // Frozen outgoing neighbors, then the write buffer.
         let frozen = store.frozen_outgoing_neighbors(idx);
-        for &(_nid, eid) in &frozen {
-            if !full_edge_ids.contains(eid.as_u64()) {
-                // A frozen entry whose type misses is a relationship deleted
-                // after compaction, kept only behind its tombstone. It is not
-                // in the graph, so it is not counted or written (#1096).
-                let Some(et) = store.get_edge_type(eid) else { continue };
-                adjacency_edge_count += 1;
-                edge_type_set.insert(et.as_str().to_string());
-            }
-        }
-        // Write buffer outgoing
         let buf = store.get_outgoing_neighbor_slice(node.id);
-        for &(_nid, eid) in buf {
-            if !full_edge_ids.contains(eid.as_u64()) {
-                let Some(et) = store.get_edge_type(eid) else { continue };
-                adjacency_edge_count += 1;
-                edge_type_set.insert(et.as_str().to_string());
+        for &(tgt, eid) in frozen.iter().chain(buf.iter()) {
+            if full_edge_ids.contains(eid.as_u64()) {
+                continue;
             }
+            // A frozen entry whose type misses is a relationship deleted
+            // after compaction, kept only behind its tombstone. It is not
+            // in the graph, so it is not counted or written (#1096).
+            let Some(et) = store.get_edge_type(eid) else { continue };
+            if memory.excludes_edge(node.id, tgt) {
+                memory_edge_count += 1;
+                continue;
+            }
+            adjacency_edge_count += 1;
+            edge_type_set.insert(et.as_str().to_string());
         }
     }
 
@@ -407,7 +503,8 @@ fn export_tenant_counted(
         GzEncoder::new(CountingWriter::new(writer), Compression::new(compression_level.min(9))),
     );
 
-    let (dropped, sources) = export_losses(store, total_edge_count);
+    let (mut dropped, sources) = export_losses(store, total_edge_count);
+    dropped.extend(memory.dropped(memory_edge_count));
 
     // Write header (v2)
     let header = SnapshotHeader {
@@ -512,7 +609,8 @@ fn export_tenant_counted(
         let src_id = node.id.as_u64();
         let idx = src_id as usize;
         let one = |tgt_nid: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<u8>| -> serde_json::Result<()> {
-            if full_edge_ids.contains(eid.as_u64()) {
+            // Written as full edges, or into agent memory that is not written.
+            if full_edge_ids.contains(eid.as_u64()) || memory.excludes(tgt_nid) {
                 return Ok(());
             }
             // Same rule as the count above: no type means deleted. Writing it
