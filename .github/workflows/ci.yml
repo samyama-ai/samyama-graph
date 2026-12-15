@@ -1281,7 +1281,10 @@ jobs:
         # each inside the function that needs it -- but without them installed
         # here the Arrow helper's suite `importorskip`s itself and reports as
         # passed while asserting nothing (#1097).
-        run: pip install pytest fastmcp pyyaml pyarrow pandas
+        # langchain-core and llama-index-core are not SDK dependencies either
+        # (extras), but the adapters' wiring suite imports them, and is not
+        # allowed to skip itself when they are missing.
+        run: pip install pytest fastmcp pyyaml pyarrow pandas langchain-core llama-index-core
       - name: python -- tests
         id: py_tests
         continue-on-error: true
@@ -1299,7 +1302,9 @@ jobs:
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
             tests/test_samyama_mcp_launcher.py \
-            tests/test_arrow_helper.py
+            tests/test_arrow_helper.py \
+            tests/test_integrations_cypher.py \
+            tests/test_integrations_wiring.py
 
       - name: SDKS -- every step above ran, and every one of them passed
         # The only step that fails this job. See the comment on the job.
