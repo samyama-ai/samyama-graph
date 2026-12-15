@@ -21,6 +21,25 @@ paths:
       description: |
         Execute an OpenCypher query against the graph database.
         Supports both read (MATCH) and write (CREATE, SET, DELETE, MERGE) queries.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+          description: |
+            Makes an autocommit write safe to retry (#2176). The reply to a
+            write that succeeded is kept for `SAMYAMA_IDEMPOTENCY_TTL_SECS`
+            (default 24 h); the same request sent again with the same key gets
+            that reply back, with `Idempotent-Replayed: true`, and the write
+            does not run again -- including after a restart, and when the
+            requests arrive concurrently. The same key with a different
+            request (statement, graph, dialect or parameters) is refused with
+            422. A failed write is not kept, so its retry runs. Visible ASCII,
+            no spaces. Ignored on reads. Refused on a statement inside a
+            transaction (`tx`): send it on the transaction's COMMIT instead.
       requestBody:
         required: true
         content:
@@ -118,16 +137,38 @@ paths:
     post:
       operationId: commitTransaction
       summary: Commit a transaction
-      description: Keeps every write the transaction made, persists them, and releases the lock.
+      description: |
+        Keeps every write the transaction made, persists them, and releases the lock.
+
+        A COMMIT is safe to send again (#2176). The commit is recorded under
+        the transaction id in the same write as its rows, so a second COMMIT
+        of a transaction that committed gets the first reply back, with
+        `Idempotent-Replayed: true`, instead of 404 -- including after a
+        restart.
       parameters:
         - name: id
           in: path
           required: true
           schema:
             type: string
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+          description: |
+            For a client that cannot tell whether its transaction committed
+            and runs it again from BEGIN. When a COMMIT under this key has
+            already succeeded, this transaction is rolled back and the first
+            reply returned with `Idempotent-Replayed: true`. A key used for an
+            autocommit write is refused with 422 and the transaction is left
+            open. Kept for `SAMYAMA_IDEMPOTENCY_TTL_SECS`, like a key on
+            `/api/query`. Visible ASCII, no spaces.
       responses:
         '200':
-          description: Committed
+          description: "Committed, or the reply to an earlier commit (`Idempotent-Replayed: true`)"
           content:
             application/json:
               schema:
@@ -139,14 +180,26 @@ paths:
                     type: boolean
                   version:
                     type: integer
+        '400':
+          description: A malformed Idempotency-Key; the transaction is left open
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: No such open transaction (already ended, or timed out and rolled back)
+          description: No such open transaction (never begun, or rolled back)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: The transaction timed out and was rolled back
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: The Idempotency-Key was used for a different request; the transaction is left open
           content:
             application/json:
               schema:
@@ -184,6 +237,52 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The transaction committed; it cannot be rolled back
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/requests/{key}:
+    get:
+      operationId: getRequestStatus
+      summary: Did a write sent with this Idempotency-Key commit?
+      description: |
+        Answers a client whose reply was lost (#2176). A keyed write still
+        running is waited for, not reported as unknown. 404 means no write
+        with this key committed within the retention period: it was not sent,
+        it failed, it never reached the server, or its record expired.
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: A write with this key committed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key: { type: string }
+                  committed: { type: boolean }
+                  version: { type: integer }
+                  status: { type: integer }
+                  committed_at_ms: { type: integer }
+        '404':
+          description: No write with this key committed within the retention period
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  key: { type: string }
+                  committed: { type: boolean }
+                  retention_secs: { type: integer }
+                  error: { type: string }
 
   /api/schema:
     get:
@@ -1557,6 +1656,13 @@ paths:
     post:
       operationId: exportSnapshot
       summary: Export a tenant as a portable .sgsnap snapshot
+      description: >
+        Agent memory (the labels the engine lists as memory: AgentDecision,
+        AgentQuestion, AgentTool, the Smriti episodes, facts, entities,
+        procedural rules and consolidation runs, and the extraction telemetry)
+        is left out unless `include_agent_memory` is true, along with every
+        relationship that touches it; the snapshot's `dropped` list counts what
+        was left out. Both format versions follow this rule.
       parameters:
         - name: version
           in: query
@@ -1569,6 +1675,13 @@ paths:
             type: integer
             enum: [2, 3]
             default: 2
+        - name: include_agent_memory
+          in: query
+          required: false
+          description: Write agent memory too, for a full backup.
+          schema:
+            type: boolean
+            default: false
       responses:
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -2698,6 +2811,118 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/auth/grants:
+    post:
+      operationId: mintGrant
+      summary: Mint a capability grant
+      description: |
+        Mints an offline-verifiable, attenuable capability grant (#2216) for
+        the calling Admin's tenant. The body is the first block's caveats;
+        `exp`, `tenants` and `ops` are required. The returned token is sent as
+        `Authorization: Bearer <token>` and may be used only on
+        `POST /api/query`, where every statement is checked against its
+        caveats. Needs an Admin credential that is not itself a grant, and a
+        server started with `--grant-key`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GrantCaveats'
+            example:
+              exp: 1767225600
+              tenants: [default]
+              ops:
+                - read
+                - create_node:
+                    labels: [Finding]
+      responses:
+        '201':
+          description: Grant minted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, token]
+                properties:
+                  id:
+                    type: string
+                    description: The grant id, 32 hexadecimal characters
+                  token:
+                    type: string
+                    description: The bearer token
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: >
+            The caller is not an Admin, is itself a grant, or the server
+            requires no credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Capability grants are not enabled (no `--grant-key`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/auth/grants/{id}/revoke:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+        description: >
+          A grant id (32 hexadecimal characters), or the id of one
+          attenuation of a grant
+    post:
+      operationId: revokeGrant
+      summary: Revoke a capability grant
+      description: |
+        Revokes a grant, or one attenuation of it (#2216). A revoked grant
+        stops authenticating at once. Revoking an id twice is not an error;
+        `already` says whether it was revoked before.
+      responses:
+        '200':
+          description: Grant revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revoked, already]
+                properties:
+                  id:
+                    type: string
+                  revoked:
+                    type: boolean
+                  already:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: >
+            The caller is not an Admin, is itself a grant, or the server
+            requires no credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Capability grants are not enabled (no `--grant-key`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: The revocation could not be recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
   parameters:
     Graph:
@@ -3298,6 +3523,50 @@ components:
             relationships:
               type: integer
               description: Relationships in the view now
+    GrantCaveats:
+      type: object
+      description: >
+        The restrictions one block of a capability grant places on its holder
+        (#2216). Unknown fields are refused.
+      additionalProperties: false
+      properties:
+        exp:
+          type: integer
+          description: Expiry, in Unix seconds. Required on the first block.
+        nbf:
+          type: integer
+          description: Not valid before this time, in Unix seconds.
+        tenants:
+          type: array
+          items:
+            type: string
+          description: The graphs this grant may address. Required on the first block.
+        ops:
+          type: array
+          description: >
+            The operations allowed. Required on the first block. Each is a
+            name (`read`, `schema`, `load`, ...) or an object naming one with
+            its restrictions, e.g. `{"create_node": {"labels": ["Finding"]}}`.
+          items: {}
+        allow_labels:
+          type: array
+          items:
+            type: string
+          description: Labels a statement may name.
+        deny_labels:
+          type: array
+          items:
+            type: string
+          description: Labels a statement may not name.
+        mvcc_branch:
+          type: string
+          description: Confine writes to this MVCC branch (writes refused until #2093).
+        max_queries:
+          type: integer
+          description: Statements, of any kind, this block allows in total.
+        max_mutations:
+          type: integer
+          description: Writing statements this block allows in total.
     ErrorResponse:
       type: object
       properties:

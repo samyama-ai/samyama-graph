@@ -76,7 +76,7 @@ fn index_by_key(
     let mut ids: HashSet<NodeId> = HashSet::new();
     for label in labels {
         if let Some(set) = store.nodes_with_label(label) {
-            ids.extend(set.iter().copied());
+            ids.extend(set.iter());
         }
     }
     let mut ids: Vec<NodeId> = ids.into_iter().collect();

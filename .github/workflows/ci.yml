@@ -21,6 +21,16 @@ on:
   pull_request:
   push:
     branches: [main]
+  # The merge queue builds the prospective merge of a pull request with dev
+  # and runs this workflow against it, landing the pull request only if
+  # `ci-ok` passes. Without this trigger an enqueued pull request waits
+  # forever for a check that never starts (#1927).
+  #
+  # The `changes` job treats any non-`pull_request` event as "run everything",
+  # so a queue entry runs the full suite -- including `platforms`, which a
+  # dev-bound pull request skips. A Windows regression reaching dev untested
+  # is exactly what that gap allowed.
+  merge_group:
 
 concurrency:
   # A new push supersedes an in-flight run for the same ref.
@@ -850,6 +860,7 @@ jobs:
         run: |
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
+          python3 scripts/test_release_gate_predicate.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
