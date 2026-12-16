@@ -269,7 +269,10 @@ remove_clause = { ^"REMOVE" ~ remove_item ~ ("," ~ remove_item)* }
 // error rather than a partial effect.
 remove_item = { property_access | variable ~ (":" ~ label)+ }
 return_clause = { ^"RETURN" ~ distinct? ~ return_items }
-distinct = { ^"DISTINCT" }
+// Atomic with a word boundary (#2359): `RETURN DISTINCTn` returns the variable
+// `DISTINCTn`. `DISTINCT` is optional, so without the boundary it took the
+// first eight letters and left `n`, and the query meant something else.
+distinct = @{ ^"DISTINCT" ~ !(ASCII_ALPHANUMERIC | "_") }
 order_by_clause = { ^"ORDER" ~ ^"BY" ~ order_items }
 // `SKIP`/`LIMIT` take an expression, not only a literal: `LIMIT
 // toInteger(ceil(1.7))` is legal Cypher. The grammar accepted `integer`
