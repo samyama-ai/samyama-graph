@@ -26,6 +26,7 @@
 - [ ] `cargo clippy -- -D warnings`
 - [ ] `cargo test`
 - [ ] Added / updated tests for the change (if applicable)
+- [ ] If touching MCP: new MCP tools, resources, prompts, and guards live only in `src/mcp/` (`sdk/python/samyama_mcp` is deprecated and feature-frozen, `#2523`)
 
 ## Screenshots 📸
 

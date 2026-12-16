@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use samyama_sdk::env::{
-    parse_tasks, Action, AnswerKey, EnvError, Observation, Postcondition, SamyamaEnv, Task,
+    parse_tasks, parse_trace, Action, AnswerKey, EnvError, Observation, Postcondition, SamyamaEnv,
+    Task, TraceEpisode,
 };
 use samyama_sdk::{GraphStore, QueryEngine};
 use serde_json::{json, Value};
@@ -393,4 +394,118 @@ fn the_documented_tasks_file_format_parses() {
     assert_eq!(tasks.len(), 3);
     assert_eq!(tasks[2].max_steps, Some(5));
     SamyamaEnv::new(snapshot(), tasks, 1).unwrap();
+}
+
+#[test]
+fn a_recorded_episode_replays_to_the_reward_it_earned() {
+    // One snapshot file for both runs: exporting the same graph twice does
+    // not give the same bytes, and a trace is pinned to the file it ran on.
+    let snap = snapshot();
+    let mut e = SamyamaEnv::new(snap.clone(), vec![knows(), deactivate()], 5).unwrap();
+
+    // A read task with partial credit, and a write task, recorded as they end.
+    e.reset(Some("knows")).unwrap();
+    e.step(q("MATCH (p:Person) RETURN p.name")).unwrap();
+    let partial = e.step(answer(&["Bob"])).unwrap().reward;
+    let read = e.record().unwrap();
+    assert_eq!(read.task_id, "knows");
+    assert_eq!(read.reward, Some(partial));
+    assert!((partial - 2.0 / 3.0).abs() < 1e-12);
+    assert_eq!(read.snapshot_sha256.as_deref(), Some(e.snapshot_sha256()));
+
+    e.reset(Some("deactivate")).unwrap();
+    e.step(q("MATCH (p:Person {name: 'Bob'}) SET p.active = false"))
+        .unwrap();
+    e.step(answer(&[])).unwrap();
+    let write = e.record().unwrap();
+    assert_eq!(write.reward, Some(1.0));
+
+    // Through text, the way a trace file carries them.
+    let text = [&read, &write]
+        .iter()
+        .map(|t| serde_json::to_string(t).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = parse_trace(&format!("# a comment\n\n{text}\n")).unwrap();
+    assert_eq!(
+        parsed.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+        [3, 4]
+    );
+
+    // A fresh environment, with a different seed, earns the same rewards.
+    let mut again = SamyamaEnv::new(snap, vec![knows(), deactivate()], 99).unwrap();
+    for ((_, ep), want) in parsed.iter().zip([partial, 1.0]) {
+        let r = again.replay(ep).unwrap();
+        assert!(r.finished);
+        assert_eq!(r.steps, ep.actions.len());
+        assert!((r.reward.unwrap() - want).abs() < 1e-12);
+    }
+    // The write was undone before the next replay, so replaying it twice works.
+    assert_eq!(again.replay(&parsed[1].1).unwrap().reward, Some(1.0));
+    assert_eq!(again.restores(), 1);
+}
+
+#[test]
+fn an_episode_still_running_records_no_reward_and_replays_unfinished() {
+    let snap = snapshot();
+    let mut e = SamyamaEnv::new(snap.clone(), vec![knows()], 1).unwrap();
+    assert!(e.record().is_none());
+    e.reset(None).unwrap();
+    e.step(q("RETURN 1")).unwrap();
+    let ep = e.record().unwrap();
+    assert_eq!(ep.reward, None);
+    let line = serde_json::to_string(&ep).unwrap();
+    assert!(!line.contains("reward"), "{line}");
+
+    let r = SamyamaEnv::new(snap, vec![knows()], 1)
+        .unwrap()
+        .replay(&ep)
+        .unwrap();
+    assert!(!r.finished);
+    assert_eq!(r.reward, None);
+}
+
+#[test]
+fn a_replay_refuses_another_snapshot_an_unknown_task_and_actions_after_the_end() {
+    let mut e = env(vec![knows()], 1);
+    let good = TraceEpisode {
+        task_id: "knows".into(),
+        actions: vec![answer(&["Bob", "Carol"])],
+        reward: Some(1.0),
+        snapshot_sha256: Some(e.snapshot_sha256().to_string()),
+    };
+    assert_eq!(e.replay(&good).unwrap().reward, Some(1.0));
+
+    let other = TraceEpisode {
+        snapshot_sha256: Some("0".repeat(64)),
+        ..good.clone()
+    };
+    let err = e.replay(&other).unwrap_err().to_string();
+    assert!(err.contains("not this one"), "{err}");
+
+    let unknown = TraceEpisode {
+        task_id: "nope".into(),
+        ..good.clone()
+    };
+    assert!(matches!(e.replay(&unknown), Err(EnvError::UnknownTask(_))));
+
+    let extra = TraceEpisode {
+        actions: vec![answer(&["Bob"]), q("RETURN 1")],
+        ..good.clone()
+    };
+    let err = e.replay(&extra).unwrap_err().to_string();
+    assert!(
+        err.contains("action 2 of 2 comes after the episode ended"),
+        "{err}"
+    );
+
+    // No digest recorded: replayed on trust, as an older trace would be.
+    let unpinned = TraceEpisode {
+        snapshot_sha256: None,
+        ..good
+    };
+    assert_eq!(e.replay(&unpinned).unwrap().reward, Some(1.0));
+
+    let err = parse_trace("{\"task_id\": \"x\"}\n").unwrap_err();
+    assert!(err.starts_with("trace line 1:"), "{err}");
 }
