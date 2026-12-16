@@ -567,6 +567,24 @@ impl Column {
 
     /// Whether this column is stored densely. Diagnostics and tests only --
     /// no caller should behave differently based on it.
+    /// A dense integer column as `(base, values, present)`, the layout the
+    /// vectorized kernels read ([`super::simd`], #1688): slot `i` is row
+    /// `base + i`. `None` for a sparse or non-integer column.
+    pub fn dense_i64(&self) -> Option<(usize, &[i64], &[u64])> {
+        match self {
+            Column::Int(ColumnData::Dense { base, values, present, .. }) => Some((*base, values, present)),
+            _ => None,
+        }
+    }
+
+    /// A dense float column as `(base, values, present)`; see [`Self::dense_i64`].
+    pub fn dense_f64(&self) -> Option<(usize, &[f64], &[u64])> {
+        match self {
+            Column::Float(ColumnData::Dense { base, values, present, .. }) => Some((*base, values, present)),
+            _ => None,
+        }
+    }
+
     pub fn is_dense(&self) -> bool {
         match self {
             Column::Int(m) | Column::DateTime(m) => matches!(m, ColumnData::Dense { .. }),
