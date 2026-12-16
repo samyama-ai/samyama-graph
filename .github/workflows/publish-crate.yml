@@ -260,6 +260,14 @@ jobs:
       # serves the attested bytes" below checks it on every release instead of
       # trusting it.
       #
+      # Written to RUNNER_TEMP, not the repo: the checksum file used to land at
+      # the repo root, which is the `samyama` package directory, so `cargo
+      # publish -p samyama` stopped on "1 files in the working directory contain
+      # changes that were not yet committed into git". v1.20.0 published the three
+      # crates under crates/ and then failed on the root crate for exactly this
+      # reason -- cargo checks dirtiness per package directory, so the leaves
+      # never saw it and the one crate that gates the other three did.
+      #
       # An explicit list, not a target/package/*.crate glob: rust-cache restores
       # target/, and a glob would attest whatever an earlier version left there.
       # Before authenticating, so it does not spend the crates.io token's clock.
@@ -270,19 +278,20 @@ jobs:
           set -euo pipefail
           V=$(cargo metadata --no-deps --format-version 1 \
                 | jq -r '.packages[] | select(.name == "samyama") | .version')
-          : > crates.sha256
+          SUMS="$RUNNER_TEMP/crates.sha256"
+          : > "$SUMS"
           for crate in $CRATES; do
             f="$crate-$V.crate"
             test -f "target/package/$f" || { echo "::error::target/package/$f was not packaged"; exit 1; }
-            (cd target/package && sha256sum "$f") >> crates.sha256
+            (cd target/package && sha256sum "$f") >> "$SUMS"
           done
-          cat crates.sha256
+          cat "$SUMS"
 
       - name: Attest every crate
         if: env.DRY_RUN != 'true'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-checksums: crates.sha256
+          subject-checksums: ${{ runner.temp }}/crates.sha256
 
       # Exchanges this job's GitHub OIDC identity for a 30-minute crates.io
       # token, scoped to the crates whose trusted-publisher settings name this
@@ -377,7 +386,7 @@ jobs:
               echo "::error::$file: attested $want, crates.io serves ${got:-nothing}"
               bad=1
             fi
-          done < crates.sha256
+          done < "$RUNNER_TEMP/crates.sha256"
           exit "$bad"
 
       - name: Dry run summary
