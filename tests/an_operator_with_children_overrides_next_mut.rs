@@ -45,11 +45,23 @@ use std::path::Path;
 /// Operators that hold an `OperatorBox` and do not override `next_mut`.
 const ALLOWED: usize = 2;
 
+/// `operator.rs` and every file of its `operator/` submodules (#2001),
+/// concatenated in a fixed order.
 fn source() -> String {
-    std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor/operator.rs"),
-    )
-    .expect("operator.rs")
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor");
+    let mut files = vec![dir.join("operator.rs")];
+    let mut subs: Vec<_> = std::fs::read_dir(dir.join("operator"))
+        .expect("operator/")
+        .map(|e| e.expect("dir entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    subs.sort();
+    files.extend(subs);
+    files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).expect("read operator source"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The body of `impl PhysicalOperator for <name>`, by brace matching.
