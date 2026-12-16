@@ -9139,6 +9139,32 @@ impl ExpandOperator {
         self
     }
 
+    /// Which halves of the type index this expand reads: `(outgoing, incoming)`.
+    ///
+    /// The walk's halves and the close's. **They are different questions.**
+    /// Asking only the first left a cyclic close whose direction wanted the
+    /// other half with an empty list: it skipped its test and did nothing, an
+    /// optimisation that compiles, looks implemented, and never runs. FinBench
+    /// CR-4's middle hop is `Outgoing` and its close needs `a`'s *incoming*
+    /// list, which is precisely that case (#1090). So the requirement is the
+    /// union.
+    fn type_index_halves(&self) -> (bool, bool) {
+        let (close_out, close_in) = match self.co_neighbour_var {
+            None => (false, false),
+            // The close runs `target -> co_var`, so an outgoing close is
+            // proved by `co_var`'s incoming list.
+            Some(_) => match self.co_neighbour_dir {
+                Direction::Outgoing => (false, true),
+                Direction::Incoming => (true, false),
+                Direction::Both => (true, true),
+            },
+        };
+        (
+            !matches!(self.direction, Direction::Incoming) || close_out,
+            !matches!(self.direction, Direction::Outgoing) || close_in,
+        )
+    }
+
     /// Rows after which the type index is worth its build.
     ///
     /// Below this the walk is cheaper than one pass over the adjacency; above
@@ -9163,18 +9189,7 @@ impl ExpandOperator {
     /// needs `a`'s *incoming* list, which is precisely that case (#1090). So
     /// the request is the union.
     fn type_index_pair(&self, t: u16, store: &GraphStore, build: bool) -> Option<TypeIndexPair> {
-        let (close_out, close_in) = match self.co_neighbour_var {
-            None => (false, false),
-            // The close runs `target -> co_var`, so an outgoing close is
-            // proved by `co_var`'s incoming list.
-            Some(_) => match self.co_neighbour_dir {
-                Direction::Outgoing => (false, true),
-                Direction::Incoming => (true, false),
-                Direction::Both => (true, true),
-            },
-        };
-        let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
-        let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
+        let (want_out, want_in) = self.type_index_halves();
         let fetch = |outgoing: bool| {
             if build {
                 store.type_adjacency(t, outgoing)
@@ -9483,7 +9498,22 @@ impl ExpandOperator {
             _ => None,
         };
         self.rows_seen += 1;
-        if self.type_index.is_none() && self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS {
+        // The threshold is there so a small query does not pay for a build.
+        // An index an earlier query already built costs nothing to use, so it
+        // is taken from the first row. Waiting cost a cyclic close the most:
+        // without the index each candidate walks its whole adjacency to find
+        // the closing edge, and on LDBC BI-17 the 512 rows before the switch
+        // were 25% of the query (1.7 s -> 1.27 s at SF1, #2248).
+        let already_built = self.type_index.is_none()
+            && self.rows_seen <= Self::TYPE_INDEX_AFTER_ROWS
+            && single_type.is_some_and(|t| {
+                let (out, inc) = self.type_index_halves();
+                (!out || store.type_adjacency_if_built(t, true).is_some())
+                    && (!inc || store.type_adjacency_if_built(t, false).is_some())
+            });
+        if self.type_index.is_none()
+            && (already_built || self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS)
+        {
             if let Some(t) = single_type {
                 self.type_index = Some(self.type_index_pair(t, store, true));
             }
@@ -9506,6 +9536,10 @@ impl ExpandOperator {
             (None, Some(t)) => self.type_index_pair(t, store, false),
             _ => None,
         };
+        #[cfg(test)]
+        if single_type.is_some() && typed.is_none() {
+            EXPAND_UNINDEXED_ROWS.with(|c| c.set(c.get() + 1));
+        }
         // Borrowed, not copied. These returned `Vec` and reached it with
         // `.to_vec()`, so taking the type-index fast path allocated and
         // memcpy'd the node's entire neighbour list once per input record --
@@ -14566,6 +14600,14 @@ impl<'s> SortKey<'s> {
             SortKey::Heap(parts) => parts,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows a single-type `ExpandOperator` walked without the type index. A
+    /// test of *when* the index is taken cannot see it in the answer, which is
+    /// the same either way.
+    static EXPAND_UNINDEXED_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -31664,6 +31706,78 @@ mod filter_sort_single_read {
         // Read inside a comprehension, where `n` may be bound to something else.
         assert!(!FilterOperator::new(input(), cypher_expr("any(n IN [1] WHERE n.p > 1)"))
             .retain_property_reads("n", "p"));
+    }
+}
+
+/// An expand takes a type index an earlier query already built from its
+/// first row, not after the build threshold (#2248).
+#[cfg(test)]
+mod expand_takes_a_built_type_index_at_once {
+    use super::*;
+    use crate::query::executor::QueryExecutor;
+    use crate::query::parser::parse_query;
+
+    /// `(count, rows walked without the type index)`.
+    fn run(store: &GraphStore, cypher: &str) -> (i64, u64) {
+        let q = parse_query(cypher).unwrap_or_else(|e| panic!("`{cypher}`: {e}"));
+        EXPAND_UNINDEXED_ROWS.with(|c| c.set(0));
+        let out = QueryExecutor::new(store).execute(&q).unwrap();
+        let walked = EXPAND_UNINDEXED_ROWS.with(|c| c.get());
+        match out.records[0].get("n") {
+            Some(Value::Property(PropertyValue::Integer(n))) => (*n, walked),
+            other => panic!("a count expected, got {other:?}"),
+        }
+    }
+
+    /// A ring of `KNOWS` where each person also knows the one two along, so
+    /// every three neighbours are a triangle, and `LIKES` noise that the
+    /// walk without the index has to step over.
+    fn ring() -> GraphStore {
+        const PEOPLE: usize = 600;
+        let mut store = GraphStore::new();
+        let ps: Vec<NodeId> = (0..PEOPLE).map(|_| store.create_node("P")).collect();
+        for (i, &p) in ps.iter().enumerate() {
+            store.set_node_property("default", p, "id", i as i64).unwrap();
+        }
+        for i in 0..PEOPLE {
+            store.create_edge(ps[i], ps[(i + 1) % PEOPLE], "KNOWS").unwrap();
+            store.create_edge(ps[i], ps[(i + 2) % PEOPLE], "KNOWS").unwrap();
+            for d in 3..6 {
+                store.create_edge(ps[i], ps[(i + d * 7) % PEOPLE], "LIKES").unwrap();
+            }
+        }
+        store
+    }
+
+    #[test]
+    fn a_second_run_of_a_cyclic_close_never_walks_without_the_index() {
+        let store = ring();
+        let cypher = "MATCH (a:P)-[:KNOWS]-(b:P)-[:KNOWS]-(c:P)-[:KNOWS]-(a) \
+                      WHERE a.id < b.id AND b.id < c.id RETURN count(a) AS n";
+        // Cold: nothing built, so the first rows walk and the threshold builds.
+        let (cold, cold_walked) = run(&store, cypher);
+        // Warm: the index is there, so no row should walk without it.
+        let (warm, warm_walked) = run(&store, cypher);
+        assert_eq!(cold, 600, "one triangle per three consecutive people");
+        assert_eq!(warm, cold);
+        assert!(cold_walked > 0, "the cold run should start without the index");
+        assert_eq!(warm_walked, 0, "a built index waited {warm_walked} rows to be used");
+    }
+
+    #[test]
+    fn a_query_too_small_for_the_threshold_still_builds_nothing() {
+        let store = ring();
+        // One anchor: a few rows, far under the threshold.
+        let (n, walked) =
+            run(&store, "MATCH (a:P {id: 7})-[:KNOWS]-(b:P) RETURN count(b) AS n");
+        assert_eq!(n, 4);
+        assert!(walked > 0);
+        let t = store.edge_type_id(&EdgeType::new("KNOWS")).expect("KNOWS is interned");
+        assert!(
+            store.type_adjacency_if_built(t, true).is_none()
+                && store.type_adjacency_if_built(t, false).is_none(),
+            "a small query must not pay for an index build"
+        );
     }
 }
 
