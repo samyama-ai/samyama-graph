@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use serde_json::{json, Map, Value as J};
 
 use super::{
-    cell, known, node_json, str_arg, McpServer, Nodes, Session, ToolError, ToolResult,
+    cell, known, node_json_raw, str_arg, McpServer, RenderOpts, Session, ToolError, ToolResult,
     INVALID_PARAMS,
 };
 use crate::graph::{GraphStore, Label, NodeId, PropertyValue};
@@ -98,6 +98,10 @@ pub(super) const ALL_ROWS: &str = "__all_rows";
 
 /// Whether the rows under [`ALL_ROWS`] are every row of the answer.
 pub(super) const ALL_ROWS_COMPLETE: &str = "__all_rows_complete";
+/// The first row, when it alone was over `inline_budget_bytes` and so left
+/// out of `rows` (#2549). A caller without a session gets it back, since it
+/// has no cursor to page it from.
+pub(super) const FIRST_ROW: &str = "__first_row";
 
 /// Parse [`CURSOR_BUDGET_ENV`], falling back to [`DEFAULT_CURSOR_BUDGET_BYTES`]
 /// when unset or invalid.
@@ -432,7 +436,7 @@ impl ResourceState {
 
 /// Every row of `batch` as JSON, up to the cursor limits, and whether that is
 /// all of them.
-pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, nodes: Nodes) -> (Vec<J>, bool) {
+pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, opts: RenderOpts) -> (Vec<J>, bool) {
     let mut rows = Vec::new();
     let mut bytes = 0usize;
     for record in &batch.records {
@@ -442,7 +446,7 @@ pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, nodes: Nodes) ->
         let row: Map<String, J> = batch
             .columns
             .iter()
-            .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, nodes))))
+            .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, opts))))
             .collect();
         let row = J::Object(row);
         bytes += row.to_string().len();
@@ -653,7 +657,7 @@ impl McpServer {
             },
             ["node", id] => {
                 let id = node_id(store, id).map_err(|e| not_found(uri, e))?;
-                Ok(node_json(id, store))
+                Ok(node_json_raw(id, store))
             }
             ["node", id, "provenance"] => {
                 let id = node_id(store, id).map_err(|e| not_found(uri, e))?;
@@ -739,6 +743,12 @@ impl McpServer {
     /// answer at it. An answer that was not cut is returned as it is.
     pub(super) fn attach_cursor(&self, mut answer: J, tool: &str, session: &mut Session) -> J {
         let Some(obj) = answer.as_object_mut() else { return answer };
+        if let Some(first) = obj.remove(FIRST_ROW) {
+            if !session.persistent {
+                obj.insert("rows".into(), J::Array(vec![first]));
+                obj.insert("returned".into(), json!(1));
+            }
+        }
         let complete = obj.remove(ALL_ROWS_COMPLETE).and_then(|v| v.as_bool()).unwrap_or(true);
         let Some(J::Array(rows)) = obj.remove(ALL_ROWS) else { return answer };
         let columns: Vec<String> = obj
@@ -840,7 +850,10 @@ fn label_schema(store: &GraphStore, label: &str) -> ToolResult {
         for (k, v) in &node.properties {
             let (types, samples) = props.entry(k.clone()).or_default();
             types.insert(type_name(v));
-            let sample = v.to_json();
+            let sample = match v {
+                PropertyValue::Vector(vec) => json!({"_vector_dims": vec.len()}),
+                _ => v.to_json(),
+            };
             if samples.len() < SAMPLES_PER_PROPERTY && !samples.contains(&sample) {
                 samples.push(sample);
             }
@@ -867,6 +880,7 @@ fn type_name(v: &PropertyValue) -> &'static str {
         PropertyValue::Null => "Null",
         PropertyValue::Array(_) => "List",
         PropertyValue::Map(_) => "Map",
+        PropertyValue::Vector(_) => "Vector",
         _ => "Other",
     }
 }

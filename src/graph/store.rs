@@ -7565,6 +7565,11 @@ NodeDeleted { id, .. } => {
         self.vector_index.index_names()
     }
 
+    /// True when `(label, property_key)` has a registered vector index.
+    pub fn has_vector_index(&self, label: &str, property_key: &str) -> bool {
+        self.vector_index.get_index(label, property_key).is_some()
+    }
+
     /// Search for nearest neighbors using a vector index
     pub fn vector_search(
         &self,
