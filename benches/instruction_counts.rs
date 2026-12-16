@@ -24,6 +24,13 @@
 //! weakly so that it can be replaced; this binary defines it (below), the keys
 //! are the same every run, and CI runs the suite twice and fails if any count
 //! moves by more than `run_to_run_pct` (0.2%).
+//!
+//! The other is thread scheduling. Snapshot import parses on the rayon pool
+//! and export splits with `rayon::join`; how the work is split and stolen, and
+//! how long idle workers spin, changed with every run (import moved 0.28%
+//! between two runs even with the seed fixed). Callgrind counts every thread,
+//! so the benchmarks run with `RAYON_NUM_THREADS=1`: what is counted is the
+//! work itself, not the scheduler.
 
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
@@ -257,7 +264,10 @@ library_benchmark_group!(
 );
 
 #[cfg(target_os = "linux")]
-main!(library_benchmark_groups = hot_loops);
+main!(
+    config = LibraryBenchmarkConfig::default().env("RAYON_NUM_THREADS", "1");
+    library_benchmark_groups = hot_loops
+);
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
