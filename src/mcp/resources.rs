@@ -98,6 +98,10 @@ pub(super) const ALL_ROWS: &str = "__all_rows";
 
 /// Whether the rows under [`ALL_ROWS`] are every row of the answer.
 pub(super) const ALL_ROWS_COMPLETE: &str = "__all_rows_complete";
+/// The first row, when it alone was over `inline_budget_bytes` and so left
+/// out of `rows` (#2549). A caller without a session gets it back, since it
+/// has no cursor to page it from.
+pub(super) const FIRST_ROW: &str = "__first_row";
 
 /// Parse [`CURSOR_BUDGET_ENV`], falling back to [`DEFAULT_CURSOR_BUDGET_BYTES`]
 /// when unset or invalid.
@@ -739,6 +743,12 @@ impl McpServer {
     /// answer at it. An answer that was not cut is returned as it is.
     pub(super) fn attach_cursor(&self, mut answer: J, tool: &str, session: &mut Session) -> J {
         let Some(obj) = answer.as_object_mut() else { return answer };
+        if let Some(first) = obj.remove(FIRST_ROW) {
+            if !session.persistent {
+                obj.insert("rows".into(), J::Array(vec![first]));
+                obj.insert("returned".into(), json!(1));
+            }
+        }
         let complete = obj.remove(ALL_ROWS_COMPLETE).and_then(|v| v.as_bool()).unwrap_or(true);
         let Some(J::Array(rows)) = obj.remove(ALL_ROWS) else { return answer };
         let columns: Vec<String> = obj

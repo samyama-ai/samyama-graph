@@ -643,3 +643,46 @@ fn prompts_get_refuses_each_bad_request_with_a_reason() {
         assert!(r["error"]["message"].as_str().unwrap().contains(says), "{params}: {r}");
     }
 }
+
+#[test]
+fn an_oversized_first_row_is_paged_from_the_cursor_in_a_session() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    let n = store.create_node("Paper");
+    store
+        .set_node_property("default", n, "abstract", crate::graph::PropertyValue::String("y".repeat(1800)))
+        .unwrap();
+    let s = McpServer::new(McpConfig { inline_budget_bytes: 200, ..McpConfig::default() });
+    let mut session = Session::persistent();
+    let (err, out) = call(&s, &mut session, &store, &engine, "graph_query_readonly",
+        json!({"cypher": "MATCH (p:Paper) RETURN p.abstract AS a"}));
+    assert!(!err, "{out}");
+    // In a session row 0 keeps to the budget and the cursor holds it.
+    assert_eq!(out["returned"], 0, "{out}");
+    assert!(out.get("__first_row").is_none(), "the internal key is removed: {out}");
+    let uri = out["resource_uri"].as_str().unwrap_or_else(|| panic!("a cursor: {out}"));
+    let page = read(&s, &mut session, &store, &engine, uri).unwrap();
+    assert_eq!(page["rows"][0]["a"].as_str().map(str::len), Some(1800), "the cursor keeps the text whole: {page}");
+}
+
+#[test]
+fn a_cursor_keeps_a_nodes_long_strings_whole() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    for i in 0..6 {
+        let n = store.create_node("Paper");
+        store
+            .set_node_property("default", n, "abstract", crate::graph::PropertyValue::String(format!("{i}").repeat(1500)))
+            .unwrap();
+    }
+    let s = McpServer::default();
+    let mut session = Session::persistent();
+    let (err, out) = call(&s, &mut session, &store, &engine, "graph_query_readonly", json!({"cypher": "MATCH (p:Paper) RETURN p"}));
+    assert!(!err, "{out}");
+    assert!(out["rows"][0]["p"]["properties"]["abstract"].as_str().unwrap().contains("…(truncated, 1500 bytes)"), "inline is cut: {out}");
+    let uri = out["resource_uri"].as_str().unwrap_or_else(|| panic!("a cursor: {out}"));
+    let page = read(&s, &mut session, &store, &engine, uri).unwrap();
+    for row in page["rows"].as_array().unwrap() {
+        assert_eq!(row["p"]["properties"]["abstract"].as_str().map(str::len), Some(1500), "paged whole: {page}");
+    }
+}

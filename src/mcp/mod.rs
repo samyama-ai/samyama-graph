@@ -1026,6 +1026,19 @@ impl McpServer {
             bytes += size;
             rows.push(row);
         }
+        // Row 0 over the budget: a caller with a session pages it from the
+        // cursor; one without gets it here, or it could not be read at all
+        // (`attach_cursor` decides and removes the key).
+        let first_row = match (&cut, rows.is_empty(), batch.records.first()) {
+            (Some(_), true, Some(record)) => Some(J::Object(
+                batch
+                    .columns
+                    .iter()
+                    .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, opts))))
+                    .collect(),
+            )),
+            _ => None,
+        };
         let mut out = json!({
             "columns": batch.columns,
             "row_count": total,
@@ -1033,11 +1046,15 @@ impl McpServer {
             "truncated": cut.is_some(),
             "rows": rows,
         });
+        if let Some(row) = first_row {
+            out[resources::FIRST_ROW] = row;
+        }
         if let Some(reason) = cut {
             out["truncated_by"] = json!(reason);
             // Every row, for `call_tool` to keep in a cursor (#2220); the
-            // key is removed before the answer is sent.
-            let (all, complete) = resources::all_rows(batch, store, opts);
+            // key is removed before the answer is sent. Strings are kept
+            // whole there: paging is how a client reads a long value.
+            let (all, complete) = resources::all_rows(batch, store, RenderOpts { truncate_strings: false, ..opts });
             out[resources::ALL_ROWS] = J::Array(all);
             out[resources::ALL_ROWS_COMPLETE] = json!(complete);
         }
@@ -1116,6 +1133,21 @@ impl RenderOpts {
             truncate_strings: false,
             allow_oversized_first_row: true,
         }
+    }
+}
+
+/// A value the query projected or computed (`RETURN n.abstract`,
+/// `collect(p.price)`): the caller asked for it by name, so a list of numbers
+/// and a long string stay whole. Only a vector-typed value is summarised.
+fn projected_value_json(v: &PropertyValue, opts: RenderOpts) -> J {
+    match v {
+        PropertyValue::Vector(vec) if !opts.include_vectors => json!({"_vector_dims": vec.len()}),
+        PropertyValue::Array(items) => J::Array(items.iter().map(|i| projected_value_json(i, opts)).collect()),
+        PropertyValue::Map(m) => {
+            let sorted: BTreeMap<&String, J> = m.iter().map(|(k, val)| (k, projected_value_json(val, opts))).collect();
+            J::Object(sorted.into_iter().map(|(k, val)| (k.clone(), val)).collect())
+        }
+        _ => v.to_json(),
     }
 }
 
@@ -1198,7 +1230,7 @@ fn cell(v: &Cell, store: &GraphStore, opts: RenderOpts) -> J {
             json!({"_id": id.as_u64(), "_type": ty.as_str(), "_start": s.as_u64(), "_end": t.as_u64(),
                    "properties": props})
         }
-        Cell::Property(p) => prop_value_json(p, false, opts),
+        Cell::Property(p) => projected_value_json(p, opts),
         Cell::List(items) => J::Array(items.iter().map(|i| cell(i, store, opts)).collect()),
         Cell::Map(m) => J::Object(m.iter().map(|(k, v)| (k.clone(), cell(v, store, opts))).collect()),
         other => crate::snapshot::results::cell_json(other),

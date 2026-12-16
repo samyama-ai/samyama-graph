@@ -1022,13 +1022,53 @@ fn first_row_does_not_bypass_inline_budget_bytes_and_long_strings_are_truncated(
     );
     assert!(!err, "{over}");
     assert_eq!(over["row_count"], 1);
-    assert_eq!(over["returned"], 0, "oversized Row 0 must not bypass inline_budget_bytes: {over}");
+    // Without a session there is no cursor to page it from, so the row comes
+    // back rather than an answer with nothing in it; the cut is still reported.
+    // (With a session the row is left out and paged from the cursor: see
+    // resources_tests::an_oversized_first_row_is_paged_from_the_cursor_in_a_session.)
+    assert_eq!(over["returned"], 1, "a session-less caller still gets row 0: {over}");
+    assert_eq!(over["rows"][0]["items"].as_array().map(Vec::len), Some(30));
     assert_eq!(over["truncated"], true);
     assert_eq!(over["truncated_by"], "inline_budget_bytes");
-    assert!(over["rows"].to_string().len() <= 180);
+    assert!(over.get("__first_row").is_none(), "the internal key is removed: {over}");
 
     // 3. graph_discover_schema still returns its single token-budgeted schema row whole.
     let (err, schema) = call(&tight, &store, &engine, "graph_discover_schema", json!({"token_budget": 500}));
     assert!(!err, "{schema}");
     assert_eq!(schema["returned"], 1);
+}
+
+#[test]
+fn a_list_the_query_builds_is_returned_whole_however_many_numbers_it_holds() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    engine
+        .execute_mut("UNWIND range(1, 40) AS i CREATE (:Product {price: toFloat(i) + 0.5})", &mut store, "default")
+        .unwrap();
+    let (err, out) = call(
+        &McpServer::default(),
+        &store,
+        &engine,
+        "graph_query_readonly",
+        json!({"cypher": "MATCH (p:Product) RETURN collect(p.price) AS prices"}),
+    );
+    assert!(!err, "{out}");
+    let prices = out["rows"][0]["prices"].as_array().unwrap_or_else(|| panic!("40 prices, not a vector summary: {out}"));
+    assert_eq!(prices.len(), 40);
+    assert!(prices.contains(&json!(1.5)) && prices.contains(&json!(40.5)), "{out}");
+}
+
+#[test]
+fn a_long_string_the_query_projects_is_returned_whole() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    let n = store.create_node("Paper");
+    store.set_node_property("default", n, "abstract", PropertyValue::String("x".repeat(1800))).unwrap();
+    let s = McpServer::default();
+    let (err, out) = call(&s, &store, &engine, "graph_query_readonly", json!({"cypher": "MATCH (p:Paper) RETURN p.abstract AS a"}));
+    assert!(!err, "{out}");
+    assert_eq!(out["rows"][0]["a"].as_str().map(str::len), Some(1800), "{out}");
+    // Inside a whole node it is still cut, so a node stays small.
+    let (_, node) = call(&s, &store, &engine, "graph_query_readonly", json!({"cypher": "MATCH (p:Paper) RETURN p"}));
+    assert!(node["rows"][0]["p"]["properties"]["abstract"].as_str().unwrap().contains("…(truncated, 1800 bytes)"), "{node}");
 }

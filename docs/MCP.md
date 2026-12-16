@@ -127,21 +127,27 @@ an error that says so, and `graph_run_algorithm` refuses algorithms the
 catalogue marks as writing (`algo.node2vec`, `algo.fastRP`, ...).
 
 **Bounded answers.** A result is cut to `max_rows` rows, then to
-`inline_budget_bytes` of JSON -- including the first row on data tools (only
-`graph_discover_schema`, which enforces its own `token_budget`, and explicit
-`include_vectors: true` requests may return a single row past
-`inline_budget_bytes`). Every answer says how many rows there were
+`inline_budget_bytes` of JSON -- including the first row on data tools, which
+a session then pages from the answer's cursor. A caller without a session has
+no cursor, so it still gets that first row (marked `truncated`) rather than
+nothing. `graph_discover_schema`, which enforces its own `token_budget`, and
+explicit `include_vectors: true` requests may return a single row past
+`inline_budget_bytes`. Every answer says how many rows there were
 (`row_count`), how many it carries (`returned`), whether it was cut
 (`truncated`) and by which limit (`truncated_by`). Nodes come back as
 `{_id, _labels, properties}` and relationships as
-`{_id, _type, _start, _end, properties}`. In tool answers, vector and embedding
-properties (`PropertyValue::Vector`, vector-indexed float lists, and float
-arrays of 32 or more dimensions) are elided as `{"_vector_dims": n}` instead of
-emitting thousands of floats, and string properties longer than 1,024 bytes are
-cut at a UTF-8 character boundary with `"…(truncated, N bytes)"`. Raw vectors
-and full untruncated properties are returned only on explicit request: reading
-`samyama://default/node/{id}`, or passing `include_vectors: true` to a query,
-lookup, traversal or hybrid search tool. An algorithm's rows carry compact nodes
+`{_id, _type, _start, _end, properties}`. In tool answers, a node's or
+relationship's vector and embedding properties (`PropertyValue::Vector`,
+vector-indexed float lists, and float arrays of 32 or more dimensions) are
+elided as `{"_vector_dims": n}` instead of emitting thousands of floats, and
+its string properties longer than 1,024 bytes are cut at a UTF-8 character
+boundary with `"…(truncated, N bytes)"`. A value the query returns by name
+(`RETURN p.abstract`, `collect(p.price)`) is returned whole; only a
+vector-typed value is elided there. A cut answer's cursor keeps strings whole,
+so paging it reads them in full. Raw vectors are returned on explicit request:
+reading `samyama://default/node/{id}` (which also returns every string whole),
+or passing `include_vectors: true` to a query, lookup, traversal or hybrid
+search tool. An algorithm's rows carry compact nodes
 (`{_id, _labels}` and the first of `name`, `title`, `id`), so the budget holds
 many of them rather than a few, and a centrality ranking comes highest score
 first. On a 31,128-node graph `algo.pageRank` returns the top 20 in about 5 KB.
