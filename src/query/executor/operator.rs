@@ -92,6 +92,30 @@ use ndarray::Array1;
 /// resource limits must not be classified two different ways.
 ///
 /// Everything else keeps the class it had.
+/// The node a `CREATE` updates instead of making a new one, when a key it
+/// gives is held under a unique constraint declared
+/// `OPTIONS {onDuplicate: 'update'}` (#2176). The update is applied here --
+/// labels added, properties set, each a new version of the node -- and the
+/// node returned for the caller to bind. `None`: create as usual.
+fn create_as_update(
+    store: &mut GraphStore,
+    tenant_id: &str,
+    labels: &[Label],
+    literal: &HashMap<String, PropertyValue>,
+    evaluated: &HashMap<String, PropertyValue>,
+) -> ExecutionResult<Option<NodeId>> {
+    let properties = || literal.iter().chain(evaluated.iter());
+    let target = store
+        .upsert_target(labels, properties())
+        .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
+    if let Some(node_id) = target {
+        store
+            .upsert_node(tenant_id, node_id, labels, properties())
+            .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
+    }
+    Ok(target)
+}
+
 fn write_error(e: crate::graph::GraphError) -> ExecutionError {
     if matches!(e, crate::graph::GraphError::QuotaExceeded(_)) {
         return ExecutionError::Coded {
@@ -7652,38 +7676,18 @@ impl NodeScanOperator {
         } else if self.labels.len() == 1 {
             self.node_ids = store.node_ids_by_label(&self.labels[0], self.early_limit);
         } else {
-            // Intersection, driven from the *smallest* label set: the answer
-            // is a subset of it, so every other label can only remove. That
-            // also makes this cheaper than the union it replaces, which always
-            // walked all of them.
+            // Intersection: the answer is a subset of the smallest label, so
+            // every other label can only remove. Done on the label bitmaps
+            // (#2488), smallest first, rather than by collecting each label
+            // into a `Vec` and all but one into a `HashSet`.
             //
-            // `early_limit` counts nodes that actually match. The union
-            // counted insertions, so with a LIMIT it could stop before finding
-            // any node carrying all the labels.
-            let mut sets: Vec<Vec<NodeId>> = self
-                .labels
-                .iter()
-                .map(|l| store.node_ids_by_label(l, None))
-                .collect();
-            sets.sort_unstable_by_key(|v| v.len());
-            let (smallest, rest) = sets.split_first().expect("labels.len() > 1");
-            // The driving set is whichever label is smallest, and with no limit
-            // the final sort below fixes the order anyway. With one, the prefix
-            // taken here is the answer, so it has to be a prefix of the same
-            // ascending order the unlimited scan produces (#1364).
-            let mut smallest = smallest.clone();
-            if self.early_limit.is_some() {
-                smallest.sort_unstable_by_key(|id| id.as_u64());
-            }
-            let rest: Vec<HashSet<NodeId>> =
-                rest.iter().map(|v| v.iter().copied().collect()).collect();
-            let cap = self.early_limit.unwrap_or(usize::MAX);
-            self.node_ids = smallest
-                .iter()
-                .copied()
-                .filter(|id| rest.iter().all(|s| s.contains(id)))
-                .take(cap)
-                .collect();
+            // `early_limit` counts nodes that actually match. The union this
+            // once was counted insertions, so with a LIMIT it could stop before
+            // finding any node carrying all the labels. And the prefix taken
+            // under a limit is the answer, so it is a prefix of the same
+            // ascending order the unlimited scan produces (#1364): the store
+            // returns ascending ids either way.
+            self.node_ids = store.node_ids_with_all_labels(&self.labels, self.early_limit);
         }
 
         // Sort only when no early_limit (preserves cache locality on full scans).
@@ -9144,6 +9148,32 @@ impl ExpandOperator {
         self
     }
 
+    /// Which halves of the type index this expand reads: `(outgoing, incoming)`.
+    ///
+    /// The walk's halves and the close's. **They are different questions.**
+    /// Asking only the first left a cyclic close whose direction wanted the
+    /// other half with an empty list: it skipped its test and did nothing, an
+    /// optimisation that compiles, looks implemented, and never runs. FinBench
+    /// CR-4's middle hop is `Outgoing` and its close needs `a`'s *incoming*
+    /// list, which is precisely that case (#1090). So the requirement is the
+    /// union.
+    fn type_index_halves(&self) -> (bool, bool) {
+        let (close_out, close_in) = match self.co_neighbour_var {
+            None => (false, false),
+            // The close runs `target -> co_var`, so an outgoing close is
+            // proved by `co_var`'s incoming list.
+            Some(_) => match self.co_neighbour_dir {
+                Direction::Outgoing => (false, true),
+                Direction::Incoming => (true, false),
+                Direction::Both => (true, true),
+            },
+        };
+        (
+            !matches!(self.direction, Direction::Incoming) || close_out,
+            !matches!(self.direction, Direction::Outgoing) || close_in,
+        )
+    }
+
     /// Rows after which the type index is worth its build.
     ///
     /// Below this the walk is cheaper than one pass over the adjacency; above
@@ -9168,18 +9198,7 @@ impl ExpandOperator {
     /// needs `a`'s *incoming* list, which is precisely that case (#1090). So
     /// the request is the union.
     fn type_index_pair(&self, t: u16, store: &GraphStore, build: bool) -> Option<TypeIndexPair> {
-        let (close_out, close_in) = match self.co_neighbour_var {
-            None => (false, false),
-            // The close runs `target -> co_var`, so an outgoing close is
-            // proved by `co_var`'s incoming list.
-            Some(_) => match self.co_neighbour_dir {
-                Direction::Outgoing => (false, true),
-                Direction::Incoming => (true, false),
-                Direction::Both => (true, true),
-            },
-        };
-        let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
-        let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
+        let (want_out, want_in) = self.type_index_halves();
         let fetch = |outgoing: bool| {
             if build {
                 store.type_adjacency(t, outgoing)
@@ -9429,14 +9448,19 @@ impl ExpandOperator {
         // label. Measured, that grows 10.2 -> 36.7 ns per candidate edge as the
         // label goes from 300k to 1.2M nodes — 35% of the whole traversal —
         // while the storage walk under it stays flat (#730).
-        let label_sets: Option<Vec<std::sync::Arc<Vec<u64>>>> =
+        //
+        // Since #2488 the set is the label index's own `NodeIdSet`, borrowed
+        // rather than cloned into a derived bitset: no hash, and no rebuild
+        // after a label changes. A dense label still answers from a bitset,
+        // one the set updates on every write rather than one rebuilt here.
+        let label_sets: Option<Vec<&crate::graph::NodeIdSet>> =
             if self.target_labels.is_empty() {
                 None
             } else {
                 Some(
                     self.target_labels
                         .iter()
-                        .map(|l| store.label_bitset(l))
+                        .map(|l| store.nodes_with_label(l))
                         .collect::<Option<Vec<_>>>()
                         .unwrap_or_default(),
                 )
@@ -9483,7 +9507,22 @@ impl ExpandOperator {
             _ => None,
         };
         self.rows_seen += 1;
-        if self.type_index.is_none() && self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS {
+        // The threshold is there so a small query does not pay for a build.
+        // An index an earlier query already built costs nothing to use, so it
+        // is taken from the first row. Waiting cost a cyclic close the most:
+        // without the index each candidate walks its whole adjacency to find
+        // the closing edge, and on LDBC BI-17 the 512 rows before the switch
+        // were 25% of the query (1.7 s -> 1.27 s at SF1, #2248).
+        let already_built = self.type_index.is_none()
+            && self.rows_seen <= Self::TYPE_INDEX_AFTER_ROWS
+            && single_type.is_some_and(|t| {
+                let (out, inc) = self.type_index_halves();
+                (!out || store.type_adjacency_if_built(t, true).is_some())
+                    && (!inc || store.type_adjacency_if_built(t, false).is_some())
+            });
+        if self.type_index.is_none()
+            && (already_built || self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS)
+        {
             if let Some(t) = single_type {
                 self.type_index = Some(self.type_index_pair(t, store, true));
             }
@@ -9506,6 +9545,10 @@ impl ExpandOperator {
             (None, Some(t)) => self.type_index_pair(t, store, false),
             _ => None,
         };
+        #[cfg(test)]
+        if single_type.is_some() && typed.is_none() {
+            EXPAND_UNINDEXED_ROWS.with(|c| c.set(c.get() + 1));
+        }
         // Borrowed, not copied. These returned `Vec` and reached it with
         // `.to_vec()`, so taking the type-index fast path allocated and
         // memcpy'd the node's entire neighbour list once per input record --
@@ -9633,7 +9676,7 @@ impl ExpandOperator {
                 Some(sets) if sets.len() < self.target_labels.len() => false,
                 Some(sets) => sets
                     .iter()
-                    .all(|s| GraphStore::bitset_contains(s, target)),
+                    .all(|s| s.contains(&target)),
             };
             if !label_ok {
                 return false;
@@ -14156,23 +14199,20 @@ impl AdjacencyCountAggregateOperator {
         // O(degree) rather than O(1), which is what a correct answer costs --
         // and still cheaper than materialising a row per edge.
         //
-        // The probe reads the **dense label bitset**, not the label's
-        // `HashSet<NodeId>` (#1812). It is one membership test per edge
-        // walked, so the probe's own cost is multiplied by the edge count:
-        // `label_index` is a `std::collections::HashSet`, whose hasher is
-        // SipHash, and at a billion edges that hash *is* the query. The bitset
-        // is a shift and a mask over a cached `Arc<Vec<u64>>`, it is the same
+        // The probe reads the label's `NodeIdSet`, never a hash set (#1812,
+        // #2488). It is one membership test per edge walked, so the probe's
+        // own cost is multiplied by the edge count: a SipHash'd `HashSet`
+        // probe at a billion edges *is* the query. On a dense label the set
+        // answers from a plain bitset kept in step with its bitmap, a shift
+        // and a mask; on a sparse one, from the bitmap. It is the same
         // structure the expand's membership test and `node_ids_by_label`
-        // already read, and it carries the same contract -- `None` means no
-        // node carries the label, which matches nothing, not "no label
-        // required" (#520). It is fetched once per grouped node, outside the
-        // walk, so the lock and the `Arc` clone are charged per node rather
-        // than per edge.
-        let Some(members) = store.label_bitset(label) else {
+        // read, and it carries the same contract -- `None` means no node
+        // carries the label, which matches nothing, not "no label required"
+        // (#520). It is fetched once per grouped node, outside the walk.
+        let Some(members) = store.nodes_with_label(label) else {
             // No node carries the label, so nothing matches.
             return 0;
         };
-        let members = members.as_slice();
         // `Some(&[])` matches no edge; a wildcard would be `None`, which is not
         // what an unknown edge type means (#520).
         let type_ids: Vec<u16> = store.edge_type_id(&self.edge_type).into_iter().collect();
@@ -14182,26 +14222,26 @@ impl AdjacencyCountAggregateOperator {
         match self.direction {
             Direction::Outgoing => {
                 store.for_each_outgoing_neighbor(node_id, filter, |target, _| {
-                    if GraphStore::bitset_contains(members, target) {
+                    if members.contains(&target) {
                         count += 1;
                     }
                 });
             }
             Direction::Incoming => {
                 store.for_each_incoming_neighbor(node_id, filter, |source, _| {
-                    if GraphStore::bitset_contains(members, source) {
+                    if members.contains(&source) {
                         count += 1;
                     }
                 });
             }
             Direction::Both => {
                 store.for_each_outgoing_neighbor(node_id, filter, |target, _| {
-                    if GraphStore::bitset_contains(members, target) {
+                    if members.contains(&target) {
                         count += 1;
                     }
                 });
                 store.for_each_incoming_neighbor(node_id, filter, |source, _| {
-                    if GraphStore::bitset_contains(members, source) {
+                    if members.contains(&source) {
                         count += 1;
                     }
                 });
@@ -14694,6 +14734,14 @@ impl<'s> SortKey<'s> {
             SortKey::Heap(parts) => parts,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows a single-type `ExpandOperator` walked without the type index. A
+    /// test of *when* the index is taken cannot see it in the answer, which is
+    /// the same either way.
+    static EXPAND_UNINDEXED_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -16962,18 +17010,12 @@ impl PhysicalOperator for CreateNodeOperator {
             // WithSkipLimit1 [1], WithSkipLimit2 [2]).
             let mut scope = Record::new();
             for (labels, properties, variable, property_exprs) in &self.nodes_to_create {
-                // The whole label set at once, which for `CREATE ({...})` is
-                // empty. Passing a "primary" label meant an unlabelled node was
-                // created with `Label("")` (#625).
-                // Refused before the node exists, not after it fails to persist: a
-                // quota breach is a rejected write, not a durability failure (#1483).
-                store.admit_node().map_err(write_error)?;
-                let node_id = store.create_node_with_labels(labels.iter().cloned());
-
                 // With no input row, only the nodes this CREATE has made so far are
                 // bound. Anything else a value refers to is an error rather than a
                 // silent null -- quietly storing nothing for a property is the failure
-                // this check exists to remove.
+                // this check exists to remove. Evaluated before the node exists: the
+                // node being created is not in `scope`, so nothing here can read it,
+                // and the values decide whether a node is created at all (#2176).
                 let mut evaluated: HashMap<String, PropertyValue> = HashMap::new();
                 if let Some(exprs) = property_exprs {
                     for (key, expr) in exprs {
@@ -16982,7 +17024,6 @@ impl PhysicalOperator for CreateNodeOperator {
                                 evaluated.insert(key.clone(), p);
                             }
                             None => {
-                                let _ = store.delete_node(tenant_id, node_id);
                                 return Err(ExecutionError::RuntimeError(format!(
                                     "CREATE property `{key}` refers to a variable that is not bound here; bind it first with MATCH, WITH or UNWIND"
                                 )));
@@ -16990,6 +17031,26 @@ impl PhysicalOperator for CreateNodeOperator {
                         }
                     }
                 }
+
+                // A key held under an `onDuplicate: 'update'` constraint: the
+                // holder is updated and bound in place of a new node (#2176).
+                if let Some(node_id) =
+                    create_as_update(store, tenant_id, labels, properties, &evaluated)?
+                {
+                    if let Some(v) = variable {
+                        scope.bind(v.clone(), Value::NodeRef(node_id));
+                    }
+                    self.created_nodes.push((node_id, variable.clone()));
+                    continue;
+                }
+
+                // The whole label set at once, which for `CREATE ({...})` is
+                // empty. Passing a "primary" label meant an unlabelled node was
+                // created with `Label("")` (#625).
+                // Refused before the node exists, not after it fails to persist: a
+                // quota breach is a rejected write, not a durability failure (#1483).
+                store.admit_node().map_err(write_error)?;
+                let node_id = store.create_node_with_labels(labels.iter().cloned());
 
                 // Set properties using store.set_node_property to trigger indexing
                 for (key, value) in properties.iter().chain(evaluated.iter()) {
@@ -17466,12 +17527,28 @@ impl PhysicalOperator for CompositeCreateIndexOperator {
 pub struct CreateConstraintOperator {
     label: Label,
     property: String,
+    on_duplicate: Option<crate::query::ast::OnDuplicate>,
     executed: bool,
 }
 
 impl CreateConstraintOperator {
     pub fn new(label: Label, property: String) -> Self {
-        Self { label, property, executed: false }
+        Self {
+            label,
+            property,
+            on_duplicate: None,
+            executed: false,
+        }
+    }
+
+    /// `OPTIONS {onDuplicate: ...}` from the DDL (#2176). `None` leaves an
+    /// existing constraint's mode alone.
+    pub fn with_on_duplicate(
+        mut self,
+        on_duplicate: Option<crate::query::ast::OnDuplicate>,
+    ) -> Self {
+        self.on_duplicate = on_duplicate;
+        self
     }
 }
 
@@ -17494,6 +17571,15 @@ impl PhysicalOperator for CreateConstraintOperator {
         store
             .create_unique_constraint(&self.label, &self.property)
             .map_err(ExecutionError::RuntimeError)?;
+        if let Some(mode) = self.on_duplicate {
+            store
+                .set_unique_constraint_on_duplicate(
+                    &self.label,
+                    &self.property,
+                    mode == crate::query::ast::OnDuplicate::Update,
+                )
+                .map_err(ExecutionError::RuntimeError)?;
+        }
 
         self.executed = true;
         Ok(Some(Record::new()))
@@ -17510,7 +17596,14 @@ impl PhysicalOperator for CreateConstraintOperator {
     fn describe(&self) -> OperatorDescription {
         OperatorDescription {
             name: "CreateConstraint".to_string(),
-            details: format!("UNIQUE :{}({})", self.label.as_str(), self.property),
+            details: match self.on_duplicate {
+                Some(crate::query::ast::OnDuplicate::Update) => format!(
+                    "UNIQUE :{}({}) ON DUPLICATE UPDATE",
+                    self.label.as_str(),
+                    self.property
+                ),
+                _ => format!("UNIQUE :{}({})", self.label.as_str(), self.property),
+            },
             children: Vec::new(),
         }
     }
@@ -18761,13 +18854,10 @@ impl PhysicalOperator for MatchCreateEdgeOperator {
                 // edge wiring below then treats it exactly like a matched variable.
                 let mut record = record;
                 for (handle, labels, properties, property_exprs) in &self.nodes_to_create {
-                    // Refused before the node exists, not after it fails to persist: a
-                    // quota breach is a rejected write, not a durability failure (#1483).
-                    store.admit_node().map_err(write_error)?;
-                    let node_id = store.create_node_with_labels(labels.iter().cloned());
                     // Non-literal property values (`{id: row.id}`) are evaluated against
                     // this row, so each created node gets the value belonging to its own
-                    // match rather than a constant.
+                    // match rather than a constant. Before the node exists, because the
+                    // values decide whether one is created (#2176).
                     let mut evaluated: HashMap<String, PropertyValue> = HashMap::new();
                     if let Some(exprs) = property_exprs {
                         for (key, expr) in exprs {
@@ -18786,6 +18876,21 @@ impl PhysicalOperator for MatchCreateEdgeOperator {
                             evaluated.insert(key.clone(), pv);
                         }
                     }
+                    // A key held under an `onDuplicate: 'update'` constraint: the
+                    // holder is updated and bound for this row (#2176).
+                    if let Some(node_id) =
+                        create_as_update(store, tenant_id, labels, properties, &evaluated)?
+                    {
+                        if let Some(node) = store.get_node(node_id) {
+                            record
+                                .bind(handle.clone(), Value::Node(node_id, Box::new(node.clone())));
+                        }
+                        continue;
+                    }
+                    // Refused before the node exists, not after it fails to persist: a
+                    // quota breach is a rejected write, not a durability failure (#1483).
+                    store.admit_node().map_err(write_error)?;
+                    let node_id = store.create_node_with_labels(labels.iter().cloned());
                     for (key, value) in properties.iter().chain(evaluated.iter()) {
                         if let Err(e) = store.set_node_property(tenant_id, node_id, key.clone(), value.clone())
                         {
@@ -22272,6 +22377,49 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// `algo.structural.spatialLouvain({structure, bins, edgeType})` -- Louvain
+    /// against a null model that expects near nodes to link more (#2037).
+    ///
+    /// One row per positioned node: `node, communityId, modularity`, as
+    /// `algo.louvain` yields them; `modularity` is the partition's spatial
+    /// modularity, the same on every row, null with no relationships. `bins`
+    /// (default 20) is how many distance bands the deterrence is measured in.
+    fn execute_structural_spatial_louvain(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{spatial_communities, Structure};
+        /// Bands the deterrence is measured in, by default: enough to follow
+        /// the fall-off, few enough that each holds pairs to measure.
+        const DEFAULT_BINS: i64 = 20;
+        /// More bands than this leaves most of them empty on any graph the
+        /// node limit allows.
+        const MAX_BINS: i64 = 1000;
+        let (config, structure) = self.structural_config(&["bins", "edgeType", "structure"])?;
+        let bins = match config.get("bins") {
+            None => DEFAULT_BINS,
+            Some(PropertyValue::Integer(b)) if (1..=MAX_BINS).contains(b) => *b,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `bins` must be an integer from 1 to {MAX_BINS}, got {other:?}",
+                    self.name
+                )))
+            }
+        } as usize;
+        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let structure = Structure::resolve(store, structure.as_deref())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let (rows, modularity) = spatial_communities(&structure, &view, bins)
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let q = Value::Property(modularity.map_or(PropertyValue::Null, PropertyValue::Float));
+        for (id, community) in rows {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "node", id.as_u64());
+            rec.bind("communityId".to_string(), Value::Property(PropertyValue::Integer(community as i64)));
+            rec.bind("modularity".to_string(), q.clone());
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
     /// `algo.structural.stress({structure, radius, edgeType, limit})` -- pairs
     /// close in space but far apart in the graph (#2037).
     ///
@@ -25083,6 +25231,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "graphrag" | "retrieve" => self.execute_graphrag(store)?,
                 "structural.astar" => self.execute_structural_astar(store)?,
                 "structural.stress" => self.execute_structural_stress(store)?,
+                "structural.spatiallouvain" => self.execute_structural_spatial_louvain(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -25230,6 +25379,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "graphrag" | "retrieve" => self.execute_graphrag(store)?,
                 "structural.astar" => self.execute_structural_astar(store)?,
                 "structural.stress" => self.execute_structural_stress(store)?,
+                "structural.spatiallouvain" => self.execute_structural_spatial_louvain(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -31683,6 +31833,78 @@ mod filter_sort_single_read {
         // Read inside a comprehension, where `n` may be bound to something else.
         assert!(!FilterOperator::new(input(), cypher_expr("any(n IN [1] WHERE n.p > 1)"))
             .retain_property_reads("n", "p"));
+    }
+}
+
+/// An expand takes a type index an earlier query already built from its
+/// first row, not after the build threshold (#2248).
+#[cfg(test)]
+mod expand_takes_a_built_type_index_at_once {
+    use super::*;
+    use crate::query::executor::QueryExecutor;
+    use crate::query::parser::parse_query;
+
+    /// `(count, rows walked without the type index)`.
+    fn run(store: &GraphStore, cypher: &str) -> (i64, u64) {
+        let q = parse_query(cypher).unwrap_or_else(|e| panic!("`{cypher}`: {e}"));
+        EXPAND_UNINDEXED_ROWS.with(|c| c.set(0));
+        let out = QueryExecutor::new(store).execute(&q).unwrap();
+        let walked = EXPAND_UNINDEXED_ROWS.with(|c| c.get());
+        match out.records[0].get("n") {
+            Some(Value::Property(PropertyValue::Integer(n))) => (*n, walked),
+            other => panic!("a count expected, got {other:?}"),
+        }
+    }
+
+    /// A ring of `KNOWS` where each person also knows the one two along, so
+    /// every three neighbours are a triangle, and `LIKES` noise that the
+    /// walk without the index has to step over.
+    fn ring() -> GraphStore {
+        const PEOPLE: usize = 600;
+        let mut store = GraphStore::new();
+        let ps: Vec<NodeId> = (0..PEOPLE).map(|_| store.create_node("P")).collect();
+        for (i, &p) in ps.iter().enumerate() {
+            store.set_node_property("default", p, "id", i as i64).unwrap();
+        }
+        for i in 0..PEOPLE {
+            store.create_edge(ps[i], ps[(i + 1) % PEOPLE], "KNOWS").unwrap();
+            store.create_edge(ps[i], ps[(i + 2) % PEOPLE], "KNOWS").unwrap();
+            for d in 3..6 {
+                store.create_edge(ps[i], ps[(i + d * 7) % PEOPLE], "LIKES").unwrap();
+            }
+        }
+        store
+    }
+
+    #[test]
+    fn a_second_run_of_a_cyclic_close_never_walks_without_the_index() {
+        let store = ring();
+        let cypher = "MATCH (a:P)-[:KNOWS]-(b:P)-[:KNOWS]-(c:P)-[:KNOWS]-(a) \
+                      WHERE a.id < b.id AND b.id < c.id RETURN count(a) AS n";
+        // Cold: nothing built, so the first rows walk and the threshold builds.
+        let (cold, cold_walked) = run(&store, cypher);
+        // Warm: the index is there, so no row should walk without it.
+        let (warm, warm_walked) = run(&store, cypher);
+        assert_eq!(cold, 600, "one triangle per three consecutive people");
+        assert_eq!(warm, cold);
+        assert!(cold_walked > 0, "the cold run should start without the index");
+        assert_eq!(warm_walked, 0, "a built index waited {warm_walked} rows to be used");
+    }
+
+    #[test]
+    fn a_query_too_small_for_the_threshold_still_builds_nothing() {
+        let store = ring();
+        // One anchor: a few rows, far under the threshold.
+        let (n, walked) =
+            run(&store, "MATCH (a:P {id: 7})-[:KNOWS]-(b:P) RETURN count(b) AS n");
+        assert_eq!(n, 4);
+        assert!(walked > 0);
+        let t = store.edge_type_id(&EdgeType::new("KNOWS")).expect("KNOWS is interned");
+        assert!(
+            store.type_adjacency_if_built(t, true).is_none()
+                && store.type_adjacency_if_built(t, false).is_none(),
+            "a small query must not pay for an index build"
+        );
     }
 }
 

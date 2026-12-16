@@ -155,8 +155,8 @@ show_constraints_stmt = { ^"SHOW" ~ ^"CONSTRAINTS" }
 create_constraint_stmt = { ^"CREATE" ~ ^"CONSTRAINT" ~ (constraint_modern | constraint_legacy) }
 // Neo4j 4+/5 form. The optional name must not swallow the `IF` or `FOR` keyword, and is
 // kept in its own rule so it is not mistaken for the pattern variable.
-constraint_modern = { constraint_name? ~ if_not_exists? ~ ^"FOR" ~ "(" ~ variable ~ ":" ~ label ~ ")" ~ ^"REQUIRE" ~ property_access ~ ^"IS" ~ ^"UNIQUE" }
-constraint_legacy = { ^"ON" ~ "(" ~ variable ~ ":" ~ label ~ ")" ~ ^"ASSERT" ~ property_access ~ ^"IS" ~ ^"UNIQUE" }
+constraint_modern = { constraint_name? ~ if_not_exists? ~ ^"FOR" ~ "(" ~ variable ~ ":" ~ label ~ ")" ~ ^"REQUIRE" ~ property_access ~ ^"IS" ~ ^"UNIQUE" ~ options? }
+constraint_legacy = { ^"ON" ~ "(" ~ variable ~ ":" ~ label ~ ")" ~ ^"ASSERT" ~ property_access ~ ^"IS" ~ ^"UNIQUE" ~ options? }
 constraint_name = @{ !(^"IF" ~ !(ASCII_ALPHANUMERIC | "_")) ~ !(^"FOR" ~ !(ASCII_ALPHANUMERIC | "_")) ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 if_not_exists = { ^"IF" ~ ^"NOT" ~ ^"EXISTS" }
 options = { ^"OPTIONS" ~ "{" ~ property_list? ~ "}" }
@@ -269,7 +269,10 @@ remove_clause = { ^"REMOVE" ~ remove_item ~ ("," ~ remove_item)* }
 // error rather than a partial effect.
 remove_item = { property_access | variable ~ (":" ~ label)+ }
 return_clause = { ^"RETURN" ~ distinct? ~ return_items }
-distinct = { ^"DISTINCT" }
+// Atomic with a word boundary (#2359): `RETURN DISTINCTn` returns the variable
+// `DISTINCTn`. `DISTINCT` is optional, so without the boundary it took the
+// first eight letters and left `n`, and the query meant something else.
+distinct = @{ ^"DISTINCT" ~ !(ASCII_ALPHANUMERIC | "_") }
 order_by_clause = { ^"ORDER" ~ ^"BY" ~ order_items }
 // `SKIP`/`LIMIT` take an expression, not only a literal: `LIMIT
 // toInteger(ceil(1.7))` is legal Cypher. The grammar accepted `integer`

@@ -4,6 +4,7 @@
 A verifier that passes when nothing was checked is worse than none. The cases
 that matter: an installable asset with no attestation, the wrong signer or
 commit (the policy is in the command, so the command is what is checked), a
+release-gate predicate that is missing or says anything but "passed", a
 tag that cannot be resolved, and an empty selection. A crate crates.io does not
 have is reported, not failed: publish-crate.yml's own run is red for that.
 
@@ -13,6 +14,7 @@ Run: python3 scripts/test_verify_release.py
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -31,11 +33,24 @@ ASSETS = [
 ]
 
 
+def gate(commit=COMMIT, status="pass", ci="success") -> dict:
+    """A release-gate predicate as release_gate_predicate.py writes one."""
+    return {"release": {"repository": v.REPO, "version": "1.19.0", "commit": commit},
+            "regression": {"verdict": {"status": status}, "result": "pass" if status == "pass" else status},
+            "ci": {"check": "ci-ok", "conclusion": ci}}
+
+
+def attestations(*predicates) -> str:
+    """`gh attestation verify --format json` output carrying these predicates."""
+    return json.dumps([{"verificationResult": {"statement": {"predicate": p}}} for p in predicates])
+
+
 class Fake:
     """Answers the commands verify_release.py runs; records every one."""
 
-    def __init__(self, failing: set[str] = frozenset(), tag_ok: bool = True):
+    def __init__(self, failing: set[str] = frozenset(), tag_ok: bool = True, gates=None):
         self.failing, self.tag_ok, self.calls = failing, tag_ok, []
+        self.gates = [gate()] if gates is None else gates
 
     def __call__(self, cmd: list[str]) -> tuple[int, str]:
         self.calls.append(cmd)
@@ -49,6 +64,8 @@ class Fake:
             name = Path(cmd[3]).name if not cmd[3].startswith("oci://") else cmd[3]
             if any(f in name for f in self.failing):
                 return 1, "Loading...\nError: HTTP 404: Not Found (https://api.github.com/...)"
+            if cmd[cmd.index("--predicate-type") + 1] == v.RELEASE_GATE:
+                return 0, attestations(*self.gates)
             return 0, "[]"
         raise AssertionError(f"unexpected command {cmd}")
 
@@ -100,8 +117,9 @@ def test_everything_verified_exits_zero_and_writes_the_summary():
         text = summary.read_text()
     assert "0 failed" in text and "✅" in text, text
     subjects = fake.verified()
-    # 3 installable + source SBOM + image provenance + image SBOM + 7 crates
-    assert len(subjects) == 13, subjects
+    # 3 installable x (provenance + release gate) + source SBOM
+    # + image provenance + image SBOM + 7 crates
+    assert len(subjects) == 16, subjects
     assert not any(s.endswith(".sha256") for s in subjects), subjects
 
 
@@ -160,6 +178,47 @@ def test_a_release_with_nothing_installable_fails():
         assert main_rc(["--only", "release"], Fake()) == 1
     finally:
         ASSETS = saved
+
+
+def test_every_installable_asset_needs_the_release_gate():
+    fake = Fake()
+    assert main_rc(["--only", "release"], fake) == 0
+    gated = [c[3] for c in fake.calls
+             if c[:3] == ["gh", "attestation", "verify"] and v.RELEASE_GATE in c]
+    assert sorted(Path(g).name for g in gated) == v.installable_assets(ASSETS), gated
+
+
+def test_a_release_without_the_gate_attestation_fails():
+    # Every release before #2513: provenance yes, release gate no.
+    class NoGate(Fake):
+        def __call__(self, cmd):
+            if cmd[:3] == ["gh", "attestation", "verify"] and v.RELEASE_GATE in cmd:
+                self.calls.append(cmd)
+                return 1, "Error: HTTP 404: Not Found"
+            return super().__call__(cmd)
+    assert main_rc(["--only", "release"], NoGate()) == 1
+
+
+def test_a_signed_gate_is_judged_by_what_it_says():
+    ch = v.Check("release", "/tmp/a.deb", "a.deb", "tag-release.yml", v.RELEASE_GATE)
+    for bad, why in ((gate(commit="e" * 40), "for commit eeeeeeeeeeee"),
+                     (gate(status="fail"), "CH-REGRESS 'fail'"),
+                     (gate(ci="failure"), "ci-ok 'failure'"),
+                     ({"release": {"commit": COMMIT}}, "malformed")):
+        r = v.verify_subject(ch, COMMIT, Fake(gates=[bad]))
+        assert r.status == "failed" and why in r.detail, (why, r)
+    r = v.verify_subject(ch, COMMIT, Fake(gates=[]))
+    assert r.status == "failed" and "no attestation returned" in r.detail, r
+    # A rerun can leave two; one that vouches for this commit is enough.
+    assert v.verify_subject(ch, COMMIT, Fake(gates=[gate(ci="failure"), gate()])).status == "verified"
+
+
+def test_unreadable_verify_output_fails():
+    class Garbage(Fake):
+        def __call__(self, cmd):
+            return (0, "not json") if v.RELEASE_GATE in cmd else super().__call__(cmd)
+    ch = v.Check("release", "/tmp/a.deb", "a.deb", "tag-release.yml", v.RELEASE_GATE)
+    assert v.verify_subject(ch, COMMIT, Garbage()).status == "failed"
 
 
 def test_bad_version_is_usage_error():
