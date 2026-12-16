@@ -844,8 +844,8 @@ fn label_schema(store: &GraphStore, label: &str) -> ToolResult {
     let l = Label::new(label.as_str());
     let mut props: BTreeMap<String, (BTreeSet<&'static str>, Vec<J>)> = BTreeMap::new();
     let mut sampled = 0usize;
-    for id in store.nodes_with_label(&l).into_iter().flatten().take(SAMPLE_NODES) {
-        let Some(node) = store.node_materialized(*id) else { continue };
+    for id in store.nodes_with_label(&l).into_iter().flat_map(|set| set.iter()).take(SAMPLE_NODES) {
+        let Some(node) = store.node_materialized(id) else { continue };
         sampled += 1;
         for (k, v) in &node.properties {
             let (types, samples) = props.entry(k.clone()).or_default();
