@@ -142,3 +142,124 @@ async fn an_unknown_session_is_a_404_and_delete_ends_a_session() {
     assert_eq!(send(&app, "DELETE", None, Some(&id), false).await.status, StatusCode::NOT_FOUND);
     assert_eq!(send(&app, "DELETE", None, None, false).await.status, StatusCode::BAD_REQUEST);
 }
+
+fn authed_app() -> (axum::Router, &'static str, &'static str) {
+    use samyama::auth::Credential;
+    use sha2::{Digest, Sha256};
+
+    let _ = lazy_app();
+    let hex = |t: &str| -> String {
+        Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let alice_tok = "alice-read-token";
+    let bob_tok = "bob-read-token";
+    let creds = vec![
+        Credential::parse(&format!("alice:{}:roles=read", hex(alice_tok))).unwrap().unwrap(),
+        Credential::parse(&format!("bob:{}:roles=read", hex(bob_tok))).unwrap().unwrap(),
+    ];
+    let store = Arc::new(RwLock::new(GraphStore::new()));
+    (
+        HttpServer::new(store, 0).with_credentials(creds).router(),
+        alice_tok,
+        bob_tok,
+    )
+}
+
+async fn send_as(
+    app: &axum::Router,
+    uri: &str,
+    method: &str,
+    bearer: &str,
+    body: Option<&Value>,
+    session: Option<&str>,
+) -> Reply {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json");
+    if let Some(s) = session {
+        b = b.header("mcp-session-id", s);
+    }
+    let body = body.map(|v| Body::from(v.to_string())).unwrap_or_else(Body::empty);
+    let res = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+    let header = |name: &str| res.headers().get(name).map(|v| v.to_str().unwrap().to_string());
+    let (session, content_type) = (header("mcp-session-id"), header("content-type"));
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    Reply { status, session, content_type, text: String::from_utf8(bytes.to_vec()).unwrap() }
+}
+
+#[tokio::test]
+async fn one_credential_opening_many_sessions_cannot_evict_another_credentials_session() {
+    let (app, alice, bob) = authed_app();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+
+    let bob_init = send_as(&app, "/mcp", "POST", bob, Some(&init), None).await;
+    assert_eq!(bob_init.status, StatusCode::OK, "{}", bob_init.text);
+    let bob_sid = bob_init.session.expect("bob session id");
+
+    // Bob generates a paged result cursor in his session.
+    let cut = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "graph_query_readonly",
+        "arguments": {"cypher": "UNWIND range(1, 50) AS i RETURN i"}
+    }});
+    let cut_reply = send_as(&app, "/mcp", "POST", bob, Some(&cut), Some(&bob_sid)).await;
+    assert_eq!(cut_reply.status, StatusCode::OK, "{}", cut_reply.text);
+    let cut_json: Value = serde_json::from_str(&cut_reply.text).unwrap();
+    let cursor_uri = cut_json["result"]["structuredContent"]["resource_uri"]
+        .as_str()
+        .expect("bob cursor uri")
+        .to_string();
+
+    // Alice opens more than MAX_SESSIONS (1,024) sessions with her Read credential.
+    let mut alice_sids = Vec::with_capacity(1100);
+    for _ in 0..1100 {
+        let r = send_as(&app, "/mcp", "POST", alice, Some(&init), None).await;
+        assert_eq!(r.status, StatusCode::OK);
+        alice_sids.push(r.session.expect("alice session id"));
+    }
+
+    // Bob's session and cursor MUST still be alive (no cross-credential eviction).
+    let read_cursor = json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": format!("{cursor_uri}?offset=20&limit=5")}});
+    let bob_read = send_as(&app, "/mcp", "POST", bob, Some(&read_cursor), Some(&bob_sid)).await;
+    assert_eq!(bob_read.status, StatusCode::OK, "bob's session must survive alice's flood: {}", bob_read.text);
+    let bob_page: Value = serde_json::from_str(&bob_read.text).unwrap();
+    assert!(bob_page.get("error").is_none(), "bob's cursor must survive: {bob_page}");
+
+    // Alice's oldest sessions were evicted under her own per-owner cap, while her newest stays live.
+    let list: Value = serde_json::from_str(LIST).unwrap();
+    assert_eq!(
+        send_as(&app, "/mcp", "POST", alice, Some(&list), Some(&alice_sids[0])).await.status,
+        StatusCode::NOT_FOUND,
+        "alice's oldest session must be evicted past her per-owner cap"
+    );
+    assert_eq!(
+        send_as(&app, "/mcp", "POST", alice, Some(alice_sids.last().map(|_| &list).unwrap()), alice_sids.last().map(String::as_str)).await.status,
+        StatusCode::OK,
+        "alice's newest session stays live"
+    );
+}
+
+#[tokio::test]
+async fn metrics_expose_live_mcp_sessions_cursor_bytes_and_evictions() {
+    let (app, alice, _) = authed_app();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    let sid = send_as(&app, "/mcp", "POST", alice, Some(&init), None).await.session.unwrap();
+    let cut = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "graph_query_readonly",
+        "arguments": {"cypher": "UNWIND range(1, 50) AS i RETURN i"}
+    }});
+    assert_eq!(send_as(&app, "/mcp", "POST", alice, Some(&cut), Some(&sid)).await.status, StatusCode::OK);
+
+    let m = send_as(&app, "/metrics", "GET", alice, None, None).await;
+    assert_eq!(m.status, StatusCode::OK);
+    for (name, kind) in [
+        ("samyama_mcp_sessions_live", "gauge"),
+        ("samyama_mcp_cursor_bytes", "gauge"),
+        ("samyama_mcp_cursor_evictions_total", "counter"),
+    ] {
+        assert!(m.text.contains(&format!("# HELP {name} ")), "missing HELP for {name}:\n{}", m.text);
+        assert!(m.text.contains(&format!("# TYPE {name} {kind}\n")), "missing TYPE for {name}:\n{}", m.text);
+    }
+}

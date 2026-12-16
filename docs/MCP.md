@@ -48,16 +48,20 @@ HTTP route serves no catalogue, so `graph_invoke_catalog_query` is never listed
 there, and its row and byte limits are the defaults above.
 `initialize` answers with an `Mcp-Session-Id` header; sending it back keeps the
 session's tool mode and, in `lazy` mode, the tools it has found. An id the
-server does not know -- ended, idle for 30 minutes, evicted (at most 1,024
-sessions are kept, the least recently used dropped first), started by another
+server does not know -- ended, idle for 30 minutes (`SESSION_IDLE_TTL`),
+evicted (at most 32 live sessions per authenticated credential via
+`SAMYAMA_MCP_MAX_SESSIONS_PER_OWNER`, and at most 1,024 live sessions total in
+`MAX_SESSIONS`, dropping the least recently used first within the credential's
+own sessions before touching the global cap), started by another
 credential, or never issued -- is a `404`, which tells the client to
-initialize again. `DELETE /mcp` with the header ends a session; only the
-credential that started it can. Two messages sent on one session at once both
-keep the tools they found. A browser client on an allowed CORS origin can read
-the `Mcp-Session-Id` header.
+initialize again. `DELETE /mcp` with the header ends a session and releases its
+result cursors; only the credential that started it can. Two messages sent on
+one session at once both keep the tools they found. A browser client on an
+allowed CORS origin can read the `Mcp-Session-Id` header.
 A request with no session id is served on its own. The HTTP server's mode is
 the `SAMYAMA_MCP_TOOL_MODE` environment variable, read once at the first
-request.
+request. `/metrics` exports `samyama_mcp_sessions_live`,
+`samyama_mcp_cursor_bytes` and `samyama_mcp_cursor_evictions_total`.
 
 ## Tool modes
 
@@ -177,9 +181,17 @@ HTTP once `initialize` has given an `Mcp-Session-Id`) it also adds a
 The rows are held when the answer is made, so every page is of that answer
 even if the graph changes. A page is `limit` rows (default `max_rows`, at most
 100) from `offset`, cut to the byte budget, with `next_offset` (`null` at the
-end). A session keeps 16 cursors, dropping the oldest; a cursor keeps 10,000
-rows and 4 MB of JSON, and says `complete: false` when the answer had more. A
-cursor is the session's own: another session cannot read it.
+end). A session keeps 16 cursors (`MAX_CURSORS`), dropping the oldest; a cursor
+keeps up to 10,000 rows (`MAX_CURSOR_ROWS`) and 4 MiB of JSON
+(`MAX_CURSOR_BYTES`) stored compactly as serialized row strings and parsed only
+when a page is read, and says `complete: false` when the answer had more. Across
+all sessions, live cursors share a process-wide memory budget of 256 MiB by
+default (`SAMYAMA_MCP_CURSOR_BUDGET_BYTES`), accounting for in-memory row and
+buffer overhead and evicting the least-recently-used cursors across sessions
+when full; the tool call that triggers eviction still succeeds, and a later read
+of an evicted cursor returns `-32002` (`RESOURCE_NOT_FOUND`) telling the client
+to re-run the tool. A cursor is the session's own: another session cannot read
+it, and ending a session drops its cursors immediately.
 
 **Subscriptions.** `resources/subscribe` on `samyama://default/schema` or a
 `schema/{label}` asks to hear when the graph's labels, relationship types or
