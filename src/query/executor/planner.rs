@@ -5538,7 +5538,14 @@ impl QueryPlanner {
             // any pattern containing a `*` always started at its first written
             // node — LDBC IC6 among them. `build_path_from_anchor` now
             // reverses those segments, so the restriction is no longer needed.
+            let uses_fused_gpml = std::env::var("SAMYAMA_LEGACY_GPML_DFS").as_deref() != Ok("1")
+                && path.segments.len() > 1
+                && matches!(path.path_type, PathType::Normal)
+                && (path.restrictor_explicit
+                    || path.restrictor != crate::query::ast::PathRestrictor::Trail
+                    || path.selector != crate::query::ast::PathSelector::All);
             let anchor_eligible = path.path_variable.is_none()
+                && !uses_fused_gpml
                 && !matches!(path.path_type, PathType::Shortest | PathType::AllShortest);
             let anchor_idx = match self.hinted_anchor(&path_nodes, anchor_eligible)? {
                 // A `USING` hint names where to start (#1675).
@@ -5757,6 +5764,84 @@ impl QueryPlanner {
                     last_segment.edge.direction.clone(),
                     all_paths,
                 ));
+            } else if uses_fused_gpml {
+                use crate::query::executor::gpml_automaton::GpmlPathAutomatonOperator;
+                use crate::query::executor::gpml_semiring::GpmlSegmentSpec;
+
+                let m = path.segments.len();
+                let mut gpml_segs = Vec::with_capacity(m);
+                let mut same_as_earlier = Vec::with_capacity(m);
+                let mut bound: HashSet<String> = HashSet::new();
+                bound.insert(start_var.clone());
+
+                for (seg_idx, segment) in path.segments.iter().enumerate() {
+                    let target_var = path_nodes[seg_idx + 1].var.clone();
+                    let earlier = path_nodes[..=seg_idx]
+                        .iter()
+                        .position(|pn| pn.var == target_var);
+                    same_as_earlier.push(earlier);
+
+                    let (min_hops, max_hops, rel_is_list) = match &segment.edge.length {
+                        Some(len) => (len.min.unwrap_or(1), len.max.unwrap_or(usize::MAX), true),
+                        None => (1, 1, false),
+                    };
+                    let mut target_props: Vec<(String, PropertyValue)> = segment
+                        .node
+                        .properties
+                        .as_ref()
+                        .map(|m_props| m_props.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                        .unwrap_or_default();
+                    target_props.sort_by(|a, b| a.0.cmp(&b.0));
+                    let target_ids = if target_props.is_empty() {
+                        None
+                    } else {
+                        self.resolve_target_ids(&segment.node.labels, &target_props, store)
+                    };
+
+                    gpml_segs.push(GpmlSegmentSpec {
+                        edge_types: segment
+                            .edge
+                            .types
+                            .iter()
+                            .map(|t| t.as_str().to_string())
+                            .collect(),
+                        type_ids: None,
+                        direction: segment.edge.direction.clone(),
+                        min_hops,
+                        max_hops,
+                        edge_properties: segment.edge.properties.clone().unwrap_or_default(),
+                        rel_variable: segment.edge.variable.clone(),
+                        rel_is_list,
+                        target_var: target_var.clone(),
+                        target_var_named: segment.node.variable.is_some(),
+                        target_labels: segment.node.labels.clone(),
+                        target_props,
+                        target_ids,
+                    });
+                    bound.insert(target_var);
+                    if let Some(ref ev) = segment.edge.variable {
+                        bound.insert(ev.clone());
+                    }
+                }
+
+                let track_edges_clause =
+                    pattern.paths.len() > 1 && path.restrictor == crate::query::ast::PathRestrictor::Trail;
+                path_operator = Box::new(GpmlPathAutomatonOperator::new(
+                    path_operator,
+                    start_var.clone(),
+                    gpml_segs,
+                    same_as_earlier,
+                    path.restrictor,
+                    path.selector,
+                    path.path_variable.clone(),
+                    track_edges_clause,
+                    true,
+                ));
+                path_operator = Self::apply_ready_predicates(
+                    path_operator,
+                    &mut deferred_predicates,
+                    &bound,
+                );
             } else {
                 // Normal path: use ExpandOperator for each segment
                 let mut current_var = start_var.clone();
