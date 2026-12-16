@@ -70,10 +70,14 @@ says `"is_pi5": false`, and its verdict is about that host, not HW-03.
 4. Publish the record next to this page, with the board's cooling (a Pi 5
    throttles at 85 °C without a fan) and the storage.
 
-## A run that is not HW-03
+## What has been run
 
-For scale, on the development machine this was written on — **not a Pi**:
-
-| host | import | samples | p50 | p95 | p99 |
-|---|---:|---:|---:|---:|---:|
-| _see the pull request for the recorded run_ | | | | | |
+- The set, at 2% scale, in `tests/edge_tier_query_set.rs`: every query returns
+  rows, in CI on x86-64 and ARM64.
+- End to end at full scale with a **debug** build: the 1M-edge snapshot written,
+  imported over HTTP into a server, and all 50 queries answered with rows. That
+  shows the harness works; its timings are a debug build's and are not reported.
+- **No latency figure is published yet**, from a Pi or anywhere else. A release
+  baseline on the development machine was not recorded because that machine was
+  heavily loaded by other work at the time, and a latency figure from a loaded
+  host would mislead.

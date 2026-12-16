@@ -83,5 +83,26 @@ class Host(unittest.TestCase):
             self.assertFalse(h["is_pi5"])
 
 
+class Paths(unittest.TestCase):
+    def test_a_relative_binary_is_resolved_before_the_server_starts_elsewhere(self):
+        # The server's working directory is a scratch directory; a relative
+        # binary path must still name the binary the caller meant.
+        import os
+        here = Path(tempfile.mkdtemp())
+        fake = here / "fake-samyama"
+        fake.write_text("#!/bin/sh\nexit 3\n")
+        fake.chmod(0o755)
+        old = os.getcwd()
+        os.chdir(here)
+        try:
+            server, _, record = e.start_and_load(Path("fake-samyama"), Path("missing.sgsnap"))
+            server.wait(timeout=10)
+            self.assertEqual(server.returncode, 3, "the relative path ran the binary it named")
+            self.assertEqual(record["binary"], str(fake.resolve()))
+            self.assertFalse(record["loaded"])
+        finally:
+            os.chdir(old)
+
+
 if __name__ == "__main__":
     unittest.main()

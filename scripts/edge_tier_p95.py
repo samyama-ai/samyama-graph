@@ -154,6 +154,9 @@ def start_and_load(binary: Path, snapshot: Path) -> Tuple[subprocess.Popen, int,
     """Start `binary` on free ports with no data directory and import
     `snapshot`; (server, http port, record). `record["loaded"]` says whether
     the import succeeded and `record["failures"]` why not. Stop it with [`stop`]."""
+    # The server runs in a scratch directory, so a relative path given on the
+    # command line (`target/release/samyama`) is resolved here, not there.
+    binary, snapshot = Path(binary).resolve(), Path(snapshot).resolve()
     work = Path(tempfile.mkdtemp(prefix="edge-p95-"))
     http = _free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SAMYAMA_", "NLQ_", "OTEL_"))}
