@@ -42,6 +42,9 @@ const READ_POSTS: &[&str] = &[
     "POST /api/snapshot/export",
     "POST /optimize/solve",
     "POST /optimize/solve/{id}/cancel",
+    // Runs a catalogue entry; an entry whose query writes is refused at import
+    // (src/http/queries.rs).
+    "POST /api/queries/{id}/run",
     // MCP's tools are read-only (#2215); listed ahead of that route landing.
     "POST /mcp",
 ];

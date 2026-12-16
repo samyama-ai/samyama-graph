@@ -279,8 +279,64 @@ async fn respond_unaudited(
     if let Some(refusal) = handler.read_only_refusal(value) {
         return refusal;
     }
+    // A capability grant (#2216) is checked per statement, and only the query
+    // commands check it; anything else would let a grant act outside its
+    // caveats, so it is refused until it is taught to check them.
+    if txn.authenticated_as.as_ref().is_some_and(|c| c.is_grant())
+        && !matches!(
+            name.as_deref(),
+            Some("AUTH" | "PING" | "ECHO" | "GRAPH.QUERY" | "GRAPH.RO_QUERY" | "GRAPH.BEGIN"
+                | "GRAPH.COMMIT" | "GRAPH.ROLLBACK")
+        )
+    {
+        return RespValue::Error(format!(
+            "ERR unauthorized: a capability grant may not use {}",
+            name.as_deref().unwrap_or("this command")
+        ));
+    }
 
     match (name.as_deref(), txn.open.as_mut()) {
+        // `AUTH <grant token>`: one argument, told apart from Redis's
+        // `AUTH <password>` by the token's prefix, so a two-argument AUTH that
+        // is not a grant is still the error it was.
+        (Some("AUTH"), _)
+            if credentials.is_some()
+                && value.as_array().is_ok_and(|a| {
+                    a.len() == 2
+                        && a[1].as_string().ok().flatten().is_some_and(|t| {
+                            t.starts_with(crate::auth::grant::TOKEN_PREFIX)
+                        })
+                }) =>
+        {
+            let token = value.as_array().ok().and_then(|a| a[1].as_string().ok().flatten()).unwrap_or_default();
+            match crate::auth::authenticate_grant(&token) {
+                Ok(user) => {
+                    txn.authenticated_as = Some(user);
+                    RespValue::SimpleString("OK".to_string())
+                }
+                Err(e) => RespValue::Error(format!("ERR invalid grant: {e}")),
+            }
+        }
+        // `AUTH.REVOKE <grant id>` (#2216): an operator's command, as the
+        // HTTP route is.
+        (Some("AUTH.REVOKE"), _) => {
+            let args = value.as_array().unwrap_or(&[]);
+            if args.len() != 2 {
+                return RespValue::Error("ERR wrong number of arguments for 'auth.revoke' command".to_string());
+            }
+            match txn.authenticated_as.as_ref() {
+                Some(c) if !c.is_grant() && c.has_role(crate::auth::Role::Admin) => {}
+                _ => return RespValue::Error("ERR unauthorized: missing Admin role".to_string()),
+            }
+            let Some(authority) = crate::auth::grant::authority() else {
+                return RespValue::Error("ERR capability grants are not enabled on this server".to_string());
+            };
+            let id = args[1].as_string().ok().flatten().unwrap_or_default();
+            match authority.registry().revoke(&id) {
+                Ok(_) => RespValue::SimpleString("OK".to_string()),
+                Err(e) => RespValue::Error(format!("ERR {e}")),
+            }
+        }
         (Some("AUTH"), _) => {
             if let Some(creds) = credentials {
                 let args = value.as_array().unwrap_or(&[]);
@@ -315,7 +371,15 @@ async fn respond_unaudited(
         }
         (Some("GRAPH.COMMIT"), Some(_)) => {
             let mut open = txn.open.take().expect("matched Some");
-            handler.commit_transaction_on(&mut open.guard)
+            let args = value.as_array().unwrap_or(&[]);
+            match handler.commit_transaction_with_args_on(args, &mut open.guard) {
+                Ok(reply) => reply,
+                // Refused with the transaction left open: keep the lock.
+                Err(refused) => {
+                    txn.open = Some(open);
+                    refused
+                }
+            }
         }
         (Some("GRAPH.ROLLBACK"), Some(_)) => {
             let mut open = txn.open.take().expect("matched Some");
@@ -1681,6 +1745,507 @@ mod tests {
             assert_eq!(r, "*2\r\n*1\r\n$1\r\nt\r\n*1\r\n:3\r\n");
             drop(s);
             server.await.unwrap();
+        }
+    }
+
+    /// #2216: a grant authenticates with one-argument AUTH, is held to its
+    /// caveats on every query path, may use no other command, and a revocation
+    /// by an admin on another connection refuses its very next statement.
+    #[tokio::test]
+    async fn a_grant_is_enforced_over_resp_and_revocation_stops_it() {
+        use crate::auth::grant::{test_authority, Caveats, Op};
+        let authority = test_authority();
+        let g = authority
+            .mint(
+                None,
+                &Caveats {
+                    exp: Some(crate::auth::grant::now_secs() + 600),
+                    tenants: Some(vec!["default".into()]),
+                    ops: Some(vec![Op::CreateNode { labels: Some(vec!["Finding".into()]) }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let store = Arc::new(RwLock::new(GraphStore::new()));
+        let handler = CommandHandler::new(None);
+        let c = creds(&[&format!("ops:{TEST_DIGEST}")]);
+
+        let mut agent = ConnTxn::default();
+        let r = respond(&handler, &cmd(&["AUTH", "sg1.garbage"]), &store, &mut agent, Some(&c)).await;
+        assert!(is_error(&r) && agent.authenticated_as.is_none(), "{r:?}");
+        let r = respond(&handler, &cmd(&["AUTH", &g.token]), &store, &mut agent, Some(&c)).await;
+        assert!(!is_error(&r), "{r:?}");
+
+        let ok = cmd(&["GRAPH.QUERY", "default", "CREATE (:Finding)"]);
+        assert!(!is_error(&respond(&handler, &ok, &store, &mut agent, Some(&c)).await));
+        for refused in [
+            cmd(&["GRAPH.QUERY", "default", "MATCH (n) DETACH DELETE n"]),
+            cmd(&["GRAPH.QUERY", "default", "CREATE (:Person)"]),
+            cmd(&["GRAPH.QUERY", "other", "CREATE (:Finding)"]),
+            cmd(&["GRAPH.DELETE", "default"]),
+            cmd(&["GRAPH.LIST"]),
+            cmd(&["AUTH.REVOKE", &g.id]),
+        ] {
+            let r = respond(&handler, &refused, &store, &mut agent, Some(&c)).await;
+            assert!(matches!(&r, RespValue::Error(e) if e.contains("unauthorized")), "{refused:?} answered {r:?}");
+        }
+        // Inside a transaction too.
+        respond(&handler, &cmd(&["GRAPH.BEGIN"]), &store, &mut agent, Some(&c)).await;
+        let r = respond(&handler, &cmd(&["GRAPH.QUERY", "default", "MATCH (n) DELETE n"]), &store, &mut agent, Some(&c)).await;
+        assert!(is_error(&r), "{r:?}");
+        respond(&handler, &cmd(&["GRAPH.ROLLBACK"]), &store, &mut agent, Some(&c)).await;
+        assert_eq!(crate::store_lock::read(&store).await.node_count(), 1);
+
+        let mut admin = ConnTxn::default();
+        assert!(!is_error(&respond(&handler, &cmd(&["AUTH", "ops", "test"]), &store, &mut admin, Some(&c)).await));
+        let r = respond(&handler, &cmd(&["AUTH.REVOKE", &g.id]), &store, &mut admin, Some(&c)).await;
+        assert!(!is_error(&r), "{r:?}");
+        let r = respond(&handler, &ok, &store, &mut agent, Some(&c)).await;
+        assert!(matches!(&r, RespValue::Error(e) if e.contains("revoked")), "{r:?}");
+        assert_eq!(crate::store_lock::read(&store).await.node_count(), 1);
+    }
+
+    /// #2176: the RESP side of the idempotency key, through the same
+    /// per-connection dispatch a socket uses.
+    mod idempotency_key {
+        use super::*;
+
+        async fn ask(
+            handler: &CommandHandler,
+            store: &Arc<RwLock<GraphStore>>,
+            txn: &mut ConnTxn,
+            parts: &[&str],
+        ) -> RespValue {
+            respond(handler, &cmd(parts), store, txn, None).await
+        }
+
+        async fn count(
+            handler: &CommandHandler,
+            store: &Arc<RwLock<GraphStore>>,
+            label: &str,
+        ) -> i64 {
+            let q = format!("MATCH (n:{label}) RETURN count(n)");
+            match ask(
+                handler,
+                store,
+                &mut ConnTxn::default(),
+                &["GRAPH.QUERY", "default", &q],
+            )
+            .await
+            {
+                RespValue::Array(rows) => match &rows[1] {
+                    RespValue::Array(cells) => match cells[0] {
+                        RespValue::Integer(n) => n,
+                        ref other => panic!("count was {other:?}"),
+                    },
+                    other => panic!("row was {other:?}"),
+                },
+                other => panic!("count failed: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn the_same_key_twice_creates_one_node_and_replays_the_reply() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let mut c = ConnTxn::default();
+            let q = [
+                "GRAPH.QUERY",
+                "default",
+                "CREATE (n:Order {id: $id}) RETURN n.id",
+                "id",
+                "7",
+                "IDEMPOTENCY_KEY",
+                "o-7",
+            ];
+            let first = ask(&handler, &store, &mut c, &q).await;
+            assert!(!is_error(&first), "{first:?}");
+            let second = ask(&handler, &store, &mut c, &q).await;
+            assert_eq!(second, first, "the first reply");
+            assert_eq!(count(&handler, &store, "Order").await, 1);
+
+            // The pair may come first and in any case; it is not a parameter.
+            let lower = [
+                "GRAPH.QUERY",
+                "default",
+                "CREATE (n:Order {id: $id}) RETURN n.id",
+                "idempotency_key",
+                "o-7",
+                "id",
+                "7",
+            ];
+            assert_eq!(ask(&handler, &store, &mut c, &lower).await, first);
+            assert_eq!(count(&handler, &store, "Order").await, 1);
+
+            // Without a key a repeated write still runs twice.
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &["GRAPH.QUERY", "default", "CREATE (:Plain)"],
+            )
+            .await;
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &["GRAPH.QUERY", "default", "CREATE (:Plain)"],
+            )
+            .await;
+            assert_eq!(count(&handler, &store, "Plain").await, 2);
+        }
+
+        #[tokio::test]
+        async fn a_key_reused_for_a_different_request_is_refused_and_not_run() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let mut c = ConnTxn::default();
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE (:A)",
+                    "IDEMPOTENCY_KEY",
+                    "k",
+                ],
+            )
+            .await;
+            let other = ask(
+                &handler,
+                &store,
+                &mut c,
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE (:B)",
+                    "IDEMPOTENCY_KEY",
+                    "k",
+                ],
+            )
+            .await;
+            assert!(
+                matches!(&other, RespValue::Error(e) if e.contains("IdempotencyKeyReused")),
+                "{other:?}"
+            );
+            assert_eq!(count(&handler, &store, "B").await, 0);
+        }
+
+        #[tokio::test]
+        async fn a_malformed_or_doubled_key_is_refused_not_ignored() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let mut c = ConnTxn::default();
+            for q in [
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE (:Bad)",
+                    "IDEMPOTENCY_KEY",
+                    "has space",
+                ][..],
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE (:Bad)",
+                    "IDEMPOTENCY_KEY",
+                    "a",
+                    "IDEMPOTENCY_KEY",
+                    "b",
+                ][..],
+            ] {
+                assert!(is_error(&ask(&handler, &store, &mut c, q).await), "{q:?}");
+            }
+            assert_eq!(count(&handler, &store, "Bad").await, 0);
+        }
+
+        #[tokio::test]
+        async fn a_failed_write_is_not_remembered_and_its_retry_runs() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let mut c = ConnTxn::default();
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE CONSTRAINT FOR (n:U) REQUIRE n.id IS UNIQUE",
+                ],
+            )
+            .await;
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &["GRAPH.QUERY", "default", "CREATE (:U {id: 1})"],
+            )
+            .await;
+            let q = [
+                "GRAPH.QUERY",
+                "default",
+                "CREATE (:U {id: 1})",
+                "IDEMPOTENCY_KEY",
+                "u",
+            ];
+            assert!(is_error(&ask(&handler, &store, &mut c, &q).await));
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &["GRAPH.QUERY", "default", "MATCH (n:U) DELETE n"],
+            )
+            .await;
+            assert!(
+                !is_error(&ask(&handler, &store, &mut c, &q).await),
+                "the retry did not run"
+            );
+            assert_eq!(count(&handler, &store, "U").await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_key_on_a_statement_inside_a_transaction_is_refused() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let mut c = ConnTxn::default();
+            ask(&handler, &store, &mut c, &["GRAPH.BEGIN"]).await;
+            let r = ask(
+                &handler,
+                &store,
+                &mut c,
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE (:T)",
+                    "IDEMPOTENCY_KEY",
+                    "k",
+                ],
+            )
+            .await;
+            assert!(
+                matches!(&r, RespValue::Error(e) if e.contains("GRAPH.COMMIT")),
+                "{r:?}"
+            );
+            ask(&handler, &store, &mut c, &["GRAPH.COMMIT"]).await;
+            assert_eq!(count(&handler, &store, "T").await, 0);
+        }
+
+        /// The connection dropped before the COMMIT reply arrived, and the
+        /// client runs the transaction again from GRAPH.BEGIN under its key.
+        #[tokio::test]
+        async fn a_transaction_run_again_under_a_committed_key_is_rolled_back() {
+            async fn run(
+                handler: &CommandHandler,
+                store: &Arc<RwLock<GraphStore>>,
+                c: &mut ConnTxn,
+            ) -> RespValue {
+                ask(handler, store, c, &["GRAPH.BEGIN"]).await;
+                ask(
+                    handler,
+                    store,
+                    c,
+                    &["GRAPH.QUERY", "default", "CREATE (:Paid)"],
+                )
+                .await;
+                ask(
+                    handler,
+                    store,
+                    c,
+                    &["GRAPH.COMMIT", "IDEMPOTENCY_KEY", "pay-1"],
+                )
+                .await
+            }
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let first = run(&handler, &store, &mut ConnTxn::default()).await;
+            assert!(matches!(first, RespValue::Integer(_)), "{first:?}");
+            let mut again = ConnTxn::default();
+            let second = run(&handler, &store, &mut again).await;
+            assert_eq!(second, first, "the first commit's reply");
+            assert!(again.open.is_none(), "the re-run still holds the lock");
+            assert_eq!(count(&handler, &store, "Paid").await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_refused_commit_key_leaves_the_transaction_open() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let mut c = ConnTxn::default();
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &[
+                    "GRAPH.QUERY",
+                    "default",
+                    "CREATE (:Other)",
+                    "IDEMPOTENCY_KEY",
+                    "shared",
+                ],
+            )
+            .await;
+            ask(&handler, &store, &mut c, &["GRAPH.BEGIN"]).await;
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &["GRAPH.QUERY", "default", "CREATE (:Mine)"],
+            )
+            .await;
+            for q in [
+                &["GRAPH.COMMIT", "IDEMPOTENCY_KEY", "shared"][..],
+                &["GRAPH.COMMIT", "IDEMPOTENCY_KEY", "has space"][..],
+                &["GRAPH.COMMIT", "extra"][..],
+            ] {
+                let r = ask(&handler, &store, &mut c, q).await;
+                assert!(is_error(&r), "{q:?} answered {r:?}");
+                assert!(c.open.is_some(), "{q:?} closed the transaction");
+            }
+            assert!(matches!(
+                ask(&handler, &store, &mut c, &["GRAPH.COMMIT"]).await,
+                RespValue::Integer(_)
+            ));
+            assert_eq!(count(&handler, &store, "Mine").await, 1);
+        }
+
+        /// The record is written with the rows, so it survives a restart.
+        #[tokio::test]
+        async fn keys_survive_a_restart() {
+            let dir = tempfile::tempdir().unwrap();
+            let q = [
+                "GRAPH.QUERY",
+                "default",
+                "CREATE (:Durable)",
+                "IDEMPOTENCY_KEY",
+                "d-1",
+            ];
+            let (first, committed) = {
+                let pm = Arc::new(crate::persistence::PersistenceManager::new(dir.path()).unwrap());
+                let (handler, store) = (
+                    CommandHandler::new(Some(pm)),
+                    Arc::new(RwLock::new(GraphStore::new())),
+                );
+                let mut c = ConnTxn::default();
+                let first = ask(&handler, &store, &mut c, &q).await;
+                ask(&handler, &store, &mut c, &["GRAPH.BEGIN"]).await;
+                ask(
+                    &handler,
+                    &store,
+                    &mut c,
+                    &["GRAPH.QUERY", "default", "CREATE (:InTx)"],
+                )
+                .await;
+                let committed = ask(
+                    &handler,
+                    &store,
+                    &mut c,
+                    &["GRAPH.COMMIT", "IDEMPOTENCY_KEY", "t-1"],
+                )
+                .await;
+                (first, committed)
+            };
+            assert!(
+                !is_error(&first) && !is_error(&committed),
+                "{first:?} {committed:?}"
+            );
+
+            let pm = Arc::new(crate::persistence::PersistenceManager::new(dir.path()).unwrap());
+            let mut recovered = GraphStore::new();
+            pm.recover_into("default", &mut recovered).unwrap();
+            let (handler, store) = (
+                CommandHandler::new(Some(pm)),
+                Arc::new(RwLock::new(recovered)),
+            );
+            let mut c = ConnTxn::default();
+            assert_eq!(ask(&handler, &store, &mut c, &q).await, first);
+            ask(&handler, &store, &mut c, &["GRAPH.BEGIN"]).await;
+            ask(
+                &handler,
+                &store,
+                &mut c,
+                &["GRAPH.QUERY", "default", "CREATE (:InTx)"],
+            )
+            .await;
+            assert_eq!(
+                ask(
+                    &handler,
+                    &store,
+                    &mut c,
+                    &["GRAPH.COMMIT", "IDEMPOTENCY_KEY", "t-1"]
+                )
+                .await,
+                committed
+            );
+            assert_eq!(count(&handler, &store, "Durable").await, 1);
+            assert_eq!(count(&handler, &store, "InTx").await, 1);
+        }
+
+        /// A replay is answered only to a credential that may run the write:
+        /// a read-only one gets the refusal, not the first caller's reply.
+        #[tokio::test]
+        async fn a_replay_is_refused_to_a_credential_that_may_not_write() {
+            let (handler, store) = (
+                CommandHandler::new(None),
+                Arc::new(RwLock::new(GraphStore::new())),
+            );
+            let c = creds(&[
+                &format!("svc:{TEST_DIGEST}"),
+                &format!("ro:{TEST_DIGEST}:roles=read"),
+            ]);
+            let q = cmd(&[
+                "GRAPH.QUERY",
+                "default",
+                "CREATE (n:Order {id: 1}) RETURN n.id",
+                "IDEMPOTENCY_KEY",
+                "o-1",
+            ]);
+            let mut writer = ConnTxn::default();
+            respond(
+                &handler,
+                &cmd(&["AUTH", "svc", "test"]),
+                &store,
+                &mut writer,
+                Some(&c),
+            )
+            .await;
+            let first = respond(&handler, &q, &store, &mut writer, Some(&c)).await;
+            assert!(!is_error(&first), "{first:?}");
+
+            let mut reader = ConnTxn::default();
+            respond(
+                &handler,
+                &cmd(&["AUTH", "ro", "test"]),
+                &store,
+                &mut reader,
+                Some(&c),
+            )
+            .await;
+            let r = respond(&handler, &q, &store, &mut reader, Some(&c)).await;
+            assert!(
+                matches!(&r, RespValue::Error(e) if e.contains("Write")),
+                "a read-only credential was answered {r:?}"
+            );
+            assert_eq!(
+                respond(&handler, &q, &store, &mut writer, Some(&c)).await,
+                first
+            );
         }
     }
 }
