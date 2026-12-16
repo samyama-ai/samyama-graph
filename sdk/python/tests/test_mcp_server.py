@@ -1,8 +1,17 @@
 """Tests for samyama_mcp.server — end-to-end server creation."""
 
+import importlib.util
 import json
 import pytest
 from unittest.mock import MagicMock, patch
+
+# Every test here drives the deprecated FastMCP server, which needs the
+# `mcp-legacy` extra (#2523). CI's pull-request lane installs it; the PyPI
+# wheel test installs only the wheel and must not fail for its absence.
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("fastmcp") is None,
+    reason="needs fastmcp: pip install 'samyama[mcp-legacy]'",
+)
 
 from samyama_mcp.config import ToolConfig, CustomTool
 from samyama_mcp.schema import (

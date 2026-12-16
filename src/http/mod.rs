@@ -1,8 +1,11 @@
 //! HTTP module for Web UI and REST API
 
 pub mod server;
+pub mod cdc;
+pub mod grants;
 pub mod handler;
 pub mod optimize;
+pub mod queries;
 pub mod tenants;
 pub mod transactions;
 pub mod uc_problems;
@@ -10,6 +13,8 @@ pub mod vector;
 pub mod structure;
 pub mod subgraphs;
 pub mod sparql;
+pub mod mcp;
+pub mod icons;
 
 pub use server::HttpServer;
 
