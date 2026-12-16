@@ -6305,7 +6305,7 @@ impl QueryPlanner {
         Some(
             nodes
                 .iter()
-                .filter(|n| store.node_property(n.id, key).as_ref() == Some(value))
+                .filter(|n| PropertyValue::matches_stored(store.node_property(n.id, key).as_ref(), value))
                 .map(|n| n.id)
                 .collect(),
         )
