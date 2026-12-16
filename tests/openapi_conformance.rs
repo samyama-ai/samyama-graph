@@ -116,6 +116,7 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/tx/begin") => vec![bare("begin", "/api/tx/begin")],
         ("POST", "/api/tx/{id}/commit") => vec![bare("unknown id", "/api/tx/nope/commit")],
         ("POST", "/api/tx/{id}/rollback") => vec![bare("unknown id", "/api/tx/nope/rollback")],
+        ("GET", "/api/requests/{key}") => vec![bare("unknown key", "/api/requests/nope")],
         ("GET", "/api/schema") => vec![
             bare("schema", "/api/schema"),
             bare("unknown subgraph", "/api/schema?subgraph=nope"),
@@ -242,6 +243,11 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             bare("no token", "/api/changes"),
             bare("a token that does not parse", "/api/changes?since=nope"),
         ],
+        ("GET", "/api/cdc/events") => vec![
+            bare("no data directory", "/api/cdc/events"),
+            bare("an offset that does not parse", "/api/cdc/events?after=x"),
+            bare("a zero limit", "/api/cdc/events?limit=0"),
+        ],
         ("GET", "/metrics") => vec![bare("metrics", "/metrics")],
         ("GET", "/api/status") => vec![bare("status", "/api/status")],
         ("GET", "/api/tenants") => vec![bare("list", "/api/tenants")],
@@ -277,13 +283,45 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/vector-search", r#"{}"#),
             json("broken JSON", "/api/vector-search", BROKEN),
         ],
-        ("POST", "/api/snapshot/export") => vec![bare("export", "/api/snapshot/export")],
+        ("POST", "/api/snapshot/export") => vec![
+            bare("export", "/api/snapshot/export"),
+            // #2242: a full backup, and a value that is not a boolean.
+            bare("with agent memory", "/api/snapshot/export?include_agent_memory=true"),
+            bare("a flag that is not a boolean", "/api/snapshot/export?include_agent_memory=yes"),
+        ],
         ("POST", "/api/snapshot/import") => vec![raw(
             "not multipart",
             "/api/snapshot/import",
             "application/json",
             "{}",
         )],
+        // A fresh server has no catalog, so these answer `no_catalog`; the
+        // loaded paths are covered by tests/query_catalog_http.rs (#2026).
+        ("POST", "/api/queries/import") => vec![
+            raw("not multipart", "/api/queries/import", "application/json", "{}"),
+            raw(
+                "multipart with no file",
+                "/api/queries/import",
+                "multipart/form-data; boundary=X",
+                "--X--\r\n",
+            ),
+            raw(
+                "not a catalog",
+                "/api/queries/import",
+                "multipart/form-data; boundary=X",
+                "--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"c.sgqueries\"\r\n\r\nnope\r\n--X--\r\n",
+            ),
+        ],
+        ("GET", "/api/queries") => vec![
+            bare("no catalog", "/api/queries"),
+            bare("another graph", "/api/queries?graph=other"),
+        ],
+        ("GET", "/api/queries/{id}") => vec![bare("no catalog", "/api/queries/nope")],
+        ("POST", "/api/queries/{id}/run") => vec![
+            json("no catalog", "/api/queries/nope/run", r#"{"params": {}}"#),
+            json("an unknown field", "/api/queries/nope/run", r#"{"param": {}}"#),
+            json("broken JSON", "/api/queries/nope/run", BROKEN),
+        ],
         ("POST", "/api/enrich/policy") => vec![
             json("no fields", "/api/enrich/policy", r#"{}"#),
             json("broken JSON", "/api/enrich/policy", BROKEN),
@@ -300,6 +338,30 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
         ],
+        // #1716. The router these probes run against has no credentials and no
+        // audit log, which is the state each of these routes refuses in: the
+        // two lookup/revert routes want an authenticated Admin (401) and the
+        // proposal route wants `--audit-log` (503). Both are documented, so the
+        // refusal path is what gets probed here; the applied-and-reverted round
+        // trip is covered in `http::server::cov_tests`, which can configure a
+        // log and an Admin.
+        ("GET", "/api/agent/changes/{id}") => {
+            vec![bare("no credential", "/api/agent/changes/nope")]
+        }
+        ("POST", "/api/agent/changes/{id}/revert") => {
+            vec![bare("no credential", "/api/agent/changes/nope/revert")]
+        }
+        ("POST", "/api/agent/schema/proposals") => vec![
+            json(
+                "audit logging disabled",
+                "/api/agent/schema/proposals",
+                r#"{"agent_id": "a", "statement": "CREATE INDEX ON :P(name)", "rationale": "why"}"#,
+            ),
+            json("broken JSON", "/api/agent/schema/proposals", BROKEN),
+        ],
+        ("POST", "/api/agent/schema/proposals/{id}/apply") => {
+            vec![bare("no credential", "/api/agent/schema/proposals/nope/apply")]
+        }
         ("POST", "/api/nlq") => vec![
             json("no fields", "/api/nlq", r#"{}"#),
             json("broken JSON", "/api/nlq", BROKEN),
@@ -308,6 +370,19 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/hierarchies/{name}/cues") => vec![
             json("unknown hierarchy", "/api/hierarchies/nope/cues", r#"{}"#),
             json("broken JSON", "/api/hierarchies/nope/cues", BROKEN),
+        ],
+        ("GET", "/api/icons") => vec![
+            bare("get", "/api/icons"),
+            bare("another graph", "/api/icons?graph=other"),
+        ],
+        ("PUT", "/api/icons") => vec![
+            json("empty style", "/api/icons", r#"{}"#),
+            json(
+                "bad colour",
+                "/api/icons",
+                r##"{"nodes": {"A": {"color": "red"}}}"##,
+            ),
+            json("broken JSON", "/api/icons", BROKEN),
         ],
         ("GET", "/api/structure") => vec![bare("get", "/api/structure")],
         ("PUT", "/api/structure") => vec![
@@ -318,6 +393,21 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/structure/cues", r#"{}"#),
             json("broken JSON", "/api/structure/cues", BROKEN),
         ],
+        // #2216: the test server requires no credentials, so there is nobody
+        // to be Admin and both answer the documented 403.
+        ("POST", "/api/auth/grants") => vec![
+            json(
+                "caveats",
+                "/api/auth/grants",
+                r#"{"exp": 4102444800, "tenants": ["default"], "ops": ["read"]}"#,
+            ),
+            json("an unknown caveat", "/api/auth/grants", r#"{"nope": 1}"#),
+            json("broken JSON", "/api/auth/grants", BROKEN),
+        ],
+        ("POST", "/api/auth/grants/{id}/revoke") => vec![bare(
+            "an id",
+            "/api/auth/grants/0123456789abcdef0123456789abcdef/revoke",
+        )],
         _ => return None,
     };
     Some(p)

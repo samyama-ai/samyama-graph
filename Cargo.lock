@@ -1534,6 +1534,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3573,6 +3593,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20 0.10.2",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.3",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "prost"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3792,6 +3828,15 @@ name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -4018,6 +4063,18 @@ dependencies = [
  "oxiri",
  "quick-xml 0.36.2",
  "rio_api",
+]
+
+[[package]]
+name = "roaring"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eccfaa25083dbde9444486adda410c9cd23565d7f54a2df916c0bdf4bee44931"
+dependencies = [
+ "bytemuck",
+ "byteorder",
+ "fearless_simd",
+ "fearless_simd_macros",
 ]
 
 [[package]]
@@ -4286,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "samyama"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4329,15 +4386,18 @@ dependencies = [
  "pest",
  "pest_derive",
  "probe",
+ "proptest",
  "quick-xml 0.37.5",
  "rand 0.8.8",
  "rayon",
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rio_api",
  "rio_turtle",
  "rio_xml",
+ "roaring",
  "rocksdb",
  "rumqttc",
  "rust-embed",
@@ -4369,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-cli"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "axum",
  "clap",
@@ -4389,9 +4449,10 @@ dependencies = [
 
 [[package]]
 name = "samyama-convert"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "samyama",
+ "samyama-observability",
  "serde",
  "tempfile",
  "thiserror 1.0.69",
@@ -4399,7 +4460,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-gpu"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "bytemuck",
  "cudarc",
@@ -4410,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-graph-algorithms"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "ndarray",
  "rand 0.8.8",
@@ -4422,8 +4483,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "samyama-observability"
+version = "1.20.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
 name = "samyama-optimization"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "criterion",
  "highs",
@@ -4438,7 +4509,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-sdk"
-version = "1.17.0"
+version = "1.20.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4455,6 +4526,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -5343,6 +5415,12 @@ name = "ucd-trie"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicase"

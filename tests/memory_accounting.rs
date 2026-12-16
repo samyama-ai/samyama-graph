@@ -61,14 +61,22 @@ fn u(v: &serde_json::Value, path: &[&str]) -> u64 {
 async fn the_figure_grows_with_the_graph() {
     // The property that makes it a measurement rather than a field. A constant
     // passes "is the key present"; it does not pass this.
+    //
+    // 400x the nodes, not 200x. The small graph's figure is mostly fixed
+    // overhead (~66 KB), so the 10x bar asks ~300 bytes per node of the large
+    // one. At 2,000 nodes the figure cleared it by 3%, and the margin was the
+    // label index's `HashSet`: ~32 KB of buckets for 2,000 ids. Its bitmap
+    // holds the same ids in ~4 KB (#2488), an accurate figure that fell just
+    // under the bar. More nodes keep the bar and stop it resting on one
+    // index's overhead.
     let small = memory_of(&["UNWIND range(1, 10) AS i CREATE (:P {name: 'n' + toString(i)})"]).await;
     let large =
-        memory_of(&["UNWIND range(1, 2000) AS i CREATE (:P {name: 'n' + toString(i)})"]).await;
+        memory_of(&["UNWIND range(1, 4000) AS i CREATE (:P {name: 'n' + toString(i)})"]).await;
     let a = u(&small, &["graph", "attributed_bytes"]);
     let b = u(&large, &["graph", "attributed_bytes"]);
     assert!(
         b > a * 10,
-        "200x the nodes gave {b} bytes against {a}; the figure does not follow the data"
+        "400x the nodes gave {b} bytes against {a}; the figure does not follow the data"
     );
 }
 

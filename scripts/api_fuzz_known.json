@@ -1,4 +1,7 @@
 {
+  "POST /api/agent/schema/proposals": [
+    "ST202"
+  ],
   "DELETE /api/tenants/{id}": [
     "ST103"
   ],
@@ -6,11 +9,17 @@
     "ST103",
     "ST202"
   ],
+  "GET /api/icons": [
+    "ST202"
+  ],
   "GET /api/structure": [
     "ST103",
     "ST202"
   ],
   "PATCH /api/tenants/{id}": [
+    "ST202"
+  ],
+  "POST /api/auth/grants": [
     "ST202"
   ],
   "POST /api/enrich": [
@@ -32,6 +41,9 @@
     "ST202"
   ],
   "POST /api/nlq": [
+    "ST202"
+  ],
+  "POST /api/queries/import": [
     "ST202"
   ],
   "POST /api/query": [
@@ -62,6 +74,9 @@
   "POST /api/tenants": [
     "ST202"
   ],
+  "POST /api/tx/{id}/commit": [
+    "ST202"
+  ],
   "POST /api/vector-search": [
     "ST202"
   ],
@@ -75,6 +90,9 @@
     "ST202"
   ],
   "POST /optimize/solve": [
+    "ST202"
+  ],
+  "PUT /api/icons": [
     "ST202"
   ],
   "PUT /api/structure": [
