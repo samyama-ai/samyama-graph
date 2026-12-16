@@ -1033,8 +1033,10 @@ jobs:
           if-no-files-found: warn
 
   # PERF-18 (#2207): retired-instruction counts of five hot loops under
-  # Valgrind, which -- unlike wall-clock time on a shared runner -- repeat to
-  # within ~0.3%. Fails on growth over 3% against benches/instruction_counts.json.
+  # Valgrind, which -- unlike wall-clock time on a shared runner -- repeat
+  # exactly once the bench pins std's HashMap seed. Fails on growth over 3%
+  # against benches/instruction_counts.json, and on any count that moves more
+  # than 0.2% between two runs of the same build in this job.
   # The toolchain is pinned because a new rustc moves the counts on its own;
   # bumping it means re-running scripts/check_instruction_counts.py --update.
   instruction-counts:
@@ -1060,8 +1062,16 @@ jobs:
 
       - name: PERF-18
         run: |
+          grep -m1 'model name' /proc/cpuinfo
           cargo bench --locked --bench instruction_counts -- --save-summary=json
-          python3 scripts/check_instruction_counts.py
+          python3 scripts/check_instruction_counts.py --save-run "$RUNNER_TEMP/run1.json"
+
+      # The same build again: the count of every benchmark must repeat to
+      # within run_to_run_pct (0.2%), or the 3% gate above is measuring noise.
+      - name: PERF-18 run-to-run variance
+        run: |
+          cargo bench --locked --bench instruction_counts -- --save-summary=json
+          python3 scripts/check_instruction_counts.py --repeat-of "$RUNNER_TEMP/run1.json"
 
 
   # The two release platforms the `test` matrix does not cover (HW-16, #1696).
