@@ -84,6 +84,7 @@ eight of eighteen documents (#1450).
 - **[deprecations.json](./deprecations.json)** — every deprecation: when it was announced, what replaces it, and when it was removed; checked by `tests/deprecations_follow_the_policy.rs`.
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
+- **[EDGE-TIER.md](./EDGE-TIER.md)** — HW-03's measurement: the deterministic 1M-edge knowledge graph, the defined 50-query set (Cypher and vector search), `scripts/edge_tier_p95.py`, and how to run it on a Raspberry Pi 5.
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
