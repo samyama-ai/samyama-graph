@@ -17,16 +17,22 @@ between the stub and the extension is worse than no stub: a caller omitting an
 argument gets one value and is told another.
 """
 
-from typing import Any, Final
+import os
+from typing import Any, Dict, Final
 
-__all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError"]
+# A query's `$name` values. An alias rather than `dict[str, Any]` inline, so a
+# signature's arguments still split on commas (see the module docstring).
+Params = Dict[str, Any]
+
+__all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError", "SamyamaEnv"]
 
 class RequestTimeoutError(RuntimeError):
     """The server did not answer in time (#2175).
 
-    If the request was a write, the server may or may not have applied it, so
-    it was not sent again. A refused connection raises `RuntimeError` instead:
-    that request never reached the server.
+    If the request was a write, the server may or may not have applied it. A
+    write without an idempotency key was not sent again; a keyed one was
+    retried and still got no answer (#2176). A refused connection raises
+    `RuntimeError` instead: that request never reached the server.
     """
 
 class QueryResult:
@@ -60,6 +66,28 @@ class ServerStatus:
 
 class RequestCancelled(Exception):
     """A request stopped by its `CancelToken` before it finished (API-06)."""
+
+class RollbackConflict(Exception):
+    """A rollback refused because another writer committed changes to the same
+    entities since the checkpoint (#2093). The graph is unchanged."""
+
+    checkpoint: int
+    entities: list[dict[str, Any]]
+    diff: dict[str, Any]
+
+class Branch:
+    """A checkpoint as a `with` block (#2093). Leaving the block rolls back to
+    it unless `commit()` was called. Exceptions are never suppressed."""
+
+    @property
+    def version(self) -> int: ...
+    @property
+    def open(self) -> bool: ...
+    def diff(self) -> dict[str, Any]: ...
+    def commit(self) -> None: ...
+    def rollback(self) -> dict[str, Any]: ...
+    def __enter__(self) -> "Branch": ...
+    def __exit__(self, *exc: Any) -> bool: ...
 
 class CancelToken:
     """Stops a request in flight (API-06): pass as `cancel=`, call `cancel()`
@@ -107,6 +135,7 @@ class SamyamaClient:
         retry_base_delay_ms: int = 100,
         pool_max_idle_per_host: int = 8,
         pool_idle_timeout_seconds: float | None = 90.0,
+        idempotency_keys: bool = True,
     ) -> SamyamaClient:
         """A client for a server already running at `url`.
 
@@ -114,16 +143,34 @@ class SamyamaClient:
         is what this used to do unconditionally (samyama-graph#1326).
         Connections are pooled: `pool_max_idle_per_host` idle ones are kept
         for reuse (0 turns reuse off) for `pool_idle_timeout_seconds` each.
+        `idempotency_keys` sends each write with a key of its own, so a write
+        that timed out is retried and applied once (#2176); turn it off for a
+        server older than #2176, and a timed-out write is then sent once.
         """
         ...
 
     def query(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
-    ) -> QueryResult: ...
-    def query_readonly(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: Params | None = None,
     ) -> QueryResult:
-        """Refuses a write rather than performing one."""
+        """`params` are bound as `$name`, never written into the query text."""
+        ...
+    def query_with_idempotency_key(
+        self, cypher: str, key: str, graph: str = "default"
+    ) -> QueryResult:
+        """Run a write that is safe to send again under the same key (#2176)."""
+        ...
+    def query_readonly(
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: Params | None = None,
+    ) -> QueryResult:
+        """Refuses a write rather than performing one. `params` as for `query`."""
         ...
     def query_stream(
         self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
@@ -261,4 +308,74 @@ class SamyamaClient:
     def vector_search(
         self, label: str, property: str, query_vector: list[float], k: int = 10
     ) -> list[tuple[int, float]]: ...
+
+    # Checkpoints (#2093). Embedded only; not durable.
+    def checkpoint(self) -> int:
+        """Pin the current version. Release it, or roll back to it, when done."""
+        ...
+    def release_checkpoint(self, version: int) -> bool: ...
+    def diff_since(self, version: int) -> dict[str, Any]:
+        """`nodes_added`, `nodes_deleted`, `edges_added`, `edges_deleted`,
+        `property_changes` ({kind, id, key, old, new}), `label_changes`
+        ({node, label, added}), `from_version`, `to_version`."""
+        ...
+    def rollback_to(self, version: int) -> dict[str, Any]:
+        """Raises `RollbackConflict`, changing nothing, on a conflict."""
+        ...
+    def branch(self) -> Branch: ...
+    def __repr__(self) -> str: ...
+
+class SamyamaEnv:
+    """Scored agent episodes over a pinned `.sgsnap` (#2095).
+
+    `reset` hands out a task, `step` runs one Cypher statement or takes the
+    final answer, and the answer is scored with a reward in `[0, 1]`. Same
+    seed, same tasks. The answer key is computed on a copy of the snapshot
+    the agent never touches.
+    """
+
+    def __init__(
+        self,
+        snapshot_path: str | os.PathLike[str],
+        tasks_path: str | os.PathLike[str],
+        seed: int = 0,
+        turn_timeout_ms: int | None = None,
+        max_steps: int | None = None,
+    ) -> None:
+        """Open a snapshot and a JSON-lines tasks file.
+
+        Raises `FileNotFoundError` for a missing file and `ValueError` for a
+        file that is not a snapshot or a task that cannot be scored.
+        """
+        ...
+    def reset(self, task_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        """`(observation, info)`. The observation has `task_id`, `prompt` and
+        `schema`; info has `snapshot_sha256` and `restores`. An unknown
+        `task_id` raises `KeyError`."""
+        ...
+    def step(
+        self, action: str | dict[str, Any]
+    ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        """`(observation, reward, terminated, truncated, info)`.
+
+        `action` is a Cypher string, `{"query": "..."}` or `{"answer": [...]}`.
+        The observation's `kind` is `rows` (with `columns` and `rows`),
+        `error` (with `message`) or `done`.
+        """
+        ...
+    def verify(self, prediction: list[Any]) -> dict[str, Any]:
+        """Score `prediction` without ending the episode."""
+        ...
+    @property
+    def trajectory(self) -> list[dict[str, Any]]:
+        """This episode's actions, in the form `step` accepts."""
+        ...
+    @property
+    def tasks(self) -> list[dict[str, Any]]: ...
+    @property
+    def snapshot_sha256(self) -> str: ...
+    @property
+    def seed(self) -> int: ...
+    @property
+    def restores(self) -> int: ...
     def __repr__(self) -> str: ...

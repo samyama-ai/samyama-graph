@@ -3,12 +3,17 @@
 //! One credential file serves both protocols. Each line is
 //!
 //! ```text
-//! name:secret[:tenant=<graph>][:roles=<role>,<role>...]
+//! name:secret[:tenant=<graph>][:roles=<role>,<role>...][:rag_hide=<rule>,<rule>...]
 //! ```
 //!
 //! where `secret` is the SHA-256 hex digest of a machine token or an argon2 PHC
 //! string for a password. The trailing fields are optional and may come in
-//! either order.
+//! any order.
+//!
+//! `rag_hide=` lists what this principal's GraphRAG retrievals
+//! (`ai.rag.retrieve`) must leave out of a context: `label/L`, `edge/T`,
+//! `prop/k` or `prop/L.k`. It governs retrieval only, not ordinary queries;
+//! see [`crate::query::executor::rag_policy`] (#2233).
 //!
 //! A line with no `roles=` field is an admin. Before roles existed every
 //! credential could do everything, and a file written then has to mean the same
@@ -16,6 +21,11 @@
 //! existing deployment into one that refuses every request.
 
 use std::path::Path;
+use std::sync::Arc;
+
+use crate::query::executor::rag_policy::RagPolicy;
+
+pub mod grant;
 
 /// What a credential may do. Ordered: each role includes the ones below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,6 +72,10 @@ pub enum Secret {
     /// An argon2 PHC string for a human-chosen password. Slow on purpose:
     /// against a stolen file the cost of each guess is the defence.
     Password(String),
+    /// A capability grant (#2216). Nothing is stored: the token was verified
+    /// against the server's grant key when it was presented, and the session
+    /// in [`Credential::grant`] is what it allows.
+    Grant,
 }
 
 /// Never prints the stored secret, so a credential can be logged.
@@ -70,6 +84,7 @@ impl std::fmt::Debug for Secret {
         match self {
             Secret::Token(_) => f.write_str("Token(..)"),
             Secret::Password(_) => f.write_str("Password(..)"),
+            Secret::Grant => f.write_str("Grant(..)"),
         }
     }
 }
@@ -84,6 +99,12 @@ pub struct Credential {
     pub tenant: Option<String>,
     /// Never empty after parsing; see the module docs for the default.
     pub roles: Vec<Role>,
+    /// What this principal's GraphRAG contexts must leave out (`rag_hide=`),
+    /// or `None` for nothing.
+    pub rag_hide: Option<Arc<RagPolicy>>,
+    /// Set when this credential is a capability grant. Every statement it runs
+    /// is checked against the grant's caveats as well as against `roles`.
+    pub grant: Option<std::sync::Arc<grant::GrantSession>>,
 }
 
 impl Credential {
@@ -100,6 +121,7 @@ impl Credential {
 
         let mut tenant = None;
         let mut roles = None;
+        let mut rag_hide = None;
         // Neither an argon2 PHC string nor a hex digest contains `=` in its
         // last `:`-separated field in a way that starts with these keys, so
         // peeling them off the end cannot eat part of a secret.
@@ -129,6 +151,13 @@ impl Credential {
                     return Some(Err(format!("empty `roles=` in {line:?}")));
                 }
                 roles = Some(parsed);
+            } else if let Some(r) = last.strip_prefix("rag_hide=") {
+                // A bad rule is an error, as a bad role is: a policy that
+                // silently hides less than it says is the failure to avoid.
+                match RagPolicy::parse(r) {
+                    Ok(p) => rag_hide = Some(Arc::new(p)),
+                    Err(e) => return Some(Err(format!("{e} in {line:?}"))),
+                }
             } else {
                 break;
             }
@@ -144,6 +173,8 @@ impl Credential {
             secret,
             tenant: tenant.clone(),
             roles: roles.clone().unwrap_or_else(|| vec![Role::Admin]),
+            rag_hide: rag_hide.clone(),
+            grant: None,
         };
 
         if secret_str.starts_with("$argon2") {
@@ -153,6 +184,14 @@ impl Credential {
             Ok(d) => Some(Ok(tenant_roles(Secret::Token(d)))),
             Err(e) => Some(Err(format!("{e} for {name:?}"))),
         }
+    }
+
+    /// The rules this principal's retrievals run under: its `rag_hide=`, or
+    /// none.
+    pub fn rag_policy(&self) -> Arc<RagPolicy> {
+        self.rag_hide
+            .clone()
+            .unwrap_or_else(|| Arc::new(RagPolicy::unrestricted()))
     }
 
     /// Whether this credential holds `role` or one above it.
@@ -182,7 +221,27 @@ impl Credential {
                     })
                     .unwrap_or(false)
             }
+            // Never a password: a grant is presented as a token, not looked up.
+            Secret::Grant => false,
         }
+    }
+
+    /// Whether this credential is a capability grant.
+    pub fn is_grant(&self) -> bool {
+        self.grant.is_some()
+    }
+
+    /// Whether this credential's grant, if it has one, allows `query` on
+    /// `graph`. `Ok` for an ordinary credential.
+    ///
+    /// The statement is parsed here, and one that does not parse is refused:
+    /// a grant's limits are read from the statement, and a statement that
+    /// cannot be read cannot be shown to be inside them.
+    pub fn authorize_grant_query(&self, graph: &str, query: &str) -> Result<(), String> {
+        let Some(g) = &self.grant else { return Ok(()) };
+        let q = crate::query::parse_query(query)
+            .map_err(|e| format!("unauthorized: grant cannot check a statement that does not parse: {e}"))?;
+        g.authorize(graph, &q).map_err(|e| format!("unauthorized: {e}"))
     }
 
     /// Whether this credential may run a statement against `graph`.
@@ -256,6 +315,12 @@ pub fn read_credentials(path: &Path) -> Result<Vec<Credential>, String> {
     Ok(out)
 }
 
+/// The retrieval rules a request runs under (#2233): its credential's, or
+/// none when the listener authenticates nobody.
+pub fn rag_policy_of(user: Option<&Credential>) -> Arc<RagPolicy> {
+    user.map_or_else(|| Arc::new(RagPolicy::unrestricted()), Credential::rag_policy)
+}
+
 /// Compare two digests without letting the time taken depend on where they differ.
 ///
 /// `a == b` on a slice returns as soon as a byte differs, so the time it takes
@@ -267,6 +332,33 @@ pub fn digests_match(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+/// The credential a capability grant token stands for, or why there is none.
+///
+/// `Err` when grants are not configured on this server, or the token does not
+/// verify, has expired or has been revoked. The credential is never `Admin`,
+/// and is `Read` when no block of the grant allows anything but reads, so the
+/// role checks that run before a grant's own checks refuse what a role would.
+pub fn authenticate_grant(token: &str) -> Result<Credential, String> {
+    let authority = grant::authority().ok_or("capability grants are not enabled on this server")?;
+    let session = authority.open(token)?;
+    let role = if session.may_write() { Role::Write } else { Role::Read };
+    // A grant for one graph is bound to it as a credential line would be, so
+    // the ordinary tenant check holds it there as well as the grant's own.
+    let tenant = match session.blocks()[0].caveats.tenants.as_deref() {
+        Some([only]) => Some(only.clone()),
+        _ => None,
+    };
+    Ok(Credential {
+        name: session.subject(),
+        secret: Secret::Grant,
+        tenant,
+        roles: vec![role],
+        // A grant's limits are its caveats; it carries no `rag_hide=` line.
+        rag_hide: None,
+        grant: Some(std::sync::Arc::new(session)),
+    })
 }
 
 /// The credential named `username` whose secret is `presented`, for RESP `AUTH`.

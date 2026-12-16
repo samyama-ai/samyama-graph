@@ -76,11 +76,22 @@ pub struct Report {
     pub values_scanned: usize,
     pub nodes_scanned: usize,
     pub edges_scanned: usize,
+    /// Agent-memory nodes found, by memory label (#2242). Any at all refuses
+    /// publication: memory can hold user conversations and agent decisions,
+    /// and unlike an identifier pattern it is never a false positive -- the
+    /// label says what it is -- so no waiver accepts it.
+    pub agent_memory: BTreeMap<String, usize>,
 }
 
 impl Report {
+    /// No identifier pattern and no agent memory.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.findings.is_empty() && self.agent_memory.is_empty()
+    }
+
+    /// Agent-memory nodes in the snapshot, all labels together.
+    pub fn agent_memory_nodes(&self) -> usize {
+        self.agent_memory.values().sum()
     }
 }
 
@@ -436,6 +447,14 @@ impl Scanner {
         self.report.nodes_scanned += 1;
     }
 
+    /// Note a node's labels; a node with a memory label is counted under the
+    /// first such label it has.
+    pub fn note_labels<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>) {
+        if let Some(label) = labels.into_iter().find(|l| crate::agent::memory_labels::is_memory_label(l)) {
+            *self.report.agent_memory.entry(label.to_string()).or_default() += 1;
+        }
+    }
+
     pub fn note_edge(&mut self) {
         self.report.edges_scanned += 1;
     }
@@ -487,6 +506,9 @@ pub fn scan_snapshot<R: std::io::BufRead>(reader: R) -> Result<Report, String> {
         let where_ = match kind {
             "n" => {
                 scanner.note_node();
+                if let Some(labels) = v.get("labels").and_then(|l| l.as_array()) {
+                    scanner.note_labels(labels.iter().filter_map(|l| l.as_str()));
+                }
                 v.get("labels")
                     .and_then(|l| l.as_array())
                     .and_then(|a| a.first())
@@ -544,13 +566,20 @@ pub fn scan_snapshot_path(path: &std::path::Path) -> Result<Report, String> {
     use std::io::{BufReader, Read};
 
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut magic = [0u8; 2];
-    let gzipped = match file.read_exact(&mut magic) {
-        Ok(()) => magic == [0x1f, 0x8b],
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    let mut head = Vec::with_capacity(512);
+    if let Err(e) = (&mut file).take(512).read_to_end(&mut head) {
+        return Err(format!("{}: {e}", path.display()));
+    }
+    if head.len() < 2 {
+        return Err(format!("{}: failed to fill whole buffer", path.display()));
+    }
+    let gzipped = head[..2] == [0x1f, 0x8b];
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if gzipped {
+    if crate::snapshot::v3::looks_like_v3(&head) {
+        // A v3 (Parquet) snapshot, read as the JSON lines a v2 one holds (#1099).
+        let lines = crate::snapshot::open_lines(file).map_err(|e| format!("{}: {e}", path.display()))?;
+        scan_snapshot(BufReader::new(lines))
+    } else if gzipped {
         scan_snapshot(BufReader::new(flate2::read::GzDecoder::new(file)))
     } else {
         scan_snapshot(BufReader::new(file))
