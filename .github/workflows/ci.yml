@@ -924,6 +924,22 @@ jobs:
           cargo build --release --bin samyama
           python3 scripts/api_stability.py --check
 
+      - name: CH-USDT-ABI — the release binary carries every documented probe
+        id: ch_usdt_abi
+        continue-on-error: true
+        # #2219 (REL-10): `readelf -n` on the `--release` binary that ships
+        # must list every probe in src/usdt.rs's PROBES under provider
+        # `samyama`, with its argument count, and nothing undocumented. Here
+        # because this job runs on both x86_64 and aarch64 with a release
+        # build; tests/usdt_probes.rs reads only the debug binary, and the
+        # bpftrace job only the x86_64 one. The build is a no-op after
+        # CH-API-STABILITY's, and runs here in case that step failed first.
+        run: |
+          set -euo pipefail
+          python3 scripts/test_usdt_abi_check.py
+          cargo build --release --bin samyama
+          python3 scripts/usdt_abi_check.py --bin target/release/samyama
+
       - name: GATES — every gate this architecture runs ran, and every one passed
         # Each gate is `continue-on-error` so that one red does not skip the
         # rest. This step is what makes the job fail, and it is the only place
@@ -957,6 +973,7 @@ jobs:
           SEC_SEMGREP_OUTCOME: ${{ steps.sec_semgrep.outcome }}
           CH_ALGO_PARITY_OUTCOME: ${{ steps.ch_algo_parity.outcome }}
           CH_API_STABILITY_OUTCOME: ${{ steps.ch_api_stability.outcome }}
+          CH_USDT_ABI_OUTCOME: ${{ steps.ch_usdt_abi.outcome }}
           IS_X86: ${{ matrix.os == 'ubuntu-24.04' }}
         run: |
           failed=""
@@ -980,6 +997,7 @@ jobs:
           check ch_determ_threads "CH-DETERM-THREADS"
           check ch_algo_parity "CH-ALGO-PARITY"
           check ch_api_stability "CH-API-STABILITY"
+          check ch_usdt_abi "CH-USDT-ABI"
           # Architecture-independent, so x86 only -- and asserted to be absent
           # on ARM rather than merely left out.
           if [ "$IS_X86" = "true" ]; then
@@ -1151,8 +1169,10 @@ jobs:
   # CH-OBS (#2219, REL-10): the shipped bpftrace scripts against a live server.
   # bpftrace must list every USDT probe in src/usdt.rs; samyama-tail-latency.bt
   # must attribute an fsync stall injected with strace to `fsync`, and a
-  # CPU-bound read to `oncpu`; samyama-mmap-faults.bt must report a large
-  # write's faults against its spans. See scripts/bpftrace_check.py.
+  # CPU-bound read to `oncpu`, and a read queued behind an open transaction
+  # to `lock`; samyama-mmap-faults.bt must report a large write's faults
+  # against its spans; samyama-lock-convoy.bt must report the queued reads
+  # behind the transaction that held the lock. See scripts/bpftrace_check.py.
   bpftrace:
     name: bpftrace (shipped scripts against a live server)
     needs: [changes, gates]
