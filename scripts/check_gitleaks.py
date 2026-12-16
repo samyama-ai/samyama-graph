@@ -38,6 +38,10 @@ def rand(alphabet: str, n: int) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(n))
 
 
+NO_VOWELS = "BCDFGHJKLMNPQRSTVWXZbcdfghjklmnpqrstvwxz23456789"
+SELF_TEST_DRAWS = 3
+
+
 def planted() -> dict[str, str]:
     """Rule id -> a line that rule must report."""
     upper = string.ascii_uppercase + "234567"
@@ -45,7 +49,11 @@ def planted() -> dict[str, str]:
     return {
         "aws-access-token": f'aws_access_key_id = "AKIA{rand(upper, 16)}"',
         "github-pat": f'token = "ghp_{rand(alnum, 36)}"',
-        "generic-api-key": f'api_key = "{rand(string.hexdigits.lower()[:16], 40)}"',
+        # No vowels: generic-api-key drops a value under entropy 3.5 or holding
+        # one of its stopwords, so a random draw can miss. Of 2,000 draws each
+        # (2026-12-16): hex missed 109, letters and digits 27, this alphabet 4.
+        # `main` redraws on a miss, so only a scanner that misses every draw fails.
+        "generic-api-key": f'api_key = "{rand(NO_VOWELS, 40)}"',
     }
 
 
@@ -73,11 +81,14 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        plant = planted()
         (tmp / "plant").mkdir()
-        (tmp / "plant" / "config.py").write_text("\n".join(plant.values()) + "\n")
-        found = {f["RuleID"] for f in run(exe, ["dir", str(tmp / "plant")], tmp / "self.json")}
-        missed = sorted(set(plant) - found)
+        for _ in range(SELF_TEST_DRAWS):
+            plant = planted()
+            (tmp / "plant" / "config.py").write_text("\n".join(plant.values()) + "\n")
+            found = {f["RuleID"] for f in run(exe, ["dir", str(tmp / "plant")], tmp / "self.json")}
+            missed = sorted(set(plant) - found)
+            if not missed:
+                break
         if missed:
             sys.exit(f"FAIL: gitleaks did not report planted secrets for {missed}; it may be checking nothing")
         print(f"self-test: all {len(plant)} planted secrets reported")
