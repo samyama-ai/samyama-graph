@@ -593,7 +593,7 @@ pub fn compute(
     let target_label = def.target_label.as_ref().map(|l| Label::new(l.clone()));
     let mut entities: Vec<NodeId> = store
         .nodes_with_label(&label)
-        .map(|s| s.iter().copied().collect())
+        .map(|s| s.iter().collect())
         .unwrap_or_default();
     entities.sort_by_key(|id| id.as_u64());
 

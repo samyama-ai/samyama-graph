@@ -363,6 +363,51 @@ cheapest first. Its answers are checked against every simple path on 2,000
 random graphs (`constrained_path.rs`). The problem is NP-hard in general, so a
 large graph can take long. The query deadline stops it.
 
+**`algo.or.remediationCut(sources, targets, {config})`** (#2213): the cheapest
+set of nodes and relationships whose removal leaves no path, following
+relationship direction, from any source to any target. This is the
+attack-graph question: an attacker starts at the internet-facing assets, and
+the question is which fixes, at the least total cost, keep every crown jewel
+out of reach. Fixing a host or upgrading a component removes a node; a
+firewall rule or a segmentation change removes a relationship.
+
+```cypher
+CALL algo.or.remediationCut($entry, $jewels,
+     {nodeCost: 'fix_hours', edgeCost: 'close_hours', edgeType: 'REACHES'})
+YIELD nodes, relationships, cost, feasible
+RETURN nodes, relationships, cost, feasible
+```
+
+`sources` and `targets` are node ids, either one id or a list of them. As for
+`algo.weightedPath`, they are values or parameters, not expressions: look the
+ids up first (`MATCH (j:Asset {crown_jewel: true}) RETURN collect(id(j))`) and
+pass them in.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `nodeCost` | The node property holding what cutting that node costs. | nodes cannot be cut |
+| `edgeCost` | The relationship property holding what cutting that relationship costs. | relationships cannot be cut |
+| `label`, `edgeType` | Only these nodes and relationships. | all |
+
+At least one of `nodeCost` and `edgeCost` is required. A node or relationship
+without the property **cannot be cut**: it is not taken to cost 0 or 1. A
+negative, NaN or non-numeric cost is refused. A source or target with a cost
+can be cut itself.
+
+It returns one row:
+- `nodes` and `relationships`: the ids to cut;
+- `cost`: their total.
+
+When only things that cannot be cut separate them, the row says
+`feasible: false`, and the lists and the cost are null.
+
+It is exact. It is a minimum cut, found by max-flow on the graph with each node
+split in two, and it runs in polynomial time. Its answers are checked against
+every subset of cuttable items on 1,500 random graphs (`remediation_cut.rs`).
+It assumes one cost per fix and that fixes do not overlap. An upgrade that
+removes several nodes at once is a set-cover problem, which this does not
+solve.
+
 ### Measuring a multi-objective front
 
 A multi-objective solve returns a front of trade-offs, not one answer, so its
