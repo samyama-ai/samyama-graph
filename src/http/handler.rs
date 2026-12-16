@@ -1658,6 +1658,8 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     out.push_str(&crate::query::metrics::render());
     // And what the model calls behind NLQ cost (COST-07).
     out.push_str(&crate::nlq::metrics::render());
+    // Live MCP sessions and bounded result-cursor memory (#2548).
+    out.push_str(&crate::http::mcp::render_metrics());
 
     (
         [(

@@ -34,9 +34,10 @@
 //! engine has nothing of its own to answer it with.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde_json::{json, Map, Value as J};
 
@@ -66,6 +67,15 @@ pub const MAX_CURSOR_ROWS: usize = 10_000;
 /// Bytes of JSON one cursor keeps.
 pub const MAX_CURSOR_BYTES: usize = 4 * 1024 * 1024;
 
+/// Default process-wide memory budget for all live MCP result cursors (256 MiB).
+pub const DEFAULT_CURSOR_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Environment variable overriding [`DEFAULT_CURSOR_BUDGET_BYTES`].
+pub const CURSOR_BUDGET_ENV: &str = "SAMYAMA_MCP_CURSOR_BUDGET_BYTES";
+
+/// Recently evicted cursor ids remembered so a later read can report eviction.
+const RECENT_EVICTED_CAP: usize = 4096;
+
 /// The most rows one page of a cursor returns, whatever `limit` asks.
 pub const MAX_PAGE_ROWS: usize = 100;
 
@@ -89,66 +99,334 @@ pub(super) const ALL_ROWS: &str = "__all_rows";
 /// Whether the rows under [`ALL_ROWS`] are every row of the answer.
 pub(super) const ALL_ROWS_COMPLETE: &str = "__all_rows_complete";
 
-/// A cut answer's rows, kept so a client can page through them.
+/// Parse [`CURSOR_BUDGET_ENV`], falling back to [`DEFAULT_CURSOR_BUDGET_BYTES`]
+/// when unset or invalid.
+pub fn cursor_budget_from(value: Option<&str>) -> usize {
+    let Some(raw) = value else { return DEFAULT_CURSOR_BUDGET_BYTES };
+    match raw.trim().parse::<usize>() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("{CURSOR_BUDGET_ENV}: invalid byte budget {raw:?} ({e}); using {DEFAULT_CURSOR_BUDGET_BYTES}");
+            DEFAULT_CURSOR_BUDGET_BYTES
+        }
+    }
+}
+
+/// A cut answer's rows, stored serialized as `Box<str>` and parsed only on page
+/// read so heap use matches what [`CursorPool`] accounts for (#2548).
 #[derive(Debug)]
 pub struct Cursor {
     pub columns: Vec<String>,
-    pub rows: Vec<J>,
+    pub rows: Vec<Box<str>>,
     /// Rows the answer had, which can be more than `rows` holds.
     pub row_count: usize,
     /// The tool whose answer this is.
     pub tool: String,
-    /// Order of creation within the session, for dropping the oldest.
-    pub seq: u64,
+    /// Approximate in-memory footprint (struct + `Vec` buffers + string allocations).
+    pub approx_bytes: usize,
 }
 
 impl Cursor {
+    pub fn new(mut columns: Vec<String>, mut rows: Vec<Box<str>>, row_count: usize, mut tool: String) -> Self {
+        columns.shrink_to_fit();
+        rows.shrink_to_fit();
+        tool.shrink_to_fit();
+        let approx_bytes = std::mem::size_of::<Self>()
+            + tool.capacity()
+            + columns.capacity() * std::mem::size_of::<String>()
+            + columns.iter().map(String::capacity).sum::<usize>()
+            + rows.capacity() * std::mem::size_of::<Box<str>>()
+            + rows.iter().map(|r| r.len()).sum::<usize>();
+        Cursor { columns, rows, row_count, tool, approx_bytes }
+    }
+
     /// True when the cursor holds every row of the answer.
     pub fn complete(&self) -> bool {
         self.rows.len() == self.row_count
     }
 }
 
-/// Session state for resources: cursors, and schema subscriptions.
+#[derive(Debug)]
+struct PoolEntry {
+    scope_id: u64,
+    seq: u64,
+    last_used_tick: u64,
+    cursor: Arc<Cursor>,
+}
+
+#[derive(Debug, Default)]
+struct PoolInner {
+    entries: HashMap<String, PoolEntry>,
+    total_bytes: usize,
+    evictions_total: u64,
+    next_tick: u64,
+    evicted: VecDeque<String>,
+}
+
+impl PoolInner {
+    fn bump_tick(&mut self) -> u64 {
+        self.next_tick += 1;
+        self.next_tick
+    }
+
+    fn record_eviction(&mut self, id: String) {
+        self.evictions_total += 1;
+        if self.evicted.len() >= RECENT_EVICTED_CAP {
+            self.evicted.pop_front();
+        }
+        self.evicted.push_back(id);
+    }
+
+    fn evict_entry(&mut self, id: &str) {
+        if let Some(removed) = self.entries.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.cursor.approx_bytes);
+            self.record_eviction(id.to_string());
+        }
+    }
+
+    fn enforce_session_cap(&mut self, scope_id: u64, cap: usize) {
+        while self.entries.values().filter(|e| e.scope_id == scope_id).count() > cap {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.scope_id == scope_id)
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => self.evict_entry(&k),
+                None => break,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CursorMiss {
+    Evicted,
+    Unknown,
+}
+
+/// Process-wide (or server-scoped) bounded pool of live MCP result cursors (#2548).
+#[derive(Debug)]
+pub struct CursorPool {
+    budget_bytes: usize,
+    inner: Mutex<PoolInner>,
+}
+
+impl CursorPool {
+    /// Create a pool capped at `budget_bytes` across all sessions.
+    pub fn with_budget(budget_bytes: usize) -> Arc<Self> {
+        Arc::new(CursorPool { budget_bytes, inner: Mutex::new(PoolInner::default()) })
+    }
+
+    /// The process-wide cursor pool configured via [`CURSOR_BUDGET_ENV`].
+    pub fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<CursorPool>> = OnceLock::new();
+        Arc::clone(GLOBAL.get_or_init(|| {
+            let budget = cursor_budget_from(std::env::var(CURSOR_BUDGET_ENV).ok().as_deref());
+            CursorPool::with_budget(budget)
+        }))
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.lock().total_bytes
+    }
+
+    pub fn cursors_live(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    pub fn evictions_total(&self) -> u64 {
+        self.lock().evictions_total
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn insert(&self, scope_id: u64, cursor: Cursor) -> String {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let mut inner = self.lock();
+        // Enforce per-session MAX_CURSORS before inserting the new cursor.
+        inner.enforce_session_cap(scope_id, MAX_CURSORS.saturating_sub(1));
+
+        // If a single cursor exceeds the entire pool budget, evict existing
+        // cursors and mark this one evicted immediately so total_bytes <= budget.
+        if cursor.approx_bytes > self.budget_bytes {
+            let all_ids: Vec<String> = inner.entries.keys().cloned().collect();
+            for old_id in all_ids {
+                inner.evict_entry(&old_id);
+            }
+            inner.record_eviction(id.clone());
+            return format!("{SCHEME}{GRAPH}/results/{id}");
+        }
+
+        // Evict least-recently-used cursors across ALL sessions until there is room.
+        while inner.total_bytes + cursor.approx_bytes > self.budget_bytes {
+            let lru = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_tick)
+                .map(|(k, _)| k.clone());
+            match lru {
+                Some(k) => inner.evict_entry(&k),
+                None => break,
+            }
+        }
+
+        let tick = inner.bump_tick();
+        inner.total_bytes += cursor.approx_bytes;
+        inner.entries.insert(
+            id.clone(),
+            PoolEntry { scope_id, seq: tick, last_used_tick: tick, cursor: Arc::new(cursor) },
+        );
+        format!("{SCHEME}{GRAPH}/results/{id}")
+    }
+
+    fn get_for_session(&self, scope_id: u64, id: &str) -> Result<Arc<Cursor>, CursorMiss> {
+        let mut inner = self.lock();
+        let found_scope = inner.entries.get(id).map(|e| e.scope_id);
+        match found_scope {
+            Some(s) if s == scope_id => {
+                let tick = inner.bump_tick();
+                let entry = inner.entries.get_mut(id).expect("just checked");
+                entry.last_used_tick = tick;
+                Ok(Arc::clone(&entry.cursor))
+            }
+            Some(_) => Err(CursorMiss::Unknown),
+            None if inner.evicted.iter().any(|e| e == id) => Err(CursorMiss::Evicted),
+            None => Err(CursorMiss::Unknown),
+        }
+    }
+
+    fn list_for_session(&self, scope_id: u64) -> Vec<(String, Arc<Cursor>)> {
+        let inner = self.lock();
+        let mut list: Vec<(u64, String, Arc<Cursor>)> = inner
+            .entries
+            .iter()
+            .filter(|(_, e)| e.scope_id == scope_id)
+            .map(|(k, e)| (e.seq, k.clone(), Arc::clone(&e.cursor)))
+            .collect();
+        list.sort_by_key(|(seq, _, _)| *seq);
+        list.into_iter().map(|(_, k, c)| (k, c)).collect()
+    }
+
+    fn merge_sessions(&self, target_scope: u64, source_scope: u64) {
+        if target_scope == source_scope {
+            return;
+        }
+        let mut inner = self.lock();
+        for entry in inner.entries.values_mut() {
+            if entry.scope_id == source_scope {
+                entry.scope_id = target_scope;
+            }
+        }
+        inner.enforce_session_cap(target_scope, MAX_CURSORS);
+    }
+
+    fn drop_session(&self, scope_id: u64) {
+        let mut inner = self.lock();
+        let mut freed = 0usize;
+        inner.entries.retain(|_, e| {
+            if e.scope_id == scope_id {
+                freed += e.cursor.approx_bytes;
+                false
+            } else {
+                true
+            }
+        });
+        inner.total_bytes = inner.total_bytes.saturating_sub(freed);
+    }
+}
+
+#[derive(Debug)]
+struct SessionScope {
+    id: u64,
+    pool: Mutex<Weak<CursorPool>>,
+}
+
+impl SessionScope {
+    fn new() -> Arc<Self> {
+        static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
+        Arc::new(SessionScope {
+            id: NEXT_SCOPE.fetch_add(1, Ordering::Relaxed),
+            pool: Mutex::new(Weak::new()),
+        })
+    }
+
+    fn bind_pool(&self, pool: &Arc<CursorPool>) {
+        let mut guard = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Arc::downgrade(pool);
+    }
+
+    fn pool(&self) -> Option<Arc<CursorPool>> {
+        self.pool.lock().unwrap_or_else(|p| p.into_inner()).upgrade()
+    }
+}
+
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool() {
+            pool.drop_session(self.id);
+        }
+    }
+}
+
+/// Session state for resources: cursors (held in [`CursorPool`]), and schema subscriptions.
 #[derive(Debug, Clone, Default)]
 pub struct ResourceState {
-    pub(super) cursors: BTreeMap<String, Arc<Cursor>>,
-    pub(super) next_seq: u64,
+    scope: Option<Arc<SessionScope>>,
     pub(super) subscriptions: BTreeSet<String>,
     /// The schema fingerprint last reported to this session's subscriptions.
     pub(super) schema_seen: Option<u64>,
 }
 
 impl ResourceState {
+    pub(super) fn persistent() -> Self {
+        ResourceState { scope: Some(SessionScope::new()), ..Self::default() }
+    }
+
     /// Take in another copy's cursors and subscriptions (see `Session::absorb`).
     pub fn absorb(&mut self, other: &ResourceState) {
-        for (id, c) in &other.cursors {
-            self.cursors.entry(id.clone()).or_insert_with(|| Arc::clone(c));
+        match (&self.scope, &other.scope) {
+            (Some(a), Some(b)) if a.id != b.id => {
+                if let Some(pool) = b.pool().or_else(|| a.pool()) {
+                    a.bind_pool(&pool);
+                    pool.merge_sessions(a.id, b.id);
+                }
+            }
+            (None, Some(b)) => self.scope = Some(Arc::clone(b)),
+            _ => {}
         }
-        self.next_seq = self.next_seq.max(other.next_seq);
         self.subscriptions.extend(other.subscriptions.iter().cloned());
         self.schema_seen = self.schema_seen.or(other.schema_seen);
-        self.evict();
     }
 
-    fn evict(&mut self) {
-        while self.cursors.len() > MAX_CURSORS {
-            let oldest = self.cursors.iter().min_by_key(|(_, c)| c.seq).map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => self.cursors.remove(&k),
-                None => break,
-            };
-        }
+    pub(super) fn cursor_ids(&self) -> Vec<String> {
+        let Some(scope) = &self.scope else { return Vec::new() };
+        let Some(pool) = scope.pool() else { return Vec::new() };
+        pool.list_for_session(scope.id).into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Keep `cursor`; its URI.
-    fn keep(&mut self, mut cursor: Cursor) -> String {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        cursor.seq = self.next_seq;
-        self.next_seq += 1;
-        self.cursors.insert(id.clone(), Arc::new(cursor));
-        self.evict();
-        format!("{SCHEME}{GRAPH}/results/{id}")
+    pub(super) fn list_cursors(&self, pool: &Arc<CursorPool>) -> Vec<(String, Arc<Cursor>)> {
+        let Some(scope) = &self.scope else { return Vec::new() };
+        pool.list_for_session(scope.id)
+    }
+
+    pub(super) fn get_cursor(&self, pool: &Arc<CursorPool>, id: &str) -> Result<Arc<Cursor>, CursorMiss> {
+        let Some(scope) = &self.scope else { return Err(CursorMiss::Unknown) };
+        pool.get_for_session(scope.id, id)
+    }
+
+    /// Keep `cursor` in `pool`; its URI.
+    fn keep(&mut self, pool: &Arc<CursorPool>, cursor: Cursor) -> String {
+        let scope = self.scope.get_or_insert_with(SessionScope::new);
+        scope.bind_pool(pool);
+        pool.insert(scope.id, cursor)
     }
 }
 
@@ -293,9 +571,7 @@ impl McpServer {
                 "The most recent queries that ran past the slow-query threshold.",
             ));
         }
-        let mut cursors: Vec<(&String, &Arc<Cursor>)> = session.resources.cursors.iter().collect();
-        cursors.sort_by_key(|(_, c)| c.seq);
-        for (id, c) in cursors {
+        for (id, c) in session.resources.list_cursors(&self.config.cursor_pool) {
             list.push(res(
                 &format!("results/{id}"),
                 &format!("results-{id}"),
@@ -391,10 +667,18 @@ impl McpServer {
             ["results", cursor] => {
                 let c = session
                     .resources
-                    .cursors
-                    .get(*cursor)
-                    .ok_or_else(|| not_found(uri, "no such cursor in this session (cursors end with it, and the oldest go first)"))?;
-                self.page(c, query).map_err(|e| not_found(uri, e))
+                    .get_cursor(&self.config.cursor_pool, cursor)
+                    .map_err(|miss| match miss {
+                        CursorMiss::Evicted => not_found(
+                            uri,
+                            "no such cursor in this session (evicted under the cursor limit or memory budget; re-run the tool call to get a fresh cursor)",
+                        ),
+                        CursorMiss::Unknown => not_found(
+                            uri,
+                            "no such cursor in this session (cursors end with the session or are evicted first; re-run the tool call to get a fresh cursor)",
+                        ),
+                    })?;
+                self.page(&c, query).map_err(|e| not_found(uri, e))
             }
             ["diagnostics", "slowlog"] if self.config.diagnostics => Ok(json!({
                 "entries": crate::query::slowlog::recent(SLOWLOG_ENTRIES),
@@ -428,13 +712,15 @@ impl McpServer {
         let limit = limit.min(MAX_PAGE_ROWS);
         let mut rows = Vec::new();
         let mut bytes = 0usize;
-        for row in cursor.rows.iter().skip(offset).take(limit) {
-            let size = row.to_string().len() + 1;
+        for row_str in cursor.rows.iter().skip(offset).take(limit) {
+            let size = row_str.len() + 1;
             if bytes + size > self.config.inline_budget_bytes && !rows.is_empty() {
                 break;
             }
             bytes += size;
-            rows.push(row.clone());
+            let row: J = serde_json::from_str(row_str)
+                .map_err(|e| format!("corrupt cursor row JSON: {e}"))?;
+            rows.push(row);
         }
         let end = offset + rows.len();
         Ok(json!({
@@ -472,7 +758,11 @@ impl McpServer {
             );
             return answer;
         }
-        let uri = session.resources.keep(Cursor { columns, rows, row_count, tool: tool.to_string(), seq: 0 });
+        let serialized_rows: Vec<Box<str>> = rows.into_iter().map(|r| r.to_string().into_boxed_str()).collect();
+        let uri = session.resources.keep(
+            &self.config.cursor_pool,
+            Cursor::new(columns, serialized_rows, row_count, tool.to_string()),
+        );
         obj.insert("resource_uri".into(), json!(uri));
         answer
     }

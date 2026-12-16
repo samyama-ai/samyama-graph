@@ -59,8 +59,14 @@ use crate::mcp::{McpConfig, McpServer, Session, ToolMode};
 /// The header that carries a session's id, both ways.
 pub const SESSION_HEADER: &str = "mcp-session-id";
 
-/// Sessions kept at once.
+/// Sessions kept at once across all callers.
 pub const MAX_SESSIONS: usize = 1024;
+
+/// Default cap on live sessions one authenticated credential may hold at once (#2548).
+pub const MAX_SESSIONS_PER_OWNER: usize = 32;
+
+/// Environment variable overriding [`MAX_SESSIONS_PER_OWNER`].
+pub const MAX_SESSIONS_PER_OWNER_ENV: &str = "SAMYAMA_MCP_MAX_SESSIONS_PER_OWNER";
 
 /// A session unused for this long is dropped, so sessions clients never end
 /// do not fill the table.
@@ -99,11 +105,62 @@ fn server() -> &'static McpServer {
     })
 }
 
+/// Parse [`MAX_SESSIONS_PER_OWNER_ENV`]; returns [`MAX_SESSIONS_PER_OWNER`]
+/// when unset, zero, or invalid.
+pub fn max_sessions_per_owner_from(value: Option<&str>) -> usize {
+    let Some(raw) = value else { return MAX_SESSIONS_PER_OWNER };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => n,
+        _ => {
+            tracing::warn!("{MAX_SESSIONS_PER_OWNER_ENV}: expected an integer >= 1, got {raw:?}; using {MAX_SESSIONS_PER_OWNER}");
+            MAX_SESSIONS_PER_OWNER
+        }
+    }
+}
+
+fn configured_max_sessions_per_owner() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        max_sessions_per_owner_from(std::env::var(MAX_SESSIONS_PER_OWNER_ENV).ok().as_deref())
+    })
+}
+
 /// Make room for one more session at `now`: drop the ones idle past
 /// [`SESSION_IDLE_TTL`], then, if the table is still full, the least
 /// recently used.
 pub fn make_room(map: &mut HashMap<String, Entry>, now: Instant) {
+    make_room_for(map, &None, MAX_SESSIONS_PER_OWNER, now);
+}
+
+/// Make room for one more session started by `owner` at `now` (#2548):
+/// 1. Drop sessions idle past [`SESSION_IDLE_TTL`].
+/// 2. If `owner` is an authenticated credential already at `per_owner_cap`,
+///    evict that owner's own least-recently-used session (never another owner's).
+/// 3. If the table as a whole is still at [`MAX_SESSIONS`], evict the global
+///    least-recently-used session.
+pub fn make_room_for(
+    map: &mut HashMap<String, Entry>,
+    owner: &Option<String>,
+    per_owner_cap: usize,
+    now: Instant,
+) {
     map.retain(|_, e| now.saturating_duration_since(e.last_used) <= SESSION_IDLE_TTL);
+    if owner.is_some() {
+        let cap = per_owner_cap.max(1);
+        while map.values().filter(|e| &e.owner == owner).count() >= cap {
+            let oldest_own = map
+                .iter()
+                .filter(|(_, e)| &e.owner == owner)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            match oldest_own {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
     if map.len() >= MAX_SESSIONS {
         if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()) {
             map.remove(&oldest);
@@ -294,7 +351,7 @@ pub async fn mcp_handler(
             // A session ended while this message ran stays ended, unless this
             // message is the one starting it.
             None if is_initialize => {
-                make_room(&mut map, now);
+                make_room_for(&mut map, &owner, configured_max_sessions_per_owner(), now);
                 map.insert(id.clone(), Entry { session, last_used: now, owner });
             }
             None => {}
@@ -340,6 +397,33 @@ pub async fn mcp_delete_handler(subject: Option<Extension<Subject>>, headers: He
         }
         None => http_error(StatusCode::NOT_FOUND, "unknown or ended MCP session"),
     }
+}
+
+/// Live HTTP MCP sessions within [`SESSION_IDLE_TTL`] (sweeping expired ones).
+pub fn sessions_live() -> usize {
+    let mut map = lock_sessions();
+    let now = Instant::now();
+    map.retain(|_, e| now.saturating_duration_since(e.last_used) <= SESSION_IDLE_TTL);
+    map.len()
+}
+
+/// Prometheus exposition lines for MCP sessions and result cursors (#2548).
+pub fn render_metrics() -> String {
+    let live = sessions_live();
+    let pool = crate::mcp::resources::CursorPool::global();
+    let cursor_bytes = pool.bytes_used();
+    let cursor_evictions = pool.evictions_total();
+    format!(
+        "# HELP samyama_mcp_sessions_live Live HTTP MCP sessions within the idle timeout.\n\
+         # TYPE samyama_mcp_sessions_live gauge\n\
+         samyama_mcp_sessions_live {live}\n\
+         # HELP samyama_mcp_cursor_bytes Approximate in-memory bytes held by live MCP result cursors across all sessions.\n\
+         # TYPE samyama_mcp_cursor_bytes gauge\n\
+         samyama_mcp_cursor_bytes {cursor_bytes}\n\
+         # HELP samyama_mcp_cursor_evictions_total MCP result cursors evicted under the per-session cap or process-wide cursor memory budget.\n\
+         # TYPE samyama_mcp_cursor_evictions_total counter\n\
+         samyama_mcp_cursor_evictions_total {cursor_evictions}\n"
+    )
 }
 
 #[cfg(test)]
@@ -391,5 +475,27 @@ mod tests {
         assert_eq!(tool_mode_from(Some("lazy")), Some(ToolMode::Lazy));
         assert_eq!(tool_mode_from(Some("auto")), None);
         assert_eq!(tool_mode_from(Some("sideways")), None, "an unknown mode is auto, not a failure");
+    }
+
+    #[test]
+    fn per_owner_cap_evicts_only_that_owners_oldest_session() {
+        let t0 = Instant::now();
+        let mut map = HashMap::new();
+        map.insert("bob-0".into(), entry(Some("bob"), t0));
+        for i in 0..4 {
+            make_room_for(&mut map, &Some("ann".into()), 3, t0 + Duration::from_secs(1 + i));
+            map.insert(format!("ann-{i}"), entry(Some("ann"), t0 + Duration::from_secs(1 + i)));
+        }
+        assert!(map.contains_key("bob-0"), "bob's older session is untouched");
+        assert!(!map.contains_key("ann-0"), "ann's own LRU session was evicted");
+        assert_eq!(map.values().filter(|e| e.owner.as_deref() == Some("ann")).count(), 3);
+    }
+
+    #[test]
+    fn max_sessions_per_owner_parses_or_falls_back_to_default() {
+        assert_eq!(max_sessions_per_owner_from(None), MAX_SESSIONS_PER_OWNER);
+        assert_eq!(max_sessions_per_owner_from(Some("16")), 16);
+        assert_eq!(max_sessions_per_owner_from(Some("0")), MAX_SESSIONS_PER_OWNER);
+        assert_eq!(max_sessions_per_owner_from(Some("nope")), MAX_SESSIONS_PER_OWNER);
     }
 }
