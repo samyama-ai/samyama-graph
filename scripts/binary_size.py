@@ -201,10 +201,19 @@ def smoke(profile: str, binary: Path) -> list[str]:
             code, text = _json(http, "/api/query", {"query": "LOAD PARQUET FROM 'x.parquet' AS row RETURN row"})
             if code < 400 or "LOAD PARQUET" not in text or "`arrow` feature" not in text:
                 fails.append(f"{profile}: LOAD PARQUET was not refused by name: {code}: {text[:200]}")
+            # A v3 snapshot is Parquet too; v2 still exports.
+            expect("snapshot v3 export", _post(http, "/api/snapshot/export?version=3", b"", "application/json"),
+                   501, "version 3", "`arrow` feature")
+            code, _ = _post(http, "/api/snapshot/export?version=2", b"", "application/json")
+            if code != 200:
+                fails.append(f"{profile}: snapshot v2 export answered {code}; the edge build must serve it")
         else:
             code, _ = _json(http, "/api/query/export", {"query": q, "format": "parquet"})
             if code != 200:
                 fails.append(f"{profile}: Parquet export answered {code}; the default build must serve it")
+            code, _ = _post(http, "/api/snapshot/export?version=3", b"", "application/json")
+            if code != 200:
+                fails.append(f"{profile}: snapshot v3 export answered {code}; the default build must serve it")
         if profile == "edge":
             # A refused import must create nothing.
             code, text = _json(http, "/api/query", {"query": "MATCH (r:Row) RETURN count(r) AS n"})

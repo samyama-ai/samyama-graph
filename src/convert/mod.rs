@@ -215,6 +215,25 @@ pub struct Options {
     /// How RDF input becomes a graph (#1910). `None` reads it under the
     /// `generic` preset.
     pub mapping: Option<rdf_mapping::Mapping>,
+    /// The `.sgsnap` version a `.sgsnap` output is written in: 2 (gzip JSON
+    /// lines) or 3 (Parquet, #1099). `None` is 2, the default. Reading needs no
+    /// option; every version is recognised from the file.
+    pub sgsnap_version: Option<u32>,
+    /// Write agent memory as well (#2242). Off by default: every graph output
+    /// -- `.sgsnap`, GraphML, CSV -- leaves memory out and reports what it
+    /// left, and RDF output, which cannot leave it out yet, refuses a graph
+    /// that holds any.
+    pub include_agent_memory: bool,
+}
+
+impl Options {
+    fn sgsnap_write_options(&self) -> crate::snapshot::WriteOptions {
+        crate::snapshot::WriteOptions {
+            version: self.sgsnap_version.unwrap_or(crate::snapshot::format::SNAPSHOT_VERSION),
+            include_agent_memory: self.include_agent_memory,
+            ..Default::default()
+        }
+    }
 }
 
 /// What one read or write did, in the format's own terms.
@@ -508,8 +527,24 @@ fn recorded_mapping(
 
 /// The graph as RDF text in `format`, and what writing it lost. Turtle gets
 /// the mapping's prefixes as `@prefix` lines.
-fn rdf_text(store: &GraphStore, format: Format) -> Result<(String, FormatReport), ConvertError> {
+fn rdf_text(
+    store: &GraphStore,
+    format: Format,
+    opts: &Options,
+) -> Result<(String, FormatReport), ConvertError> {
     let rdf_format = format.rdf().ok_or(ConvertError::CannotWrite(format))?;
+    // The RDF writers map the whole graph and cannot leave agent memory out,
+    // so a graph holding any is refused rather than written with it (#2242).
+    if !opts.include_agent_memory {
+        let memory = crate::agent::memory_labels::memory_node_ids(store).len();
+        if memory > 0 {
+            return Err(ConvertError::Engine(format!(
+                "the graph holds {memory} agent-memory node(s), which {format} output cannot \
+                 leave out; export the graph without agent memory first, or pass \
+                 --include-agent-memory to write it"
+            )));
+        }
+    }
     let (mapping, names, mappings_not_used) = recorded_mapping(store)?;
     let (triples, mut report) = mapping.write_rdf(&names, store).map_err(message)?;
     report.mappings_not_used = mappings_not_used;
@@ -644,10 +679,11 @@ pub fn write(
     let report =
         match format {
             Format::Sgsnap => FormatReport::SgsnapWrite(
-                crate::snapshot::export_tenant(store, out).map_err(engine)?,
+                crate::snapshot::export_tenant_with_options(store, out, &opts.sgsnap_write_options())
+                    .map_err(engine)?,
             ),
             f @ (Format::Turtle | Format::NTriples | Format::RdfXml | Format::JsonLd) => {
-                let (text, report) = rdf_text(store, f)?;
+                let (text, report) = rdf_text(store, f, opts)?;
                 // Checked before anything is written: the text is all in memory.
                 check_lossless(&report, opts)?;
                 out.write_all(text.as_bytes())
@@ -655,7 +691,7 @@ pub fn write(
                     .map_err(|e| ConvertError::Engine(format!("could not write {f}: {e}")))?;
                 report
             }
-            Format::GraphMl => write_graphml(store, out)?,
+            Format::GraphMl => write_graphml(store, out, opts)?,
             Format::Csv => return Err(ConvertError::Engine(
                 "a CSV export is a directory of files, not one stream; use write_path or convert"
                     .to_string(),
@@ -682,16 +718,16 @@ pub fn write_path(
     let report = match format {
         Format::Sgsnap => {
             let (stats, _kept) =
-                crate::snapshot::write_file_if(store, path, &Default::default(), |stats| {
+                crate::snapshot::write_file_if(store, path, &opts.sgsnap_write_options(), |stats| {
                     !opts.require_lossless || stats.dropped.is_empty()
                 })
                 .map_err(engine)?;
             FormatReport::SgsnapWrite(stats)
         }
         Format::Csv => write_csv_dir(store, path, opts)?,
-        Format::GraphMl => write_file_atomically(path, opts, |f| write_graphml(store, f))?,
+        Format::GraphMl => write_file_atomically(path, opts, |f| write_graphml(store, f, opts))?,
         f @ (Format::Turtle | Format::NTriples | Format::RdfXml | Format::JsonLd) => {
-            let (text, report) = rdf_text(store, f)?;
+            let (text, report) = rdf_text(store, f, opts)?;
             // Refused before the file is touched, so a lossy write leaves an
             // existing output as it was.
             check_lossless(&report, opts)?;
@@ -710,8 +746,12 @@ pub fn write_path(
 /// GraphML into `out` (#1914). The exporter builds the document in memory:
 /// GraphML declares every attribute's type before the first element, so the
 /// whole graph is read before anything is written in any case.
-fn write_graphml(store: &GraphStore, mut out: impl Write) -> Result<FormatReport, ConvertError> {
-    let (text, report) = crate::export::graphml::to_graphml(store);
+fn write_graphml(
+    store: &GraphStore,
+    mut out: impl Write,
+    opts: &Options,
+) -> Result<FormatReport, ConvertError> {
+    let (text, report) = crate::export::graphml::to_graphml_with(store, opts.include_agent_memory);
     out.write_all(text.as_bytes())
         .and_then(|_| out.flush())
         .map_err(|e| ConvertError::Engine(format!("could not write GraphML: {e}")))?;
@@ -752,6 +792,12 @@ fn write_graphml(store: &GraphStore, mut out: impl Write) -> Result<FormatReport
             report.labels_containing_a_space.join(", ")
         ),
     );
+    for (what, count) in agent_memory_losses(
+        report.agent_memory_nodes_left_out,
+        report.agent_memory_edges_left_out,
+    ) {
+        push(what, count, agent_memory_detail(what));
+    }
     Ok(FormatReport::GraphMlWrite { report, dropped })
 }
 
@@ -802,7 +848,31 @@ fn csv_losses(r: &crate::export::csv::GraphCsvReport) -> Vec<Dropped> {
             r.properties_with_a_colon_omitted.join(", ")
         ),
     );
+    for (what, count) in
+        agent_memory_losses(r.agent_memory_nodes_left_out, r.agent_memory_edges_left_out)
+    {
+        push(what, count, agent_memory_detail(what));
+    }
     out
+}
+
+/// The agent memory a GraphML or CSV export left out (#2242), under the same
+/// row names a `.sgsnap` header uses.
+fn agent_memory_losses(nodes: usize, edges: usize) -> [(&'static str, usize); 2] {
+    [
+        (crate::snapshot::AGENT_MEMORY_NODES, nodes),
+        (crate::snapshot::AGENT_MEMORY_EDGES, edges),
+    ]
+}
+
+fn agent_memory_detail(what: &str) -> String {
+    if what == crate::snapshot::AGENT_MEMORY_NODES {
+        "Agent memory is left out unless it is asked for, because it can hold personal \
+         data. Convert with --include-agent-memory to write it."
+            .to_string()
+    } else {
+        "Relationships with agent memory at either end are left out with it.".to_string()
+    }
 }
 
 /// The whole graph as a CSV directory at `dir`, whole or not at all: written
@@ -834,7 +904,8 @@ fn write_csv_dir(
         .suffix(".tmp")
         .tempdir_in(&parent)
         .map_err(|e| io(&parent, e))?;
-    let report = crate::export::csv::write_graph_dir(store, staging.path())
+    let report =
+        crate::export::csv::write_graph_dir_with(store, staging.path(), opts.include_agent_memory)
         .map_err(|e| io(staging.path(), e))?;
     let dropped = csv_losses(&report);
     let report = FormatReport::CsvWrite { report, dropped };

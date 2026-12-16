@@ -244,6 +244,13 @@ pub struct GraphCsvReport {
     /// `a:b:string`), and its header has no escape for it. Listed as
     /// `file:property`.
     pub properties_with_a_colon_omitted: Vec<String>,
+    /// Agent-memory nodes left out (#2242): memory is not written unless
+    /// asked for, as in a default `.sgsnap` export.
+    #[serde(default)]
+    pub agent_memory_nodes_left_out: usize,
+    /// Relationships left out because agent memory is at either end.
+    #[serde(default)]
+    pub agent_memory_edges_left_out: usize,
 }
 
 impl GraphCsvReport {
@@ -349,14 +356,29 @@ struct Table {
 /// one type. Ids are this graph's node ids. Property names are written as
 /// they are; neo4j-admin reads `:` in a header as the type separator, so a
 /// property name containing one will not import as that name.
+///
+/// Agent memory is left out (#2242); see [`write_graph_dir_with`].
 pub fn write_graph_dir(
     store: &crate::graph::GraphStore,
     dir: &std::path::Path,
+) -> std::io::Result<GraphCsvReport> {
+    write_graph_dir_with(store, dir, false)
+}
+
+/// [`write_graph_dir`], writing agent memory too when `include_agent_memory`.
+///
+/// Left out, no memory node is written and no relationship with one at
+/// either end; the report counts both.
+pub fn write_graph_dir_with(
+    store: &crate::graph::GraphStore,
+    dir: &std::path::Path,
+    include_agent_memory: bool,
 ) -> std::io::Result<GraphCsvReport> {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
 
     let mut report = GraphCsvReport::default();
+    let memory = crate::snapshot::MemoryFilter::new(store, include_agent_memory);
     // Keyed by what each table *is* -- a node's sorted label set, or an
     // edge's type -- not by its file name: file names are made file-safe and
     // can coincide (`A_B`, `A B` and `A`+`B` all read `nodes_A_B.csv`), and
@@ -365,6 +387,10 @@ pub fn write_graph_dir(
     let mut tables: BTreeMap<(bool, Vec<String>), Table> = BTreeMap::new();
 
     for node in store.all_nodes() {
+        if memory.excludes(node.id) {
+            report.agent_memory_nodes_left_out += 1;
+            continue;
+        }
         let mut labels: Vec<String> = node.labels.iter().map(|l| l.as_str().to_string()).collect();
         labels.sort();
         for l in &labels {
@@ -382,6 +408,10 @@ pub fn write_graph_dir(
         report.nodes_written += 1;
     }
     for edge in store.all_edges() {
+        if memory.excludes_edge(edge.source, edge.target) {
+            report.agent_memory_edges_left_out += 1;
+            continue;
+        }
         let ty = edge.edge_type.as_str().to_string();
         let t = tables
             .entry((true, vec![ty.clone()]))
