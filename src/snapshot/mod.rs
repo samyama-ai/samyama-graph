@@ -1941,6 +1941,14 @@ fn import_tenant_inner(
                     }
                 }
                 if provenance {
+                    // Sorted, so the record does not depend on the order a
+                    // snapshot format hands properties and labels over: v2
+                    // and v3 give them in different orders, and the same
+                    // merge must leave the same record.
+                    record.labels.sort();
+                    record.labels_added.sort();
+                    record.properties_added.sort();
+                    record.properties_shared.sort();
                     let list = merge_records.entry(eid).or_default();
                     absorbed.insert(snap_node.id, (eid, list.len()));
                     list.push(record);
