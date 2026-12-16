@@ -2,7 +2,7 @@
 //!
 //! A high-performance graph database written in Rust with ~90% OpenCypher query support,
 //! RESP (Redis protocol) compatibility, multi-tenancy, HNSW vector search, natural language
-//! queries, and graph algorithms. Currently at v1.17.0.
+//! queries, and graph algorithms. Currently at v1.20.0.
 //!
 //! ## How a Graph Database Works
 //!
@@ -157,6 +157,8 @@ pub mod compat;
 pub mod pii;
 pub mod schema_doc;
 pub mod provenance;
+pub mod crosswalk;
+pub mod idempotency;
 pub mod rdf;
 pub mod sparql;
 pub mod vector;

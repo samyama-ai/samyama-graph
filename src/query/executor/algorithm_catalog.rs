@@ -228,11 +228,55 @@ pub const ALGORITHM_CATALOG: &[AlgorithmEntry] = &[
             "total_time_ms", "solver",
         ],
     ),
+    // The cheapest set of nodes and relationships separating sources from
+    // targets: the attack-graph remediation cut (OPT-06, #2213). A read: it
+    // returns the cut and its cost with the result envelope, one row even
+    // when nothing that can be cut separates them, and changes nothing.
+    read(
+        "algo.or.remediationCut",
+        &[],
+        Optimization,
+        &["nodes", "relationships", "cost", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
+    // Five more graph-native templates (OPT-06, #1770), each a read that
+    // returns one row: its answer and the result envelope. `gap` is 0 when
+    // the answer is proven optimal and null when it is the best found.
+    read(
+        "algo.or.facilityLocation",
+        &["algo.or.pMedian"],
+        Optimization,
+        &["facilities", "assignments", "unserved", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
+    read(
+        "algo.or.setCover",
+        &[],
+        Optimization,
+        &["chosen", "cost", "uncoverable", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
+    read(
+        "algo.or.maxCoverage",
+        &[],
+        Optimization,
+        &["chosen", "covered", "cost", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
+    read(
+        "algo.or.assignment",
+        &[],
+        Optimization,
+        &["assignments", "cost", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
+    read(
+        "algo.or.minCostFlow",
+        &[],
+        Optimization,
+        &["flows", "shipped", "cost", "objective", "feasible", "gap", "iterations", "total_time_ms"],
+    ),
     // GraphRAG retrieval (AI-07): seeds by vector search, then the graph.
     read("algo.graphRag", &["algo.retrieve"], Retrieval, &["node", "score", "hops", "seed", "community", "path"]),
     // Structure-aware (#2037): graphs whose nodes have 3D or geographic positions.
     read("algo.structural.astar", &[], Path, &["path", "hops", "length", "direct", "stretch", "expanded", "expandedUnguided"]),
     read("algo.structural.stress", &[], Structure, &["source", "target", "distance", "pathLength", "hops", "stretch"]),
+    read("algo.structural.spatialLouvain", &[], Community, &["node", "communityId", "modularity"]),
 ];
 
 /// How an argument is passed: by position, or as a key of the config map.
@@ -328,6 +372,11 @@ const fn key(name: &'static str, ty: ParamType, default: ParamDefault) -> Param 
 }
 
 /// An optional config-map key that is simply not applied when left out.
+/// A config-map key with no default, required or not.
+const fn cfg(name: &'static str, ty: ParamType, required: bool) -> Param {
+    Param { name, kind: ParamKind::Config, ty, required, default: None, also: None, bound: None }
+}
+
 const fn opt(name: &'static str, ty: ParamType) -> Param {
     Param { name, kind: ParamKind::Config, ty, required: false, default: None, also: None, bound: None }
 }
@@ -533,6 +582,49 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
         opt("integer", T::List),
         at_least(opt("timeLimitMs", T::Integer), 1.0, B::Refused),
     ]),
+    ("algo.or.remediationCut", &[
+        pos("sources", T::List, true),
+        pos("targets", T::List, true),
+        opt("nodeCost", T::String),
+        opt("edgeCost", T::String),
+        LABEL,
+        EDGE_TYPE,
+    ]),
+    ("algo.or.facilityLocation", &[
+        cfg("facilityLabel", T::String, true),
+        cfg("customerLabel", T::String, true),
+        cfg("p", T::Integer, true),
+        opt("distanceProperty", T::String),
+        opt("demandProperty", T::String),
+        EDGE_TYPE,
+    ]),
+    ("algo.or.setCover", &[
+        cfg("setLabel", T::String, true),
+        cfg("elementLabel", T::String, true),
+        opt("costProperty", T::String),
+        EDGE_TYPE,
+    ]),
+    ("algo.or.maxCoverage", &[
+        cfg("setLabel", T::String, true),
+        cfg("elementLabel", T::String, true),
+        cfg("budget", T::Float, true),
+        opt("costProperty", T::String),
+        opt("weightProperty", T::String),
+        EDGE_TYPE,
+    ]),
+    ("algo.or.assignment", &[
+        cfg("workerLabel", T::String, true),
+        cfg("taskLabel", T::String, true),
+        opt("costProperty", T::String),
+        EDGE_TYPE,
+    ]),
+    ("algo.or.minCostFlow", &[
+        cfg("supplyProperty", T::String, true),
+        opt("capacityProperty", T::String),
+        opt("costProperty", T::String),
+        LABEL,
+        EDGE_TYPE,
+    ]),
     ("algo.or.constrainedShortestPath", &[
         SOURCE,
         TARGET,
@@ -586,6 +678,11 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
         key("cost", T::String, D::String("length")),
         EDGE_TYPE,
         key("undirected", T::Boolean, D::Boolean(true)),
+    ]),
+    ("algo.structural.spatialLouvain", &[
+        opt("structure", T::String),
+        key("bins", T::Integer, D::Integer(20)),
+        EDGE_TYPE,
     ]),
     ("algo.structural.stress", &[
         opt("structure", T::String),
@@ -740,12 +837,19 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("algo.or.solve", "Optimises a numeric property on each node of a label with a metaheuristic solver (Jaya by default), each value within the bounds, minimising the sum of value times its cost property."),
     ("algo.negativeSampling", "Node pairs that are not edges, for training link prediction (random, degree-matched or k-hop)."),
     ("algo.or.lp", "Solves a user-supplied linear or mixed-integer program exactly with HiGHS: the proven optimum and its values, or the proof that the program is infeasible or unbounded."),
+    ("algo.or.facilityLocation", "Opens p of the facility nodes so that the demand-weighted shortest-path distance from each customer node to its nearest open facility is least (p-median)."),
+    ("algo.or.setCover", "The cheapest set nodes that together reach every element node: the fewest fixes that remediate every finding."),
+    ("algo.or.maxCoverage", "The set nodes, within a total cost budget, that reach the most element weight."),
+    ("algo.or.assignment", "Pairs worker nodes with task nodes along the relationships between them, as many pairs as possible at least total cost (Hungarian algorithm)."),
+    ("algo.or.minCostFlow", "Moves every node's supply to the nodes with demand along relationships within their capacities, at least total cost."),
     ("algo.or.constrainedShortestPath", "The cheapest source-to-target path whose resource property sums to at most maxResource; cost is the hop count without a cost property."),
+    ("algo.or.remediationCut", "The cheapest set of nodes and relationships whose removal leaves no path from the sources to the targets; nodeCost and edgeCost name what each cut costs, and one without it cannot be cut."),
     ("algo.split", "Assigns each node to train, validation or test so that related nodes (a component, a community, a source, or a time window) land in the same split."),
     ("algo.splitLeakage", "The pairs of related nodes that a split put in different splits, each with the reason they count as a leak."),
     ("algo.graphRag", "GraphRAG retrieval in one call: a vector search for the k nodes nearest the question, then the graph around them (local hops, their Louvain communities, or both)."),
     ("algo.structural.astar", "The shortest path between two positioned nodes, by length or by hops, searched in order of the straight-line distance to the target."),
     ("algo.structural.stress", "Pairs of positioned nodes within a radius that no relationship joins, with the shortest path between them and its stretch over the straight line."),
+    ("algo.structural.spatialLouvain", "Louvain communities against a gravity null model measured from the graph, so a community is more connected than its nodes' distances explain."),
     ("algo.sample.neighbors", "Samples up to fanout neighbours per node at each hop out from the seed nodes, in minibatches, as a GNN trainer draws them; seeded, so the same seed returns the same rows."),
     ("algo.sample.forestFire", "A sample of size nodes burnt outward from the seed nodes as a forest fire, each burning node igniting a geometric number of its unburnt neighbours; seeded."),
     ("algo.sample.snowball", "The seed nodes and their neighbourhood, wave by wave for hops waves, taking up to perNode new neighbours of each node."),

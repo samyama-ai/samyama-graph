@@ -376,10 +376,10 @@ impl Schema {
             let Some(ids) = store.nodes_with_label(&Label::new(&name)) else {
                 continue;
             };
-            // Sorted first: a HashSet's order differs between runs, and the
-            // seed must be the only thing that decides what is chosen.
-            let mut ids: Vec<NodeId> = ids.iter().copied().collect();
-            ids.sort_unstable();
+            // Ascending, so the seed is the only thing that decides what is
+            // chosen. The label set iterates in id order (#2488); it was a
+            // `HashSet` whose order differed between runs.
+            let mut ids: Vec<NodeId> = ids.iter().collect();
             rng.shuffle(&mut ids);
             ids.truncate(SCHEMA_SAMPLE);
             if ids.is_empty() {
@@ -428,7 +428,7 @@ impl Schema {
             // label, so "the X whose key is v" always names one node.
             let all: Vec<NodeId> = store
                 .nodes_with_label(&Label::new(&name))
-                .map(|s| s.iter().copied().collect())
+                .map(|s| s.iter().collect())
                 .unwrap_or_default();
             let key = keys
                 .into_iter()
