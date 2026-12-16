@@ -82,6 +82,15 @@ jobs:
       # README.md joined the list after v1.8.0 shipped with a README badge
       # still reading 1.1.0: the first version number a visitor sees, and the
       # one location nothing checked.
+      # crates/samyama-sdk/README.md and server.json joined for v1.20.0. Both
+      # were already guarded -- by version_consistency's
+      # the_rust_sdk_readme_installs_the_version_of_record and by
+      # mcp_registry_and_catalog_migration -- and both were bumped by hand
+      # every release instead, which is a step that gets skipped rather than a
+      # process. server.json cost the v1.20.0 promote four red jobs (test on
+      # both arches, platforms on macOS and Windows) because it still named the
+      # version dev was on. The lesson of v1.8.0 twice over: a guarded location
+      # that this list omits fails the release PR, never the preparation.
       - name: Bump the version locations that are not manifests
         run: |
           set -euo pipefail
@@ -90,7 +99,8 @@ jobs:
           [ -n "$PREV" ] || PREV=$(git show origin/main:Cargo.toml | grep -m1 '^version = ' | cut -d'"' -f2)
           echo "bumping prose and openapi from $PREV to $V"
           # One list for the bump and the check below, so they cannot drift.
-          FILES=(openapi/openapi.yaml src/lib.rs CLAUDE.md README.md)
+          FILES=(openapi/openapi.yaml src/lib.rs CLAUDE.md README.md
+                 crates/samyama-sdk/README.md server.json)
           for f in "${FILES[@]}"; do
             # A missing file is an error, not a skip: after a move, skipping it
             # would leave its version unbumped and still print "ok" below.
