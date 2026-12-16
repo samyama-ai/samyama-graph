@@ -33,6 +33,7 @@ the targets. This page owns what the engine does about them.
 | Edge tier | feature-minimal build ≤15 MB | no such build exists | HW-05, #1623 |
 | Micro tier | 100K edges read-only in 512 MB on one core, no swap | not measured; deferred to H2 by the spec | HW-04, #1679 |
 | Browser tier | a `.sgsnap` queried in a tab | no WASM build exists; deferred to H2 by the spec | HW-14, #1692 |
+| Every tier | sustained queries per watt, published per tier | not measured: no readable energy counter or meter on any host here. The harness exists ([EDGE-TIER.md](./EDGE-TIER.md#throughput-per-watt-hw-15)) | HW-15, #1694 |
 
 Nothing in this table is measured yet. When one is, the row gains the number,
 the commit and the hardware, and drops "not".
