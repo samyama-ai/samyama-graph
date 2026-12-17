@@ -20,7 +20,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
-use samyama_sdk::env::{Action, EnvError, Observation, SamyamaEnv as Core};
+use samyama_sdk::env::{Action, Citation, EnvError, Observation, SamyamaEnv as Core};
 
 use super::json_to_py;
 
@@ -78,9 +78,10 @@ fn observation(py: Python<'_>, obs: &Observation) -> PyResult<Py<PyAny>> {
             d.set_item("columns", columns.clone())?;
             d.set_item("rows", to_py!(py, rows)?)?;
         }
-        Observation::Error { message } => {
+        Observation::Error { message, code } => {
             d.set_item("kind", "error")?;
             d.set_item("message", message)?;
+            d.set_item("code", code.clone())?;
         }
         Observation::Done => d.set_item("kind", "done")?,
     }
@@ -97,8 +98,9 @@ fn observation(py: Python<'_>, obs: &Observation) -> PyResult<Py<PyAny>> {
 /// obs, reward, terminated, truncated, info = env.step({"answer": ["V Kohli"]})
 /// ```
 ///
-/// An action is a Cypher string, `{"query": "..."}`, or `{"answer": [...]}`;
-/// the last ends the episode and is scored at once. See
+/// An action is a Cypher string, `{"query": "..."}`, `{"answer": [...]}`, or
+/// `{"cited_answer": [{"value": ..., "node": id}, ...]}`; the last two end
+/// the episode and are scored at once. See
 /// `crates/samyama-sdk/src/env.rs` for the tasks-file format and for what
 /// makes the reward trustworthy.
 #[pyclass(name = "SamyamaEnv", module = "samyama")]
@@ -111,7 +113,7 @@ impl PyEnv {
     /// Open a snapshot and a tasks file (JSON lines). Every task is checked
     /// and every oracle run here, so a broken task fails before any episode.
     #[new]
-    #[pyo3(signature = (snapshot_path, tasks_path, seed=0, turn_timeout_ms=None, max_steps=None))]
+    #[pyo3(signature = (snapshot_path, tasks_path, seed=0, turn_timeout_ms=None, max_steps=None, schema_budget=None))]
     fn new(
         py: Python<'_>,
         snapshot_path: PathBuf,
@@ -119,6 +121,7 @@ impl PyEnv {
         seed: u64,
         turn_timeout_ms: Option<u64>,
         max_steps: Option<usize>,
+        schema_budget: Option<usize>,
     ) -> PyResult<Self> {
         let mut inner = py
             .detach(|| Core::open(&snapshot_path, &tasks_path, seed))
@@ -132,20 +135,28 @@ impl PyEnv {
             }
             inner = inner.with_max_steps(n);
         }
+        if let Some(tokens) = schema_budget {
+            inner = py
+                .detach(|| inner.with_schema_budget(tokens))
+                .map_err(env_err)?;
+        }
         Ok(PyEnv { inner })
     }
 
     /// Start an episode on `task_id`, or on the next task the seed draws.
     ///
     /// Returns `(observation, info)`. The observation is a dict with
-    /// `task_id`, `prompt` and `schema`; `info` has `snapshot_sha256` and
-    /// `restores`, the number of times a reset has had to re-import the graph.
+    /// `task_id`, `prompt` and `schema`; `info` has `snapshot_sha256`,
+    /// `rollbacks`, the number of resets that undid an episode by rolling back
+    /// to the snapshot's checkpoint, and `restores`, the number that had to
+    /// re-import the graph.
     #[pyo3(signature = (task_id=None))]
     fn reset(&mut self, py: Python<'_>, task_id: Option<&str>) -> PyResult<Py<PyTuple>> {
         let inner = &mut self.inner;
         let obs = py.detach(|| inner.reset(task_id)).map_err(env_err)?;
         let info = PyDict::new(py);
         info.set_item("snapshot_sha256", self.inner.snapshot_sha256())?;
+        info.set_item("rollbacks", self.inner.rollbacks())?;
         info.set_item("restores", self.inner.restores())?;
         PyTuple::new(py, [to_py!(py, &obs)?, info.into_py_any(py)?]).map(Bound::unbind)
     }
@@ -163,7 +174,8 @@ impl PyEnv {
         } else {
             serde_json::from_value(from_py(py, action)?).map_err(|_| {
                 PyValueError::new_err(
-                    "an action is a Cypher string, {\"query\": \"...\"} or {\"answer\": [...]}",
+                    "an action is a Cypher string, {\"query\": \"...\"}, {\"answer\": [...]} \
+                     or {\"cited_answer\": [{\"value\": ..., \"node\": id}]}",
                 )
             })?
         };
@@ -184,11 +196,23 @@ impl PyEnv {
 
     /// Score `prediction` against the current task without ending the
     /// episode. Returns the score as a dict: `reward`, and `answer`
-    /// (precision, recall, f1 and counts) and/or `postconditions`.
+    /// (precision, recall, f1 and counts), `postconditions`, and `citations`
+    /// when the prediction is a list of `{"value", "node"}` dicts on a task
+    /// with `cite`.
     fn verify(&self, py: Python<'_>, prediction: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let values: Vec<serde_json::Value> = serde_json::from_value(from_py(py, prediction)?)
             .map_err(|_| PyTypeError::new_err("a prediction is a list of values"))?;
-        let score = self.inner.verify(&values).map_err(env_err)?;
+        // A list of {"value", "node"} dicts is a cited answer.
+        let cited: Option<Vec<Citation>> = (!values.is_empty()
+            && values.iter().all(|v| v.get("node").is_some()))
+        .then(|| serde_json::from_value(serde_json::Value::Array(values.clone())))
+        .transpose()
+        .map_err(|_| PyTypeError::new_err("a citation is {\"value\": ..., \"node\": id}"))?;
+        let score = match cited {
+            Some(c) => self.inner.verify_cited(&c),
+            None => self.inner.verify(&values),
+        }
+        .map_err(env_err)?;
         to_py!(py, &score)
     }
 
@@ -216,10 +240,18 @@ impl PyEnv {
         self.inner.seed()
     }
 
-    /// How many resets re-imported the graph because an episode wrote to it.
+    /// How many resets re-imported the graph: after an episode that wrote
+    /// something a rollback does not undo, such as an index.
     #[getter]
     fn restores(&self) -> u64 {
         self.inner.restores()
+    }
+
+    /// How many resets undid an episode by rolling back to the snapshot's
+    /// checkpoint, in time proportional to what the episode changed.
+    #[getter]
+    fn rollbacks(&self) -> u64 {
+        self.inner.rollbacks()
     }
 
     fn __repr__(&self) -> String {

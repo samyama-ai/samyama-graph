@@ -7325,3 +7325,22 @@ fn listed_defaults_are_the_values_used() {
 }
 
 
+
+#[test]
+fn schema_for_llm_samples_tied_values_in_value_order() {
+    // Every name occurs once, so all four tie on count. The samples used to
+    // be whichever two the hash map yielded first, a different pair on each
+    // build of the statistics; now they are the two smallest (#2095).
+    let mut texts = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let mut store = GraphStore::new();
+        write(
+            &mut store,
+            "CREATE (:P {name: 'dan'}), (:P {name: 'bob'}), (:P {name: 'carol'}), (:P {name: 'alice'})",
+        );
+        let (text, _, _) = schema_text(&store, SchemaForLlmOperator::DEFAULT_BUDGET);
+        assert!(text.contains("e.g. \"alice\", \"bob\""), "{text}");
+        texts.insert(text);
+    }
+    assert_eq!(texts.len(), 1, "{texts:?}");
+}
