@@ -1,0 +1,136 @@
+name: Verify Release
+
+# Checks that what a release published carries an attestation that satisfies
+# the release policy (#2198, CH-SUPPLY). tag-release.yml, publish-docker.yml and
+# publish-crate.yml make the attestations; nothing checked that they exist and
+# say the right thing until a user tried, which is how the release tarballs
+# went three releases with none (v1.16.0-v1.18.0).
+#
+# The policy lives in scripts/verify_release.py, not here: right repository,
+# right signer workflow per artifact, built from the commit the tag names, on a
+# GitHub-hosted runner. This file only decides what to check and when.
+#
+#   called by tag-release.yml      `release`: tarballs, .deb, .rpm, source SBOM,
+#                                  then what changed in the dependencies since
+#                                  the previous release (scripts/sbom_diff.py)
+#   called by publish-docker.yml   `image`: the GHCR image and its SBOM
+#   called by publish-crate.yml    `crates`: every crate crates.io has at this
+#                                  version, also after a failed run, which may
+#                                  have published some before it stopped
+#   weekly                         everything, for the latest release: catches
+#                                  a registry that now serves something else
+#   by hand                        any version, any part
+#
+# Called as a job rather than triggered by `workflow_run`: the publish
+# workflows know what they just published, and `workflow_run` would need this
+# file to work that out from another run's metadata.
+#
+# A red run does not unpublish anything. It says the release cannot be
+# verified, which is what the person deciding whether to announce it needs.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Version to verify; a leading v is accepted (v1.19.0 or 1.19.0)"
+        type: string
+        required: true
+      only:
+        description: "all, release, image or crates"
+        type: string
+        default: all
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to verify (e.g. 1.19.0). Empty: the latest release."
+        type: string
+        default: ""
+      only:
+        description: "What to verify"
+        type: choice
+        options: [all, release, image, crates]
+        default: all
+
+permissions: {}
+
+jobs:
+  verify:
+    name: verify release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read      # the Release's assets and the tags
+      attestations: read  # the attestations API that gh attestation verify reads
+      packages: read      # the GHCR image's manifest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Decide what to verify
+        id: what
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          v=${IN_VERSION#v}
+          if [ -z "$v" ]; then
+            # schedule, or a dispatch that named no version: the latest release.
+            v=$(gh release list -R "$REPO" --exclude-drafts --exclude-pre-releases --limit 50 \
+                  --json tagName -q '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            v=${v#v}
+          fi
+          only=${IN_ONLY:-all}
+          echo "$v" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::'$v' is not an X.Y.Z version"; exit 1; }
+          case "$only" in all|release|image|crates) ;; *) echo "::error::unknown part '$only'"; exit 1;; esac
+          echo "verifying $only of v$v"
+          { echo "version=$v"; echo "only=$only"; } >> "$GITHUB_OUTPUT"
+
+      - name: Every attested artifact satisfies the release policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.what.outputs.version }}
+          ONLY: ${{ steps.what.outputs.only }}
+        run: |
+          set -euo pipefail
+          args=(--version "$VERSION" --summary "$GITHUB_STEP_SUMMARY")
+          [ "$ONLY" = all ] || args+=(--only "$ONLY")
+          python3 scripts/verify_release.py "${args[@]}"
+
+      # What changed in the dependencies, against the nearest earlier release
+      # that has an SBOM. Reported, never failed: a new crate is a question for
+      # a reviewer, not an error.
+      - name: Dependencies changed since the previous release
+        if: steps.what.outputs.only == 'release' || steps.what.outputs.only == 'all'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.what.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p old new
+          if ! gh release download "v$VERSION" -R "$REPO" -p sbom-source.spdx.json -D new 2>/dev/null; then
+            echo "v$VERSION has no sbom-source.spdx.json to compare" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Releases before #1297 attached no SBOM, so walk back to the nearest
+          # one that did.
+          prev=""
+          for t in $(gh release list -R "$REPO" --exclude-drafts --exclude-pre-releases --limit 50 \
+                       --json tagName -q '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+                     | { cat; echo "v$VERSION"; } | sort -uV | sed "/^v$VERSION\$/,\$d" | tac); do
+            if gh release download "$t" -R "$REPO" -p sbom-source.spdx.json -D old --clobber 2>/dev/null; then
+              prev=$t; break
+            fi
+          done
+          if [ -z "$prev" ]; then
+            echo "no earlier release with an SBOM to compare v$VERSION with" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/sbom_diff.py old/sbom-source.spdx.json new/sbom-source.spdx.json \
+            --old-label "$prev" --new-label "v$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"

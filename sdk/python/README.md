@@ -41,10 +41,13 @@ client = SamyamaClient.connect(
 )
 ```
 
-A refused connection is retried for any request. A timeout is retried only
-for reads (`query_readonly`, `query_stream`, `nlq`, `status`): a write that
-times out raises `samyama.RequestTimeoutError` (a `RuntimeError` subclass)
-without being sent again, because the server may already have applied it.
+A refused connection is retried for any request. A timeout is retried for
+reads (`query_readonly`, `query_stream`, `nlq`, `status`) and for writes, which
+carry an `Idempotency-Key` by default: the server applies a keyed write once
+however often it is sent (#2176). A write without a key
+(`idempotency_keys=False`, for a server older than #2176) that times out raises
+`samyama.RequestTimeoutError` (a `RuntimeError` subclass) without being sent
+again, because the server may already have applied it.
 
 Both return the same `SamyamaClient`, with the same query methods. Graph
 algorithms (`page_rank`, `wcc`, `scc`, `bfs`, `dijkstra`, `pca`,
@@ -144,6 +147,34 @@ server imports and exports its own snapshots (`POST /api/snapshot/import` and
 `POST /api/snapshot/export`). A file that is missing
 or is not a snapshot raises `RuntimeError` and leaves the graph unchanged.
 
+## Evaluate an agent
+
+`SamyamaEnv` runs scored episodes over a pinned snapshot, in the shapes a
+Gymnasium-style rollout worker expects:
+
+```python
+from samyama import SamyamaEnv
+
+env = SamyamaEnv("cricket.sgsnap", "tasks.jsonl", seed=42)
+obs, info = env.reset()                    # obs["task_id"], obs["prompt"], obs["schema"]
+obs, reward, terminated, truncated, info = env.step("MATCH (p:Player) RETURN p.name LIMIT 5")
+obs, reward, terminated, truncated, info = env.step({"answer": ["V Kohli"]})
+print(reward)                              # F1 against the answer key, in [0, 1]
+```
+
+An action is a Cypher string, `{"query": "..."}`, or `{"answer": [...]}`; the
+answer ends the episode and is scored at once. A statement that fails comes
+back as `{"kind": "error", "message": ...}` with the graph unchanged, not as an
+exception. `verify(prediction)` scores an answer without ending the episode,
+and `env.trajectory` lists the episode's actions in the form `step` takes, so
+replaying them after `reset(task_id)` gives the same reward.
+
+The answer key is computed from a copy of the snapshot the agent never
+touches, so deleting nodes cannot change what it is scored against. An episode
+that wrote to the graph is undone at the next `reset` (`info["restores"]`
+counts these), and the same seed draws the same tasks. The tasks-file format
+is in [`crates/samyama-sdk/src/env.rs`](../../crates/samyama-sdk/src/env.rs).
+
 ## asyncio
 
 `samyama_aio` wraps the same client, running each call on a worker thread so
@@ -206,3 +237,7 @@ provider, so passing any of these arguments to it raises `ValueError`.
   — the MCP server.
 
 Apache-2.0.
+
+<!-- The MCP Registry reads the next comment to confirm that its entry belongs to
+     this PyPI package. Keep the name in step with the repository's server.json. -->
+<!-- mcp-name: ai.samyama/samyama-graph -->

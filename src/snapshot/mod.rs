@@ -9,15 +9,20 @@
 //!
 //! On import, old node IDs are remapped to new IDs via a HashMap.
 
+pub mod align;
 pub mod codec;
 pub mod content_hash;
 pub mod encryption;
 pub mod eval_gen;
 pub mod format;
+pub mod icons;
 pub mod keys;
+pub mod mapping;
+pub mod provenance_coverage;
 pub mod persist;
 pub mod verify;
 pub mod results;
+pub mod v3;
 pub mod publish_gate;
 
 use std::collections::{HashMap, HashSet};
@@ -96,17 +101,131 @@ pub fn export_tenant(
     export_tenant_with_compression(store, writer, DEFAULT_SNAPSHOT_COMPRESSION)
 }
 
-/// How [`write_file`] writes.
+/// How an export, or [`write_file`], writes.
+///
+/// **Agent memory is left out unless asked for** (#2242). Memory -- the labels
+/// in [`crate::agent::memory_labels::MEMORY_LABELS`] -- shares the tenant with
+/// the domain data and can hold user conversations and agent decisions, which
+/// is personal data in a file that is easy to hand on. A default export is the
+/// knowledge graph alone: memory nodes are not written, and neither is any
+/// relationship that touches one, so a data node linked to memory exports
+/// cleanly without the link. What was left out is counted in the header's
+/// `dropped` list ([`AGENT_MEMORY_NODES`], [`AGENT_MEMORY_EDGES`]). A full
+/// backup sets `include_agent_memory`. Both format versions follow the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteOptions {
-    /// gzip level, 0-9. See [`DEFAULT_SNAPSHOT_COMPRESSION`].
+    /// gzip level, 0-9. See [`DEFAULT_SNAPSHOT_COMPRESSION`]. A v3 file is
+    /// not gzip and ignores it.
     pub compression_level: u32,
+    /// The format version to write: 2 (gzip JSON lines, the default) or 3
+    /// (Parquet, [`v3`]). Anything else is refused by the export.
+    pub version: u32,
+    /// Write agent memory as well: for a full backup that must lose nothing.
+    pub include_agent_memory: bool,
 }
 
 impl Default for WriteOptions {
     fn default() -> Self {
-        Self { compression_level: DEFAULT_SNAPSHOT_COMPRESSION }
+        Self {
+            compression_level: DEFAULT_SNAPSHOT_COMPRESSION,
+            version: SNAPSHOT_VERSION,
+            include_agent_memory: false,
+        }
     }
+}
+
+/// `dropped` row naming the agent-memory nodes an export left out (#2242).
+pub const AGENT_MEMORY_NODES: &str = "agent_memory_nodes";
+/// `dropped` row naming the relationships left out with them.
+pub const AGENT_MEMORY_EDGES: &str = "agent_memory_edges";
+
+/// The agent-memory nodes an export leaves out (#2242): empty when memory is
+/// included or there is none. One rule for every writer -- v2, v3 -- so the
+/// formats cannot disagree about what a default export holds.
+pub(crate) struct MemoryFilter {
+    ids: HashSet<NodeId>,
+}
+
+impl MemoryFilter {
+    pub(crate) fn new(store: &GraphStore, include_agent_memory: bool) -> Self {
+        let ids = if include_agent_memory {
+            HashSet::new()
+        } else {
+            crate::agent::memory_labels::memory_node_ids(store)
+        };
+        Self { ids }
+    }
+
+    /// Is `id` a memory node this export leaves out?
+    pub(crate) fn excludes(&self, id: NodeId) -> bool {
+        !self.ids.is_empty() && self.ids.contains(&id)
+    }
+
+    /// Is a relationship from `src` to `tgt` left out with the memory?
+    pub(crate) fn excludes_edge(&self, src: NodeId, tgt: NodeId) -> bool {
+        self.excludes(src) || self.excludes(tgt)
+    }
+
+    /// The `dropped` rows for what was left out: none when nothing was.
+    pub(crate) fn dropped(&self, edges_left_out: u64) -> Vec<crate::snapshot::format::Dropped> {
+        let mut out = Vec::new();
+        if !self.ids.is_empty() {
+            out.push(crate::snapshot::format::Dropped {
+                what: AGENT_MEMORY_NODES.to_string(),
+                count: self.ids.len() as u64,
+                detail: "Agent memory (decisions, episodes, facts, rules, agent questions and \
+                         tools, extraction telemetry) is left out of an export unless it is \
+                         asked for, because it can hold personal data. Export with \
+                         include_agent_memory for a full backup."
+                    .to_string(),
+            });
+        }
+        if edges_left_out > 0 {
+            out.push(crate::snapshot::format::Dropped {
+                what: AGENT_MEMORY_EDGES.to_string(),
+                count: edges_left_out,
+                detail: "Relationships with agent memory at either end are left out with it; \
+                         the data nodes they joined are exported without them."
+                    .to_string(),
+            });
+        }
+        out
+    }
+}
+
+/// The format versions an export can write. Import reads these and v1.
+pub const WRITABLE_VERSIONS: [u32; 2] = [SNAPSHOT_VERSION, v3::VERSION];
+
+/// Export as `opts` says: v2 at `opts.compression_level`, or v3 (#1099).
+///
+/// v2 stays the default everywhere; v3 is written only when a caller asks for
+/// it, so nothing that consumes `.sgsnap` files today sees a new format it did
+/// not opt into.
+pub fn export_tenant_with_options(
+    store: &GraphStore,
+    writer: impl Write,
+    opts: &WriteOptions,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    match opts.version {
+        SNAPSHOT_VERSION => {
+            export_v2(store, writer, opts.compression_level, opts.include_agent_memory)
+        }
+        v3::VERSION => v3::export_with(store, writer, opts.include_agent_memory),
+        other => Err(format!(
+            "unsupported snapshot version {other} to write: expected {} or {}",
+            SNAPSHOT_VERSION,
+            v3::VERSION
+        )
+        .into()),
+    }
+}
+
+/// Export as a v3 (Parquet) snapshot. See [`v3`].
+pub fn export_tenant_v3(
+    store: &GraphStore,
+    writer: impl Write,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    v3::export_with(store, writer, false)
 }
 
 /// Write `store` to `path` as a `.sgsnap`, from any `GraphStore`, with no
@@ -157,7 +276,7 @@ pub fn write_file_if(
 
     let written = (|| -> Result<ExportStats, Box<dyn std::error::Error>> {
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        let stats = export_tenant_with_compression(store, &mut out, opts.compression_level)?;
+        let stats = export_tenant_with_options(store, &mut out, opts)?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
         failpoint!(crate::failpoints::SNAPSHOT_FILE_SYNC, |arg: Option<String>| {
             Err(Box::new(crate::failpoints::io_error(arg.as_deref())) as Box<dyn std::error::Error>)
@@ -255,10 +374,22 @@ pub fn export_tenant_with_compression(
     writer: impl Write,
     compression_level: u32,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
-    // `snapshot__io` (#2219): every export passes here, encrypted ones too.
+    export_v2(store, writer, compression_level, false)
+}
+
+/// The v2 export every v2 entry point calls, agent memory left out unless
+/// `include_agent_memory` (#2242).
+fn export_v2(
+    store: &GraphStore,
+    writer: impl Write,
+    compression_level: u32,
+    include_agent_memory: bool,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    // `snapshot__io` (#2219): every v2 export passes here, encrypted ones too.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: writer, bytes: 0 };
-    let out = export_tenant_counted(store, &mut counted, compression_level);
+    let memory = MemoryFilter::new(store, include_agent_memory);
+    let out = export_tenant_counted(store, &mut counted, compression_level, &memory);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Export, counted.bytes, started);
     out
 }
@@ -292,9 +423,21 @@ fn export_tenant_counted(
     store: &GraphStore,
     writer: impl Write,
     compression_level: u32,
+    memory: &MemoryFilter,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
-    let nodes = store.all_nodes();
-    let full_edges = store.all_edges(); // Full Edge objects (may be empty for stub-loaded)
+    // Agent memory, unless asked for (#2242): these nodes are not written, and
+    // neither is any relationship with one of them at either end.
+    let all_nodes = store.all_nodes();
+    let nodes: Vec<&crate::graph::Node> =
+        all_nodes.iter().copied().filter(|n| !memory.excludes(n.id)).collect();
+    let all_full_edges = store.all_edges(); // Full Edge objects (may be empty for stub-loaded)
+    // Every full edge id, kept or not, so a memory edge is never mistaken for
+    // an adjacency-only one below.
+    let full_edge_ids = EdgeIdSet::from_ids(all_full_edges.iter().map(|e| e.id.as_u64()));
+    let (full_edges, memory_full_edges): (Vec<_>, Vec<_>) = all_full_edges
+        .into_iter()
+        .partition(|e| !memory.excludes_edge(e.source, e.target));
+    let mut memory_edge_count = memory_full_edges.len() as u64;
 
     // Collect unique labels
     let mut label_set: HashSet<String> = HashSet::new();
@@ -308,32 +451,27 @@ fn export_tenant_counted(
     let mut edge_type_set: HashSet<String> = HashSet::new();
     let mut adjacency_edge_count: u64 = 0;
 
-    // Collect full edge IDs to avoid double-counting
-    let full_edge_ids = EdgeIdSet::from_ids(full_edges.iter().map(|e| e.id.as_u64()));
-
-    // Count adjacency-only (stub) edges
-    for node in &nodes {
+    // Count adjacency-only (stub) edges, over every node: one out of or into
+    // a memory node is left out and counted as such (#2242).
+    for node in &all_nodes {
         let idx = node.id.as_u64() as usize;
-        // Frozen outgoing neighbors
+        // Frozen outgoing neighbors, then the write buffer.
         let frozen = store.frozen_outgoing_neighbors(idx);
-        for &(_nid, eid) in &frozen {
-            if !full_edge_ids.contains(eid.as_u64()) {
-                // A frozen entry whose type misses is a relationship deleted
-                // after compaction, kept only behind its tombstone. It is not
-                // in the graph, so it is not counted or written (#1096).
-                let Some(et) = store.get_edge_type(eid) else { continue };
-                adjacency_edge_count += 1;
-                edge_type_set.insert(et.as_str().to_string());
-            }
-        }
-        // Write buffer outgoing
         let buf = store.get_outgoing_neighbor_slice(node.id);
-        for &(_nid, eid) in buf {
-            if !full_edge_ids.contains(eid.as_u64()) {
-                let Some(et) = store.get_edge_type(eid) else { continue };
-                adjacency_edge_count += 1;
-                edge_type_set.insert(et.as_str().to_string());
+        for &(tgt, eid) in frozen.iter().chain(buf.iter()) {
+            if full_edge_ids.contains(eid.as_u64()) {
+                continue;
             }
+            // A frozen entry whose type misses is a relationship deleted
+            // after compaction, kept only behind its tombstone. It is not
+            // in the graph, so it is not counted or written (#1096).
+            let Some(et) = store.get_edge_type(eid) else { continue };
+            if memory.excludes_edge(node.id, tgt) {
+                memory_edge_count += 1;
+                continue;
+            }
+            adjacency_edge_count += 1;
+            edge_type_set.insert(et.as_str().to_string());
         }
     }
 
@@ -350,7 +488,6 @@ fn export_tenant_counted(
     let node_count = nodes.len() as u64;
     let total_edge_count = full_edges.len() as u64 + adjacency_edge_count;
 
-    let dropped = losses(total_edge_count);
 
     // Create gzip encoder, behind a buffer.
     //
@@ -366,21 +503,8 @@ fn export_tenant_counted(
         GzEncoder::new(CountingWriter::new(writer), Compression::new(compression_level.min(9))),
     );
 
-    // The store's sources go forward with its data (#1911). When the graph
-    // changed after they were recorded, they describe where it started, not
-    // what it is now: said in the loss report rather than claimed silently.
-    let sources = store.snapshot_sources().to_vec();
-    let mut dropped = dropped;
-    if !sources.is_empty() && !store.snapshot_sources_are_current() {
-        dropped.push(crate::snapshot::format::Dropped {
-            what: "sources_may_be_stale".to_string(),
-            count: sources.len() as u64,
-            detail: "The graph changed after it was converted from the sources in this \
-                     header, so they say where the data started, not that it still \
-                     matches them."
-                .to_string(),
-        });
-    }
+    let (mut dropped, sources) = export_losses(store, total_edge_count);
+    dropped.extend(memory.dropped(memory_edge_count));
 
     // Write header (v2)
     let header = SnapshotHeader {
@@ -399,6 +523,7 @@ fn export_tenant_counted(
         results: None,
         sources,
         structures: store.structure_registry.list(),
+        icons: store.icon_style().cloned(),
     };
     let header_json = serde_json::to_string(&header)?;
     gz.write_all(header_json.as_bytes())?;
@@ -428,23 +553,7 @@ fn export_tenant_counted(
     // rebuild on import. Declined hierarchies are exported too: the probe is a property of
     // the data, so a hierarchy that declines here may be in regime after the import that
     // reshapes it, and dropping the declaration would silently lose the user's intent.
-    // From the declarations, not `list()`: `HierarchyInfo` has neither the
-    // direction nor the measure's label, which were exported as `false` and
-    // `None` whatever the index was declared with (#2254).
-    for spec in store.hierarchy_index.specs() {
-        let (measure_label, measure_property) = match &spec.measure {
-            Some(m) => (m.label.as_ref().map(|l| l.as_str().to_string()), Some(m.property.clone())),
-            None => (None, None),
-        };
-        let record = SnapshotHierarchyIndex {
-            t: "h".to_string(),
-            name: spec.name.clone(),
-            edge_types: spec.edge_types.iter().map(|t| t.as_str().to_string()).collect(),
-            reverse: spec.reverse,
-            measure_label,
-            measure_property,
-            ops: spec.ops.iter().map(|o| o.name().to_string()).collect(),
-        };
+    for record in hierarchy_records(store) {
         let json = serde_json::to_string(&record)?;
         gz.write_all(json.as_bytes())?;
         gz.write_all(b"\n")?;
@@ -500,7 +609,8 @@ fn export_tenant_counted(
         let src_id = node.id.as_u64();
         let idx = src_id as usize;
         let one = |tgt_nid: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<u8>| -> serde_json::Result<()> {
-            if full_edge_ids.contains(eid.as_u64()) {
+            // Written as full edges, or into agent memory that is not written.
+            if full_edge_ids.contains(eid.as_u64()) || memory.excludes(tgt_nid) {
                 return Ok(());
             }
             // Same rule as the count above: no type means deleted. Writing it
@@ -587,6 +697,58 @@ impl<W: Write> Write for CountingWriter<W> {
 /// Each row says what it means for the restored graph rather than naming an
 /// internal structure, because the reader of this is deciding whether the
 /// restore is good enough.
+/// The loss report and the sources a header carries, shared by v2 and v3 so
+/// the two say the same thing about the same graph.
+fn export_losses(
+    store: &GraphStore,
+    edge_count: u64,
+) -> (Vec<crate::snapshot::format::Dropped>, Vec<crate::snapshot::format::SnapshotSource>) {
+    let mut dropped = losses(edge_count);
+    // The store's sources go forward with its data (#1911). When the graph
+    // changed after they were recorded, they describe where it started, not
+    // what it is now: said in the loss report rather than claimed silently.
+    let sources = store.snapshot_sources().to_vec();
+    if !sources.is_empty() && !store.snapshot_sources_are_current() {
+        dropped.push(crate::snapshot::format::Dropped {
+            what: "sources_may_be_stale".to_string(),
+            count: sources.len() as u64,
+            detail: "The graph changed after it was converted from the sources in this \
+                     header, so they say where the data started, not that it still \
+                     matches them."
+                .to_string(),
+        });
+    }
+    (dropped, sources)
+}
+
+/// Hierarchy-index declarations as snapshot records (ADR-035), for v2 lines
+/// and the v3 manifest alike.
+// From the declarations, not `list()`: `HierarchyInfo` has neither the
+// direction nor the measure's label, which were exported as `false` and
+// `None` whatever the index was declared with (#2254).
+fn hierarchy_records(store: &GraphStore) -> Vec<SnapshotHierarchyIndex> {
+    store
+        .hierarchy_index
+        .specs()
+        .into_iter()
+        .map(|spec| {
+            let (measure_label, measure_property) = match &spec.measure {
+                Some(m) => (m.label.as_ref().map(|l| l.as_str().to_string()), Some(m.property.clone())),
+                None => (None, None),
+            };
+            SnapshotHierarchyIndex {
+                t: "h".to_string(),
+                name: spec.name.clone(),
+                edge_types: spec.edge_types.iter().map(|t| t.as_str().to_string()).collect(),
+                reverse: spec.reverse,
+                measure_label,
+                measure_property,
+                ops: spec.ops.iter().map(|o| o.name().to_string()).collect(),
+            }
+        })
+        .collect()
+}
+
 fn losses(edge_count: u64) -> Vec<crate::snapshot::format::Dropped> {
     use crate::snapshot::format::Dropped;
     let mut out = Vec::new();
@@ -638,6 +800,20 @@ pub fn export_tenant_encrypted(
     // `finish` and not `Drop`: the terminator is what tells a reader the file
     // is whole, and a `Drop` that failed to write it on a full disk could not
     // say so. A snapshot without its terminator does not import.
+    enc.finish()?;
+    Ok(stats)
+}
+
+/// [`export_tenant_encrypted`] in the version `opts` names. A v3 file is
+/// sealed exactly as a v2 one is: the archive is the plaintext stream.
+pub fn export_tenant_encrypted_with_options(
+    store: &GraphStore,
+    writer: impl Write,
+    key: &[u8; encryption::KEY_BYTES],
+    opts: &WriteOptions,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    let mut enc = encryption::EncryptingWriter::new(writer, key)?;
+    let stats = export_tenant_with_options(store, &mut enc, opts)?;
     enc.finish()?;
     Ok(stats)
 }
@@ -903,7 +1079,7 @@ impl<I: Iterator<Item = std::io::Result<String>>> Iterator for ParsedRecords<I> 
 /// Reads one line and stops; the rest of a hundred-million-node file is never
 /// decompressed.
 pub fn peek_header(reader: impl Read) -> Result<SnapshotHeader, Box<dyn std::error::Error>> {
-    let decoder = GzDecoder::new(reader);
+    let decoder = open_lines(reader)?;
     let header_line = BoundedLines::new(BufReader::new(decoder), MAX_LINE_BYTES)
         .next()
         .ok_or("empty snapshot file: missing header")??;
@@ -917,6 +1093,46 @@ pub fn peek_header(reader: impl Read) -> Result<SnapshotHeader, Box<dyn std::err
     }
     Ok(header)
 }
+
+/// The first bytes of a stream, up to `n`, read without losing any: the
+/// caller chains them back in front of the rest.
+fn read_head(reader: &mut impl Read, n: usize) -> std::io::Result<Vec<u8>> {
+    let mut head = vec![0u8; n];
+    let mut filled = 0usize;
+    while filled < n {
+        match reader.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    head.truncate(filled);
+    Ok(head)
+}
+
+/// A decrypted snapshot stream as the JSON lines every version reads as:
+/// a v1/v2 file through gzip, a v3 file ([`v3`]) through its Parquet reader.
+///
+/// The version is decided by the file's first block, not its header, so a
+/// file that is neither fails in the gzip decoder with the error it always
+/// did. Everything that reads a snapshot -- import, `peek_header`, the key
+/// and PII scans, the schema diagram -- goes through here, so none of them
+/// has a v3 path of its own.
+pub fn open_lines<'a>(
+    mut reader: impl Read + 'a,
+) -> Result<Box<dyn Read + 'a>, Box<dyn std::error::Error>> {
+    let head = read_head(&mut reader, HEAD_BYTES)?;
+    let stream = std::io::Cursor::new(head.clone()).chain(reader);
+    if v3::looks_like_v3(&head) {
+        Ok(Box::new(v3::LineReader::new(stream)?))
+    } else {
+        Ok(Box::new(GzDecoder::new(stream)))
+    }
+}
+
+/// How much of a file [`open_lines`] looks at: one tar header block.
+const HEAD_BYTES: usize = 512;
 
 /// `peek_header` for a file that may be encrypted, sniffed the same way
 /// `import_tenant_maybe_encrypted` sniffs it.
@@ -987,24 +1203,20 @@ pub fn edit_header(
         &mut serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<SnapshotHeader, Box<dyn std::error::Error>> {
-    let mut head = [0u8; 12];
-    let mut filled = 0usize;
-    while filled < head.len() {
-        match reader.read(&mut head[filled..])? {
-            0 => break,
-            n => filled += n,
-        }
-    }
-    let head = &head[..filled];
-    if encryption::looks_encrypted(head) {
+    let head = read_head(&mut reader, HEAD_BYTES)?;
+    if encryption::looks_encrypted(&head) {
         return Err(
             "this snapshot is encrypted; edit its header (link a catalog or results, \
              mark it read-only) before encrypting it"
                 .into(),
         );
     }
+    let reader = std::io::Cursor::new(head.clone()).chain(reader);
+    if v3::looks_like_v3(&head) {
+        return v3::edit_header(reader, writer, edit);
+    }
 
-    let mut src = BufReader::new(GzDecoder::new(head.chain(reader)));
+    let mut src = BufReader::new(GzDecoder::new(reader));
     let mut header_line = String::new();
     if src.read_line(&mut header_line)? == 0 {
         return Err("empty snapshot file: missing header".into());
@@ -1227,20 +1439,50 @@ pub fn import_tenant_with_merge_policy(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    // `snapshot__io` (#2219): every import reaches here.
-    let started = std::time::Instant::now();
-    let mut counted = Counted { inner: reader, bytes: 0 };
-    let out = import_tenant_counted(store, &mut counted, dedup_keys, allow_conflicts, merge_edges);
-    crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
-    out
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None)
 }
 
-fn import_tenant_counted(
+/// Import with a rewrite applied to every node record before dedup sees it (#319).
+///
+/// This is how a reviewed entity mapping reaches the merge: the rewrite stamps
+/// matched nodes with a canonical id (and adds equivalent labels), and that id
+/// is passed as one more dedup key, so the ordinary dedup path does the
+/// merging. The rewrite must be deterministic; the import is only as
+/// reproducible as it is. See [`mapping`].
+pub fn import_tenant_with_node_rewrite(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
     allow_conflicts: bool,
     merge_edges: MergeEdges,
+    rewrite: &dyn Fn(&mut SnapshotNode),
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite))
+}
+
+fn import_counted(
+    store: &mut GraphStore,
+    reader: impl Read,
+    dedup_keys: &[&str],
+    allow_conflicts: bool,
+    merge_edges: MergeEdges,
+    rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    // `snapshot__io` (#2219): every import reaches here.
+    let started = std::time::Instant::now();
+    let mut counted = Counted { inner: reader, bytes: 0 };
+    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite);
+    crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
+    out
+}
+
+fn import_with_undo(
+    store: &mut GraphStore,
+    reader: impl Read,
+    dedup_keys: &[&str],
+    allow_conflicts: bool,
+    merge_edges: MergeEdges,
+    rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // A failed import used to leave whatever it had already applied in the graph: a
     // truncated snapshot returned "unexpected end of file" *and* several million nodes,
@@ -1250,7 +1492,7 @@ fn import_tenant_counted(
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
-    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, &mut created_nodes, &mut merged) {
+    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
         Ok(stats) => Ok(stats),
         Err(e) => {
             for undo in merged.into_iter().rev() {
@@ -1278,16 +1520,19 @@ enum MergeUndo {
     Property(NodeId, String),
 }
 
+// Each argument is one independent import option; bundling them would only rename the problem.
+#[allow(clippy::too_many_arguments)]
 fn import_tenant_inner(
     store: &mut GraphStore,
     reader: impl Read,
     dedup_keys: &[&str],
     allow_conflicts: bool,
     merge_edges: MergeEdges,
+    rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
     created_nodes: &mut Vec<crate::graph::NodeId>,
     merged: &mut Vec<MergeUndo>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    let decoder = GzDecoder::new(reader);
+    let decoder = open_lines(reader)?;
     let mut lines = BoundedLines::new(BufReader::new(decoder), MAX_LINE_BYTES);
 
     // Parse header (first line)
@@ -1320,9 +1565,9 @@ fn import_tenant_inner(
         )
         .into());
     }
-    if header.version != 1 && header.version != 2 {
+    if !(1..=v3::VERSION).contains(&header.version) {
         return Err(format!(
-            "unsupported snapshot version: expected 1 or 2, got {}",
+            "unsupported snapshot version: expected 1, 2 or 3, got {}",
             header.version
         )
         .into());
@@ -1413,7 +1658,11 @@ fn import_tenant_inner(
 
         if let ParsedRecord::Malformed(e) = record {
             return Err(e.into());
-        } else if let ParsedRecord::Node(snap_node) = record {
+        } else if let ParsedRecord::Node(mut snap_node) = record {
+            if let Some(rewrite) = rewrite {
+                rewrite(&mut snap_node);
+            }
+
             // A node with no labels is legal -- Neo4j allows it, `CREATE (n)`
             // makes one, and `create_node_with_labels` takes an empty
             // iterator. Defaulting to `""` and creating the node *with* that
@@ -2071,6 +2320,32 @@ fn import_tenant_inner(
         store.structure_registry.upsert(convention.clone());
     }
 
+    // The header's style replaces the graph's, and a header without one
+    // clears it (#2029), the same rule as the catalog in #2026: a style left
+    // from the previous snapshot would draw this one's labels.
+    let mut schema_labels: Vec<String> = store
+        .all_labels()
+        .into_iter()
+        .map(|l| l.as_str().to_string())
+        .collect();
+    let schema_edge_types: Vec<String> = store
+        .all_edge_types()
+        .into_iter()
+        .map(|t| t.as_str().to_string())
+        .collect();
+    schema_labels.sort_unstable();
+    let (icon_style, icons) = crate::snapshot::icons::IconStyle::for_import(
+        header.icons.as_ref(),
+        &schema_labels,
+        &schema_edge_types,
+    );
+    let icon_source = if icon_style.is_some() {
+        "header"
+    } else {
+        "none"
+    };
+    store.set_icon_style(icon_style, icon_source);
+
     Ok(ImportStats {
         node_count: imported_node_count,
         edge_count: imported_edge_count,
@@ -2089,6 +2364,7 @@ fn import_tenant_inner(
         hierarchy_count,
         indexes,
         index_conflicts,
+        icons: Box::new(icons),
     })
 }
 
@@ -3033,6 +3309,7 @@ mod tests {
             results: None,
             sources: Vec::new(),
             structures: Vec::new(),
+            icons: None,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();
@@ -3065,6 +3342,7 @@ mod tests {
             results: None,
             sources: Vec::new(),
             structures: Vec::new(),
+            icons: None,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();

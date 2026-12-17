@@ -2,9 +2,13 @@
 //!
 //! Implements agents that can use tools to enrich the graph.
 
+pub mod consolidate;
 pub mod enrich;
 pub mod executor;
+pub mod lifetime;
 pub mod memory;
+pub mod memory_dir;
+pub mod memory_labels;
 pub mod planner;
 pub mod signature;
 pub mod smriti;
@@ -67,7 +71,7 @@ pub struct AgentRuntime {
     /// Optional writer for telemetry from plan execution, and the tenant
     /// the telemetry belongs to. When set, `execute_plan` /
     /// `plan_and_execute` record each tool call as a
-    /// `(:Question)-[:USED_TOOL]->(:Tool)` edge.
+    /// `(:AgentQuestion)-[:USED_TOOL]->(:AgentTool)` edge.
     telemetry: Option<(PersistedWriter, String)>,
 }
 
@@ -389,8 +393,10 @@ mod tests {
     #[test]
     fn no_agent_writer_takes_the_write_lock_outside_the_persisted_writer() {
         let sources = [
+            ("consolidate.rs", include_str!("consolidate.rs")),
             ("enrich.rs", include_str!("enrich.rs")),
             ("executor.rs", include_str!("executor.rs")),
+            ("lifetime.rs", include_str!("lifetime.rs")),
             ("memory.rs", include_str!("memory.rs")),
             ("mod.rs", include_str!("mod.rs")),
             ("planner.rs", include_str!("planner.rs")),

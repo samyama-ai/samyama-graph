@@ -14,10 +14,10 @@
 //! ```
 //!
 //! Every memory node carries `tier: 'hot'`, `created_at` and `last_used`
-//! (epoch milliseconds), and the episode's scope keys (`session_id`, and
-//! `agent_id`, `user_id`, `namespace` when given). The embedding is a node
-//! property, so it is persisted with the node and a vector index over it is
-//! rebuilt from it on recovery.
+//! (epoch milliseconds), the `tenant` that wrote it, and the episode's scope
+//! keys (`session_id`, and `agent_id`, `user_id`, `namespace` when given).
+//! The embedding is a node property, so it is persisted with the node and a
+//! vector index over it is rebuilt from it on recovery.
 //!
 //! A fact is a node rather than an edge so that it can carry its own history
 //! (`SUPERSEDED`) and provenance (`SUPPORTED_BY`): an edge cannot point at an
@@ -47,18 +47,18 @@
 //!
 //! ## Labels
 //!
-//! The labels are in [`labels`], in one place. They belong in the single
-//! memory label list of #2242 (`memory_labels::MEMORY_LABELS`), so that export
-//! leaves them out and the publish gate refuses them; until that list is on
-//! `dev`, nothing excludes them.
+//! The labels are in [`labels`], in one place, and every one of them is in
+//! the single memory label list of #2242
+//! ([`crate::agent::memory_labels::MEMORY_LABELS`]), so export leaves them out
+//! unless asked and the publish gate refuses them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyMap, PropertyValue};
 use crate::persistence::PersistedWriter;
 
-/// The labels and relationship types this module writes. One place, so that
-/// moving them into the shared memory label list (#2242) is one change.
+/// The labels and relationship types this module writes. Each label is also
+/// in the shared memory label list (#2242), which names these constants.
 pub mod labels {
     /// One interaction: what was said or observed, in one session.
     pub const EPISODE: &str = "AgentEpisode";
@@ -66,8 +66,14 @@ pub mod labels {
     pub const FACT: &str = "AgentFact";
     /// Something facts are about, when it is not an existing domain node.
     pub const ENTITY: &str = "AgentEntity";
-    /// Every label this module writes.
-    pub const ALL: &[&str] = &[EPISODE, FACT, ENTITY];
+    /// A reusable tool plan distilled from repeated episodes by
+    /// consolidation (#2132, [`crate::agent::consolidate`]).
+    pub const PROCEDURAL_RULE: &str = "AgentProceduralRule";
+    /// The record of one consolidation run, for audit and logical undo.
+    pub const CONSOLIDATION_RUN: &str = "AgentConsolidationRun";
+    /// Every label `recall` reads: what `remember` writes, and the rules
+    /// consolidation distils.
+    pub const ALL: &[&str] = &[EPISODE, FACT, ENTITY, PROCEDURAL_RULE];
 
     /// `(:AgentEpisode)-[:MENTIONS]->(entity)`.
     pub const MENTIONS: &str = "MENTIONS";
@@ -77,6 +83,8 @@ pub mod labels {
     pub const SUPPORTED_BY: &str = "SUPPORTED_BY";
     /// `(:AgentFact)-[:SUPERSEDED]->(:AgentFact)`, newer to older.
     pub const SUPERSEDED: &str = "SUPERSEDED";
+    /// `(:AgentProceduralRule)-[:DISTILLED_FROM]->(:AgentEpisode)`.
+    pub const DISTILLED_FROM: &str = "DISTILLED_FROM";
 }
 
 /// A fact's `status`. Only these two are written here; the others in the
@@ -102,6 +110,16 @@ pub struct EpisodeInput {
     /// When it happened, epoch milliseconds; the time of the write when
     /// absent. A relation without its own `valid_from` starts here.
     pub observed_at: Option<i64>,
+    /// What the agent was asked to do. Consolidation reads it to name the
+    /// intent of a procedural rule (#2132).
+    pub task: Option<String>,
+    /// The tools the agent called, in order: the trajectory consolidation
+    /// mines procedural rules from (#2132). Empty for none.
+    pub tools: Vec<String>,
+    /// How well the episode went, from 0 to 1.
+    pub reward: Option<f64>,
+    /// How long the episode took, milliseconds.
+    pub latency_ms: Option<f64>,
 }
 
 /// An entity the episode mentions.
@@ -202,7 +220,11 @@ pub fn remember_in(
             scope.push((key, PropertyValue::String(value.clone())));
         }
     }
+    // `tenant` because every tenant's memory shares one in-memory store:
+    // without it, a per-tenant snapshot, archive or retention pass (#2244)
+    // could not tell whose memory a node is.
     let stamps = [
+        ("tenant", PropertyValue::String(tenant.to_owned())),
         ("tier", PropertyValue::String("hot".into())),
         ("created_at", PropertyValue::Integer(now)),
         ("last_used", PropertyValue::Integer(now)),
@@ -215,6 +237,22 @@ pub fn remember_in(
     fields.push(("observed_at", PropertyValue::Integer(observed_at)));
     if let Some(embedding) = &input.embedding {
         fields.push(("embedding", PropertyValue::Vector(embedding.clone())));
+    }
+    if let Some(task) = &episode.task {
+        fields.push(("task", PropertyValue::String(task.clone())));
+    }
+    if !episode.tools.is_empty() {
+        let tools = episode
+            .tools
+            .iter()
+            .map(|t| PropertyValue::String(t.trim().to_owned()));
+        fields.push(("tools", PropertyValue::Array(tools.collect())));
+    }
+    if let Some(reward) = episode.reward {
+        fields.push(("reward", PropertyValue::Float(reward)));
+    }
+    if let Some(latency) = episode.latency_ms {
+        fields.push(("latency_ms", PropertyValue::Float(latency)));
     }
     let episode_id = create(store, tenant, labels::EPISODE, fields)?;
 
@@ -395,6 +433,18 @@ fn validate(store: &GraphStore, input: &RememberInput) -> Result<(), String> {
     if episode.content.trim().is_empty() {
         return Err("the episode's content must not be empty".into());
     }
+    if episode.tools.iter().any(|t| t.trim().is_empty()) {
+        return Err("a tool name must not be empty".into());
+    }
+    if episode.reward.is_some_and(|r| !(0.0..=1.0).contains(&r)) {
+        return Err("the episode's reward must be between 0 and 1".into());
+    }
+    if episode
+        .latency_ms
+        .is_some_and(|l| !l.is_finite() || l < 0.0)
+    {
+        return Err("the episode's latency_ms must be a non-negative number".into());
+    }
     if let Some(embedding) = &input.embedding {
         if embedding.is_empty() {
             return Err("the embedding must not be empty; pass null for none".into());
@@ -491,7 +541,6 @@ fn find_entity(store: &GraphStore, namespace: Option<&str>, key: &str) -> Option
     store
         .nodes_with_label(&Label::new(labels::ENTITY))?
         .iter()
-        .copied()
         .filter(|&id| string_property(store, id, "key").as_deref() == Some(key))
         .filter(|&id| string_property(store, id, "namespace").as_deref() == namespace)
         .min()
@@ -596,6 +645,12 @@ pub struct RecallQuery {
     pub as_of: Option<i64>,
     pub k: usize,
     pub max_hops: usize,
+    /// Score and expand episodes consolidation has already distilled into
+    /// facts and rules (`consolidated_at`, #2132) as well. Off by default:
+    /// what they said is in the semantic memory they were consolidated
+    /// into, and they are still reported as that memory's provenance. With
+    /// `as_of` they are always included, since history is what was asked.
+    pub include_consolidated: bool,
 }
 
 impl Default for RecallQuery {
@@ -607,6 +662,7 @@ impl Default for RecallQuery {
             as_of: None,
             k: 10,
             max_hops: 1,
+            include_consolidated: false,
         }
     }
 }
@@ -625,12 +681,15 @@ pub struct Recalled {
 
 /// Find the memory that best matches `query`.
 ///
-/// Every visible episode, fact and entity is scored against the text (the
-/// share of query words it contains) and, for an episode with an embedding,
-/// against the query embedding (cosine, floored at 0); with both, the two are
-/// averaged. Matches are then expanded `max_hops` along memory relationships
-/// (`MENTIONS`, `ABOUT`, `SUPPORTED_BY`, `SUPERSEDED`), each hop halving the
-/// score, and the best `k` are returned, highest score first.
+/// Every visible episode, fact, entity and procedural rule is scored against
+/// the text (the share of query words it contains) and, for an episode with
+/// an embedding, against the query embedding (cosine, floored at 0); with
+/// both, the two are averaged. Matches are then expanded `max_hops` along
+/// memory relationships (`MENTIONS`, `ABOUT`, `SUPPORTED_BY`, `SUPERSEDED`,
+/// `DISTILLED_FROM`), each hop halving the score, and the best `k` are
+/// returned, highest score first. Episodes consolidation has distilled are
+/// left out unless [`RecallQuery::include_consolidated`] or `as_of` asks for
+/// them.
 ///
 /// Scoring reads every memory node, without an index: correct at any size,
 /// and the HNSW and full-text indexes are the follow-up when the memory
@@ -663,8 +722,8 @@ pub fn recall(store: &GraphStore, query: &RecallQuery) -> Result<Vec<Recalled>, 
         let Some(ids) = store.nodes_with_label(&Label::new(*label)) else {
             continue;
         };
-        for &id in ids {
-            if !view.visible(id) {
+        for id in ids.iter() {
+            if !view.visible(id) || view.retired(id) {
                 continue;
             }
             let text_score = (!words.is_empty()).then(|| {
@@ -699,6 +758,9 @@ pub fn recall(store: &GraphStore, query: &RecallQuery) -> Result<Vec<Recalled>, 
                 continue;
             }
             for neighbour in view.neighbours(id) {
+                if view.retired(neighbour) {
+                    continue;
+                }
                 let candidate = score * HOP_DECAY;
                 let provenance = view.own_provenance(neighbour).or(provenance);
                 let improves = best.get(&neighbour).is_none_or(|(s, _)| candidate > *s);
@@ -737,6 +799,7 @@ impl View<'_> {
             MemoryTier::Episodic
         } else if has_label(self.store, id, labels::FACT)
             || has_label(self.store, id, labels::ENTITY)
+            || has_label(self.store, id, labels::PROCEDURAL_RULE)
         {
             MemoryTier::Semantic
         } else {
@@ -773,6 +836,17 @@ impl View<'_> {
                         && int_property(store, id, "valid_to").is_none_or(|to| t < to)
                 }
             }
+        } else if has_label(store, id, labels::PROCEDURAL_RULE) {
+            // A rule that is disputed or stale is not used (spec §5). Like
+            // an entity it belongs to no session: under a session filter or
+            // an instant it is visible through a visible episode it was
+            // distilled from.
+            let status = string_property(store, id, "status");
+            if matches!(status.as_deref(), Some("disputed" | "stale")) {
+                return false;
+            }
+            (self.query.sessions.is_none() && self.query.as_of.is_none())
+                || self.distilled_from(id).is_some()
         } else if has_label(store, id, labels::ENTITY) {
             // Entities are shared across sessions: under a session filter one
             // is visible when a visible episode of those sessions mentions it.
@@ -801,6 +875,27 @@ impl View<'_> {
             .min()
     }
 
+    /// An episode consolidation has distilled (#2132), which default recall
+    /// neither scores nor expands into. It stays visible, so it is still
+    /// reported as the provenance of what was distilled from it.
+    fn retired(&self, id: NodeId) -> bool {
+        !self.query.include_consolidated
+            && self.query.as_of.is_none()
+            && has_label(self.store, id, labels::EPISODE)
+            && self.store.node_property(id, "consolidated_at").is_some()
+    }
+
+    /// The first visible episode a rule was distilled from.
+    fn distilled_from(&self, id: NodeId) -> Option<NodeId> {
+        self.store
+            .get_outgoing_edge_targets_owned(id)
+            .into_iter()
+            .filter(|(_, _, _, t)| t.as_str() == labels::DISTILLED_FROM)
+            .map(|(_, _, target, _)| target)
+            .filter(|&episode| self.visible(episode))
+            .min()
+    }
+
     /// The episode a node records or rests on, if it has one of its own.
     fn own_provenance(&self, id: NodeId) -> Option<NodeId> {
         let store = self.store;
@@ -814,6 +909,8 @@ impl View<'_> {
                 .map(|(_, _, target, _)| target)
                 .filter(|&episode| self.visible(episode))
                 .min()
+        } else if has_label(store, id, labels::PROCEDURAL_RULE) {
+            self.distilled_from(id)
         } else {
             self.mentioning_episode(id)
         }
@@ -827,6 +924,7 @@ impl View<'_> {
                 labels::ABOUT,
                 labels::SUPPORTED_BY,
                 labels::SUPERSEDED,
+                labels::DISTILLED_FROM,
             ]
             .contains(&t.as_str())
         };
@@ -862,6 +960,12 @@ impl View<'_> {
                 get("subject"),
                 get("relation").replace('_', " "),
                 get("object")
+            )
+        } else if has_label(store, id, labels::PROCEDURAL_RULE) {
+            format!(
+                "{} {}",
+                get("intent_pattern"),
+                get("tool_plan").replace(['_', '"'], " ")
             )
         } else {
             format!("{} {}", get("name"), get("kind"))

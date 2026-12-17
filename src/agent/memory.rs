@@ -3,13 +3,13 @@
 use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::persistence::PersistedWriter;
 
-/// `AgentDecision` is agent memory, so it belongs in the single memory label
-/// list (#2242) once that exists -- export exclusion and the publish gate read
-/// that list, and a decision's `rationale` is free text a tenant would not want
-/// in a published snapshot. Until then this label is not excluded from either.
-const DECISION_LABEL: &str = "AgentDecision";
-const CAUSED_BY: &str = "CAUSED_BY";
-const EVIDENCED_BY: &str = "EVIDENCED_BY";
+/// `AgentDecision` is agent memory: it is in the single memory label list
+/// (`memory_labels`, #2242), so export leaves it out by default and the publish
+/// gate refuses it -- a decision's `rationale` is free text a tenant would not
+/// want in a published snapshot.
+pub const DECISION_LABEL: &str = super::memory_labels::AGENT_DECISION;
+pub const CAUSED_BY: &str = "CAUSED_BY";
+pub const EVIDENCED_BY: &str = "EVIDENCED_BY";
 
 /// A decision recorded as one step in an inspectable trace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +127,8 @@ pub fn record_decision_in(
         .map_err(|error| format!("could not store decision: {error}"))?;
     let node_id = store.create_node(DECISION_LABEL);
     let fields = [
+        // Whose decision it is: every tenant shares one in-memory store (#2244).
+        ("tenant", PropertyValue::String(tenant.to_owned())),
         ("session_id", PropertyValue::String(session_id.to_owned())),
         ("trace_id", PropertyValue::String(trace_id.clone())),
         ("step_order", PropertyValue::Integer(step_order as i64)),
@@ -190,7 +192,7 @@ fn trace_steps(store: &GraphStore, trace_id: &str) -> Vec<DecisionStep> {
     };
     let mut steps = nodes
         .iter()
-        .filter_map(|&node_id| read_step(store, node_id))
+        .filter_map(|node_id| read_step(store, node_id))
         .filter(|step| step.trace_id == trace_id)
         .collect::<Vec<_>>();
     steps.sort_by_key(|step| (step.step_order, step.node_id));

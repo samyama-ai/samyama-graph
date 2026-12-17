@@ -6810,6 +6810,7 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
             node(3),
             lmap(&[("resourceProperty", pstr("w")), ("maxResource", PropertyValue::Float(10.0))]),
         ],
+        "or.remediationcut" => vec![node(0), node(3), lmap(&[("edgeCost", pstr("w"))])],
         // The optimisation templates (OPT-06, #1770), each over the path's
         // `V` nodes and their `w`-weighted relationships.
         "or.facilitylocation" => vec![lmap(&[
@@ -6856,7 +6857,7 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
         }
         // The path with positions (x, x^2, x) under a 3D structure, so
         // every node can be routed and 0 - 2 is a close, unjoined pair.
-        "structural.astar" | "structural.stress" => {
+        "structural.astar" | "structural.stress" | "structural.spatiallouvain" => {
             use crate::index::structure::{ManifoldSpec, StructuralConvention};
             path.structure_registry.upsert(StructuralConvention {
                 name: "pos".to_string(),
