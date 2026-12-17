@@ -217,7 +217,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lazyfs-power-loss
-          # The report, and LazyFS's own output and log (lazyfs-power-loss.lazyfs.*).
+          # The report, LazyFS's own output and log (lazyfs-power-loss.lazyfs.*),
+          # and every server start's output (lazyfs-power-loss.server.log).
           path: ${{ runner.temp }}/lazyfs-power-loss.*
           if-no-files-found: ignore
           retention-days: 30
