@@ -1932,29 +1932,68 @@ impl GraphStore {
         out
     }
 
-    pub fn memory_report(&self) -> MemoryReport {
-        let node_versions: usize = self
-            .nodes
-            .iter()
-            .map(|v| v.capacity() * std::mem::size_of::<Node>() + std::mem::size_of::<Vec<Node>>())
-            .sum();
-        let mut node_properties = 0usize;
-        let mut node_labels = 0usize;
-        for chain in &self.nodes {
-            for n in chain {
-                node_properties += n.properties.capacity()
-                    * (std::mem::size_of::<String>() + std::mem::size_of::<PropertyValue>() + 1);
-                for (k, v) in n.properties.iter() {
-                    node_properties += k.len();
-                    if let PropertyValue::String(sv) = v {
-                        node_properties += sv.len();
-                    }
-                }
-                node_labels += n.labels.capacity() * (std::mem::size_of::<Label>() + 1);
-                for l in n.labels.iter() {
-                    node_labels += l.as_str().len();
+    /// Bytes of one node's version chain, its property tables and its label
+    /// sets, by the same walk [`Self::memory_report`] sums: `(versions,
+    /// properties, labels)`.
+    fn chain_bytes(chain: &Vec<Node>) -> (usize, usize, usize) {
+        let versions = chain.capacity() * std::mem::size_of::<Node>() + std::mem::size_of::<Vec<Node>>();
+        let (mut properties, mut labels) = (0usize, 0usize);
+        for n in chain {
+            properties += n.properties.capacity()
+                * (std::mem::size_of::<String>() + std::mem::size_of::<PropertyValue>() + 1);
+            for (k, v) in n.properties.iter() {
+                properties += k.len();
+                if let PropertyValue::String(sv) = v {
+                    properties += sv.len();
                 }
             }
+            labels += n.labels.capacity() * (std::mem::size_of::<Label>() + 1);
+            for l in n.labels.iter() {
+                labels += l.as_str().len();
+            }
+        }
+        (versions, properties, labels)
+    }
+
+    /// Bytes one node takes in the node arena, by the walk
+    /// [`Self::memory_report`] uses: its version chain, property tables and
+    /// label sets. Summed over every node it is `node_versions +
+    /// node_properties + node_labels`. Zero for an id the store has never had.
+    /// Used to attribute part of the graph to agent memory (#2243).
+    pub fn node_memory_bytes(&self, id: NodeId) -> usize {
+        self.nodes.get(id.as_u64() as usize).map_or(0, |chain| {
+            let (v, p, l) = Self::chain_bytes(chain);
+            v + p + l
+        })
+    }
+
+    /// Bytes one edge takes, by the walk [`Self::memory_report`] uses: its
+    /// endpoint pair and type id, its property map if it has one, and its
+    /// entry in each direction's adjacency.
+    pub fn edge_memory_bytes(&self, id: EdgeId) -> usize {
+        let mut bytes = std::mem::size_of::<(NodeId, NodeId)>()
+            + std::mem::size_of::<u16>()
+            + 2 * std::mem::size_of::<(NodeId, EdgeId)>();
+        if let Some(props) = self.edge_properties.get(&id) {
+            bytes += std::mem::size_of::<EdgeId>() + std::mem::size_of::<PropertyMap>() + 1;
+            bytes += props.capacity() * (std::mem::size_of::<String>() + std::mem::size_of::<PropertyValue>() + 1);
+            for (k, v) in props.iter() {
+                bytes += k.len();
+                if let PropertyValue::String(sv) = v {
+                    bytes += sv.len();
+                }
+            }
+        }
+        bytes
+    }
+
+    pub fn memory_report(&self) -> MemoryReport {
+        let (mut node_versions, mut node_properties, mut node_labels) = (0usize, 0usize, 0usize);
+        for chain in &self.nodes {
+            let (v, p, l) = Self::chain_bytes(chain);
+            node_versions += v;
+            node_properties += p;
+            node_labels += l;
         }
 
         let write_buffer: usize = self

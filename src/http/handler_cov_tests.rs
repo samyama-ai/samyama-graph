@@ -1864,6 +1864,38 @@ async fn memory_reports_bytes_per_edge_and_the_tenant_count() {
 }
 
 #[tokio::test]
+async fn agent_memory_is_its_own_line_on_memory_and_metrics() {
+    // #2243: agent memory apart from domain data, with an alert flag.
+    let s = state();
+    {
+        let mut g = s.store.write().await;
+        g.create_node("Person");
+        let input = crate::agent::smriti::RememberInput {
+            episode: crate::agent::smriti::EpisodeInput {
+                session_id: "s1".into(),
+                content: "asked about a refund".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::agent::smriti::remember_in(&mut g, "default", &input, 1).unwrap();
+    }
+    let j = get_uri(routes(s.clone()), "/api/memory").await.json();
+    let a = &j["agent_memory"];
+    assert_eq!(a["nodes"], 1, "{a}");
+    assert!(a["bytes"].as_u64().unwrap() > 0, "{a}");
+    assert_eq!(a["labels"]["AgentEpisode"], 1, "{a}");
+    let share = a["share"].as_f64().unwrap();
+    assert_eq!(a["over_threshold"], share > a["alert_share"].as_f64().unwrap(), "{a}");
+
+    let t = get_uri(routes(s), "/metrics").await.text();
+    for name in ["samyama_agent_memory_bytes ", "samyama_agent_memory_alert_share ", "samyama_agent_memory_over_threshold "] {
+        assert!(t.contains(name), "{name} missing:\n{t}");
+    }
+    assert!(t.contains("samyama_agent_memory_share{basis="), "{t}");
+}
+
+#[tokio::test]
 async fn the_result_cache_is_on_metrics_and_memory() {
     // #2080: the result cache was on neither page.
     let s = indexed_graph().await;

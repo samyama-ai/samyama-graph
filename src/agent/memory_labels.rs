@@ -93,6 +93,54 @@ pub fn memory_node_counts(store: &GraphStore) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
+/// Agent memory's share of the graph (#2243): its nodes, the relationships
+/// that touch them, and the bytes both take by the walk
+/// `GraphStore::memory_report` uses, so the figure is a part of
+/// `attributed_bytes` and not a different estimate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentMemoryUse {
+    pub nodes: usize,
+    /// Relationships with at least one memory endpoint, each counted once.
+    pub edges: usize,
+    pub bytes: usize,
+}
+
+/// What [`AgentMemoryUse`] says of `store`.
+pub fn agent_memory_use(store: &GraphStore) -> AgentMemoryUse {
+    let ids = memory_node_ids(store);
+    let mut edges: HashSet<crate::graph::EdgeId> = HashSet::new();
+    let mut bytes = 0usize;
+    for &id in &ids {
+        bytes += store.node_memory_bytes(id);
+        for e in store.get_outgoing_edges(id).into_iter().chain(store.get_incoming_edges(id)) {
+            edges.insert(e.id);
+        }
+    }
+    bytes += edges.iter().map(|&e| store.edge_memory_bytes(e)).sum::<usize>();
+    AgentMemoryUse { nodes: ids.len(), edges: edges.len(), bytes }
+}
+
+/// The share of memory past which agent memory is reported as over its
+/// budget, unless `SAMYAMA_AGENT_MEMORY_ALERT_SHARE` says otherwise: the
+/// Smriti spec's example (§13, item 5).
+pub const DEFAULT_ALERT_SHARE: f64 = 0.20;
+
+/// The environment variable that sets the alert share, a fraction in (0, 1].
+pub const ALERT_SHARE_ENV: &str = "SAMYAMA_AGENT_MEMORY_ALERT_SHARE";
+
+/// Parse an alert share; [`DEFAULT_ALERT_SHARE`] when unset or not a
+/// fraction in (0, 1].
+pub fn alert_share_from(value: Option<&str>) -> f64 {
+    match value.map(str::trim).and_then(|v| v.parse::<f64>().ok()) {
+        Some(f) if f > 0.0 && f <= 1.0 => f,
+        Some(_) | None if value.is_some() => {
+            tracing::warn!("{ALERT_SHARE_ENV}: {value:?} is not a fraction in (0, 1]; using {DEFAULT_ALERT_SHARE}");
+            DEFAULT_ALERT_SHARE
+        }
+        _ => DEFAULT_ALERT_SHARE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
