@@ -265,6 +265,7 @@ pub const ALGORITHM_CATALOG: &[AlgorithmEntry] = &[
     read("algo.structural.astar", &[], Path, &["path", "hops", "length", "direct", "stretch", "expanded", "expandedUnguided"]),
     read("algo.structural.stress", &[], Structure, &["source", "target", "distance", "pathLength", "hops", "stretch"]),
     read("algo.structural.spatialLouvain", &[], Community, &["node", "communityId", "modularity"]),
+    read("algo.structural.motif", &[], Structure, &["nodes", "distances"]),
 ];
 
 /// How an argument is passed: by position, or as a key of the config map.
@@ -662,6 +663,13 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
         key("bins", T::Integer, D::Integer(20)),
         EDGE_TYPE,
     ]),
+    ("algo.structural.motif", &[
+        opt("structure", T::String),
+        Param { name: "nodes", kind: ParamKind::Config, ty: T::List, required: true, default: None, also: None, bound: None },
+        Param { name: "distances", kind: ParamKind::Config, ty: T::List, required: true, default: None, also: None, bound: None },
+        opt("edges", T::List),
+        at_least(key("limit", T::Integer, D::Integer(1000)), 1.0, B::Refused),
+    ]),
     ("algo.structural.stress", &[
         opt("structure", T::String),
         opt("radius", T::Float),
@@ -825,6 +833,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("algo.splitLeakage", "The pairs of related nodes that a split put in different splits, each with the reason they count as a leak."),
     ("algo.graphRag", "GraphRAG retrieval in one call: a vector search for the k nodes nearest the question, then the graph around them (local hops, their Louvain communities, or both)."),
     ("algo.structural.astar", "The shortest path between two positioned nodes, by length or by hops, searched in order of the straight-line distance to the target."),
+    ("algo.structural.motif", "Every placement of a small pattern of positioned nodes, by the distances between them and optionally relationships, the same however the structure is turned or moved."),
     ("algo.structural.stress", "Pairs of positioned nodes within a radius that no relationship joins, with the shortest path between them and its stretch over the straight line."),
     ("algo.structural.spatialLouvain", "Louvain communities against a gravity null model measured from the graph, so a community is more connected than its nodes' distances explain."),
     ("algo.sample.neighbors", "Samples up to fanout neighbours per node at each hop out from the seed nodes, in minibatches, as a GNN trainer draws them; seeded, so the same seed returns the same rows."),
