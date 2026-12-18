@@ -97,7 +97,11 @@ It measures idle power first (the server loaded, nothing running), then runs
 the set from `--clients` closed-loop clients for `--seconds` (5 minutes by
 default), and reports queries/s, watts under load and at idle, **queries per
 joule** for the whole host (what a power budget pays for) and **above idle**
-(what the engine adds).
+(what the engine adds), and the same energy as **joules per 1,000 queries**,
+the figure COST-08 (#1791) asks for per tier. One run answers both HW-15 and
+COST-08. COST-08's other half, a constrained-client pattern and reference
+sketch, is [CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md) and
+[`examples/esp32/samyama_esp32.ino`](../examples/esp32/samyama_esp32.ino).
 
 | `--energy` | reads | needs |
 |---|---|---|
@@ -113,6 +117,6 @@ HW-15 is still unmeasured.
 
 Publish one row per tier:
 
-| tier | host | queries/s | load W | idle W | queries/J | queries/J above idle |
-|---|---|---:|---:|---:|---:|---:|
-| _no measured row yet_ | | | | | | |
+| tier | host | queries/s | load W | idle W | queries/J | queries/J above idle | J/1,000 queries | J/1,000 above idle |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| _no measured row yet_ | | | | | | | | |

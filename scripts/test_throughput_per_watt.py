@@ -84,17 +84,29 @@ class Summary(unittest.TestCase):
         self.assertEqual(s["queries_per_second"], 30.0)
         self.assertEqual(s["queries_per_joule"], 5.0)            # 30 q/s / 6 W
         self.assertEqual(s["queries_per_joule_above_idle"], 7.5)  # 30 q/s / (6 - 2) W
+        self.assertEqual(s["joules_per_1000_queries"], 200.0)     # 600 J / 3,000 q x 1,000
+        self.assertEqual(s["joules_per_1000_queries_above_idle"], 133.333)  # (600 - 200) J / 3,000 q x 1,000
 
     def test_load_at_or_below_idle_has_no_above_idle_figure(self):
         s = t.summarise("server", idle_j=50.0, idle_s=10.0, load_j=500.0, load_s=100.0, answered=10)
         self.assertIsNone(s["queries_per_joule_above_idle"])
+        self.assertIsNone(s["joules_per_1000_queries_above_idle"])
+
+    def test_no_answered_queries_has_no_joules_per_query(self):
+        s = t.summarise("edge", 20.0, 10.0, 600.0, 100.0, answered=0)
+        self.assertIsNone(s["joules_per_1000_queries"])
+        self.assertIsNone(s["joules_per_1000_queries_above_idle"])
+
+    def test_joules_per_1000_is_1000_over_queries_per_joule(self):
+        s = t.summarise("server", 120.0, 10.0, 25_000.0, 100.0, answered=40_000)
+        self.assertAlmostEqual(s["joules_per_1000_queries"], 1000 / s["queries_per_joule"], places=2)
 
     def test_a_table_row_names_the_tier_and_host(self):
         s = t.summarise("edge", 20.0, 10.0, 600.0, 100.0, 3000)
         s["host"] = {"model": "Raspberry Pi 5 Model B Rev 1.0", "machine": "aarch64"}
         row = t.table_row(s)
         self.assertTrue(row.startswith("| edge | Raspberry Pi 5"), row)
-        self.assertIn("| 5.0 | 7.5 |", row)
+        self.assertIn("| 5.0 | 7.5 | 200.0 | 133.333 |", row)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,9 @@ import and 50-query set), then:
    `--seconds`, counting the queries that answered 200 with rows.
 
 It reports queries/s, average watts under load, **queries per joule**
-(= queries/s per watt) for the whole host, and the same above idle. Both are
+(= queries/s per watt) for the whole host, and the same above idle, and
+**joules per 1,000 queries** (COST-08, #1791: the same measurement turned
+round, 1000 / queries per joule). Both are
 published because they answer different questions: whole-host is what a
 power budget pays for, above-idle is what the engine adds.
 
@@ -179,6 +181,9 @@ def summarise(tier: str, idle_j: float, idle_s: float, load_j: float, load_s: fl
         "queries_per_second": round(qps, 3),
         "queries_per_joule": round(qps / load_w, 4) if load_w > 0 else None,
         "queries_per_joule_above_idle": round(qps / above, 4) if above > 0 else None,
+        # COST-08 (#1791) asks for energy the other way round.
+        "joules_per_1000_queries": round(1000 * load_w / qps, 3) if qps > 0 else None,
+        "joules_per_1000_queries_above_idle": round(1000 * above / qps, 3) if qps > 0 and above > 0 else None,
     }
 
 
@@ -186,7 +191,8 @@ def table_row(r: Dict[str, Any]) -> str:
     h = r.get("host", {})
     where = h.get("model") or h.get("cpu") or h.get("machine", "?")
     return (f"| {r['tier']} | {where} | {r['queries_per_second']} | {r['load_watts']} | {r['idle_watts']} | "
-            f"{r['queries_per_joule']} | {r['queries_per_joule_above_idle']} |")
+            f"{r['queries_per_joule']} | {r['queries_per_joule_above_idle']} | "
+            f"{r['joules_per_1000_queries']} | {r['joules_per_1000_queries_above_idle']} |")
 
 
 def load(port: int, queries: List[Dict[str, Any]], clients: int, seconds: float, timeout: float) -> Tuple[int, List[str]]:
@@ -260,8 +266,8 @@ def main(argv: Optional[List[str]] = None) -> int:
            **summarise(args.tier, idle_j, args.idle_seconds, load_j, box["t"], box["answered"])}
     if args.json:
         args.json.write_text(json.dumps(rec, indent=2) + "\n")
-    print("| tier | host | queries/s | load W | idle W | queries/J | queries/J above idle |")
-    print("|---|---|---:|---:|---:|---:|---:|")
+    print("| tier | host | queries/s | load W | idle W | queries/J | queries/J above idle | J/1,000 queries | J/1,000 above idle |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
     print(table_row(rec))
     return 0
 

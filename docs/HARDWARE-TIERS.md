@@ -34,6 +34,7 @@ the targets. This page owns what the engine does about them.
 | Micro tier | 100K edges read-only in 512 MB on one core, no swap | not measured; deferred to H2 by the spec | HW-04, #1679 |
 | Browser tier | a `.sgsnap` queried in a tab | no WASM build exists; deferred to H2 by the spec | HW-14, #1692 |
 | Every tier | sustained queries per watt, published per tier | not measured: no readable energy counter or meter on any host here. The harness exists ([EDGE-TIER.md](./EDGE-TIER.md#throughput-per-watt-hw-15)) | HW-15, #1694 |
+| Server, Edge | joules per 1,000 queries, measured on a server and a Pi | not measured, for the same reason; the same run reports it. The constrained-client pattern and sketch exist ([CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)) | COST-08, #1791 |
 
 Nothing in this table is measured yet. When one is, the row gains the number,
 the commit and the hardware, and drops "not".
