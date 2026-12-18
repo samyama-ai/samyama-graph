@@ -27,16 +27,18 @@ thiserror = "1.0"
 
 # The pinned snapshot's digest, reported by SamyamaEnv (#2095)
 sha2 = "0.10"
+# Idempotency keys for writes (#2176)
+uuid = { version = "1.8", features = ["v4"] }
 
 # Core graph database (for EmbeddedClient)
 # No default features: a library must not bring the server's allocator (ADR-038).
-samyama = { path = "../..", version = "1.17.0", default-features = false }
+samyama = { path = "../..", version = "1.20.0", default-features = false }
 
 # Graph algorithms (for AlgorithmClient)
-samyama-graph-algorithms = { path = "../samyama-graph-algorithms", version = "1.17.0" }
+samyama-graph-algorithms = { path = "../samyama-graph-algorithms", version = "1.20.0" }
 
 # Optimization engine (re-exported for examples)
-samyama-optimization = { path = "../samyama-optimization", version = "1.17.0" }
+samyama-optimization = { path = "../samyama-optimization", version = "1.20.0" }
 
 # Numeric arrays (re-exported for optimization problems)
 ndarray = "0.15"

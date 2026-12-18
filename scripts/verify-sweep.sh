@@ -178,6 +178,17 @@ if ! step benches; then
   for src in $(find benches crates/samyama-examples/benches -maxdepth 1 -name '*.rs' | sort); do
     b=$(basename "$src" .rs)
     start=$(date +%s)
+    # instruction_counts (PERF-18) runs under Valgrind through gungraun-runner.
+    # Where either is missing it cannot run at all, and failed the nightly
+    # sweep for that alone (#2567); CI's instruction-counts job runs it with
+    # both. Reported as a skip, with the reason in its log.
+    if [ "$b" = instruction_counts ] && \
+       ! { command -v valgrind && command -v gungraun-runner; } >/dev/null 2>&1; then
+      echo "SKIP: needs valgrind and gungraun-runner (CI's instruction-counts job runs it)" \
+        >"${LOGS}/bench-${b}.log"
+      printf "%-10s %-34s %4ss\n" "SKIP" "$b" 0 >> "${RESULTS}/benches.txt"
+      continue
+    fi
     # The short settings are criterion flags. A bench with its own harness
     # (`harness = false` and no `criterion_main!`) refuses flags it does not
     # know -- deliberately, so an ignored setting cannot produce a number
