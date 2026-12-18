@@ -105,6 +105,8 @@ jobs:
       # one will do. Neither gates a merge -- see their files.
       catalogs: ${{ steps.filter.outputs.catalogs }}
       sortcost: ${{ steps.filter.outputs.sortcost }}
+      # The Helm chart (#1285), installed on a kind cluster when it changes.
+      helm: ${{ steps.filter.outputs.helm }}
       # Does the pull request change Rust that cargo-mutants can mutate? Only a
       # pull request has a diff to restrict the mutants to, so a push never
       # runs that job (#2205).
@@ -153,6 +155,7 @@ jobs:
             echo "platforms=true" >> "$GITHUB_OUTPUT"
             echo "catalogs=true" >> "$GITHUB_OUTPUT"
             echo "sortcost=true" >> "$GITHUB_OUTPUT"
+            echo "helm=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -165,6 +168,7 @@ jobs:
             echo "platforms=true" >> "$GITHUB_OUTPUT"
             echo "catalogs=true" >> "$GITHUB_OUTPUT"
             echo "sortcost=true" >> "$GITHUB_OUTPUT"
+            echo "helm=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -297,6 +301,23 @@ jobs:
             echo "sort-cost probe untouched; that measurement will be skipped"
           fi
           echo "sortcost=$SORTCOST" >> "$GITHUB_OUTPUT"
+
+          # The Helm chart (#1285): its own folder, the workflow that installs
+          # it, and this file.
+          HELM_PATHS='(^ops/helm/|^\.github/workflows/helm-chart\.yml$|^\.github/workflows/ci\.yml$)'
+
+          HELM=false
+          for f in $CHANGED; do
+            if printf '%s' "$f" | grep -qE "$HELM_PATHS"; then
+              echo "requires the Helm chart install: $f"
+              HELM=true
+              break
+            fi
+          done
+          if [ "$HELM" = "false" ]; then
+            echo "Helm chart untouched; its install check will be skipped"
+          fi
+          echo "helm=$HELM" >> "$GITHUB_OUTPUT"
 
           # Library Rust that cargo-mutants can mutate: `src/` of the engine or
           # of a workspace crate. Test files are excluded because cargo-mutants
@@ -2430,6 +2451,17 @@ jobs:
     permissions:
       contents: read
 
+  # Installs ops/helm/samyama on kind and checks it starts, answers, keeps
+  # the graph across a pod restart and enforces auth (#1285). In ci-ok's
+  # needs: a chart change that breaks the install should not merge green.
+  helm-chart:
+    name: Helm chart
+    needs: changes
+    if: needs.changes.outputs.helm == 'true'
+    uses: ./.github/workflows/helm-chart.yml
+    permissions:
+      contents: read
+
   ci-ok:
     name: ci-ok
     # always() is load-bearing. Without it a failed dependency SKIPS this job, and
@@ -2458,6 +2490,7 @@ jobs:
       - tls-scan
       - semver
       - openapi-breaking
+      - helm-chart
     runs-on: ubuntu-24.04
     steps:
       - name: Every suite either succeeded or was skipped

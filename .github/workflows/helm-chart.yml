@@ -1,0 +1,140 @@
+name: Helm chart
+
+# ops/helm/samyama installed on a throwaway Kubernetes cluster (kind) and
+# asked to do what a user installs it for (#1285): start, answer, keep the
+# graph across a pod restart, and refuse a request without a token when auth
+# is on. `helm lint` alone would pass a chart whose volume the server cannot
+# write to.
+#
+# Called by ci.yml when ops/helm/ or this file changes; by hand for any image
+# tag. It installs a published image, not the pull request's build: the chart
+# is what is under test. With no tag it installs the newest release, not the
+# chart's appVersion: on dev, appVersion is the version of record, which lags
+# the releases (the bump lands on the release branch), and can name an image
+# older than the chart supports (the probes need v1.18.0's `samyama
+# healthcheck`). A chart shipped with release X has appVersion X.
+#
+# kind, kubectl and helm come with GitHub's ubuntu-24.04 image, so no
+# third-party action is involved.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to install (empty: the chart's appVersion)"
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  install:
+    name: install on kind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      CHART: ops/helm/samyama
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          kind version
+          kubectl version --client
+          helm version --short
+
+      - name: Lint, strict, with each optional part on and off
+        run: |
+          set -euo pipefail
+          helm lint "$CHART" --strict
+          helm lint "$CHART" --strict --set auth.existingSecret=creds
+          helm lint "$CHART" --strict --set persistence.enabled=false
+
+      - name: Create the cluster
+        run: kind create cluster --name samyama --wait 120s
+
+      - name: Image tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+            TAG=${TAG#v}
+          fi
+          echo "installing ghcr.io/samyama-ai/samyama-graph:$TAG"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Install, and wait until ready
+        run: |
+          set -euo pipefail
+          helm install sg "$CHART" --set "image.tag=$TAG" --wait --timeout 5m
+          kubectl get pods,pvc -o wide
+
+      - name: It answers, through the Service
+        run: |
+          set -euo pipefail
+          kubectl port-forward svc/sg-samyama 18080:8080 >/tmp/pf.log 2>&1 &
+          for _ in $(seq 1 30); do curl -sf http://127.0.0.1:18080/api/status && break; sleep 1; done
+          echo
+          q() { curl -sf -X POST http://127.0.0.1:18080/api/query -H 'Content-Type: application/json' -d "{\"query\":\"$1\"}"; }
+          q "CREATE (a:T {n:1})-[:R]->(b:T {n:2}) RETURN count(*) AS c" | tee /tmp/w.json
+          grep -q '"records":\[\[1\]\]' /tmp/w.json
+          kill %1
+
+      # The volume is what the chart is for. A pod deleted and recreated by
+      # the StatefulSet must find the graph where it left it.
+      - name: The graph survives a pod restart
+        run: |
+          set -euo pipefail
+          kubectl delete pod sg-samyama-0 --wait=true
+          kubectl rollout status statefulset/sg-samyama --timeout=5m
+          kubectl port-forward svc/sg-samyama 18080:8080 >/tmp/pf.log 2>&1 &
+          for _ in $(seq 1 30); do curl -sf http://127.0.0.1:18080/api/status >/dev/null && break; sleep 1; done
+          curl -sf -X POST http://127.0.0.1:18080/api/query -H 'Content-Type: application/json' \
+            -d '{"query":"MATCH (a:T)-[:R]->(b:T) RETURN a.n AS a, b.n AS b"}' | tee /tmp/r.json
+          echo
+          grep -q '"records":\[\[1,2\]\]' /tmp/r.json || { echo "::error::the graph did not survive the restart"; exit 1; }
+          kill %1
+
+      # With a credentials Secret, a request without the token is refused and
+      # one with it is answered -- and the pod is still Ready, because the
+      # probes run `samyama healthcheck`, which counts a 401 as alive.
+      - name: With auth on, no token is refused and the token is accepted
+        run: |
+          set -euo pipefail
+          # `samyama auth-token` prints the `name:digest` line for the
+          # credentials file, then the token itself on the last line.
+          kubectl exec sg-samyama-0 -- /usr/local/bin/samyama auth-token ci > /tmp/cred.txt
+          line=$(grep -v '^#' /tmp/cred.txt | grep -m1 '^ci:')
+          token=$(grep -v '^#' /tmp/cred.txt | grep . | tail -1)
+          if [ -z "$line" ] || [ -z "$token" ] || [ "$token" = "$line" ]; then
+            echo "::error::could not read a credentials line and a token from 'samyama auth-token'"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          printf '%s\n' "$line" > /tmp/credentials
+          kubectl create secret generic creds --from-file=credentials=/tmp/credentials
+          helm upgrade sg "$CHART" --reuse-values --set auth.existingSecret=creds --wait --timeout 5m
+          kubectl rollout status statefulset/sg-samyama --timeout=5m
+          kubectl port-forward svc/sg-samyama 18080:8080 >/tmp/pf.log 2>&1 &
+          for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:18080/api/status && break; sleep 1; done
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/status)
+          [ "$code" = 401 ] || { echo "::error::without a token: HTTP $code, expected 401"; exit 1; }
+          curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:18080/api/status
+          echo
+          kill %1
+
+      - name: State on failure
+        if: failure()
+        run: |
+          kubectl get all,pvc -o wide || true
+          kubectl describe pod sg-samyama-0 || true
+          kubectl logs sg-samyama-0 --tail=100 || true

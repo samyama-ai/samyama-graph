@@ -302,6 +302,24 @@ fn the_rust_sdk_readme_installs_the_version_of_record() {
     }
 }
 
+/// The Helm chart (#1285): `version` is the chart's own, `appVersion` the image
+/// tag it installs when none is given. Both follow the release, so a chart
+/// from release X installs release X.
+const HELM_CHART: &str = "ops/helm/samyama/Chart.yaml";
+
+#[test]
+fn the_helm_chart_installs_the_version_of_record() {
+    let text = read(HELM_CHART);
+    let field = |key: &str| -> String {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|v| v.trim().trim_matches('"').to_string())
+            .unwrap_or_else(|| panic!("{HELM_CHART} has no `{key}` line"))
+    };
+    assert_eq!(field("version:"), VERSION, "{HELM_CHART}'s chart version is not the version of record");
+    assert_eq!(field("appVersion:"), VERSION, "{HELM_CHART} would install image {}, not {VERSION}", field("appVersion:"));
+}
+
 #[test]
 fn the_release_checklist_locations_all_exist() {
     // The failure mode this guards: a file is moved, the check above reads
@@ -322,6 +340,7 @@ fn the_release_checklist_locations_all_exist() {
         "CLAUDE.md",
         "README.md",
         SDK_README,
+        HELM_CHART,
     ] {
         assert!(
             Path::new(&root().join(rel)).exists(),
