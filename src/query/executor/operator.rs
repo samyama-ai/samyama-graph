@@ -19652,6 +19652,9 @@ impl AlgorithmOperator {
         ("contaminationcheck", "it compares node text properties, which a projection does not keep"),
         ("or.constrainedshortestpath", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
         ("or.shortestpathwithconstraints", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
+        ("or.lp", "it solves the linear program in its config and reads no graph"),
+        ("or.milp", "it solves the linear program in its config and reads no graph"),
+        ("or.linearprogram", "it solves the linear program in its config and reads no graph"),
         ("or.remediationcut", "it reads a cost on nodes as well as on relationships, and a projection keeps neither node properties nor which relationships have no cost"),
         ("or.facilitylocation", "it reads labelled nodes and their properties, which a projection does not keep"),
         ("or.pmedian", "it reads labelled nodes and their properties, which a projection does not keep"),
@@ -25040,6 +25043,8 @@ impl PhysicalOperator for AlgorithmOperator {
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                // An exact LP/MILP (OPT-05, #1766): reads no graph.
+                "or.lp" | "or.milp" | "or.linearprogram" => self.execute_or_lp()?,
                 "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
@@ -25183,6 +25188,8 @@ impl PhysicalOperator for AlgorithmOperator {
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                // An exact LP/MILP (OPT-05, #1766): reads no graph.
+                "or.lp" | "or.milp" | "or.linearprogram" => self.execute_or_lp()?,
                 "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
@@ -31877,6 +31884,10 @@ mod expand_bound_comparison_reads {
         }
     }
 }
+
+// `algo.or.lp`, an exact LP/MILP through HiGHS (OPT-05, #1766).
+#[path = "or_lp_ops.rs"]
+mod or_lp_ops;
 
 #[cfg(test)]
 #[path = "operator_cov_tests_a.rs"]
