@@ -244,7 +244,7 @@ pub fn gpu_cdlp(
             ],
         });
 
-        buffer::dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count);
+        buffer::try_dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count)?;
 
         // Convergence check every 5 iterations
         if (iter + 1) % 5 == 0 || iter + 1 == max_iterations {

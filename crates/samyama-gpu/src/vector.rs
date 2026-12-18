@@ -3,9 +3,8 @@
 //! Batch distance evaluation for cosine and inner product metrics.
 //! Used to accelerate vector search re-ranking and brute-force kNN.
 
-use crate::buffer::{
-    create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, dispatch_compute,
-    download_f32,
+use crate::buffer::{try_dispatch_compute, 
+    create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, download_f32,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;
@@ -139,7 +138,7 @@ fn gpu_batch_distance(
     });
 
     let workgroup_count = (candidate_count as u32 + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-    dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count);
+    try_dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count)?;
 
     download_f32(ctx, &distances_buf, candidate_count)
 }
@@ -286,7 +285,7 @@ impl GpuVectorIndex {
 
         let workgroup_count =
             (self.candidate_count as u32 + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-        dispatch_compute(ctx, &self.pipeline, &self.bind_group, workgroup_count);
+        try_dispatch_compute(ctx, &self.pipeline, &self.bind_group, workgroup_count)?;
 
         download_f32(ctx, &self.distances_buf, self.candidate_count)
     }

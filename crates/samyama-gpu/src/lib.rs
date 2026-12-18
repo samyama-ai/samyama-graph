@@ -1,7 +1,8 @@
 //! GPU-accelerated graph algorithms and vector operations for Samyama Enterprise
 //!
 //! This crate provides GPU acceleration for:
-//! - Graph algorithms: PageRank, Triangle Counting, CDLP, LCC
+//! - Graph algorithms: PageRank, Triangle Counting, CDLP, LCC, ArticleRank, Katz,
+//!   personalised PageRank, HITS
 //! - Vector distance computation: batch cosine, inner product
 //! - Query operators: parallel aggregation, bitonic sort
 //!
@@ -30,6 +31,7 @@ pub mod pagerank;
 pub mod pca;
 pub mod runtime;
 pub mod sort;
+pub mod spmv;
 pub mod threshold;
 pub mod tolerance;
 pub mod topology;
@@ -61,6 +63,7 @@ pub use lcc::gpu_lcc;
 pub use pagerank::gpu_page_rank;
 pub use pca::gpu_pca;
 pub use sort::gpu_argsort_f64;
+pub use spmv::{gpu_article_rank, gpu_hits, gpu_katz, gpu_personalised_page_rank};
 pub use topology::gpu_count_triangles;
 pub use vector::{gpu_batch_cosine, gpu_batch_inner_product, GpuVectorIndex, VectorMetric};
 

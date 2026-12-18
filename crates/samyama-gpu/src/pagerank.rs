@@ -169,7 +169,7 @@ pub fn gpu_page_rank(
             ],
         });
 
-        buffer::dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count);
+        buffer::try_dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count)?;
         actual_iters = iter + 1;
 
         // Tolerance-based convergence check (download scores to CPU periodically)

@@ -13,9 +13,9 @@
 //! - Fused mat-vec + normalize shader (eliminates CPU normalization round-trip)
 //! - Tiled covariance shader (improved GPU occupancy)
 
-use crate::buffer::{
+use crate::buffer::{try_dispatch_compute, 
     create_empty_buffer_rw, create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer,
-    dispatch_compute, download_f32,
+    download_f32,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;
@@ -175,7 +175,7 @@ pub fn gpu_pca(
         ],
     });
     // One workgroup per feature
-    dispatch_compute(ctx, &mean_pipeline, &mean_bg, n_features as u32);
+    try_dispatch_compute(ctx, &mean_pipeline, &mean_bg, n_features as u32)?;
 
     // Download means for the result
     let mean_vec = download_f32(ctx, &mean_buf, n_features)?;
@@ -212,7 +212,7 @@ pub fn gpu_pca(
     });
     let total_elements = (n_samples * n_features) as u32;
     let center_wg = (total_elements + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-    dispatch_compute(ctx, &center_pipeline, &center_bg, center_wg);
+    try_dispatch_compute(ctx, &center_pipeline, &center_bg, center_wg)?;
 
     // ── Stage 3: Compute covariance matrix (tiled shader) ──
     let cov_size = n_features * n_features;
@@ -248,7 +248,7 @@ pub fn gpu_pca(
         ],
     });
     let cov_wg = (cov_size as u32 + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
-    dispatch_compute(ctx, &cov_pipeline, &cov_bg, cov_wg);
+    try_dispatch_compute(ctx, &cov_pipeline, &cov_bg, cov_wg)?;
 
     // Download covariance matrix to CPU for deflation
     // The covariance matrix is features x features (small), so doing deflation
@@ -357,9 +357,9 @@ pub fn gpu_pca(
             for step in 0..batch_size {
                 let iter_idx = iters + step;
                 if iter_idx % 2 == 0 {
-                    dispatch_compute(ctx, &pi_norm_pipeline, &bg_a_to_b, pi_wg);
+                    try_dispatch_compute(ctx, &pi_norm_pipeline, &bg_a_to_b, pi_wg)?;
                 } else {
-                    dispatch_compute(ctx, &pi_norm_pipeline, &bg_b_to_a, pi_wg);
+                    try_dispatch_compute(ctx, &pi_norm_pipeline, &bg_b_to_a, pi_wg)?;
                 }
             }
             iters = batch_end;

@@ -34,6 +34,37 @@ pub fn katz_centrality(
     if n == 0 {
         return Some(Vec::new());
     }
+    #[cfg(not(feature = "gpu"))]
+    crate::cpu_fallback::note_not_compiled(crate::cpu_fallback::GpuAlgorithm::Katz);
+    #[cfg(feature = "gpu")]
+    match crate::gpu_dispatch::gpu_route(n) {
+        Err(reason) => {
+            crate::cpu_fallback::note_cpu_fallback(crate::cpu_fallback::GpuAlgorithm::Katz, &reason)
+        }
+        Ok(()) => match samyama_gpu::gpu_katz(
+            n,
+            &view.in_offsets,
+            &view.in_sources,
+            alpha,
+            beta,
+            max_iter,
+            tol,
+        ) {
+            Ok(Some(scores)) => return Some(scores),
+            // An f32 iterate can stall just above a tolerance the f64 one reaches,
+            // so non-convergence on the GPU is not reported: the CPU decides.
+            Ok(None) => crate::cpu_fallback::note_cpu_fallback(
+                crate::cpu_fallback::GpuAlgorithm::Katz,
+                &crate::cpu_fallback::CpuFallbackReason::KernelFailed(
+                    "did not converge in f32; recomputing in f64".to_string(),
+                ),
+            ),
+            Err(e) => crate::cpu_fallback::note_cpu_fallback(
+                crate::cpu_fallback::GpuAlgorithm::Katz,
+                &crate::cpu_fallback::CpuFallbackReason::KernelFailed(e.to_string()),
+            ),
+        },
+    }
     let mut x = vec![0.0_f64; n];
     for _ in 0..max_iter {
         let last = x.clone();
@@ -78,6 +109,43 @@ pub fn hits(view: &GraphView, max_iter: usize, tol: f64) -> Option<(Vec<f64>, Ve
     let n = view.node_count;
     if n == 0 {
         return Some((Vec::new(), Vec::new()));
+    }
+    #[cfg(not(feature = "gpu"))]
+    crate::cpu_fallback::note_not_compiled(crate::cpu_fallback::GpuAlgorithm::Hits);
+    #[cfg(feature = "gpu")]
+    match crate::gpu_dispatch::gpu_route(n).and(if tol < samyama_gpu::spmv::HITS_MIN_TOLERANCE {
+        Err(crate::cpu_fallback::CpuFallbackReason::UnsupportedOption(
+            "a tolerance below what f32 resolves (HITS_MIN_TOLERANCE, ~3.8e-6)",
+        ))
+    } else {
+        Ok(())
+    }) {
+        Err(reason) => {
+            crate::cpu_fallback::note_cpu_fallback(crate::cpu_fallback::GpuAlgorithm::Hits, &reason)
+        }
+        Ok(()) => match samyama_gpu::gpu_hits(
+            n,
+            &view.out_offsets,
+            &view.out_targets,
+            &view.in_offsets,
+            &view.in_sources,
+            max_iter,
+            tol,
+        ) {
+            Ok(Some(pair)) => return Some(pair),
+            // An f32 iterate can stall just above a tolerance the f64 one reaches,
+            // so non-convergence on the GPU is not reported: the CPU decides.
+            Ok(None) => crate::cpu_fallback::note_cpu_fallback(
+                crate::cpu_fallback::GpuAlgorithm::Hits,
+                &crate::cpu_fallback::CpuFallbackReason::KernelFailed(
+                    "did not converge in f32; recomputing in f64".to_string(),
+                ),
+            ),
+            Err(e) => crate::cpu_fallback::note_cpu_fallback(
+                crate::cpu_fallback::GpuAlgorithm::Hits,
+                &crate::cpu_fallback::CpuFallbackReason::KernelFailed(e.to_string()),
+            ),
+        },
     }
     let mut hubs = vec![1.0 / n as f64; n];
     let mut auth = vec![0.0_f64; n];
@@ -157,6 +225,31 @@ pub fn personalised_page_rank(
     let out_deg: Vec<usize> = (0..n).map(|i| view.successors(i).len()).collect();
     for _ in 0..max_iter {
         let last = rank.clone();
+    #[cfg(not(feature = "gpu"))]
+    crate::cpu_fallback::note_not_compiled(crate::cpu_fallback::GpuAlgorithm::PersonalisedPageRank);
+    #[cfg(feature = "gpu")]
+    match crate::gpu_dispatch::gpu_route(n) {
+        Err(reason) => crate::cpu_fallback::note_cpu_fallback(
+            crate::cpu_fallback::GpuAlgorithm::PersonalisedPageRank,
+            &reason,
+        ),
+        Ok(()) => match samyama_gpu::gpu_personalised_page_rank(
+            n,
+            &view.out_offsets,
+            &view.in_offsets,
+            &view.in_sources,
+            &teleport,
+            damping,
+            max_iter,
+            tol,
+        ) {
+            Ok(rank) => return rank,
+            Err(e) => crate::cpu_fallback::note_cpu_fallback(
+                crate::cpu_fallback::GpuAlgorithm::PersonalisedPageRank,
+                &crate::cpu_fallback::CpuFallbackReason::KernelFailed(e.to_string()),
+            ),
+        },
+    }
         // Dangling mass goes to the teleport distribution, not uniformly.
         // Spreading it uniformly would leak rank to nodes the personalisation
         // deliberately excluded, which is the bug that makes a personalised

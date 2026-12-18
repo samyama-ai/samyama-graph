@@ -16,7 +16,8 @@
 
 use crate::common::{GraphView, NodeId};
 use crate::{
-    cdlp, count_triangles, local_clustering_coefficient, page_rank, CdlpConfig, PageRankConfig,
+    article_rank, cdlp, count_triangles, hits, katz_centrality, local_clustering_coefficient,
+    page_rank, personalised_page_rank, CdlpConfig, PageRankConfig,
 };
 use samyama_gpu::tolerance::GRAPH_SCORE_ABS;
 use std::collections::HashMap;
@@ -484,4 +485,178 @@ fn gpu_pca_matches_the_cpu() {
         alignment_error <= PCA_COMPONENT_ALIGNMENT,
         "pca components: max 1 - |cos| = {alignment_error:e}"
     );
+}
+
+// ── ArticleRank, Katz, personalised PageRank, HITS (ALGO-10, #1691) ──
+//
+// Each kernel is called directly and held to the CPU function. The graph has
+// 900 nodes: at or below every backend's default threshold (the lowest is
+// 1,000) and below the 1,000 `cpu_gpu_parity_all_ops` sets
+// `SAMYAMA_GPU_MIN_NODES` to, so the CPU function stays on the CPU even when
+// both tests share a process. An override below 900 would break that.
+
+/// Nodes below every dispatch threshold in play; see the note above.
+const SPMV_NODES: usize = 900;
+
+/// `build_graph`, with every seventh node's out-edges removed: sinks are where
+/// ArticleRank's zero weight and personalised PageRank's dangling mass happen.
+fn graph_with_sinks() -> GraphView {
+    let full = build_graph(SPMV_NODES, 10);
+    let n = full.node_count;
+    let outgoing: Vec<Vec<usize>> = (0..n)
+        .map(|u| {
+            if u % 7 == 0 {
+                Vec::new()
+            } else {
+                full.successors(u).to_vec()
+            }
+        })
+        .collect();
+    let mut incoming = vec![Vec::new(); n];
+    for (u, targets) in outgoing.iter().enumerate() {
+        for &v in targets {
+            incoming[v].push(u);
+        }
+    }
+    GraphView::from_adjacency_list(
+        n,
+        full.index_to_node.clone(),
+        full.node_to_index.clone(),
+        outgoing,
+        incoming,
+        None,
+    )
+}
+
+fn assert_close(what: &str, cpu: &[f64], gpu: &[f64]) {
+    assert_eq!(cpu.len(), gpu.len(), "{what}: lengths differ");
+    for (i, (c, g)) in cpu.iter().zip(gpu).enumerate() {
+        assert!(
+            (c - g).abs() < GRAPH_SCORE_ABS,
+            "{what} mismatch @{i}: cpu={c} gpu={g}"
+        );
+    }
+}
+
+#[test]
+fn gpu_spmv_ranks_match_the_cpu() {
+    if !gpu_available_or_skip() {
+        return;
+    }
+    let view = graph_with_sinks();
+    assert!(
+        view.node_count < 1000,
+        "the CPU reference must stay on the CPU"
+    );
+    assert!(
+        (0..view.node_count).any(|u| view.out_degree(u) == 0),
+        "no sinks to test"
+    );
+    let n = view.node_count;
+
+    // ArticleRank: fixed iterations.
+    let cpu = article_rank(&view, 0.85, 20);
+    let gpu = samyama_gpu::gpu_article_rank(
+        n,
+        &view.out_offsets,
+        &view.in_offsets,
+        &view.in_sources,
+        0.85,
+        20,
+    )
+    .unwrap();
+    assert_close("ArticleRank", &cpu, &gpu);
+
+    // Katz: alpha below 1/lambda_max for out-degree ~10.
+    let cpu = katz_centrality(&view, 0.05, 1.0, 1000, 1e-6).expect("CPU Katz converges");
+    let gpu = samyama_gpu::gpu_katz(n, &view.in_offsets, &view.in_sources, 0.05, 1.0, 1000, 1e-6)
+        .unwrap()
+        .expect("GPU Katz converges");
+    assert_close("Katz", &cpu, &gpu);
+
+    // Personalised PageRank from three sources, the engine's tolerance.
+    let sources = [1usize, 2, 3];
+    let cpu = personalised_page_rank(&view, &sources, 0.85, 100, 1e-10);
+    let mut teleport = vec![0.0; n];
+    for &s in &sources {
+        teleport[s] += 1.0 / sources.len() as f64;
+    }
+    let gpu = samyama_gpu::gpu_personalised_page_rank(
+        n,
+        &view.out_offsets,
+        &view.in_offsets,
+        &view.in_sources,
+        &teleport,
+        0.85,
+        100,
+        1e-10,
+    )
+    .unwrap();
+    assert_close("personalised PageRank", &cpu, &gpu);
+    assert!(
+        gpu[0] == 0.0 || gpu[0] < gpu[1],
+        "rank concentrates near the sources"
+    );
+
+    // HITS at a tolerance f32 resolves; the engine's default 1e-8 stays on the CPU.
+    let tol = 1e-5;
+    assert!(tol >= samyama_gpu::spmv::HITS_MIN_TOLERANCE);
+    let (cpu_h, cpu_a) = hits(&view, 500, tol).expect("CPU HITS converges");
+    let (gpu_h, gpu_a) = samyama_gpu::gpu_hits(
+        n,
+        &view.out_offsets,
+        &view.out_targets,
+        &view.in_offsets,
+        &view.in_sources,
+        500,
+        tol,
+    )
+    .unwrap()
+    .expect("GPU HITS converges");
+    assert_close("HITS hubs", &cpu_h, &gpu_h);
+    assert_close("HITS authorities", &cpu_a, &gpu_a);
+}
+
+/// A divergent Katz is `None` on the GPU too, never a vector of infinities.
+#[test]
+fn gpu_katz_reports_divergence_as_none() {
+    if !gpu_available_or_skip() {
+        return;
+    }
+    let view = graph_with_sinks();
+    let gpu = samyama_gpu::gpu_katz(
+        view.node_count,
+        &view.in_offsets,
+        &view.in_sources,
+        0.5,
+        1.0,
+        200,
+        1e-6,
+    )
+    .unwrap();
+    assert!(
+        gpu.is_none(),
+        "alpha=0.5 is far above 1/lambda_max and must not converge"
+    );
+}
+
+/// HITS below the tolerance `f32` resolves is declined before any GPU work:
+/// measured, the alternative was 63 s on the GPU and then the CPU anyway.
+#[test]
+fn gpu_hits_declines_a_tolerance_f32_cannot_reach() {
+    if !gpu_available_or_skip() {
+        return;
+    }
+    let view = graph_with_sinks();
+    let declined = samyama_gpu::gpu_hits(
+        view.node_count,
+        &view.out_offsets,
+        &view.out_targets,
+        &view.in_offsets,
+        &view.in_sources,
+        500,
+        1e-8,
+    )
+    .unwrap();
+    assert!(declined.is_none());
 }
