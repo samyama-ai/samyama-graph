@@ -31,8 +31,9 @@ pub enum ValidationError {
     ConcludesWithWith,
     CreateOnBoundVariable(String),
     CreateRelationshipWithoutType,
-    CreateUndirectedRelationship,
-    CreateVariableLengthRelationship,
+    /// The relationship's variable or type, to point the error at it.
+    CreateUndirectedRelationship(String),
+    CreateVariableLengthRelationship(String),
     /// `WALK` with an unbounded quantifier under `ALL` or `ALL SHORTEST` (#1141,
     /// #1648). Its own variant rather than a generic message, so a caller can branch
     /// on it.
@@ -70,8 +71,11 @@ pub enum ValidationError {
     /// A name used in an expression that nothing in the query binds.
     /// The unbound name, and a bound one it may be a typo of.
     UnboundVariable(String, Option<String>),
-    /// A `WITH` item that is not a bare variable and has no alias.
-    UnaliasedWithItem,
+    /// A `WITH` item that is not a bare variable and has no alias: its text,
+    /// when the parser kept it.
+    UnaliasedWithItem(Option<String>),
+    /// An aggregate inside another aggregate's arguments: the outer, the inner.
+    NestedAggregation { outer: String, inner: String },
     /// A call to a function this engine does not implement.
     UnknownFunction(String),
     /// A MERGE pattern carrying a literal null property.
@@ -138,6 +142,7 @@ impl ValidationError {
             Self::InvalidAggregation { .. } => c::AGGREGATE_MISUSE,
             Self::AmbiguousAggregationExpression { .. } => c::AGGREGATE_MISUSE,
             Self::AmbiguousGroupingExpression { .. } => c::AGGREGATE_MISUSE,
+            Self::NestedAggregation { .. } => c::AGGREGATE_MISUSE,
             Self::DuplicateColumn { .. } => c::CLAUSE_CONFLICT,
             Self::UnionColumnMismatch { .. } => c::CLAUSE_CONFLICT,
             Self::MixedUnionAndUnionAll { .. } => c::CLAUSE_CONFLICT,
@@ -171,10 +176,26 @@ impl std::fmt::Display for ValidationError {
                  with MATCH, UNWIND or WITH, before the clause that uses it.",
                 crate::query::suggest::did_you_mean(suggestion.as_deref())
             ),
-            Self::UnaliasedWithItem => write!(
+            Self::UnaliasedWithItem(Some(text)) => write!(
+                f,
+                "`{text}` in WITH needs an alias: every WITH item that is not a bare \
+                 variable needs an alias, because WITH re-scopes the query and nothing \
+                 downstream can name the column otherwise. Use AS to name it, e.g. \
+                 `{text} AS c`."
+            ),
+            Self::UnaliasedWithItem(None) => write!(
                 f,
                 "every WITH item that is not a bare variable needs an alias: nothing \
-                 downstream can name the column otherwise"
+                 downstream can name the column otherwise. Use AS to name it, e.g. \
+                 `WITH count(*) AS c`."
+            ),
+            Self::NestedAggregation { outer, inner } => write!(
+                f,
+                "NestedAggregation: `{outer}` has another aggregate, {inner}(), inside \
+                 its argument. An aggregate turns a group of rows into one value, so \
+                 the inner one leaves the outer nothing to aggregate over. Aggregate \
+                 in a WITH first and then aggregate its column instead, e.g. \
+                 `WITH {inner}(x) AS v RETURN {outer}(v)`."
             ),
             Self::FunctionArgumentKind(func, wanted, got) => write!(
                 f,
@@ -194,8 +215,9 @@ impl std::fmt::Display for ValidationError {
                 ) {
                     Some(known) => format!(" Did you mean `{known}()`?"),
                     // No published list of every function exists to point
-                    // to, so the advice is only what is true without one.
-                    None => " Check its spelling; names match regardless of case.".to_string(),
+                    // to, so the advice is the real names that begin the same
+                    // way -- functions that exist, not a guess at intent.
+                    None => same_initial(name),
                 }
             ),
             Self::MergeNullProperty(key) => write!(
@@ -216,21 +238,25 @@ impl std::fmt::Display for ValidationError {
                 f,
                 "InvalidArgumentType: `{var}` is a path, and a path has no \
                  properties. `length({var})`, `nodes({var})` and \
-                 `relationships({var})` are what a path answers"
+                 `relationships({var})` are what a path answers. Use \
+                 `relationships({var})` to read its relationships' properties, or \
+                 `nodes({var})` for its nodes'."
             ),
             Self::NoVariablesInScope => write!(
                 f,
                 "NoVariablesInScope: `RETURN *` has nothing to return. Every \
                  pattern element here is anonymous, so the query names no \
                  variable — `MATCH () RETURN *` asks for all of nothing, which \
-                 is a query nobody meant to write"
+                 is a query nobody meant to write. Give the pattern a variable \
+                 and return that instead, e.g. `MATCH (n) RETURN n`."
             ),
             Self::RelationshipUniquenessViolation(var) => write!(
                 f,
                 "RelationshipUniquenessViolation: `{var}` appears twice in one \
                  pattern. Cypher matches relationships edge-distinctly, so a \
                  single pattern cannot traverse the same relationship twice — \
-                 the pattern can never match, whatever the graph holds"
+                 the pattern can never match, whatever the graph holds. Use a \
+                 different variable for each relationship, e.g. `[{var}2]`."
             ),
             Self::AmbiguousGroupingExpression(what) => write!(
                 f,
@@ -314,17 +340,18 @@ impl std::fmt::Display for ValidationError {
             Self::VariableTypeConflict(name) => write!(
                 f,
                 "`{name}` is bound to a collection and cannot be used as a node or \
-                 relationship in a pattern"
+                 relationship in a pattern. Use UNWIND to turn it into one row per \
+                 element first, e.g. `UNWIND {name} AS x MATCH (x)-->(m)`."
             ),
             Self::MergeRelationshipWithoutType => write!(
                 f,
                 "MERGE requires exactly one relationship type: `MERGE (a)-->(b)` does not say \
-                 what kind of edge to create"
+                 what kind of edge to create. Use one type, e.g. `MERGE (a)-[:KNOWS]->(b)`."
             ),
             Self::MergeVariableLengthRelationship => write!(
                 f,
                 "MERGE cannot use a variable-length relationship: it does not say what the \
-                 intermediate nodes are"
+                 intermediate nodes are. Use one MERGE per hop instead, naming each node."
             ),
             Self::MergeOnBoundVariable(name) => write!(
                 f,
@@ -341,13 +368,29 @@ impl std::fmt::Display for ValidationError {
                 "Multiple result columns with the same name are not supported: `{name}`. \
                  Use a different name for each with AS, e.g. `AS {name}_2`."
             ),
-            Self::UnionColumnMismatch { left, right } => write!(
-                f,
-                "All sub queries in an UNION must have the same column names: {left:?} vs {right:?}"
-            ),
+            Self::UnionColumnMismatch { left, right } => {
+                match left.iter().zip(right).find(|(l, r)| l != r) {
+                    Some((l, r)) => write!(
+                        f,
+                        "`{r}` is not a column of the first part of this UNION, which \
+                         returns `{l}` there. All sub queries in an UNION must have the \
+                         same column names, in the same order: {left:?} vs {right:?}. \
+                         Use the same alias in every part, e.g. `AS {l}`."
+                    ),
+                    None => write!(
+                        f,
+                        "All sub queries in an UNION must have the same column names: \
+                         {left:?} vs {right:?}. Use the same aliases, in the same order, \
+                         in every part."
+                    ),
+                }
+            }
             Self::MixedUnionAndUnionAll => write!(
                 f,
-                "Cannot mix UNION and UNION ALL in the same query"
+                "Cannot mix `UNION ALL` and UNION in the same query: one keeps \
+                 duplicate rows and the other removes them, so the result would \
+                 depend on which applies first. Use `UNION ALL` throughout to keep \
+                 duplicates, or UNION throughout to remove them."
             ),
             Self::ConcludesWithWith => write!(
                 f,
@@ -356,19 +399,27 @@ impl std::fmt::Display for ValidationError {
             ),
             Self::CreateOnBoundVariable(name) => write!(
                 f,
-                "Variable `{name}` already declared; CREATE cannot add labels or properties to it"
+                "Variable `{name}` already declared; CREATE cannot add labels or properties to \
+                 it, because CREATE makes new entities. Use SET to change it instead, e.g. \
+                 `SET {name}:Label`, or a new variable to create a new node."
             ),
             Self::CreateRelationshipWithoutType => write!(
                 f,
-                "Exactly one relationship type must be specified for CREATE"
+                "Exactly one relationship type must be specified for CREATE: a relationship \
+                 is created as one kind. Use one type, e.g. `CREATE (a)-[:KNOWS]->(b)`."
             ),
-            Self::CreateUndirectedRelationship => write!(
+            Self::CreateUndirectedRelationship(at) => write!(
                 f,
-                "Only directed relationships are supported in CREATE"
+                "`{at}` has no direction: only directed relationships are supported in \
+                 CREATE, because a stored relationship points one way and `-[]-` does not \
+                 say which. Use `->` or `<-` instead."
             ),
-            Self::CreateVariableLengthRelationship => write!(
+            Self::CreateVariableLengthRelationship(at) => write!(
                 f,
-                "Variable length relationships cannot be created"
+                "`{at}` is variable-length: variable length relationships cannot be \
+                 created, because `*` says how many hops to match and CREATE makes one \
+                 relationship, with nothing to say what the nodes between them are. Use \
+                 one relationship per hop instead, e.g. `(a)-[:T]->(m)-[:T]->(b)`."
             ),
             Self::UnboundedWalk => write!(
                 f,
@@ -537,6 +588,40 @@ fn write_patterns(query: &Query) -> Vec<(WriteKind, &crate::query::ast::Pattern,
     out
 }
 
+
+/// The functions this engine implements that begin with the same letter as
+/// `name`, as the repair for an unknown function with no near match.
+///
+/// Every name listed exists: the list is the engine's own, cut to the ones a
+/// reader can scan. A name nothing shares an initial with gets the spelling
+/// advice alone, rather than a list it has no reason to pick from.
+fn same_initial(name: &str) -> String {
+    let Some(initial) = name.chars().next().map(|c| c.to_ascii_lowercase()) else {
+        return " Check its spelling; names match regardless of case.".to_string();
+    };
+    let mut names: Vec<&str> = crate::query::executor::operator::KNOWN_FUNCTIONS
+        .iter()
+        .copied()
+        .filter(|f| f.chars().next().map(|c| c.to_ascii_lowercase()) == Some(initial))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    const SHOWN: usize = 12;
+    match names.len() {
+        0 => " Check its spelling; names match regardless of case.".to_string(),
+        1 => format!(
+            " Check its spelling; names match regardless of case. The one function that \
+             starts with `{initial}` is `{}()`; use it instead if it is what you meant.",
+            names[0]
+        ),
+        n => format!(
+            " Check its spelling; names match regardless of case. The functions that start \
+             with `{initial}` are {}{}; use one of them instead if one is what you meant.",
+            names.iter().take(SHOWN).map(|f| format!("`{f}()`")).collect::<Vec<_>>().join(", "),
+            if n > SHOWN { format!(" (and {} more)", n - SHOWN) } else { String::new() }
+        ),
+    }
+}
 
 /// The aggregate functions, by the name the parser produces.
 const AGGREGATE_NAMES: &[&str] = &[
@@ -1782,8 +1867,29 @@ fn validate_delete_targets(query: &Query) -> Result<(), ValidationError> {
             // guessing it statically is the over-rejection this check is
             // scoped to avoid.
             // `n:Label` parses to a `hasLabels` call, and is a *predicate*.
-            Expression::Function { name, .. } if name.eq_ignore_ascii_case("hasLabels") => {
-                Some("`n:Label` is a label test; use REMOVE to drop a label".to_string())
+            Expression::Function { name, args, .. } if name.eq_ignore_ascii_case("hasLabels") => {
+                // Named as written, `DELETE n:Person`, so the error can point
+                // at it and the repair can be the same text with REMOVE.
+                let test = match args.as_slice() {
+                    [Expression::Variable(v), Expression::Literal(crate::graph::PropertyValue::Array(ls))] => {
+                        let labels: Vec<String> = ls
+                            .iter()
+                            .filter_map(|l| match l {
+                                crate::graph::PropertyValue::String(s) => Some(format!(":{s}")),
+                                _ => None,
+                            })
+                            .collect();
+                        Some(format!("{v}{}", labels.concat()))
+                    }
+                    _ => None,
+                };
+                Some(match test {
+                    Some(t) => format!(
+                        "`DELETE {t}` is a label test, not an entity; use REMOVE to drop a \
+                         label, e.g. `REMOVE {t}`"
+                    ),
+                    None => "`n:Label` is a label test; use REMOVE to drop a label".to_string(),
+                })
             }
             _ => None,
         };
@@ -2192,7 +2298,7 @@ fn validate_with_items_aliased(query: &Query) -> Result<(), ValidationError> {
     fn check(items: &[ReturnItem]) -> Result<(), ValidationError> {
         for item in items {
             if item.alias.is_none() && !matches!(item.expression, Expression::Variable(_)) {
-                return Err(ValidationError::UnaliasedWithItem);
+                return Err(ValidationError::UnaliasedWithItem(item.source_text.clone()));
             }
         }
         Ok(())
@@ -2607,6 +2713,65 @@ fn write_expressions(query: &Query) -> Vec<&Expression> {
 /// referenced inside an aggregating expression and is *not* projected on its
 /// own is reported -- a wider rule cost 126 valid scenarios the last time this
 /// file guessed.
+/// An aggregate inside another aggregate's arguments.
+///
+/// ```text
+/// RETURN count(count(*))     -> SyntaxError: NestedAggregation
+/// ```
+///
+/// Without this the inner call reached the evaluator as an ordinary function,
+/// which does not know aggregates, and the error said "Unknown function:
+/// `count`. Did you mean `cot()`?" -- about the best-known function in Cypher.
+fn validate_no_nested_aggregates(query: &Query) -> Result<(), ValidationError> {
+    use crate::query::ast::Clause;
+
+    fn find(e: &Expression) -> Option<ValidationError> {
+        if let Expression::Function { name: outer, args, .. } = e {
+            if is_aggregate_call(e) {
+                for arg in args {
+                    if let Some(inner) = first_aggregate(arg) {
+                        return Some(ValidationError::NestedAggregation {
+                            outer: outer.clone(),
+                            inner,
+                        });
+                    }
+                }
+            }
+        }
+        child_expressions(e).into_iter().find_map(find)
+    }
+    fn first_aggregate(e: &Expression) -> Option<String> {
+        match e {
+            Expression::Function { name, .. } if is_aggregate_call(e) => Some(name.clone()),
+            _ => child_expressions(e).into_iter().find_map(first_aggregate),
+        }
+    }
+    fn check(items: &[ReturnItem]) -> Result<(), ValidationError> {
+        match items.iter().find_map(|i| find(&i.expression)) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    if let Some(r) = &query.return_clause {
+        check(&r.items)?;
+    }
+    if let Some(w) = &query.with_clause {
+        check(&w.items)?;
+    }
+    for (w, ..) in &query.extra_with_stages {
+        check(&w.items)?;
+    }
+    for c in &query.clauses {
+        match c {
+            Clause::With(w) => check(&w.items)?,
+            Clause::Return(r) => check(&r.items)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn validate_aggregation_is_unambiguous(query: &Query) -> Result<(), ValidationError> {
     use crate::query::ast::Clause;
 
@@ -2981,6 +3146,7 @@ pub fn validate(query: &Query) -> Result<(), ValidationError> {
 
     validate_with_items_aliased(query)?;
 
+    validate_no_nested_aggregates(query)?;
     validate_aggregate_placement(query)?;
     validate_aggregation_is_unambiguous(query)?;
     validate_function_names(query)?;
@@ -3085,11 +3251,20 @@ pub fn validate(query: &Query) -> Result<(), ValidationError> {
         let merge = kind == WriteKind::Merge;
         for path in &pattern.paths {
             for seg in &path.segments {
+                // What to point the error at: the relationship's own variable
+                // when it has one, its type otherwise.
+                let at = || {
+                    seg.edge
+                        .variable
+                        .clone()
+                        .or_else(|| seg.edge.types.first().map(|t| t.as_str().to_string()))
+                        .unwrap_or_default()
+                };
                 if seg.edge.length.is_some() {
                     return Err(if merge {
                         ValidationError::MergeVariableLengthRelationship
                     } else {
-                        ValidationError::CreateVariableLengthRelationship
+                        ValidationError::CreateVariableLengthRelationship(at())
                     });
                 }
                 if seg.edge.types.len() != 1 {
@@ -3100,7 +3275,7 @@ pub fn validate(query: &Query) -> Result<(), ValidationError> {
                     });
                 }
                 if !merge && matches!(seg.edge.direction, crate::query::ast::Direction::Both) {
-                    return Err(ValidationError::CreateUndirectedRelationship);
+                    return Err(ValidationError::CreateUndirectedRelationship(at()));
                 }
                 // A null property on a written edge cannot be matched back:
                 // `MERGE (a)-[r:X {num: null}]->(b)` would create an edge the

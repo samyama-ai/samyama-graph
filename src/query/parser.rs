@@ -670,16 +670,34 @@ fn parse_integer_literal(text: &str) -> ParseResult<i64> {
     let magnitude = i128::from_str_radix(digits, radix).map_err(|_| {
         ParseError::Coded {
             code: crate::query::error_code::INVALID_LITERAL,
-            message: format!("integer literal out of range: `{text}`"),
+            message: format!(
+                "integer literal out of range: `{text}` does not fit a 64-bit integer, \
+                 whose range is -9223372036854775808 to 9223372036854775807. Use a \
+                 smaller value, or a float instead, e.g. `{text}.0`."
+            ),
         }
     })?;
     let value = if negative { -magnitude } else { magnitude };
     i64::try_from(value).map_err(|_| {
         ParseError::Coded {
             code: crate::query::error_code::INVALID_LITERAL,
-            message: format!("integer literal out of range: `{text}`"),
+            message: format!(
+                "integer literal out of range: `{text}` does not fit a 64-bit integer, \
+                 whose range is -9223372036854775808 to 9223372036854775807. Use a \
+                 smaller value, or a float instead, e.g. `{text}.0`."
+            ),
         }
     })
+}
+
+/// An error's text without its `[Samyama.…]` code, for quoting one error
+/// inside another: two codes in one message would leave a caller unsure which
+/// to branch on.
+fn without_code(message: &str) -> &str {
+    match (message.starts_with("[Samyama."), message.find("] ")) {
+        (true, Some(end)) => &message[end + 2..],
+        _ => message,
+    }
 }
 
 /// A `SKIP`/`LIMIT` count. Same crash as the literal parser had, same fix:
@@ -687,7 +705,10 @@ fn parse_integer_literal(text: &str) -> ParseResult<i64> {
 fn parse_count_literal(text: &str) -> ParseResult<usize> {
     let value = parse_integer_literal(text)?;
     usize::try_from(value)
-        .map_err(|_| ParseError::SemanticError(format!("SKIP/LIMIT must not be negative: `{text}`")))
+        .map_err(|_| ParseError::SemanticError(format!(
+            "SKIP/LIMIT must not be negative: `{text}` asks to skip or keep fewer than no \
+             rows. Use 0 or a positive whole number instead."
+        )))
 }
 
 /// The row count a `SKIP` or `LIMIT` names.
@@ -746,7 +767,11 @@ fn parse_row_count_fixed(pair: pest::iterators::Pair<Rule>) -> ParseResult<Optio
                         .map_err(|e| {
                             ParseError::SemanticError(format!(
                                 "SKIP/LIMIT must not depend on the rows it is trimming: \
-                                 `{text}` could not be evaluated on its own ({e})"
+                                 `{text}` could not be evaluated on its own ({}). SKIP \
+                                 and LIMIT are one number for the whole query. Use a \
+                                 literal or a parameter instead, e.g. `SKIP 10` or \
+                                 `SKIP $skip`.",
+                                without_code(&e.to_string())
                             ))
                         })?;
                 return match value {
@@ -757,7 +782,23 @@ fn parse_row_count_fixed(pair: pest::iterators::Pair<Rule>) -> ParseResult<Optio
                         crate::graph::PropertyValue::Float(f),
                     ) if f >= 0.0 && f.fract() == 0.0 => Ok(Some(f as usize)),
                     other => Err(ParseError::SemanticError(format!(
-                        "SKIP/LIMIT takes a non-negative whole number; `{text}` is {other:?}"
+                        "SKIP/LIMIT takes a non-negative whole number; `{text}` is {}. Use \
+                         0 or a positive whole number instead, e.g. `SKIP 0`.",
+                        match &other {
+                            crate::query::executor::Value::Property(
+                                crate::graph::PropertyValue::Integer(n),
+                            ) if *n < 0 => "negative".to_string(),
+                            crate::query::executor::Value::Property(
+                                crate::graph::PropertyValue::Float(f),
+                            ) if *f < 0.0 => "negative".to_string(),
+                            crate::query::executor::Value::Property(
+                                crate::graph::PropertyValue::Float(_),
+                            ) => "not a whole number".to_string(),
+                            crate::query::executor::Value::Property(p) => {
+                                format!("a {}", p.type_name())
+                            }
+                            _ => "not a number".to_string(),
+                        }
                     ))),
                 };
             }
@@ -1995,7 +2036,9 @@ fn unescape_string_literal(literal: &str) -> ParseResult<String> {
                         return Err(ParseError::Coded {
                             code: crate::query::error_code::INVALID_LITERAL,
                             message: format!(
-                                "InvalidUnicodeLiteral: `\\u{hex}` is not four hex digits"
+                                "InvalidUnicodeLiteral: `\\u{hex}` is not four hex digits. \
+                                 Use `\\u` followed by exactly four hex digits instead, \
+                                 e.g. `\\u0048` for H."
                             ),
                         })
                     }
@@ -3114,7 +3157,8 @@ fn parse_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<PropertyValue> 
                 // `1.0 / 0.0` -- is a legitimate value and is untouched (#883).
                 if !val.is_finite() {
                     return Err(ParseError::SemanticError(format!(
-                        "float literal `{text}` overflows to {}; the largest finite double is about 1.8e308",
+                        "float literal `{text}` overflows to {}; the largest finite double is about \
+                         1.8e308. Use a smaller exponent instead, e.g. `1.0E308`.",
                         if val.is_sign_negative() { "-infinity" } else { "infinity" }
                     )));
                 }
