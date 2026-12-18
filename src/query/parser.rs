@@ -3178,14 +3178,17 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
         Rule::term => {
             let mut prefix_ops = Vec::new();
             let mut primary_pair = None;
-            let mut postfix_pair = None;
+            let mut label_check = None;
+            let mut null_op = None;
             let mut index_pairs = Vec::new();
 
             for inner in pair.into_inner() {
                 match inner.as_rule() {
                     Rule::unary_op => prefix_ops.push(inner),
                     Rule::primary => primary_pair = Some(inner),
-                    Rule::postfix_op => postfix_pair = Some(inner),
+                    Rule::label_check => label_check = Some(inner),
+                    Rule::is_not_null => null_op = Some(UnaryOp::IsNotNull),
+                    Rule::is_null => null_op = Some(UnaryOp::IsNull),
                     // Both suffixes go into one list so `f(x).a[0].b` applies
                     // them in source order; splitting them would apply every
                     // subscript before every member (#673).
@@ -3199,10 +3202,11 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
             // literal rather than applied to it afterwards, or the only way to
             // write the smallest integer is a parse error. Every other negated
             // literal folds to exactly what the operator would have produced.
+            let mut folded_integer = None;
             if prefix_ops.len() == 1
                 && prefix_ops[0].as_str().trim() == "-"
                 && index_pairs.is_empty()
-                && postfix_pair.is_none()
+                && label_check.is_none()
             {
                 if let Some(primary) = primary_pair.as_ref() {
                     let text = primary.as_str().trim();
@@ -3213,13 +3217,17 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                             && matches!(text.as_bytes()[1], b'x' | b'X' | b'o' | b'O');
                     if numeric {
                         if let Ok(value) = parse_integer_literal(&format!("-{text}")) {
-                            return Ok(Expression::Literal(PropertyValue::Integer(value)));
+                            folded_integer = Some(value);
+                            prefix_ops.clear();
                         }
                     }
                 }
             }
 
-            let mut expr = parse_primary(primary_pair.unwrap())?;
+            let mut expr = match folded_integer {
+                Some(value) => Expression::Literal(PropertyValue::Integer(value)),
+                None => parse_primary(primary_pair.unwrap())?,
+            };
 
             // Apply each index/slice suffix in source order, so chained
             // subscripts like m["a"]["b"] and xs[0][1] compose left to right.
@@ -3280,48 +3288,17 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                 let _ = handled;
             }
 
-            // Apply postfix operator (IS NULL / IS NOT NULL)
-            if let Some(postfix) = postfix_pair {
-                // `n:A:B` — a label test used as a boolean value. Desugared to
-                // a function call rather than given its own `Expression`
-                // variant: a new variant would have to be handled by every
-                // exhaustive match over `Expression`, and this needs no
-                // information a call cannot carry.
-                // The labels sit two levels down: postfix_op → label_check →
-                // label. Reading only the first level found nothing and fell
-                // through to the `IS NULL` branch, so `n:A` silently became
-                // `n IS NULL` — a wrong answer rather than a parse error.
-                let labels: Vec<PropertyValue> = postfix
-                    .clone()
+            // `n:A:B` is a label test used as a boolean value.
+            if let Some(label_check) = label_check {
+                let labels = label_check
                     .into_inner()
-                    .flat_map(|p| {
-                        if p.as_rule() == Rule::label_check {
-                            p.into_inner().collect::<Vec<_>>()
-                        } else {
-                            vec![p]
-                        }
-                    })
-                    .filter(|p| p.as_rule() == Rule::label)
                     .map(|p| PropertyValue::String(unescape_name(p.as_str())))
                     .collect();
-                if !labels.is_empty() {
-                    expr = Expression::Function {
-                        name: "hasLabels".to_string(),
-                        args: vec![expr, Expression::Literal(PropertyValue::Array(labels))],
-                        distinct: false,
-                    };
-                } else {
-                    let text = postfix.as_str().to_uppercase();
-                    let op = if text.contains("NOT") {
-                        UnaryOp::IsNotNull
-                    } else {
-                        UnaryOp::IsNull
-                    };
-                    expr = Expression::Unary {
-                        op,
-                        expr: Box::new(expr),
-                    };
-                }
+                expr = Expression::Function {
+                    name: "hasLabels".to_string(),
+                    args: vec![expr, Expression::Literal(PropertyValue::Array(labels))],
+                    distinct: false,
+                };
             }
 
             // Apply prefix operators in reverse order (innermost first)
@@ -3332,6 +3309,14 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                 } else {
                     UnaryOp::Not
                 };
+                expr = Expression::Unary {
+                    op,
+                    expr: Box::new(expr),
+                };
+            }
+
+            // A null predicate tests the result of unary minus.
+            if let Some(op) = null_op {
                 expr = Expression::Unary {
                     op,
                     expr: Box::new(expr),
