@@ -320,7 +320,7 @@ mod tests {
         );
         let mut m = HashMap::new();
         m.insert("a".to_string(), P::Integer(1));
-        assert_eq!(prop_to_json(&P::Map(m)), json!({"a": 1}));
+        assert_eq!(prop_to_json(&P::Map(Box::new(m))), json!({"a": 1}));
         assert_eq!(prop_to_json(&P::Vector(vec![0.5, 1.0])), json!([0.5, 1.0]));
         assert_eq!(
             prop_to_json(&P::Duration { months: 1, days: 2, seconds: 3, nanos: 4 }),

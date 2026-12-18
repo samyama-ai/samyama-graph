@@ -7718,7 +7718,7 @@ mod tests {
         map.insert("hour".to_string(), PropertyValue::Integer(14));
         map.insert("minute".to_string(), PropertyValue::Integer(45));
         map.insert("second".to_string(), PropertyValue::Integer(30));
-        let r = eval_function("time", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let r = eval_function("time", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         if let Value::Property(p @ PropertyValue::Time { .. }) = r {
             assert_eq!(p.to_cypher_string(), "14:45:30Z");
         } else { panic!("time() should return Time, got {r:?}"); }
@@ -7766,7 +7766,7 @@ mod tests {
         map.insert("days".to_string(), PropertyValue::Integer(5));
         map.insert("hours".to_string(), PropertyValue::Integer(3));
         map.insert("minutes".to_string(), PropertyValue::Integer(30));
-        let dur = eval_function("duration", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let dur = eval_function("duration", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         if let Value::Property(PropertyValue::Duration { days, seconds, .. }) = &dur {
             assert_eq!(*days, 5);
             assert_eq!(*seconds, 3 * 3600 + 30 * 60);

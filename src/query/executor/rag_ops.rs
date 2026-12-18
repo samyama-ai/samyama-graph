@@ -241,7 +241,7 @@ pub fn source_from(props: &PropertyMap) -> Option<PropertyValue> {
         .chain(CHUNK_KEYS.iter())
         .filter_map(|k| props.get(*k).map(|v| (k.to_string(), v.clone())))
         .collect();
-    (!map.is_empty()).then_some(PropertyValue::Map(map))
+    (!map.is_empty()).then_some(PropertyValue::Map(Box::new(map)))
 }
 
 /// `[start id, type, end id]` for each edge, in the edge's own direction.
@@ -425,7 +425,7 @@ impl RagRetrieveOperator {
                     "seed_id" => Value::Property(PropertyValue::Integer(e.seed.as_u64() as i64)),
                     "labels" => Value::Property(labels_of(store, e.node)),
                     "hop_sequence" => Value::Property(hop_sequence(store, &e.edges)),
-                    "properties" => Value::Property(PropertyValue::Map(props.clone())),
+                    "properties" => Value::Property(PropertyValue::Map(Box::new(props.clone()))),
                     "withheld" => Value::Property(summary.clone()),
                     _ => unreachable!("checked in build"),
                 };

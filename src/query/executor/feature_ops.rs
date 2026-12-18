@@ -262,7 +262,7 @@ impl FeatureOperator {
         let config = match self.args.get(positional) {
             None => HashMap::new(),
             Some(arg) => match eval_expression(arg, &empty, store)? {
-                Value::Property(PropertyValue::Map(m)) => m,
+                Value::Property(PropertyValue::Map(m)) => *m,
                 Value::Null | Value::Property(PropertyValue::Null) => HashMap::new(),
                 other => {
                     return Err(ExecutionError::bad_argument(format!(

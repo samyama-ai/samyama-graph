@@ -1217,7 +1217,7 @@ fn scenario_params(s: &Scenario) -> Result<HashMap<String, PropertyValue>, Strin
                 .iter()
                 .map(|(k, v)| to_prop(v).map(|p| (k.clone(), p)))
                 .collect::<Option<HashMap<_, _>>>()
-                .map(PropertyValue::Map),
+                .map(|m| PropertyValue::Map(Box::new(m))),
             _ => None,
         }
     }

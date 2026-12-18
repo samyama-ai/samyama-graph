@@ -260,7 +260,7 @@ fn cypher_equals(a: &PropertyValue, b: &PropertyValue) -> Option<bool> {
                 return Some(false);
             }
             let mut unknown = false;
-            for (k, xv) in x {
+            for (k, xv) in x.iter() {
                 match cypher_equals(xv, &y[k]) {
                     Some(false) => return Some(false),
                     None => unknown = true,
@@ -369,7 +369,7 @@ pub(crate) fn join_key_of(v: &PropertyValue) -> Option<JoinKey> {
         }
         Map(entries) => {
             let mut parts: Vec<(std::string::String, JoinKey)> = Vec::with_capacity(entries.len());
-            for (k, val) in entries {
+            for (k, val) in entries.iter() {
                 parts.push((k.clone(), join_key_of(val)?));
             }
             parts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -466,7 +466,7 @@ mod join_key_tests {
         );
         let mut m = std::collections::HashMap::new();
         m.insert("k".to_string(), P::Null);
-        assert_eq!(join_key_of(&P::Map(m)), None, "a null inside a map likewise");
+        assert_eq!(join_key_of(&P::Map(Box::new(m))), None, "a null inside a map likewise");
     }
 
     /// Two maps written in different orders are one key.
@@ -478,7 +478,7 @@ mod join_key_tests {
         let mut b = std::collections::HashMap::new();
         b.insert("y".to_string(), P::Integer(2));
         b.insert("x".to_string(), P::Integer(1));
-        assert_eq!(join_key_of(&P::Map(a)), join_key_of(&P::Map(b)));
+        assert_eq!(join_key_of(&P::Map(Box::new(a))), join_key_of(&P::Map(Box::new(b))));
     }
 
     /// Above 2^53 an `as f64` round trip loses bits, so the integer arm must do
@@ -2798,7 +2798,7 @@ pub(crate) fn cypher_ordering(left: &PropertyValue, right: &PropertyValue) -> Op
 /// produces (#772).
 fn temporal_arg_map(v: &Value) -> Option<std::collections::HashMap<String, PropertyValue>> {
     match v {
-        Value::Property(PropertyValue::Map(m)) => Some(m.clone()),
+        Value::Property(PropertyValue::Map(m)) => Some((**m).clone()),
         Value::Map(entries) => {
             let mut out = std::collections::HashMap::new();
             for (k, val) in entries {
@@ -4385,7 +4385,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                         secs: utc,
                         nanos,
                         offset_seconds,
-                        zone,
+                        zone: zone.map(Into::into),
                     }))
                 }
                 Value::Map(_) | Value::Property(PropertyValue::Map(_)) => {
@@ -4449,7 +4449,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                                 match zone {
                                     Some(name) => {
                                         let sp = tmp::parse_timezone_spec(name)?;
-                                        (tmp::resolve_offset(&sp, d as i64, t)?, zone.clone())
+                                        (tmp::resolve_offset(&sp, d, t)?, Some(name.to_string()))
                                     }
                                     // A bare offset has no date to depend on.
                                     None => (*offset_seconds, None),
@@ -4500,7 +4500,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                         secs: utc_secs,
                         nanos: local_nanos,
                         offset_seconds,
-                        zone,
+                        zone: zone.map(Into::into),
                     }))
                 }
                 Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
@@ -4684,7 +4684,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             };
             let empty = std::collections::HashMap::new();
             let overrides = match args.get(2) {
-                Some(Value::Property(PropertyValue::Map(m))) => m.clone(),
+                Some(Value::Property(PropertyValue::Map(m))) => (**m).clone(),
                 _ => empty,
             };
             let target = lowered.split('.').next().unwrap_or("date");
@@ -4774,22 +4774,22 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                         Some(s) => s.node_properties_full(*id),
                         None => node.properties.clone(),
                     };
-                    Ok(Value::Property(PropertyValue::Map(props)))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(props))))
                 }
                 Value::NodeRef(id) => {
                     let s = store.ok_or_else(|| ExecutionError::RuntimeError("properties() on NodeRef requires store".to_string()))?;
                     if s.get_node(*id).is_none() {
                         return Err(ExecutionError::RuntimeError(format!("Node {} not found", id.as_u64())));
                     }
-                    Ok(Value::Property(PropertyValue::Map(s.node_properties_full(*id))))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(s.node_properties_full(*id)))))
                 }
                 Value::Edge(_, edge) => {
-                    Ok(Value::Property(PropertyValue::Map(edge.properties.clone())))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(edge.properties.clone()))))
                 }
                 Value::EdgeRef(eid, _, _, _) => {
                     let s = store.ok_or_else(|| ExecutionError::RuntimeError("properties() on EdgeRef requires store".to_string()))?;
                     let edge = s.get_edge(*eid).ok_or_else(|| ExecutionError::RuntimeError(format!("Edge {} not found", eid.as_u64())))?;
-                    Ok(Value::Property(PropertyValue::Map(edge.properties.clone())))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(edge.properties.clone()))))
                 }
                 Value::Property(PropertyValue::Map(m)) => Ok(Value::Property(PropertyValue::Map(m.clone()))),
                 Value::Null => Ok(Value::Null),
@@ -4918,7 +4918,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                 out.insert("crs".to_string(), PropertyValue::String(
                     if three_d { "cartesian-3d" } else { "cartesian" }.to_string()));
             }
-            Ok(Value::Property(PropertyValue::Map(out)))
+            Ok(Value::Property(PropertyValue::Map(Box::new(out))))
         }
         "point.distance" | "distance" => {
             let a = as_point(&args[0], "point.distance")?;
@@ -5110,7 +5110,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             match args.get(2) {
                 None => {}
                 Some(Value::Property(PropertyValue::Map(options))) => {
-                    for (key, value) in options {
+                    for (key, value) in options.iter() {
                         let n = match value {
                             PropertyValue::Integer(i) if *i >= 0 => *i as u64,
                             _ => {
@@ -22394,7 +22394,7 @@ impl AlgorithmOperator {
         let (mut label, mut edge_type) = (None, None);
         for arg in &self.args {
             let Expression::Literal(PropertyValue::Map(m)) = arg else { continue };
-            for (key, value) in m {
+            for (key, value) in m.iter() {
                 match (key.as_str(), value) {
                     ("fanout", PropertyValue::Array(hops)) => {
                         let mut parsed = Vec::with_capacity(hops.len());
@@ -22519,7 +22519,7 @@ impl AlgorithmOperator {
             .args
             .iter()
             .find_map(|a| match a {
-                Expression::Literal(PropertyValue::Map(m)) => Some(m),
+                Expression::Literal(PropertyValue::Map(m)) => Some(&**m),
                 _ => None,
             })
             .unwrap_or(&empty);
@@ -25821,7 +25821,7 @@ impl PhysicalOperator for SetPropertyOperator {
                         Value::Null => PropertyValue::Null,
                         // Degrades to ids, as the node and edge arms below do:
                         // a `PropertyValue` cannot hold an entity.
-                        Value::Map(entries) => PropertyValue::Map(
+                        Value::Map(entries) => PropertyValue::Map(Box::new(
                             entries
                                 .iter()
                                 .map(|(k, v)| {
@@ -25840,7 +25840,7 @@ impl PhysicalOperator for SetPropertyOperator {
                                     )
                                 })
                                 .collect(),
-                        ),
+                        )),
                         Value::List(items) => PropertyValue::Array(
                             items
                                 .iter()
@@ -29375,7 +29375,7 @@ mod tests {
         map.insert("year".to_string(), PropertyValue::Integer(2024));
         map.insert("month".to_string(), PropertyValue::Integer(6));
         map.insert("day".to_string(), PropertyValue::Integer(15));
-        let result = eval_function("date", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("date", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(p @ PropertyValue::Date(_)) => {
                 assert_eq!(p.to_cypher_string(), "2024-06-15");
@@ -29396,7 +29396,7 @@ mod tests {
         map.insert("year".to_string(), PropertyValue::Integer(2024));
         map.insert("month".to_string(), PropertyValue::Integer(13)); // invalid month
         map.insert("day".to_string(), PropertyValue::Integer(1));
-        let result = eval_function("date", &[Value::Property(PropertyValue::Map(map))], None);
+        let result = eval_function("date", &[Value::Property(PropertyValue::Map(Box::new(map)))], None);
         assert!(result.is_err());
     }
 
@@ -29446,7 +29446,7 @@ mod tests {
         map.insert("hour".to_string(), PropertyValue::Integer(10));
         map.insert("minute".to_string(), PropertyValue::Integer(30));
         map.insert("second".to_string(), PropertyValue::Integer(45));
-        let result = eval_function("datetime", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("datetime", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(p @ PropertyValue::ZonedDateTime { .. }) => {
                 assert_eq!(p.to_cypher_string(), "2024-03-15T10:30:45Z");
@@ -29503,7 +29503,7 @@ mod tests {
         map.insert("months".to_string(), PropertyValue::Integer(3));
         map.insert("days".to_string(), PropertyValue::Integer(5));
         map.insert("hours".to_string(), PropertyValue::Integer(2));
-        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(PropertyValue::Duration { months, days, seconds, .. }) => {
                 assert_eq!(months, 3);
@@ -29519,7 +29519,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("years".to_string(), PropertyValue::Integer(2));
         map.insert("months".to_string(), PropertyValue::Integer(6));
-        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(PropertyValue::Duration { months, .. }) => {
                 assert_eq!(months, 30); // 2*12 + 6
@@ -31006,7 +31006,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("key".to_string(), PropertyValue::Integer(42));
         let result = eval_index(
-            Value::Property(PropertyValue::Map(map)),
+            Value::Property(PropertyValue::Map(Box::new(map))),
             Value::Property(PropertyValue::String("key".to_string())),
             &GraphStore::new(),
         ).unwrap();
@@ -31018,7 +31018,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("key".to_string(), PropertyValue::Integer(42));
         let result = eval_index(
-            Value::Property(PropertyValue::Map(map)),
+            Value::Property(PropertyValue::Map(Box::new(map))),
             Value::Property(PropertyValue::String("missing".to_string())),
             &GraphStore::new(),
         ).unwrap();

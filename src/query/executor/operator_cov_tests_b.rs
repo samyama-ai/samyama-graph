@@ -882,12 +882,12 @@ fn ls(s: &str) -> Expression {
 }
 
 fn lmap(entries: &[(&str, PropertyValue)]) -> Expression {
-    Expression::Literal(PropertyValue::Map(
+    Expression::Literal(PropertyValue::Map(Box::new(
         entries
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
-    ))
+    )))
 }
 
 fn larr(items: Vec<PropertyValue>) -> Expression {
@@ -2765,9 +2765,9 @@ fn entity_assignment_on_edges_and_its_sources() {
     let e = store.create_edge(a, b, "R").unwrap();
     store.set_edge_property(e, "old", 1i64).unwrap();
     let edge = Value::EdgeRef(e, a, b, EdgeType::new("R"));
-    let map = Value::Property(PropertyValue::Map(
+    let map = Value::Property(PropertyValue::Map(Box::new(
         [("new".to_string(), pint(2))].into_iter().collect(),
-    ));
+    )));
     apply_entity_assignment(&edge, &map, false, &mut store, TENANT).unwrap();
     let props = store.get_edge(e).unwrap().properties;
     assert_eq!(props.get("old"), None);

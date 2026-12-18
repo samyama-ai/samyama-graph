@@ -1041,8 +1041,8 @@ mod tests {
         let mut store = ColumnStore::new();
         let mut map = std::collections::HashMap::new();
         map.insert("k".to_string(), PropertyValue::Integer(1));
-        store.set_property(0, "m", PropertyValue::Map(map.clone()));
-        assert_eq!(store.get_property(0, "m"), PropertyValue::Map(map));
+        store.set_property(0, "m", PropertyValue::Map(Box::new(map.clone())));
+        assert_eq!(store.get_property(0, "m"), PropertyValue::Map(Box::new(map)));
     }
 
     #[test]
@@ -1175,7 +1175,7 @@ mod tests {
         m.insert("key".to_string(), PropertyValue::String("val".into()));
         let cap = m.capacity();
         assert_eq!(
-            property_value_heap(&PropertyValue::Map(m)),
+            property_value_heap(&PropertyValue::Map(Box::new(m))),
             cap * (std::mem::size_of::<String>() + std::mem::size_of::<PropertyValue>() + 1) + 6
         );
     }

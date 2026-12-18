@@ -216,7 +216,7 @@ fn node_id_of_only_answers_for_nodes() {
 fn cypher_equals_three_valued_on_lists_and_maps() {
     use PropertyValue as P;
     let arr = |v: Vec<P>| P::Array(v);
-    let map = |v: Vec<(&str, P)>| P::Map(v.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    let map = |v: Vec<(&str, P)>| P::Map(Box::new(v.into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
     assert_eq!(cypher_equals(&P::Null, &P::Integer(1)), None);
     assert_eq!(
         cypher_equals(&arr(vec![P::Integer(1)]), &arr(vec![P::Null])),

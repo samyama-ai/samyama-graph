@@ -92,7 +92,7 @@ fn a_map_valued_node_property_reads_the_same_way() {
     let id = store.create_node("N");
     let mut inner = std::collections::HashMap::new();
     inner.insert("city".to_string(), PropertyValue::String("Pune".to_string()));
-    let _ = store.set_node_property("default", id, "addr".to_string(), PropertyValue::Map(inner));
+    let _ = store.set_node_property("default", id, "addr".to_string(), PropertyValue::Map(Box::new(inner)));
 
     let got = column(&store, "MATCH (n:N) WITH n.addr AS m RETURN m.city AS a", "a");
     assert_eq!(got, vec!["String(\"Pune\")"]);
@@ -140,7 +140,7 @@ fn filtering_on_a_map_property_selects_rows() {
         let id = store.create_node("N");
         let mut inner = std::collections::HashMap::new();
         inner.insert("a".to_string(), PropertyValue::Integer(i));
-        let _ = store.set_node_property("default", id, "m".to_string(), PropertyValue::Map(inner));
+        let _ = store.set_node_property("default", id, "m".to_string(), PropertyValue::Map(Box::new(inner)));
     }
     let mut got = column(&store, "MATCH (n:N) WHERE n.m.a > 1 RETURN n.m.a AS a", "a");
     got.sort();
