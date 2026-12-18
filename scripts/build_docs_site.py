@@ -88,6 +88,52 @@ def title_of(path: Path) -> str:
     return title.replace("[", "(").replace("]", ")")
 
 
+# A markdown link or image: `[text](target)`, `![alt](target "title")`.
+LINK = re.compile(r"(!?)\[([^\]\n]*)\]\(([^)\s]+)((?:\s+\"[^\"]*\")?)\)")
+
+
+def rewrite_links(text: str, page: Path, docs: Path, version: str) -> str:
+    """Make a page's relative links work on the site.
+
+    - A link that leaves docs/ (`../SECURITY.md`, `../examples/x.py`) points at
+      the file on GitHub at this release's tag: the site holds only docs/.
+      An image goes to the raw file so it still displays.
+    - A link to a README.md inside docs/ points at `index.md`: mdBook publishes
+      a README as index.html and leaves a link to it pointing at README.html.
+
+    External links, anchors and targets that do not exist are left alone: a
+    link that was already broken in docs/ is not this script's to hide.
+    """
+    def fix(m: re.Match) -> str:
+        bang, label, target, title = m.groups()
+        if re.match(r"^([a-z][a-z0-9+.-]*:|#|/)", target, re.I):
+            return m.group(0)
+        path, _, anchor = target.partition("#")
+        anchor = f"#{anchor}" if anchor else ""
+        resolved = (page.parent / path).resolve()
+        try:
+            inside = resolved.relative_to(docs.resolve())
+        except ValueError:
+            inside = None
+        if inside is None:
+            repo_root = docs.resolve().parent
+            try:
+                rel = resolved.relative_to(repo_root).as_posix()
+            except ValueError:
+                return m.group(0)
+            if not resolved.exists():
+                return m.group(0)
+            base = (f"https://raw.githubusercontent.com/samyama-ai/samyama-graph/v{version}/"
+                    if bang else f"{REPO_URL}/blob/v{version}/")
+            return f"{bang}[{label}]({base}{rel}{anchor}{title})"
+        if resolved.name == "README.md" and resolved.is_file():
+            new = path[: len(path) - len("README.md")] + "index.md"
+            return f"{bang}[{label}]({new}{anchor}{title})"
+        return m.group(0)
+
+    return LINK.sub(fix, text)
+
+
 def summary(src: Path) -> str:
     """SUMMARY.md for every markdown file under `src`: README.md first as the
     introduction, then top-level pages, then each directory as a section whose
@@ -135,7 +181,11 @@ def book_toml(version: str) -> str:
 
 def build_book(docs: Path, version: str, out: Path, site_url: str = SITE_URL) -> int:
     """Copy `docs` into `out/src`, put the banner at the top of every markdown
-    page, write SUMMARY.md and book.toml. Returns the number of pages."""
+    page, fix links that the site would break (`rewrite_links`), and write
+    SUMMARY.md and book.toml. Returns the number of pages.
+
+    `docs` should be the docs/ directory of a checkout, so links that leave it
+    can be checked against the rest of the repository."""
     version = parse_version(version)
     if not (docs / "README.md").is_file():
         raise FileNotFoundError(f"{docs}/README.md not found: is --docs the docs/ directory?")
@@ -147,8 +197,12 @@ def build_book(docs: Path, version: str, out: Path, site_url: str = SITE_URL) ->
     mark = banner(version, site_url)
     for page in sorted(src.rglob("*.md")):
         text = page.read_text(encoding="utf-8", errors="replace")
+        # Links are resolved against the original tree, where `..` still
+        # leads to the rest of the repository.
+        text = rewrite_links(text, docs / page.relative_to(src), docs, version)
         if BANNER_START not in text:
-            page.write_text(mark + text, encoding="utf-8")
+            text = mark + text
+        page.write_text(text, encoding="utf-8")
         pages += 1
     (src / "SUMMARY.md").write_text(summary(src), encoding="utf-8")
     (out / "book.toml").write_text(book_toml(version), encoding="utf-8")

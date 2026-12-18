@@ -92,7 +92,8 @@ jobs:
           persist-credentials: false
           ref: ${{ steps.ver.outputs.tag }}
           path: release
-          sparse-checkout: docs
+          # The whole tree, not just docs/: a link that leaves docs/ is pointed
+          # at the file on GitHub only after checking the file exists at the tag.
 
       - name: Rules of the site
         if: steps.ver.outputs.skip != 'true'

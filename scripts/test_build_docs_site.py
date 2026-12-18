@@ -107,6 +107,36 @@ with tempfile.TemporaryDirectory() as t:
     except FileNotFoundError:
         check("a docs directory without README.md is refused", True)
 
+print("2b. links the site would break")
+with tempfile.TemporaryDirectory() as t:
+    repo = Path(t)
+    (repo / "SECURITY.md").write_text("# Security\n")
+    (repo / "examples").mkdir()
+    (repo / "examples" / "dag.py").write_text("x = 1\n")
+    (repo / "img.png").write_bytes(b"png")
+    docs = docs_tree(repo)
+    (docs / "getting-started" / "dba.md").write_text(
+        "# For a DBA\n\n"
+        "[policy](../../SECURITY.md) [dag](../../examples/dag.py#L3) ![logo](../../img.png)\n"
+        "[index](../README.md) [section](README.md#top) [acid](../ACID.md) "
+        "[gone](../../NOPE.md) [web](https://example.org/x.md) [anchor](#here)\n")
+    S.build_book(docs, "1.20.0", repo / "book")
+    page = (repo / "book" / "src" / "getting-started" / "dba.md").read_text()
+    blob = "https://github.com/samyama-ai/samyama-graph/blob/v1.20.0/"
+    check("a link leaving docs/ goes to the file on GitHub at the tag",
+          f"[policy]({blob}SECURITY.md)" in page, page)
+    check("...keeping its anchor", f"[dag]({blob}examples/dag.py#L3)" in page)
+    check("an image leaving docs/ goes to the raw file",
+          "![logo](https://raw.githubusercontent.com/samyama-ai/samyama-graph/v1.20.0/img.png)" in page)
+    check("a README.md link points at index.md (mdBook's name for it)",
+          "[index](../index.md)" in page and "[section](index.md#top)" in page)
+    check("an ordinary link inside docs/ is unchanged", "[acid](../ACID.md)" in page)
+    check("a link to a file that does not exist is left alone", "[gone](../../NOPE.md)" in page)
+    check("external links and anchors are left alone",
+          "[web](https://example.org/x.md)" in page and "[anchor](#here)" in page)
+    check("the original docs/ is untouched",
+          "(../../SECURITY.md)" in (docs / "getting-started" / "dba.md").read_text())
+
 print("3. the index over published versions")
 with tempfile.TemporaryDirectory() as t:
     site = Path(t)
