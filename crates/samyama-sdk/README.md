@@ -147,7 +147,9 @@ A read task's answer key comes from an oracle query run against a copy of the
 snapshot the agent never touches, so writing to its own graph cannot change
 what it is scored against. A write task is scored by postcondition queries on
 the graph the agent leaves. An episode that changed the graph is undone at the
-next `reset`, and the same seed draws the same tasks, so a run repeats exactly.
+next `reset`, by an MVCC rollback that costs time in proportion to what the
+episode changed (a re-import after a schema change), and the same seed draws
+the same tasks, so a run repeats exactly.
 The tasks file format is in the `env` module documentation.
 From Python it is `samyama.SamyamaEnv`, with `reset` and `step` returning
 Gymnasium's tuples; see [`sdk/python/README.md`](../../sdk/python/README.md).

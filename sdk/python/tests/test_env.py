@@ -58,6 +58,7 @@ def test_reset_returns_observation_and_info(env):
     assert info["snapshot_sha256"] == env.snapshot_sha256
     assert len(env.snapshot_sha256) == 64
     assert info["restores"] == 0
+    assert info["rollbacks"] == 0
 
 
 def test_a_correct_answer_scores_one_and_ends_the_episode(env):
@@ -103,7 +104,8 @@ def test_a_write_task_is_scored_on_the_graph_and_undone_by_the_next_reset(env):
     assert info["score"]["postconditions"][0]["held"] is True
 
     _, info = env.reset("count")
-    assert info["restores"] == 1
+    # A data write is undone by rolling back, not by re-importing.
+    assert (info["rollbacks"], info["restores"]) == (1, 0)
     obs, *_ = env.step("MATCH (p:Person) RETURN count(p)")
     assert obs["rows"] == [[4]]
 
@@ -164,6 +166,7 @@ def test_properties(env):
     assert [t["id"] for t in env.tasks] == [t["id"] for t in TASKS]
     assert env.tasks[1]["answer"] == {"values": [30, 41]}
     assert env.restores == 0
+    assert env.rollbacks == 0
     assert env.trajectory == []
     assert repr(env).startswith("SamyamaEnv(tasks=5, seed=42, snapshot_sha256='")
 
@@ -196,3 +199,63 @@ def test_errors(snapshot, tasks, tmp_path, env):
         env.step({"answer": [object()]})
     with pytest.raises(TypeError, match="list of values"):
         env.verify("Bob")
+
+
+def test_a_schema_change_is_undone_by_a_reimport(env):
+    env.reset("count")
+    env.step("CREATE INDEX ON :Person(name)")
+    _, info = env.reset("count")
+    assert (info["rollbacks"], info["restores"]) == (0, 1)
+    obs, *_ = env.step("SHOW INDEXES")
+    assert obs["rows"] == []
+
+
+def test_reset_describes_the_schema_within_a_token_budget(env, snapshot, tasks):
+    obs, _ = env.reset("friends")
+    assert obs["schema"].startswith("graph: 4 nodes, 2 edges")
+    assert obs["schema_complete"] is True
+    assert obs["schema_tokens"] == -(-len(obs["schema"].encode()) // 4)
+    small = samyama.SamyamaEnv(snapshot, tasks, seed=42, schema_budget=50)
+    obs, _ = small.reset("friends")
+    assert obs["schema_complete"] is False
+    assert "truncated to fit a 50-token budget" in obs["schema"]
+
+
+def test_an_error_observation_carries_the_code_and_the_repair_hint(env):
+    env.reset("friends")
+    obs, reward, terminated, _, info = env.step("RETURN tolowr('A')")
+    assert obs["kind"] == "error" and not terminated and reward == 0.0
+    assert obs["code"] == "Samyama.ClientError.Statement.UnknownFunction"
+    assert "Did you mean `tolower()`?" in obs["message"]
+    assert info["observation_tokens"] > 0
+
+
+def test_info_counts_the_tokens_each_step_added(env):
+    obs, _ = env.reset("friends")
+    _, _, _, _, first = env.step("MATCH (p:Person) RETURN p.name")
+    _, _, _, _, second = env.step({"answer": ["Bob", "Carol"]})
+    assert first["episode_tokens"] == obs["schema_tokens"] + first["observation_tokens"]
+    assert second["episode_tokens"] == first["episode_tokens"] + second["observation_tokens"]
+
+
+def test_a_cited_answer_from_python(snapshot, tmp_path):
+    path = tmp_path / "cite.jsonl"
+    path.write_text(json.dumps(
+        {"id": "cited", "prompt": "Who does Alice know, and where did you find them?",
+         "cite": True,
+         "answer": {"oracle": "MATCH (:Person {name: 'Alice'})-[:KNOWS]->(p) "
+                              "RETURN p.name, id(p)"}}) + "\n")
+    env = samyama.SamyamaEnv(snapshot, str(path), seed=1)
+    env.reset()
+    obs, *_ = env.step("MATCH (p:Person) WHERE p.name IN ['Bob', 'Carol'] "
+                       "RETURN p.name, id(p) ORDER BY p.name")
+    (bob, bob_id), (carol, carol_id) = obs["rows"]
+    score = env.verify([{"value": "Bob", "node": bob_id}, {"value": "Carol", "node": bob_id}])
+    assert score["citations"]["valid"] == 1
+    assert score["reward"] == 0.75
+    _, reward, terminated, _, info = env.step(
+        {"cited_answer": [{"value": bob, "node": bob_id}, {"value": carol, "node": carol_id}]})
+    assert terminated and reward == 1.0
+    assert info["score"]["citations"] == {"precision": 1.0, "given": 2, "valid": 2}
+    assert env.trajectory[-1] == {"cited_answer": [{"value": "Bob", "node": bob_id},
+                                                   {"value": "Carol", "node": carol_id}]}

@@ -171,8 +171,10 @@ replaying them after `reset(task_id)` gives the same reward.
 
 The answer key is computed from a copy of the snapshot the agent never
 touches, so deleting nodes cannot change what it is scored against. An episode
-that wrote to the graph is undone at the next `reset` (`info["restores"]`
-counts these), and the same seed draws the same tasks. The tasks-file format
+that wrote to the graph is undone at the next `reset`: by rolling back to a
+checkpoint of the snapshot, in time proportional to what it changed
+(`info["rollbacks"]`), or by re-importing the snapshot after a schema change
+such as a new index (`info["restores"]`). The same seed draws the same tasks. The tasks-file format
 is in [`crates/samyama-sdk/src/env.rs`](../../crates/samyama-sdk/src/env.rs).
 
 ## asyncio

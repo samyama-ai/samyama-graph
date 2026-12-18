@@ -23,9 +23,9 @@
 //!   answer comes from an oracle query run once, at construction, against a
 //!   separate copy of the snapshot the agent never touches. Writing to its own
 //!   graph cannot change what it is scored against (KG-15).
-//! - **Episodes do not leak into each other.** `reset` restores the graph from
-//!   the pinned snapshot whenever the previous episode changed it, so a write
-//!   in one episode is gone in the next.
+//! - **Episodes do not leak into each other.** `reset` puts the graph back
+//!   whenever the previous episode changed it, so a write in one episode is
+//!   gone in the next. See "How reset undoes an episode" below.
 //! - **Same seed, same run.** Which task `reset(None)` picks is drawn from the
 //!   seed, the engine's answers do not depend on hash order (#1509), and the
 //!   reward is computed from values alone. Timings are reported in `info` and
@@ -51,8 +51,32 @@
 //! - `postconditions` are checked against the agent's graph when the episode
 //!   ends; each one's rows must equal `expect`, in any order. The reward is the
 //!   fraction that hold.
-//! - With both, the reward is the mean of the two.
+//! - `"cite": true` asks the agent to say which node each value came from
+//!   (AI-08). The oracle's **second column** is then that node's id
+//!   (`RETURN p.name, id(p)`). The agent answers with `cited_answer`, a list of
+//!   `{"value": …, "node": id}`, and a citation holds when the oracle found
+//!   that value on that node. Citation precision (the fraction that hold, 0
+//!   for an answer that cites nothing) becomes part of the reward. Citations
+//!   are checked against the pristine copy, like the answer.
+//! - The reward is the mean of what the task asks for: answer F1, citation
+//!   precision, the fraction of postconditions that hold.
 //! - `max_steps` (optional) overrides the environment's limit for that task.
+//!
+//! # What the agent sees
+//!
+//! - **At `reset`:** the task's prompt and the schema as
+//!   `CALL db.schema.forLLM` describes it (AI-05): labels largest first, with
+//!   counts, property types, null fractions and sample values, cut to a token
+//!   budget (default 2000, [`SamyamaEnv::with_schema_budget`]).
+//!   `schema_complete` is false when the budget cut it.
+//! - **After a statement:** its rows, or the engine's error (AI-06). The
+//!   error starts with a stable code, which `code` carries separately, points
+//!   a caret at the place in the statement, and suggests the name the agent
+//!   probably meant (`Did you mean `tolower()`?`).
+//! - **In `info` (AI-15):** each step's latency, and the tokens it added to
+//!   the agent's context, estimated at four bytes a token as the engine
+//!   estimates the schema, with the episode's running total from the schema
+//!   on. Nothing in `info` feeds the reward.
 //!
 //! # Recording and replaying
 //!
@@ -65,11 +89,35 @@
 //! two exports of the same graph are not byte-identical, so replay against the
 //! file the episodes ran on.
 //!
-//! # Not yet
+//! # How reset undoes an episode
 //!
-//! `reset` re-imports the snapshot, which costs time in proportion to the graph,
-//! not to what the episode changed; MVCC `rollback_to` (#2093) is what makes it
-//! proportional to the change. Episodes that only read skip the re-import.
+//! The environment pins an MVCC checkpoint (#2093) on the freshly imported
+//! snapshot. After an episode that wrote, `reset` calls `rollback_to` on it,
+//! which visits only what the episode touched: O(mutations), not O(graph).
+//! It then checks the store's catalog against the snapshot's, which costs
+//! O(labels + relationship types + indexes + constraints), and hands out the
+//! schema text computed once at construction.
+//!
+//! A rollback undoes data: nodes, relationships, labels and properties. It
+//! does not undo everything, so `reset` re-imports the snapshot instead, as it
+//! did before rollback existed, when:
+//!
+//! - a statement in the episode changed the schema (an index, a constraint, a
+//!   graph projection) or called a procedure that writes;
+//! - the rollback was refused or reported a failure;
+//! - the catalog differs afterwards. A label or relationship type the episode
+//!   **introduced** is left in the catalog with nothing in it, where
+//!   `CALL db.labels()` would show it to the next episode.
+//!
+//! [`SamyamaEnv::rollbacks`] and [`SamyamaEnv::restores`] count the two.
+//! Episodes that only read do neither.
+//!
+//! One thing a rollback does not rewind: node and relationship ids are never
+//! reused, so a node an episode creates gets a higher id after earlier
+//! episodes have created and rolled back theirs. The graph each episode starts
+//! from is the snapshot's, ids included; only the ids of what the episode
+//! creates depend on the episodes before it. A reward does not, unless a task
+//! scores `id()` of a node the agent created.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -87,6 +135,11 @@ use crate::embedded::record_batch_to_query_result;
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_millis(500);
 /// The default number of actions an episode may take before it is truncated.
 pub const DEFAULT_MAX_STEPS: usize = 20;
+/// The default token budget for the schema `reset` hands out (AI-05): the
+/// engine's own default for `db.schema.forLLM`.
+pub const DEFAULT_SCHEMA_BUDGET: usize = 2000;
+/// Below this the engine refuses to describe a schema at all.
+pub const MIN_SCHEMA_BUDGET: usize = 50;
 
 /// One task, as written in the tasks file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -99,6 +152,11 @@ pub struct Task {
     pub postconditions: Vec<Postcondition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<usize>,
+    /// The answer must cite, for each value, the node it came from (AI-08).
+    /// The oracle's second column is then that node's id, and citation
+    /// precision is part of the reward.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cite: bool,
 }
 
 /// Where a read task's correct answer comes from.
@@ -126,6 +184,18 @@ pub enum Action {
     Query(String),
     /// End the episode with this answer; it is scored at once.
     Answer(Vec<Value>),
+    /// End the episode with an answer that names, for each value, the node it
+    /// came from (AI-08). Scored like `Answer` on the values, and on a task
+    /// with `cite` also on whether each citation holds.
+    CitedAnswer(Vec<Citation>),
+}
+
+/// One answer value and the node the agent says it came from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Citation {
+    pub value: Value,
+    /// The node's id, as `id(n)` returns it.
+    pub node: u64,
 }
 
 /// What `reset` hands the agent.
@@ -133,8 +203,15 @@ pub enum Action {
 pub struct TaskObservation {
     pub task_id: String,
     pub prompt: String,
-    /// The graph's schema, as the NLQ pipeline describes it.
+    /// The graph's schema as `CALL db.schema.forLLM(budget)` gives it (AI-05):
+    /// largest labels first, with counts, property distributions and sample
+    /// values, cut to the token budget.
     pub schema: String,
+    /// The schema's size, estimated at four bytes a token as the engine does.
+    pub schema_tokens: usize,
+    /// False when the budget cut the schema short; the text then says what
+    /// was left out.
+    pub schema_complete: bool,
 }
 
 /// What one step shows the agent.
@@ -147,7 +224,18 @@ pub enum Observation {
     },
     /// The statement failed, or ran out of its time budget. The graph is as it
     /// was before the statement: writes are applied atomically or not at all.
-    Error { message: String },
+    ///
+    /// `message` is the engine's own, which is written to be repaired from
+    /// (AI-06): it names what is wrong, points a caret at the place in the
+    /// statement when it can, and suggests the label, property or function
+    /// the agent probably meant. `code` is the stable error code it starts
+    /// with (`Samyama.ClientError.Statement.SyntaxError`, …), for an agent or
+    /// a harness to branch on.
+    Error {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
     /// The episode has ended.
     Done,
 }
@@ -175,9 +263,27 @@ pub struct StepInfo {
     pub rows: usize,
     /// The statement changed the graph.
     pub wrote: bool,
+    /// The observation's size, estimated at four bytes a token (AI-15): what
+    /// this step would add to an agent's context.
+    pub observation_tokens: usize,
+    /// The same, summed over the episode so far, the schema included.
+    pub episode_tokens: usize,
     /// The full score, on the step that ends the episode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<Score>,
+}
+
+/// How an answer's citations held (AI-08).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CitationScore {
+    /// Valid citations over citations given; 0 when none were given.
+    pub precision: f64,
+    pub given: usize,
+    pub valid: usize,
+    /// The citations that do not hold: the node is not where the oracle
+    /// found that value.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub invalid: Vec<Citation>,
 }
 
 /// A scored answer.
@@ -189,6 +295,9 @@ pub struct Score {
     pub answer: Option<AnswerScore>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub postconditions: Vec<PostconditionResult>,
+    /// How the answer's citations held, on a task with `cite`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub citations: Option<CitationScore>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -293,8 +402,19 @@ pub struct SamyamaEnv {
     index: HashMap<String, usize>,
     /// Each task's gold answer set, keyed for comparison, from the pristine copy.
     gold: HashMap<String, BTreeSet<String>>,
+    /// For a task with `cite`: each gold value with the node the oracle found
+    /// it on, from the pristine copy. A citation holds when it is one of these.
+    support: HashMap<String, BTreeSet<(String, u64)>>,
     store: GraphStore,
     engine: QueryEngine,
+    /// The checkpoint pinned on the freshly imported snapshot; `reset` rolls
+    /// back to it.
+    baseline: u64,
+    /// The snapshot's catalog (`catalog`), to check a rollback against.
+    catalog: String,
+    /// The snapshot's schema as `reset` hands it out, computed once.
+    schema: Schema,
+    schema_budget: usize,
     seed: u64,
     rng: u64,
     turn_timeout: Duration,
@@ -302,13 +422,27 @@ pub struct SamyamaEnv {
     /// The epoch the store had when it was last restored; a different one
     /// means the episode changed the graph and the next reset must restore it.
     clean_epoch: u64,
+    /// Whether a statement since the last reset wrote something a rollback
+    /// does not undo (`QueryEngine::statement_writes_beyond_data`).
+    needs_restore: bool,
     restores: u64,
+    rollbacks: u64,
     episode: Option<Episode>,
+}
+
+/// `db.schema.forLLM` output: text, estimated tokens, complete.
+#[derive(Debug, Clone, PartialEq)]
+struct Schema {
+    text: String,
+    tokens: usize,
+    complete: bool,
 }
 
 struct Episode {
     task: usize,
     steps: usize,
+    /// Tokens handed to the agent so far: the schema, then each observation.
+    tokens: usize,
     over: bool,
     actions: Vec<Action>,
     /// The episode's reward, once it is over.
@@ -348,6 +482,7 @@ impl SamyamaEnv {
 
         let mut index = HashMap::new();
         let mut gold = HashMap::new();
+        let mut support = HashMap::new();
         for (i, t) in tasks.iter().enumerate() {
             let fail = |message: String| EnvError::Task {
                 task: t.id.clone(),
@@ -363,6 +498,13 @@ impl SamyamaEnv {
             }
             if t.max_steps == Some(0) {
                 return Err(fail("max_steps is 0".into()));
+            }
+            if t.cite && !matches!(t.answer, Some(AnswerKey::Oracle(_))) {
+                return Err(fail(
+                    "has `cite` but no oracle: a citation is checked against the node the \
+                     oracle's second column names"
+                        .into(),
+                ));
             }
             match &t.answer {
                 Some(AnswerKey::Values(vs)) => {
@@ -381,6 +523,23 @@ impl SamyamaEnv {
                         .collect::<Result<_, _>>()
                         .map_err(|e| fail(format!("the oracle's first column: {e}")))?;
                     gold.insert(t.id.clone(), keys);
+                    if t.cite {
+                        let pairs = result
+                            .records
+                            .iter()
+                            .map(|row| {
+                                let value = key(row.first().unwrap_or(&Value::Null))?;
+                                let node = row.get(1).and_then(Value::as_u64).ok_or_else(|| {
+                                    "has `cite`, so the oracle's second column must be the \
+                                     id of the node each value came from (`RETURN p.name, id(p)`)"
+                                        .to_string()
+                                })?;
+                                Ok((value, node))
+                            })
+                            .collect::<Result<BTreeSet<_>, String>>()
+                            .map_err(fail)?;
+                        support.insert(t.id.clone(), pairs);
+                    }
                 }
                 None => {}
             }
@@ -392,7 +551,10 @@ impl SamyamaEnv {
         }
         drop(baseline);
 
-        let store = restore(&snapshot)?;
+        let mut store = restore(&snapshot)?;
+        let catalog = catalog(&store, &engine);
+        let schema = describe(&store, &engine, DEFAULT_SCHEMA_BUDGET)?;
+        let baseline = pin(&mut store)?;
         let clean_epoch = store.epoch();
         Ok(SamyamaEnv {
             snapshot,
@@ -400,14 +562,21 @@ impl SamyamaEnv {
             tasks,
             index,
             gold,
+            support,
             store,
             engine,
+            baseline,
+            catalog,
+            schema,
+            schema_budget: DEFAULT_SCHEMA_BUDGET,
             seed,
             rng: seed,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             max_steps: DEFAULT_MAX_STEPS,
             clean_epoch,
+            needs_restore: false,
             restores: 0,
+            rollbacks: 0,
             episode: None,
         })
     }
@@ -424,6 +593,16 @@ impl SamyamaEnv {
         self
     }
 
+    /// The token budget for the schema `reset` hands out (default 2000, at
+    /// least 50). The schema is described again, from the snapshot.
+    pub fn with_schema_budget(mut self, tokens: usize) -> Result<Self, EnvError> {
+        let tokens = tokens.max(MIN_SCHEMA_BUDGET);
+        let pristine = restore(&self.snapshot)?;
+        self.schema = describe(&pristine, &self.engine, tokens)?;
+        self.schema_budget = tokens;
+        Ok(self)
+    }
+
     /// The SHA-256 of the pinned snapshot, so a run can name what it ran on.
     pub fn snapshot_sha256(&self) -> &str {
         &self.snapshot_sha256
@@ -437,11 +616,17 @@ impl SamyamaEnv {
         &self.tasks
     }
 
-    /// How many times `reset` has re-imported the snapshot: once after every
-    /// episode that changed the graph (or tried to and was rolled back), never
-    /// after one that only read.
+    /// How many times `reset` has re-imported the snapshot: after an episode
+    /// that wrote something a rollback does not undo (see the module
+    /// documentation), never after one that only read.
     pub fn restores(&self) -> u64 {
         self.restores
+    }
+
+    /// How many times `reset` has undone an episode by rolling back to the
+    /// snapshot's checkpoint, in time proportional to what the episode changed.
+    pub fn rollbacks(&self) -> u64 {
+        self.rollbacks
     }
 
     /// The actions taken so far in the current episode, in order: enough to
@@ -514,7 +699,7 @@ impl SamyamaEnv {
         })
     }
 
-    /// Start an episode: restore the graph if the last episode changed it, and
+    /// Start an episode: undo the last episode if it changed the graph, and
     /// hand out a task, the named one or the next one the seed draws.
     pub fn reset(&mut self, task_id: Option<&str>) -> Result<TaskObservation, EnvError> {
         let task = match task_id {
@@ -530,13 +715,19 @@ impl SamyamaEnv {
             }
         };
         if self.store.epoch() != self.clean_epoch {
-            self.store = restore(&self.snapshot)?;
-            self.clean_epoch = self.store.epoch();
-            self.restores += 1;
+            self.undo_episode()?;
         }
+        debug_assert_eq!(
+            describe(&self.store, &self.engine, self.schema_budget)
+                .ok()
+                .as_ref(),
+            Some(&self.schema),
+            "reset left a graph whose schema is not the snapshot's"
+        );
         self.episode = Some(Episode {
             task,
             steps: 0,
+            tokens: self.schema.tokens,
             over: false,
             actions: Vec::new(),
             reward: None,
@@ -545,8 +736,33 @@ impl SamyamaEnv {
         Ok(TaskObservation {
             task_id: t.id.clone(),
             prompt: t.prompt.clone(),
-            schema: self.store.schema_summary(),
+            schema: self.schema.text.clone(),
+            schema_tokens: self.schema.tokens,
+            schema_complete: self.schema.complete,
         })
+    }
+
+    /// Put the graph back as the snapshot had it: roll back to the baseline
+    /// checkpoint if that is enough, else re-import.
+    fn undo_episode(&mut self) -> Result<(), EnvError> {
+        let rolled_back = !self.needs_restore
+            && self
+                .store
+                .rollback_to(self.baseline)
+                .is_ok_and(|stats| stats.failures.is_empty())
+            && catalog(&self.store, &self.engine) == self.catalog;
+        if rolled_back {
+            self.baseline = pin(&mut self.store)?;
+            self.rollbacks += 1;
+        } else {
+            let mut store = restore(&self.snapshot)?;
+            self.baseline = pin(&mut store)?;
+            self.store = store;
+            self.restores += 1;
+        }
+        self.needs_restore = false;
+        self.clean_epoch = self.store.epoch();
+        Ok(())
     }
 
     /// Take one action.
@@ -567,7 +783,12 @@ impl SamyamaEnv {
         let started = Instant::now();
         let (observation, rows, wrote, score) = match action {
             Action::Answer(prediction) => {
-                let score = self.score(task, Some(&prediction));
+                let score = self.score(task, Some(&prediction), None);
+                (Observation::Done, 0, false, Some(score))
+            }
+            Action::CitedAnswer(citations) => {
+                let values: Vec<Value> = citations.iter().map(|c| c.value.clone()).collect();
+                let score = self.score(task, Some(&values), Some(&citations));
                 (Observation::Done, 0, false, Some(score))
             }
             Action::Query(cypher) => {
@@ -578,13 +799,24 @@ impl SamyamaEnv {
                 // would make every episode look dirty and every reset re-import.
                 let outcome = match self.engine.statement_is_write(&cypher) {
                     Err(e) => Err(e),
-                    Ok(true) => self.engine.execute_mut_with_params_within(
-                        &cypher,
-                        &mut self.store,
-                        "default",
-                        &Default::default(),
-                        Some(self.turn_timeout),
-                    ),
+                    Ok(true) => {
+                        // Checked before it runs: a schema statement that fails
+                        // part-way may still have changed something.
+                        if self
+                            .engine
+                            .statement_writes_beyond_data(&cypher)
+                            .unwrap_or(true)
+                        {
+                            self.needs_restore = true;
+                        }
+                        self.engine.execute_mut_with_params_within(
+                            &cypher,
+                            &mut self.store,
+                            "default",
+                            &Default::default(),
+                            Some(self.turn_timeout),
+                        )
+                    }
                     Ok(false) => self.engine.execute_with_params_within(
                         &cypher,
                         &self.store,
@@ -594,7 +826,7 @@ impl SamyamaEnv {
                 };
                 // A failed write is rolled back, but the rollback advances the
                 // epoch too, so only a statement that succeeded counts as having
-                // written. The next reset still restores, which costs time but
+                // written. The next reset still undoes it, which costs time but
                 // never correctness.
                 let wrote = outcome.is_ok() && self.store.epoch() != before;
                 let obs = match outcome {
@@ -605,9 +837,13 @@ impl SamyamaEnv {
                             rows: r.records,
                         }
                     }
-                    Err(e) => Observation::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => {
+                        let message = e.to_string();
+                        Observation::Error {
+                            code: error_code(&message),
+                            message,
+                        }
+                    }
                 };
                 let rows = match &obs {
                     Observation::Rows { rows, .. } => rows.len(),
@@ -626,17 +862,21 @@ impl SamyamaEnv {
             None => (false, false, None),
         };
         let ep_over = terminated || truncated;
+        let observation = if ep_over && !terminated {
+            Observation::Done
+        } else {
+            observation
+        };
+        let observation_tokens = tokens(&observation);
         let ep = self.episode.as_mut().expect("checked above");
+        ep.tokens += observation_tokens;
+        let episode_tokens = ep.tokens;
         ep.over = ep_over;
         if ep_over {
             ep.reward = score.as_ref().map(|s| s.reward);
         }
         Ok(StepResult {
-            observation: if ep_over && !terminated {
-                Observation::Done
-            } else {
-                observation
-            },
+            observation,
             reward: score.as_ref().map_or(0.0, |s| s.reward),
             terminated,
             truncated,
@@ -645,6 +885,8 @@ impl SamyamaEnv {
                 latency_ms,
                 rows,
                 wrote,
+                observation_tokens,
+                episode_tokens,
                 score,
             },
         })
@@ -656,14 +898,29 @@ impl SamyamaEnv {
             .episode
             .as_ref()
             .ok_or(EnvError::State("no episode has started; call reset first"))?;
-        Ok(self.score(ep.task, Some(prediction)))
+        Ok(self.score(ep.task, Some(prediction), None))
+    }
+
+    /// Score a cited answer for the current episode's task without ending it.
+    pub fn verify_cited(&self, citations: &[Citation]) -> Result<Score, EnvError> {
+        let ep = self
+            .episode
+            .as_ref()
+            .ok_or(EnvError::State("no episode has started; call reset first"))?;
+        let values: Vec<Value> = citations.iter().map(|c| c.value.clone()).collect();
+        Ok(self.score(ep.task, Some(&values), Some(citations)))
     }
 
     fn score_unanswered(&self, task: usize) -> Score {
-        self.score(task, None)
+        self.score(task, None, None)
     }
 
-    fn score(&self, task: usize, prediction: Option<&[Value]>) -> Score {
+    fn score(
+        &self,
+        task: usize,
+        prediction: Option<&[Value]>,
+        cited: Option<&[Citation]>,
+    ) -> Score {
         let t = &self.tasks[task];
         let mut parts = Vec::new();
 
@@ -677,6 +934,30 @@ impl SamyamaEnv {
             let s = f1(gold, &predicted);
             parts.push(s.f1);
             s
+        });
+
+        // On a task with `cite`, an answer without citations cites nothing and
+        // earns 0 for them; on one without, citations are not scored.
+        let citations = self.support.get(&t.id).map(|support| {
+            let given = cited.unwrap_or(&[]);
+            let invalid: Vec<Citation> = given
+                .iter()
+                .filter(|c| key(&c.value).map_or(true, |k| !support.contains(&(k, c.node))))
+                .cloned()
+                .collect();
+            let valid = given.len() - invalid.len();
+            let precision = if given.is_empty() {
+                0.0
+            } else {
+                valid as f64 / given.len() as f64
+            };
+            parts.push(precision);
+            CitationScore {
+                precision,
+                given: given.len(),
+                valid,
+                invalid,
+            }
         });
 
         let postconditions: Vec<PostconditionResult> =
@@ -695,6 +976,7 @@ impl SamyamaEnv {
             reward,
             answer,
             postconditions,
+            citations,
         }
     }
 
@@ -738,6 +1020,82 @@ pub fn parse_tasks(text: &str) -> Result<Vec<Task>, EnvError> {
             })
         })
         .collect()
+}
+
+/// The schema as `reset` hands it out: `CALL db.schema.forLLM(budget)`.
+fn describe(store: &GraphStore, engine: &QueryEngine, budget: usize) -> Result<Schema, EnvError> {
+    let failed = |m: String| EnvError::Snapshot(format!("cannot describe its schema: {m}"));
+    let batch = engine
+        .execute(
+            &format!(
+                "CALL db.schema.forLLM({budget}) YIELD schema, estimated_tokens, complete \
+                 RETURN schema, estimated_tokens, complete"
+            ),
+            store,
+        )
+        .map_err(|e| failed(e.to_string()))?;
+    let result = record_batch_to_query_result(&batch, store);
+    let row = result
+        .records
+        .first()
+        .ok_or_else(|| failed("no row".into()))?;
+    let column = |name: &str| {
+        result
+            .columns
+            .iter()
+            .position(|c| c == name)
+            .and_then(|i| row.get(i))
+            .ok_or_else(|| failed(format!("no `{name}` column")))
+    };
+    Ok(Schema {
+        text: column("schema")?.as_str().unwrap_or_default().to_string(),
+        tokens: column("estimated_tokens")?.as_u64().unwrap_or(0) as usize,
+        complete: column("complete")?.as_bool().unwrap_or(false),
+    })
+}
+
+/// An observation's size in tokens, at four bytes a token: the estimate
+/// `db.schema.forLLM` uses, so the two add up.
+fn tokens(observation: &Observation) -> usize {
+    serde_json::to_string(observation).map_or(0, |s| s.len().div_ceil(4))
+}
+
+/// The stable code an engine error message starts with, `[Samyama.…]`.
+fn error_code(message: &str) -> Option<String> {
+    let rest = message.trim_start().strip_prefix('[')?;
+    let code = &rest[..rest.find(']')?];
+    code.starts_with("Samyama.").then(|| code.to_string())
+}
+
+/// Pin a checkpoint on the store as it stands, for `reset` to roll back to.
+fn pin(store: &mut GraphStore) -> Result<u64, EnvError> {
+    store
+        .checkpoint()
+        .map_err(|e| EnvError::Snapshot(format!("cannot pin the snapshot: {e}")))
+}
+
+/// What a rollback can leave behind although the data is back: the labels
+/// and relationship types the catalog knows, empty or not, and the indexes
+/// and constraints. Sorted, so two stores holding the same compare equal.
+/// Costs O(labels + relationship types + indexes + constraints).
+fn catalog(store: &GraphStore, engine: &QueryEngine) -> String {
+    let mut labels: Vec<&str> = store.all_labels().iter().map(|l| l.as_str()).collect();
+    labels.sort_unstable();
+    let mut types: Vec<&str> = store.all_edge_types().iter().map(|t| t.as_str()).collect();
+    types.sort_unstable();
+    let listing = |q: &str| -> Vec<String> {
+        let mut rows: Vec<String> = match engine.execute(q, store) {
+            Ok(batch) => batch.records.iter().map(|r| format!("{r:?}")).collect(),
+            Err(e) => vec![format!("error: {e}")],
+        };
+        rows.sort_unstable();
+        rows
+    };
+    format!(
+        "labels {labels:?}\ntypes {types:?}\nindexes {:?}\nconstraints {:?}",
+        listing("SHOW INDEXES"),
+        listing("SHOW CONSTRAINTS")
+    )
 }
 
 fn restore(snapshot: &[u8]) -> Result<GraphStore, EnvError> {
