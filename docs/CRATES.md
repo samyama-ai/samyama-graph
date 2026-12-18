@@ -78,23 +78,24 @@ there.
 
 ## Minimum supported Rust version
 
-**Rust 1.88**, stated as `rust-version` in `[workspace.package]` and inherited by
+**Rust 1.90**, stated as `rust-version` in `[workspace.package]` and inherited by
 every crate, so Cargo refuses an older compiler with the version it needs rather
 than failing inside a dependency.
 
 How it was measured, not chosen:
 
-- **The floor:** the dependencies. `arrow` 60 and its sibling crates declare
-  `rust-version = 1.88`, the highest of the 406 dependencies that declare one,
-  so no older compiler can build the workspace.
-- **That it is enough:** `cargo +1.88.0 check --workspace --lib --bins` passes,
+- **The floor:** the dependencies. `roaring` 0.12 declares
+  `rust-version = 1.90` (its `fearless_simd` 1.3 declares 1.89, and `arrow` 60
+  1.88), the highest of the dependencies that declare one, so no older
+  compiler can build the workspace. It was 1.88 until roaring 0.12 came in.
+- **That it is enough:** `cargo +1.90.0 check --workspace --lib --bins` passes,
   so nothing in the workspace's own code needs a newer compiler.
 
 `tests/workspace_has_no_dependency_cycles.rs` holds both halves in place: every
 crate must state the same `rust-version`, and no dependency in `Cargo.lock` may
 declare a newer one. A dependency update that needs a newer compiler fails
 there, so the MSRV is raised deliberately rather than silently becoming
-untrue. CI builds with a current stable compiler, not with 1.88; re-run the
+untrue. CI builds with a current stable compiler, not with 1.90; re-run the
 check above when raising a dependency.
 
 ## Not done here

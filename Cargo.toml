@@ -27,11 +27,12 @@ exclude = ["sdk/python", "fuzz", "soundness/miri"]
 [workspace.package]
 version = "1.20.0"
 # The minimum supported Rust version (API-11, #1757): the oldest compiler the
-# whole workspace builds with. 1.88 is where the dependencies put it (arrow 60
-# declares 1.88), and `cargo +1.88.0 check --workspace --lib --bins` passes.
-# Raising it is a deliberate change; `tests/workspace_has_no_dependency_cycles.rs`
-# fails when a dependency needs more than this says.
-rust-version = "1.88"
+# whole workspace builds with, which is where the dependencies put it. It was
+# 1.88 (arrow 60 declares 1.88); roaring 0.12 declares 1.90, so it is 1.90.
+# Raising it is a deliberate change;
+# `tests/workspace_has_no_dependency_cycles.rs` fails when a dependency needs
+# more than this says.
+rust-version = "1.90"
 
 [package]
 name = "samyama"
