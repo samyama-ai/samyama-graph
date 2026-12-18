@@ -270,13 +270,27 @@ stream open and `GET /mcp` is not served.
 
 `sdk/python/samyama_mcp` builds its tools in Python (one per label and
 relationship type); this server has meta-tools instead. They are named
-differently, but on the same graph they must answer alike.
+differently, but on the same graph their **queries** must answer alike: the
+same rows, the same values returned by name (a 1,800-byte `RETURN p.abstract`,
+a 40-number `collect(i.price)`), the same node ids and scores, the same writes
+refused.
+
+**Bounded rendering is this server's alone.** `samyama_mcp` is deprecated and
+feature-frozen (#2523), so it does not get the limits described under
+[Bounded answers](#what-the-server-guarantees): inside a returned node or
+relationship this server elides an embedding as `{"_vector_dims": n}` and cuts
+a string over 1,024 bytes, and it holds every answer to `inline_budget_bytes`
+and `max_row_bytes` with cursors to page the rest. The Python server returns
+the node raw and has no cursors. On this server the whole node is one
+`resources/read` of `samyama://default/node/{id}` away.
 `sdk/python/tests/test_mcp_parity.py` asks both the same questions -- read
 queries, bound parameters, lookups and searches by values with quotes,
-backslashes and an injection attempt, writes, PageRank -- through the tool
-each one offers, and compares the answers: the same rows, the same node ids,
-the same scores, the same writes refused, and every tool on both declared
-read-only. It needs the Python extension and a `samyama` binary, and is
+backslashes and an injection attempt, writes, PageRank, a long string and a
+collected list returned by name -- through the tool each one offers, and
+compares the answers: the same rows, the same node ids, the same scores, the
+same writes refused, and every tool on both declared read-only. On a node
+carrying a 1,536-d embedding and an 1,800-byte string it checks the
+difference above: elided and cut on this server, raw on the Python one. It needs the Python extension and a `samyama` binary, and is
 skipped without them:
 
 ```bash

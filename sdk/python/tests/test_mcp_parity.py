@@ -268,3 +268,83 @@ def test_pagerank_gives_the_same_scores(servers):
     top = max(rust_scores.values())
     assert rust_scores[out["rows"][0]["node"]["_id"]] == top
     assert py_scores[py.call("pagerank")[0]["node_id"]] == top
+
+
+# ---- #2609: what is the same and what is bounded on the Rust server only ----
+#
+# Query semantics are the same on both: a value the query returns by name
+# comes back whole. Bounded rendering is the Rust server's alone, since
+# samyama_mcp is feature-frozen (#2523): inside a returned node, the Rust
+# server elides an embedding as {"_vector_dims": n} and cuts a string over
+# 1,024 bytes, while the Python server returns the node raw. docs/MCP.md
+# ("Same answers as the Python server") says exactly this.
+
+ABSTRACT = "abcdefghij" * 180  # 1,800 bytes
+EMBEDDING = [round(i / 1536, 6) for i in range(1536)]
+PRICES = [round(i * 1.5, 1) for i in range(1, 41)]
+
+
+@pytest.fixture(scope="module")
+def rich(tmp_path_factory):
+    client = samyama.SamyamaClient.embedded()
+    client.query(
+        "CREATE (:Paper {title: 'Bounded', abstract: $a, embedding: $e})",
+        params={"a": ABSTRACT, "e": EMBEDDING},
+    )
+    for price in PRICES:
+        client.query("CREATE (:Item {price: $p})", params={"p": price})
+    snapshot = str(tmp_path_factory.mktemp("parity-rich") / "graph.sgsnap")
+    client.export_snapshot(snapshot)
+    rust = RustMCP(snapshot)
+    yield rust, PythonMCP(client)
+    rust.close()
+
+
+def _props(node):
+    """A node's properties, however the server shapes the node."""
+    return node.get("properties", node) if isinstance(node, dict) else node
+
+
+def test_a_long_string_returned_by_name_is_whole_on_both(rich):
+    rust, py = rich
+    cypher = "MATCH (p:Paper) RETURN p.abstract AS a"
+    err, out = rust.call("graph_query_readonly", {"cypher": cypher})
+    assert not err, out
+    assert _rust_rows(out) == py.call("cypher_query", cypher=cypher) == [{"a": ABSTRACT}]
+
+
+def test_a_collected_list_of_40_numbers_is_whole_on_both(rich):
+    rust, py = rich
+    cypher = "MATCH (i:Item) RETURN collect(i.price) AS prices"
+    err, out = rust.call("graph_query_readonly", {"cypher": cypher})
+    assert not err, out
+    (rust_row,) = _rust_rows(out)
+    (py_row,) = py.call("cypher_query", cypher=cypher)
+    assert sorted(rust_row["prices"]) == sorted(py_row["prices"]) == PRICES
+
+
+def test_a_returned_node_is_bounded_on_the_rust_server_only(rich):
+    rust, py = rich
+    cypher = "MATCH (p:Paper) RETURN p"
+    err, out = rust.call("graph_query_readonly", {"cypher": cypher})
+    assert not err, out
+    (rust_row,) = _rust_rows(out)
+    (py_row,) = py.call("cypher_query", cypher=cypher)
+    rust_props, py_props = _props(rust_row["p"]), _props(py_row["p"])
+
+    # The same node, the same short values.
+    assert rust_props["title"] == py_props["title"] == "Bounded"
+    # Rust: the embedding is elided and the long string cut.
+    assert rust_props["embedding"] == {"_vector_dims": 1536}
+    assert rust_props["abstract"].startswith(ABSTRACT[:1000])
+    assert rust_props["abstract"].endswith("…(truncated, 1800 bytes)")
+    # Python: the node is raw.
+    assert py_props["abstract"] == ABSTRACT
+    assert len(py_props["embedding"]) == 1536
+
+    # On the Rust server the whole node is one resource read away.
+    node_id = rust_row["p"]["_id"]
+    read = rust.rpc("resources/read", {"uri": f"samyama://default/node/{node_id}"})
+    whole = _props(json.loads(read["result"]["contents"][0]["text"]))
+    assert whole["abstract"] == ABSTRACT
+    assert len(whole["embedding"]) == 1536
