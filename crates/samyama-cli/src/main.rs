@@ -2,7 +2,7 @@
 //!
 //! Uses the samyama-sdk RemoteClient to connect to a running server.
 
-use crate::snapshot_keys::{run_snapshot_keys, run_snapshot_provenance};
+use crate::snapshot_keys::{run_snapshot_audit, run_snapshot_keys, run_snapshot_provenance};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use comfy_table::{Table, ContentArrangement};
@@ -193,6 +193,23 @@ enum SnapshotCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Find properties that are present but say nothing (#1815)
+    ///
+    /// Reads each snapshot and reports, per label and property, the shapes
+    /// that passed every structural check in a published snapshot: a key on
+    /// every node and empty on all of them, a name with a handful of values
+    /// across many nodes, and an `<ns>_id` field holding another namespace.
+    /// Exits 1 when any snapshot has a defect; a constant value is a note and
+    /// does not fail.
+    Audit {
+        /// Snapshot files to audit
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<std::path::PathBuf>,
+
+        /// Emit a machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure how much of a snapshot traces to a source record (#1703, #1765)
     ///
     /// Counts the nodes and edges whose source file, version and retrieval
@@ -224,6 +241,7 @@ async fn main() {
             &cli.command,
             Commands::Snapshot {
                 command: SnapshotCommands::Keys { json: true, .. }
+                    | SnapshotCommands::Audit { json: true, .. }
                     | SnapshotCommands::Provenance { json: true, .. }
             }
         );
@@ -310,6 +328,9 @@ async fn main() {
                     label.as_deref(),
                     json || matches!(&cli.format, OutputFormat::Json),
                 )
+            }
+            SnapshotCommands::Audit { files, json } => {
+                run_snapshot_audit(&files, json || matches!(&cli.format, OutputFormat::Json))
             }
             SnapshotCommands::Provenance { files, min_ratio, json } => run_snapshot_provenance(
                 &files,
