@@ -95,10 +95,14 @@ curl -X POST http://localhost:8080/api/query \
 ```
 
 **4 — Explore it visually (optional).** Open <https://graph.samyama.cloud/>,
-click **Home**, enter `http://localhost:8080` and **Connect**. Without the
-`SAMYAMA_CORS_ORIGINS` line above the browser refuses the call — deliberately,
-because `/api/query` runs arbitrary Cypher including `DELETE`
-([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)).
+click **Home**, enter `http://localhost:8080` and **Connect**. Chrome asks to
+allow local network access for the site; allow it. The Docker image allows
+graph.samyama.cloud by default, and the `SAMYAMA_CORS_ORIGINS` line above makes
+that explicit. No other site is allowed, because `/api/query` runs arbitrary
+Cypher including `DELETE`
+([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)). To turn it
+off, set `SAMYAMA_CORS_ORIGINS` to an empty value; `--cors-origin` adds to the
+list and does not remove graph.samyama.cloud from it.
 
 **5 — Stop or reset.** `docker compose down` stops it; `docker compose down -v`
 also deletes the graph data in the volume.
