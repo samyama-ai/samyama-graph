@@ -35,6 +35,7 @@ is pointed at the binary:
 | `--tool-mode M` | `auto` | `lazy`, `progressive`, `eager` or `auto` -- see [Tool modes](#tool-modes) |
 | `--max-rows N` | 20 | rows a tool returns at most |
 | `--inline-budget-bytes N` | 4096 | bytes of JSON a tool's rows may take |
+| `--max-row-bytes N` | 4194304 | bytes of JSON any one row may take, inline, in a cursor or in a page (`SAMYAMA_MCP_MAX_ROW_BYTES` over HTTP) |
 | `--timeout-ms N` | 30000 | each query's time limit |
 
 stdout carries only protocol messages; what was loaded, and any error, goes to
@@ -132,7 +133,14 @@ a session then pages from the answer's cursor. A caller without a session has
 no cursor, so it still gets that first row (marked `truncated`) rather than
 nothing. `graph_discover_schema`, which enforces its own `token_budget`, and
 explicit `include_vectors: true` requests may return a single row past
-`inline_budget_bytes`. Every answer says how many rows there were
+`inline_budget_bytes`. No row is ever bigger than `max_row_bytes` (4 MiB by
+default; `--max-row-bytes`, or `SAMYAMA_MCP_MAX_ROW_BYTES` over HTTP), with or
+without a session and whatever the tool: an answer stops before such a row and
+says `truncated_by: "max_row_bytes"`, the row's size (`row_bytes`), the limit,
+and a `hint` -- project fewer columns, slice the list, put a `LIMIT` before
+`collect()`, or read one node at `samyama://default/node/{id}`. So
+`RETURN collect(p.abstract)` over a whole graph is refused rather than
+serialized whole. Every answer says how many rows there were
 (`row_count`), how many it carries (`returned`), whether it was cut
 (`truncated`) and by which limit (`truncated_by`). Nodes come back as
 `{_id, _labels, properties}` and relationships as
@@ -199,14 +207,18 @@ even if the graph changes. A page is `limit` rows (default `max_rows`, at most
 100) from `offset`, cut to the byte budget, with `next_offset` (`null` at the
 end). A session keeps 16 cursors (`MAX_CURSORS`), dropping the oldest; a cursor
 keeps up to 10,000 rows (`MAX_CURSOR_ROWS`) and 4 MiB of JSON
-(`MAX_CURSOR_BYTES`) stored compactly as serialized row strings and parsed only
+(`MAX_CURSOR_BYTES`, its first row included) and never a row over
+`max_row_bytes`, stored compactly as serialized row strings and parsed only
 when a page is read, and says `complete: false` when the answer had more. Across
 all sessions, live cursors share a process-wide memory budget of 256 MiB by
 default (`SAMYAMA_MCP_CURSOR_BUDGET_BYTES`), accounting for in-memory row and
 buffer overhead and evicting the least-recently-used cursors across sessions
 when full; the tool call that triggers eviction still succeeds, and a later read
 of an evicted cursor returns `-32002` (`RESOURCE_NOT_FOUND`) telling the client
-to re-run the tool. A cursor is the session's own: another session cannot read
+to re-run the tool. A cursor bigger than the whole budget is not kept and
+evicts nothing: its answer has no `resource_uri` and says so in `paging`, so
+one session's oversized answer cannot wipe other sessions' cursors. A page
+never carries a row over `max_row_bytes`. A cursor is the session's own: another session cannot read
 it, and ending a session drops its cursors immediately.
 
 **Subscriptions.** `resources/subscribe` on `samyama://default/schema` or a

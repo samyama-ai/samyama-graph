@@ -137,7 +137,7 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
 
 /// `samyama mcp --snapshot <g.sgsnap> [--catalog <queries.json>]
 /// [--tool-mode lazy|progressive|eager|auto] [--max-rows N]
-/// [--inline-budget-bytes N] [--timeout-ms N]`
+/// [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N]`
 ///
 /// Serves the snapshot read-only over MCP's stdio transport (#2215): one
 /// JSON-RPC message per line on stdin, one reply per line on stdout,
@@ -151,7 +151,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
     /// stdin or stdout failed while serving.
     const EX_IOERR: i32 = 74;
     const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
-        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]";
+        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N]";
     // The process is the caller's own, so its slow-query log is too.
     let mut config = samyama::mcp::McpConfig { diagnostics: true, ..samyama::mcp::McpConfig::default() };
     let mut snapshot: Option<String> = None;
@@ -191,6 +191,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
             "--inline-budget-bytes" => {
                 value(a).and_then(|v| number(a, v)).map(|n| config.inline_budget_bytes = n)
             }
+            "--max-row-bytes" => value(a).and_then(|v| number(a, v)).map(|n| config.max_row_bytes = n),
             "--timeout-ms" => value(a)
                 .and_then(|v| number(a, v))
                 .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),

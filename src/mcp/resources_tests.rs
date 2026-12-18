@@ -686,3 +686,126 @@ fn a_cursor_keeps_a_nodes_long_strings_whole() {
         assert_eq!(row["p"]["properties"]["abstract"].as_str().map(str::len), Some(1500), "paged whole: {page}");
     }
 }
+
+// ---- #2608: no row over max_row_bytes is returned, held or paged ----------
+
+/// `n` papers, each with a `size`-byte abstract.
+fn papers(n: usize, size: usize) -> (GraphStore, QueryEngine) {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    for i in 0..n {
+        let p = store.create_node("Paper");
+        store
+            .set_node_property("default", p, "abstract", PropertyValue::String(format!("{}", i % 10).repeat(size)))
+            .unwrap();
+    }
+    (store, engine)
+}
+
+/// One row holding every abstract: 20 x 1,000 bytes, so about 20 KB.
+const COLLECT_ALL: &str = "MATCH (p:Paper) RETURN collect(p.abstract) AS a";
+
+fn row_capped(max_row_bytes: usize, pool: Arc<CursorPool>) -> McpServer {
+    McpServer::new(McpConfig { max_row_bytes, cursor_pool: pool, ..McpConfig::default() })
+}
+
+#[test]
+fn without_a_session_a_row_over_max_row_bytes_is_not_returned() {
+    let (store, engine) = papers(20, 1000);
+    let s = row_capped(5000, CursorPool::with_budget(1 << 20));
+    let (err, out) = call(&s, &mut Session::default(), &store, &engine, "graph_query_readonly", json!({"cypher": COLLECT_ALL}));
+    assert!(!err, "{out}");
+    assert_eq!(out["rows"], json!([]), "the row is not sent: {}", out.to_string().len());
+    assert_eq!(out["returned"], 0);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["truncated_by"], "max_row_bytes");
+    assert!(out["row_bytes"].as_u64().unwrap() > 20_000, "says how big the row is: {out}");
+    assert_eq!(out["max_row_bytes"], 5000);
+    assert!(out["hint"].as_str().unwrap().contains("LIMIT"), "{out}");
+    assert!(out.get("__first_row").is_none() && out.get("resource_uri").is_none(), "{out}");
+    assert!(out.to_string().len() < 2000, "the answer stays small: {} bytes", out.to_string().len());
+}
+
+#[test]
+fn in_a_session_a_row_over_max_row_bytes_is_neither_returned_nor_held() {
+    let (store, engine) = papers(20, 1000);
+    let pool = CursorPool::with_budget(1 << 20);
+    let s = row_capped(5000, Arc::clone(&pool));
+    let mut session = Session::persistent();
+    let (err, out) = call(&s, &mut session, &store, &engine, "graph_query_readonly", json!({"cypher": COLLECT_ALL}));
+    assert!(!err, "{out}");
+    assert_eq!(out["truncated_by"], "max_row_bytes");
+    assert_eq!(out["rows"], json!([]));
+    assert!(out.get("resource_uri").is_none(), "nothing to page: {out}");
+    assert!(out["hint"].is_string(), "{out}");
+    assert_eq!((pool.cursors_live(), pool.bytes_used()), (0, 0), "no cursor was kept");
+}
+
+#[test]
+fn a_cursor_stops_before_a_row_over_max_row_bytes_and_pages_never_send_one() {
+    let (store, engine) = papers(20, 1000);
+    let s = McpServer::new(McpConfig { inline_budget_bytes: 200, max_row_bytes: 5000, ..McpConfig::default() });
+    let mut session = Session::persistent();
+    // Row 0 is one abstract (~1 KB), row 1 all twenty (~20 KB).
+    let q = "MATCH (p:Paper) WITH collect(p.abstract) AS a UNWIND [1, 20] AS k RETURN a[0..k] AS a";
+    let (err, out) = call(&s, &mut session, &store, &engine, "graph_query_readonly", json!({"cypher": q}));
+    assert!(!err, "{out}");
+    let uri = out["resource_uri"].as_str().unwrap_or_else(|| panic!("row 0 fits a cursor: {out}"));
+    let page = read(&s, &mut session, &store, &engine, &format!("{uri}?limit=100")).unwrap();
+    assert_eq!((page["held"].as_u64(), page["complete"].as_bool()), (Some(1), Some(false)), "{page}");
+    for row in page["rows"].as_array().unwrap() {
+        assert!(row.to_string().len() <= 5000, "a page row over the limit: {}", row.to_string().len());
+    }
+}
+
+#[test]
+fn a_page_refuses_a_held_row_over_max_row_bytes() {
+    // A cursor kept under a larger limit, read under a smaller one: the page
+    // must not send the row, whatever the cursor holds.
+    let (store, engine) = papers(1, 3000);
+    let pool = CursorPool::with_budget(1 << 20);
+    let wide = McpServer::new(McpConfig { inline_budget_bytes: 200, cursor_pool: Arc::clone(&pool), ..McpConfig::default() });
+    let narrow = McpServer::new(McpConfig { inline_budget_bytes: 200, max_row_bytes: 1000, cursor_pool: pool, ..McpConfig::default() });
+    let mut session = Session::persistent();
+    let (_, out) = call(&wide, &mut session, &store, &engine, "graph_query_readonly",
+        json!({"cypher": "MATCH (p:Paper) RETURN p.abstract AS a"}));
+    let uri = out["resource_uri"].as_str().unwrap_or_else(|| panic!("a cursor: {out}"));
+    assert!(read(&wide, &mut session, &store, &engine, uri).is_ok());
+    let e = read(&narrow, &mut session, &store, &engine, uri).unwrap_err();
+    assert!(e["message"].as_str().unwrap().contains("max_row_bytes"), "{e}");
+}
+
+#[test]
+fn a_cursor_bigger_than_the_whole_pool_evicts_no_one_and_gets_no_uri() {
+    let (store, engine) = graph();
+    let probe = CursorPool::with_budget(1 << 20);
+    let mut probe_session = Session::persistent();
+    let _ = cut_answer(&McpServer::new(McpConfig { cursor_pool: Arc::clone(&probe), ..McpConfig::default() }),
+        &mut probe_session, &store, &engine);
+    let one = probe.bytes_used();
+    assert!(one > 0, "the probe holds one cursor");
+
+    let pool = CursorPool::with_budget(one * 2);
+    let s = McpServer::new(McpConfig { max_rows: 1, cursor_pool: Arc::clone(&pool), ..McpConfig::default() });
+    let mut alice = Session::persistent();
+    let (_, alice_uri) = cut_answer(&s, &mut alice, &store, &engine);
+    let (used, evictions) = (pool.bytes_used(), pool.evictions_total());
+
+    // Bob's answer has thousands of rows: its cursor is bigger than the pool.
+    let mut bob = Session::persistent();
+    let (err, out) = call(&s, &mut bob, &store, &engine, "graph_query_readonly",
+        json!({"cypher": "UNWIND range(1, 5000) AS i RETURN i"}));
+    assert!(!err, "{out}");
+    assert!(out.get("resource_uri").is_none(), "no URI for a cursor that was never kept: {out}");
+    assert!(out["paging"].as_str().unwrap().contains("no resource_uri"), "{out}");
+    assert_eq!((pool.bytes_used(), pool.evictions_total()), (used, evictions), "nothing evicted, nothing added");
+    assert!(read(&s, &mut alice, &store, &engine, &alice_uri).is_ok(), "alice's cursor survives bob's answer");
+}
+
+#[test]
+fn the_pool_refuses_a_cursor_bigger_than_its_budget() {
+    let pool = CursorPool::with_budget(64);
+    let big = Cursor::new(vec!["i".into()], vec!["x".repeat(100).into_boxed_str()], 1, "t".into());
+    assert!(pool.insert(1, big).is_none());
+    assert_eq!((pool.cursors_live(), pool.evictions_total()), (0, 0));
+}

@@ -101,8 +101,26 @@ fn server() -> &'static McpServer {
     static SERVER: OnceLock<McpServer> = OnceLock::new();
     SERVER.get_or_init(|| {
         let tool_mode = tool_mode_from(std::env::var(TOOL_MODE_ENV).ok().as_deref());
-        McpServer::new(McpConfig { tool_mode, ..McpConfig::default() })
+        let max_row_bytes = max_row_bytes_from(std::env::var(MAX_ROW_BYTES_ENV).ok().as_deref());
+        McpServer::new(McpConfig { tool_mode, max_row_bytes, ..McpConfig::default() })
     })
+}
+
+/// Sets [`McpConfig::max_row_bytes`] for `POST /mcp` (#2608).
+pub const MAX_ROW_BYTES_ENV: &str = "SAMYAMA_MCP_MAX_ROW_BYTES";
+
+/// Parse [`MAX_ROW_BYTES_ENV`]; returns [`crate::mcp::DEFAULT_MAX_ROW_BYTES`]
+/// when unset, zero, or invalid.
+pub fn max_row_bytes_from(value: Option<&str>) -> usize {
+    let default = crate::mcp::DEFAULT_MAX_ROW_BYTES;
+    let Some(raw) = value else { return default };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => n,
+        _ => {
+            tracing::warn!("{MAX_ROW_BYTES_ENV}: {raw:?} is not a positive byte count; using {default}");
+            default
+        }
+    }
 }
 
 /// Parse [`MAX_SESSIONS_PER_OWNER_ENV`]; returns [`MAX_SESSIONS_PER_OWNER`]

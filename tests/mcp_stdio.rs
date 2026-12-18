@@ -161,6 +161,7 @@ fn each_bad_command_line_exits_64_and_says_what_is_wrong() {
         (vec!["--snapshot", snap, "--max-rows", "lots"], "--max-rows takes a positive integer"),
         (vec!["--snapshot", snap, "--inline-budget-bytes", "-1"], "--inline-budget-bytes takes a positive integer"),
         (vec!["--snapshot", snap, "--timeout-ms", "0"], "--timeout-ms takes a positive integer"),
+        (vec!["--snapshot", snap, "--max-row-bytes", "0"], "--max-row-bytes takes a positive integer"),
         (vec!["--snapshot", snap, "--verbose"], "unknown argument --verbose"),
     ] {
         let (code, stderr) = run(&args);
@@ -207,6 +208,31 @@ fn the_limits_on_the_command_line_are_the_ones_the_tools_use() {
     assert_eq!(r["row_count"], 2, "{r}");
     assert_eq!(r["returned"], 1, "--max-rows 1: {r}");
     assert_eq!(r["truncated"], true, "{r}");
+}
+
+#[test]
+fn max_row_bytes_on_the_command_line_keeps_a_larger_row_out_of_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap = snapshot(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_samyama"))
+        .args(["mcp", "--snapshot", snap.to_str().unwrap(), "--max-row-bytes", "10"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "graph_query_readonly", "arguments": {"cypher": "MATCH (n) RETURN n.name AS name"}}});
+        writeln!(stdin, "{call}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    let r = &reply["result"]["structuredContent"];
+    assert_eq!(r["truncated_by"], "max_row_bytes", "{r}");
+    assert_eq!(r["max_row_bytes"], 10, "{r}");
+    assert_eq!(r["rows"], json!([]), "{r}");
 }
 
 #[test]

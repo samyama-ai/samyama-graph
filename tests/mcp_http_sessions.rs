@@ -263,3 +263,53 @@ async fn metrics_expose_live_mcp_sessions_cursor_bytes_and_evictions() {
         assert!(m.text.contains(&format!("# TYPE {name} {kind}\n")), "missing TYPE for {name}:\n{}", m.text);
     }
 }
+
+/// A graph whose `collect()` of every abstract is one ~5 MB row: over the
+/// default `max_row_bytes` (4 MiB) (#2608).
+fn huge_row_app() -> axum::Router {
+    static LAZY: Once = Once::new();
+    LAZY.call_once(|| std::env::set_var("SAMYAMA_MCP_TOOL_MODE", "lazy"));
+    let mut store = GraphStore::new();
+    for i in 0..5 {
+        let p = store.create_node("Paper");
+        store
+            .set_node_property("default", p, "abstract", samyama::graph::PropertyValue::String(i.to_string().repeat(1 << 20)))
+            .unwrap();
+    }
+    HttpServer::new(Arc::new(RwLock::new(store)), 0).router()
+}
+
+fn collect_all(id: u64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "graph_query_readonly",
+        "arguments": {"cypher": "MATCH (p:Paper) RETURN collect(p.abstract) AS a"}}})
+}
+
+#[tokio::test]
+async fn a_row_over_max_row_bytes_is_not_sent_with_or_without_a_session() {
+    let app = huge_row_app();
+    let id = initialize(&app).await;
+    for session in [None, Some(id.as_str())] {
+        let r = send(&app, "POST", Some(&collect_all(2)), session, false).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.text.len() < 16 * 1024, "session {session:?}: the 5 MB row was sent ({} bytes)", r.text.len());
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        let out = &v["result"]["structuredContent"];
+        assert_eq!(out["truncated_by"], "max_row_bytes", "session {session:?}: {out}");
+        assert_eq!(out["rows"], json!([]));
+        assert!(out.get("resource_uri").is_none(), "session {session:?}: no cursor holds the row: {out}");
+        assert!(out["row_bytes"].as_u64().unwrap() > 5_000_000, "{out}");
+    }
+}
+
+#[test]
+fn max_row_bytes_env_parses_or_falls_back_to_the_default() {
+    use samyama::http::mcp::max_row_bytes_from;
+    use samyama::mcp::DEFAULT_MAX_ROW_BYTES;
+    assert_eq!(max_row_bytes_from(None), DEFAULT_MAX_ROW_BYTES);
+    assert_eq!(max_row_bytes_from(Some("65536")), 65_536);
+    assert_eq!(max_row_bytes_from(Some(" 1024 ")), 1024);
+    for bad in ["0", "-1", "lots", ""] {
+        assert_eq!(max_row_bytes_from(Some(bad)), DEFAULT_MAX_ROW_BYTES, "{bad:?}");
+    }
+}

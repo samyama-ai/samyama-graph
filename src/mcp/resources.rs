@@ -252,22 +252,18 @@ impl CursorPool {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn insert(&self, scope_id: u64, cursor: Cursor) -> String {
+    /// Keep `cursor` for the session `scope_id`, and return its URI; `None`
+    /// when the cursor alone is bigger than the whole pool. Such a cursor is
+    /// not kept and evicts nothing: one session's oversized answer must not
+    /// wipe every other session's paging state (#2608).
+    fn insert(&self, scope_id: u64, cursor: Cursor) -> Option<String> {
+        if cursor.approx_bytes > self.budget_bytes {
+            return None;
+        }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut inner = self.lock();
         // Enforce per-session MAX_CURSORS before inserting the new cursor.
         inner.enforce_session_cap(scope_id, MAX_CURSORS.saturating_sub(1));
-
-        // If a single cursor exceeds the entire pool budget, evict existing
-        // cursors and mark this one evicted immediately so total_bytes <= budget.
-        if cursor.approx_bytes > self.budget_bytes {
-            let all_ids: Vec<String> = inner.entries.keys().cloned().collect();
-            for old_id in all_ids {
-                inner.evict_entry(&old_id);
-            }
-            inner.record_eviction(id.clone());
-            return format!("{SCHEME}{GRAPH}/results/{id}");
-        }
 
         // Evict least-recently-used cursors across ALL sessions until there is room.
         while inner.total_bytes + cursor.approx_bytes > self.budget_bytes {
@@ -288,7 +284,7 @@ impl CursorPool {
             id.clone(),
             PoolEntry { scope_id, seq: tick, last_used_tick: tick, cursor: Arc::new(cursor) },
         );
-        format!("{SCHEME}{GRAPH}/results/{id}")
+        Some(format!("{SCHEME}{GRAPH}/results/{id}"))
     }
 
     fn get_for_session(&self, scope_id: u64, id: &str) -> Result<Arc<Cursor>, CursorMiss> {
@@ -427,7 +423,7 @@ impl ResourceState {
     }
 
     /// Keep `cursor` in `pool`; its URI.
-    fn keep(&mut self, pool: &Arc<CursorPool>, cursor: Cursor) -> String {
+    fn keep(&mut self, pool: &Arc<CursorPool>, cursor: Cursor) -> Option<String> {
         let scope = self.scope.get_or_insert_with(SessionScope::new);
         scope.bind_pool(pool);
         pool.insert(scope.id, cursor)
@@ -435,8 +431,10 @@ impl ResourceState {
 }
 
 /// Every row of `batch` as JSON, up to the cursor limits, and whether that is
-/// all of them.
-pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, opts: RenderOpts) -> (Vec<J>, bool) {
+/// all of them. The rows stop before the first one over `max_row_bytes` and
+/// before the one that would take the cursor over [`MAX_CURSOR_BYTES`], row 0
+/// included: no cursor is ever bigger than that (#2608).
+pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, opts: RenderOpts, max_row_bytes: usize) -> (Vec<J>, bool) {
     let mut rows = Vec::new();
     let mut bytes = 0usize;
     for record in &batch.records {
@@ -449,10 +447,11 @@ pub(super) fn all_rows(batch: &RecordBatch, store: &GraphStore, opts: RenderOpts
             .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, opts))))
             .collect();
         let row = J::Object(row);
-        bytes += row.to_string().len();
-        if bytes > MAX_CURSOR_BYTES && !rows.is_empty() {
+        let size = row.to_string().len();
+        if size > max_row_bytes || bytes + size > MAX_CURSOR_BYTES {
             return (rows, false);
         }
+        bytes += size;
         rows.push(row);
     }
     (rows, true)
@@ -718,6 +717,17 @@ impl McpServer {
         let mut bytes = 0usize;
         for row_str in cursor.rows.iter().skip(offset).take(limit) {
             let size = row_str.len() + 1;
+            // Cursors hold no such row (`all_rows`), but a page never sends
+            // one either, whatever the cursor holds (#2608).
+            if size > self.config.max_row_bytes {
+                if rows.is_empty() {
+                    return Err(format!(
+                        "row {offset} is {size} bytes, over max_row_bytes ({})",
+                        self.config.max_row_bytes
+                    ));
+                }
+                break;
+            }
             if bytes + size > self.config.inline_budget_bytes && !rows.is_empty() {
                 break;
             }
@@ -751,6 +761,14 @@ impl McpServer {
         }
         let complete = obj.remove(ALL_ROWS_COMPLETE).and_then(|v| v.as_bool()).unwrap_or(true);
         let Some(J::Array(rows)) = obj.remove(ALL_ROWS) else { return answer };
+        // Nothing fit a cursor: row 0, with its strings whole, is over
+        // `max_row_bytes`. There is nothing to summarize or page (#2608).
+        if rows.is_empty() {
+            if session.persistent {
+                obj.entry("hint").or_insert_with(|| json!(super::MAX_ROW_BYTES_HINT));
+            }
+            return answer;
+        }
         let columns: Vec<String> = obj
             .get("columns")
             .and_then(J::as_array)
@@ -769,11 +787,21 @@ impl McpServer {
             return answer;
         }
         let serialized_rows: Vec<Box<str>> = rows.into_iter().map(|r| r.to_string().into_boxed_str()).collect();
-        let uri = session.resources.keep(
+        let kept = session.resources.keep(
             &self.config.cursor_pool,
             Cursor::new(columns, serialized_rows, row_count, tool.to_string()),
         );
-        obj.insert("resource_uri".into(), json!(uri));
+        match kept {
+            Some(uri) => {
+                obj.insert("resource_uri".into(), json!(uri));
+            }
+            None => {
+                obj.insert(
+                    "paging".into(),
+                    json!("this answer was cut, and its rows are more than the server's cursor memory holds, so it has no resource_uri; ask for fewer rows or columns"),
+                );
+            }
+        }
         answer
     }
 

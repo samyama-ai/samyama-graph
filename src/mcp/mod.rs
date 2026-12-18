@@ -71,6 +71,11 @@ pub struct McpConfig {
     pub max_rows: usize,
     /// Bytes of JSON a tool's rows may take; rows past it are dropped.
     pub inline_budget_bytes: usize,
+    /// Bytes of JSON any one row may take, anywhere: inline, in a cursor or
+    /// in a page (#2608). A row over it is never returned or held, so one
+    /// huge value (`collect(p.abstract)` over a whole graph) cannot be
+    /// serialized whole or crowd other sessions' cursors out of the pool.
+    pub max_row_bytes: usize,
     /// Each query's time limit.
     pub time_limit: Option<Duration>,
     /// The graph's question catalogue (`*.queries.json`), when one is served.
@@ -92,6 +97,15 @@ pub const DEFAULT_MAX_ROWS: usize = 20;
 /// Bytes of JSON a tool's rows may take, unless configured
 /// (`--inline-budget-bytes`).
 pub const DEFAULT_INLINE_BUDGET_BYTES: usize = 4096;
+
+/// Bytes of JSON one row may take, unless configured (`--max-row-bytes`,
+/// `SAMYAMA_MCP_MAX_ROW_BYTES`): a cursor's whole size, so no one row can
+/// be bigger than a cursor may be (#2608).
+pub const DEFAULT_MAX_ROW_BYTES: usize = resources::MAX_CURSOR_BYTES;
+
+/// What an answer cut by `max_row_bytes` tells the caller to do instead.
+pub const MAX_ROW_BYTES_HINT: &str = "one row is over max_row_bytes and was not returned: project fewer columns, \
+    slice the list (list[0..10]), put a LIMIT before collect(), or read one node at samyama://default/node/{id}";
 
 /// String property bytes shown inline in tool answers before truncation (#2549).
 pub const MAX_INLINE_STRING_BYTES: usize = 1024;
@@ -136,6 +150,7 @@ impl Default for McpConfig {
         McpConfig {
             max_rows: DEFAULT_MAX_ROWS,
             inline_budget_bytes: DEFAULT_INLINE_BUDGET_BYTES,
+            max_row_bytes: DEFAULT_MAX_ROW_BYTES,
             time_limit: Some(DEFAULT_TIME_LIMIT),
             diagnostics: false,
             catalog: None,
@@ -990,7 +1005,8 @@ impl McpServer {
     /// `max_rows` (never more than the configured `max_rows`; `usize::MAX`
     /// for no row cap) and then to `inline_budget_bytes`. Only token-budgeted
     /// schema output and explicit `include_vectors: true` requests allow Row 0
-    /// to exceed `inline_budget_bytes` (#2549).
+    /// to exceed `inline_budget_bytes` (#2549). No row is ever over
+    /// `max_row_bytes`, which cuts the answer there and says by how much (#2608).
     fn bounded(&self, batch: &RecordBatch, store: &GraphStore, max_rows: usize) -> J {
         self.bounded_with(batch, store, max_rows, RenderOpts::tool(false))
     }
@@ -1005,6 +1021,10 @@ impl McpServer {
         let mut rows: Vec<J> = Vec::new();
         let mut bytes = 0usize;
         let mut cut: Option<&str> = None;
+        // Row 0 when it alone was over the inline budget, rendered once here.
+        let mut first_row: Option<J> = None;
+        // The size of a row over `max_row_bytes`, which is never sent (#2608).
+        let mut oversized_row: Option<usize> = None;
         for record in &batch.records {
             if rows.len() >= cap {
                 cut = Some("max_rows");
@@ -1017,28 +1037,26 @@ impl McpServer {
                 .collect();
             let row = J::Object(row);
             let size = row.to_string().len() + 1;
+            if size > self.config.max_row_bytes {
+                cut = Some("max_row_bytes");
+                oversized_row = Some(size);
+                break;
+            }
             if bytes + size > self.config.inline_budget_bytes
                 && (!rows.is_empty() || !opts.allow_oversized_first_row)
             {
                 cut = Some("inline_budget_bytes");
+                // Row 0 over the budget: a caller with a session pages it
+                // from the cursor; one without gets it here, or it could not
+                // be read at all (`attach_cursor` decides and removes the key).
+                if rows.is_empty() {
+                    first_row = Some(row);
+                }
                 break;
             }
             bytes += size;
             rows.push(row);
         }
-        // Row 0 over the budget: a caller with a session pages it from the
-        // cursor; one without gets it here, or it could not be read at all
-        // (`attach_cursor` decides and removes the key).
-        let first_row = match (&cut, rows.is_empty(), batch.records.first()) {
-            (Some(_), true, Some(record)) => Some(J::Object(
-                batch
-                    .columns
-                    .iter()
-                    .map(|c| (c.clone(), record.get(c).map_or(J::Null, |v| cell(v, store, opts))))
-                    .collect(),
-            )),
-            _ => None,
-        };
         let mut out = json!({
             "columns": batch.columns,
             "row_count": total,
@@ -1049,12 +1067,23 @@ impl McpServer {
         if let Some(row) = first_row {
             out[resources::FIRST_ROW] = row;
         }
+        if let Some(size) = oversized_row {
+            out["row_bytes"] = json!(size);
+            out["max_row_bytes"] = json!(self.config.max_row_bytes);
+            out["hint"] = json!(MAX_ROW_BYTES_HINT);
+        }
         if let Some(reason) = cut {
             out["truncated_by"] = json!(reason);
             // Every row, for `call_tool` to keep in a cursor (#2220); the
             // key is removed before the answer is sent. Strings are kept
-            // whole there: paging is how a client reads a long value.
-            let (all, complete) = resources::all_rows(batch, store, RenderOpts { truncate_strings: false, ..opts });
+            // whole there: paging is how a client reads a long value. No
+            // row over `max_row_bytes` is kept (#2608).
+            let (all, complete) = resources::all_rows(
+                batch,
+                store,
+                RenderOpts { truncate_strings: false, ..opts },
+                self.config.max_row_bytes,
+            );
             out[resources::ALL_ROWS] = J::Array(all);
             out[resources::ALL_ROWS_COMPLETE] = json!(complete);
         }
