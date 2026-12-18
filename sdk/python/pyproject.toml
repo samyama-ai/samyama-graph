@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "samyama"
-version = "1.17.0"
+version = "1.20.0"
 description = "Python SDK for the Samyama Graph Database"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -17,18 +17,20 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Topic :: Database",
 ]
-dependencies = [
+dependencies = []
+
+[project.optional-dependencies]
+mcp-legacy = [
     "fastmcp>=2.0",
     "pyyaml>=6.0",
 ]
-
-[project.optional-dependencies]
 # Neither is needed for the client itself; each is imported by the module
 # that uses it (#1751). numpy and pyarrow are what turn a result into arrays.
 torch = ["torch", "numpy", "pyarrow"]
 hf = ["datasets", "pyarrow"]
 
 [project.scripts]
+samyama = "samyama_cli:main"
 samyama-mcp-serve = "samyama_mcp.cli:main"
 
 [tool.pytest.ini_options]
@@ -42,4 +44,4 @@ markers = [
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-python-packages = ["samyama_mcp", "samyama_aio", "samyama_nb", "samyama_arrow", "samyama_torch", "samyama_hf", "samyama-stubs"]
+python-packages = ["samyama_cli", "samyama_mcp", "samyama_aio", "samyama_nb", "samyama_arrow", "samyama_torch", "samyama_hf", "samyama-stubs"]

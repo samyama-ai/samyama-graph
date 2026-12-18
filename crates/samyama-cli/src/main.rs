@@ -2,15 +2,17 @@
 //!
 //! Uses the samyama-sdk RemoteClient to connect to a running server.
 
-use crate::snapshot_keys::run_snapshot_keys;
+use crate::snapshot_keys::{run_snapshot_keys, run_snapshot_provenance};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use comfy_table::{Table, ContentArrangement};
 use samyama_sdk::{RemoteClient, SamyamaClient};
 
 mod doctor;
+mod eval_replay;
 mod load;
 mod snapshot_keys;
+mod export;
 
 #[derive(Parser)]
 #[command(name = "samyama", version, about = "Samyama Graph Database CLI")]
@@ -137,7 +139,25 @@ enum Commands {
         #[arg(long, default_value = load::DEFAULT_SOURCE, env = "SAMYAMA_KG_SOURCE")]
         source: String,
     },
-    /// Inspect snapshots without importing them into a graph store
+    /// Replay recorded agent episodes and check each earns its recorded reward
+    ///
+    /// Reads a trace file (one episode per line, as `SamyamaEnv::record` writes
+    /// it), replays every episode against the snapshot and tasks in this
+    /// process, and compares rewards. Exits 1 if any reward differs, an
+    /// episode was recorded on another snapshot, or one cannot be replayed.
+    /// No server is needed.
+    EvalReplay {
+        /// The `.sgsnap` the episodes ran on
+        #[arg(long)]
+        snapshot: std::path::PathBuf,
+        /// The tasks file (JSON lines) that scored them
+        #[arg(long)]
+        tasks: std::path::PathBuf,
+        /// The trace file: one recorded episode per line
+        #[arg(long)]
+        trace: std::path::PathBuf,
+    },
+    /// Inspect snapshot files, or export the server's graph as one
     Snapshot {
         #[command(subcommand)]
         command: SnapshotCommands,
@@ -146,6 +166,19 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SnapshotCommands {
+    /// Save the server's graph as a .sgsnap file
+    ///
+    /// Agent memory (decisions, agent questions and tools, extraction
+    /// telemetry) is left out unless `--include-agent-memory` is given: it can
+    /// hold personal data. What was left out is reported.
+    Export {
+        /// The file to write; replaced only once the export is complete
+        output: std::path::PathBuf,
+
+        /// Include agent memory, for a full backup that loses nothing
+        #[arg(long)]
+        include_agent_memory: bool,
+    },
     /// Analyze dedup keys across snapshots before a federation load
     Keys {
         /// Snapshot files, processed in this order when predicting merges
@@ -155,6 +188,27 @@ enum SnapshotCommands {
         /// Restrict the report to this node label
         #[arg(long)]
         label: Option<String>,
+
+        /// Emit a machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure how much of a snapshot traces to a source record (#1703, #1765)
+    ///
+    /// Counts the nodes and edges whose source file, version and retrieval
+    /// date are known, on the row (`__source_uri`, `__source_version`,
+    /// `__retrieved_at`) or through the `:Source` record its `source` names,
+    /// and separately those whose transformation step is known too. With
+    /// `--min-ratio`, exits 1 when a snapshot's traceable share of nodes or
+    /// edges is below it (TRUST-04 asks for 0.99).
+    Provenance {
+        /// Snapshot files to measure
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<std::path::PathBuf>,
+
+        /// Fail when a snapshot's traceable ratio is below this (0.0 to 1.0)
+        #[arg(long)]
+        min_ratio: Option<f64>,
 
         /// Emit a machine-readable JSON report
         #[arg(long)]
@@ -170,6 +224,7 @@ async fn main() {
             &cli.command,
             Commands::Snapshot {
                 command: SnapshotCommands::Keys { json: true, .. }
+                    | SnapshotCommands::Provenance { json: true, .. }
             }
         );
     let client = RemoteClient::new(&cli.url);
@@ -229,7 +284,26 @@ async fn main() {
             let json = matches!(&cli.format, OutputFormat::Json);
             load::run_pull(&kg, output.as_deref(), &cli.url, &source, json).await
         }
+        Commands::EvalReplay {
+            snapshot,
+            tasks,
+            trace,
+        } => {
+            // Like `doctor`, it reports per episode and exits on its own code:
+            // a reward that differs is a finding, not a CLI error.
+            let json = matches!(&cli.format, OutputFormat::Json);
+            let code = eval_replay::run_eval_replay(&snapshot, &tasks, &trace, json);
+            std::process::exit(code);
+        }
         Commands::Snapshot { command } => match command {
+            SnapshotCommands::Export { output, include_agent_memory } => export::run_export(
+                &cli.url,
+                &output,
+                include_agent_memory,
+                matches!(&cli.format, OutputFormat::Json),
+            )
+            .await
+            .map_err(|e| e.into()),
             SnapshotCommands::Keys { files, label, json } => {
                 run_snapshot_keys(
                     &files,
@@ -237,6 +311,11 @@ async fn main() {
                     json || matches!(&cli.format, OutputFormat::Json),
                 )
             }
+            SnapshotCommands::Provenance { files, min_ratio, json } => run_snapshot_provenance(
+                &files,
+                min_ratio,
+                json || matches!(&cli.format, OutputFormat::Json),
+            ),
         },
     };
 
