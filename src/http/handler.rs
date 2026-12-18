@@ -2075,6 +2075,29 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     for (label, count) in crate::agent::memory_labels::memory_node_counts(&store_guard) {
         out.push_str(&format!("samyama_agent_memory_nodes{{label=\"{label}\"}} {count}\n"));
     }
+    // Its bytes and share, and whether the share is over the alert share
+    // (#2243); `ops/prometheus/agent-memory.rules.yml` alerts on the last.
+    let agent = agent_memory_json(&store_guard, r.attributed(), process_resident_bytes());
+    out.push_str(&format!(
+        "# HELP samyama_agent_memory_bytes Bytes of agent memory nodes and their relationships, part of the graph's attributed bytes.\n\
+         # TYPE samyama_agent_memory_bytes gauge\nsamyama_agent_memory_bytes {}\n",
+        agent["bytes"]
+    ));
+    if let Some(share) = agent["share"].as_f64() {
+        out.push_str(&format!(
+            "# HELP samyama_agent_memory_share Agent memory's share of resident memory, or of the graph where that cannot be read.\n\
+             # TYPE samyama_agent_memory_share gauge\nsamyama_agent_memory_share{{basis=\"{}\"}} {share}\n",
+            agent["share_basis"].as_str().unwrap_or("")
+        ));
+    }
+    out.push_str(&format!(
+        "# HELP samyama_agent_memory_alert_share The share past which agent memory is over budget.\n\
+         # TYPE samyama_agent_memory_alert_share gauge\nsamyama_agent_memory_alert_share {}\n\
+         # HELP samyama_agent_memory_over_threshold 1 when agent memory's share is over the alert share.\n\
+         # TYPE samyama_agent_memory_over_threshold gauge\nsamyama_agent_memory_over_threshold {}\n",
+        agent["alert_share"],
+        u8::from(agent["over_threshold"].as_bool().unwrap_or(false))
+    ));
 
     // Per-index, because "indexes cost 4 GB" and "this one index costs 4 GB"
     // lead to different actions.
@@ -2228,7 +2251,39 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
             "rss_minus_accounted_bytes": rss.map(|r| r as i64 - accounted as i64),
         },
         "tenants": state.tenant_manager.as_ref().map(|tm| tm.list_tenants().len()),
+        // Inside `graph` (a part of attributed_bytes), reported on its own
+        // so agent memory is not mistaken for domain data (#2243).
+        "agent_memory": agent_memory_json(&store_guard, r.attributed(), rss),
     }))
+}
+
+/// Agent memory against the rest (#2243, Smriti spec §13 item 5): its bytes,
+/// its share of the process's resident memory where that can be read and of
+/// the graph's attributed bytes otherwise, and whether that share is over
+/// `SAMYAMA_AGENT_MEMORY_ALERT_SHARE` (default 20%).
+pub fn agent_memory_json(store: &crate::graph::GraphStore, graph_bytes: usize, rss: Option<u64>) -> serde_json::Value {
+    use crate::agent::memory_labels as m;
+    let used = m::agent_memory_use(store);
+    let alert_share = m::alert_share_from(std::env::var(m::ALERT_SHARE_ENV).ok().as_deref());
+    let share_of = |total: u64| (total > 0).then(|| used.bytes as f64 / total as f64);
+    let (share, basis) = match rss.and_then(share_of) {
+        Some(s) => (Some(s), "resident_bytes"),
+        None => (share_of(graph_bytes as u64), "graph_attributed_bytes"),
+    };
+    let labels: serde_json::Map<String, serde_json::Value> = m::memory_node_counts(store)
+        .into_iter()
+        .map(|(l, n)| (l.to_string(), json!(n)))
+        .collect();
+    json!({
+        "nodes": used.nodes,
+        "edges": used.edges,
+        "bytes": used.bytes,
+        "share": share,
+        "share_basis": basis,
+        "alert_share": alert_share,
+        "over_threshold": share.is_some_and(|s| s > alert_share),
+        "labels": labels,
+    })
 }
 
 /// The server process's resident set size in bytes, from `/proc/self/status`.
