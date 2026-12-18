@@ -915,6 +915,72 @@ def t_a_reason_the_terminal_cannot_print_does_not_crash():
     assert "\\u65e5" in out.stdout, out.stdout
 
 
+# --- rendering a saved report (the monthly workflow) -------------------------------
+
+def t_a_saved_report_renders_as_the_table_that_was_printed_and_fetches_nothing():
+    with tempfile.TemporaryDirectory() as td:
+        prev = previous_file(td, stars=180)
+        saved = Path(td) / "now.json"
+        assert run(["--json", "--previous", str(prev), "--out", str(saved)])[0] == 0
+        _, printed, _ = run(["--previous", str(prev)])
+        fake = Fake(good_routes())
+        rc, out, err = run(["--render", str(saved)], fetch=fake, repo=None)
+    assert rc == 0, err
+    assert out == printed, (out, printed)
+    assert fake.calls == [], fake.calls
+    assert next(l for l in out.splitlines() if " stars " in l).rstrip().endswith("+5")
+
+
+def t_render_writes_to_out_too():
+    with tempfile.TemporaryDirectory() as td:
+        saved = Path(td) / "now.json"
+        assert run(["--json", "--out", str(saved)])[0] == 0
+        table = Path(td) / "now.txt"
+        rc, out, _ = run(["--render", str(saved), "--out", str(table)], repo=None)
+        assert rc == 0 and out == "" and "stars" in table.read_text()
+
+
+def t_render_refuses_a_file_it_cannot_render():
+    good = {"source": "github", "name": "a/b", "metric": "stars", "value": 5, "change": None, "note": ""}
+    head = {"repository": REPO, "generated_at": "2026-10-02T04:30:00Z"}
+    cases = {
+        "missing file": None,
+        "not json": "{oops",
+        "a list": "[]",
+        "no repository": json.dumps({"generated_at": "x", "metrics": []}),
+        "metrics not a list": json.dumps({**head, "metrics": {}}),
+        "entry without a note": json.dumps({**head, "metrics": [{k: v for k, v in good.items() if k != "note"}]}),
+        "value is text": json.dumps({**head, "metrics": [{**good, "value": "5"}]}),
+        "value is negative": json.dumps({**head, "metrics": [{**good, "value": -1}]}),
+        "change is a float": json.dumps({**head, "metrics": [{**good, "change": 1.5}]}),
+        "too deep": "[" * 100000 + "]" * 100000,
+    }
+    for label, text in cases.items():
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "r.json"
+            if text is not None:
+                p.write_text(text)
+            fake = Fake(good_routes())
+            rc, out, err = run(["--render", str(p)], fetch=fake, repo=None)
+            assert rc == 2 and out == "" and "--render" in err and "Traceback" not in err, (label, rc, err)
+            assert fake.calls == [], label
+    # a negative change is a fall, not a defect
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "r.json"
+        p.write_text(json.dumps({**head, "metrics": [{**good, "change": -3}]}))
+        rc, out, err = run(["--render", str(p)], repo=None)
+        assert rc == 0 and out.rstrip().endswith("-3"), (rc, out, err)
+
+
+def t_render_refuses_the_options_that_shape_a_fetch():
+    with tempfile.TemporaryDirectory() as td:
+        saved = Path(td) / "now.json"
+        assert run(["--json", "--out", str(saved)])[0] == 0
+        for extra in (["--json"], ["--previous", str(saved)], ["--repo", REPO]):
+            rc, out, err = run(["--render", str(saved), *extra], repo=None)
+            assert rc == 2 and out == "" and extra[0] in err, (extra, rc, err)
+
+
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("t_") and callable(v)]
 
 if __name__ == "__main__":

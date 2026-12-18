@@ -35,6 +35,11 @@ so they are not differenced.
     python3 scripts/adoption_report.py
     python3 scripts/adoption_report.py --json --out 2026-11.json
     python3 scripts/adoption_report.py --previous 2026-10.json
+    python3 scripts/adoption_report.py --render 2026-11.json
+
+`--render` prints a saved `--json` report as the table without fetching
+anything, so the table a monthly run shows and the JSON it keeps are the same
+numbers (.github/workflows/adoption-report.yml).
 
 Set GITHUB_TOKEN to raise GitHub's rate limit. It is sent only to api.github.com
 (a redirect to another host or scheme is not followed) and never printed.
@@ -425,6 +430,27 @@ def load_previous(path: Path, repo: str, now: datetime) -> dict[tuple[str, str, 
     return out
 
 
+def load_report(path: Path) -> dict:
+    """A saved `--json` report, checked well enough that `render` cannot fail on it."""
+    try:
+        data = json.loads(read_small(path))
+    except ConfigError as e:
+        raise ConfigError(f"--render {e}") from None
+    except (ValueError, RecursionError) as e:
+        raise ConfigError(f"--render {path}: {e}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("metrics"), list) \
+            or not all(isinstance(data.get(k), str) for k in ("repository", "generated_at")):
+        raise ConfigError(f"--render {path}: not a report from this script")
+    count_or_none = lambda v, signed: v is None or (isinstance(v, int) and not isinstance(v, bool)
+                                                    and (signed or v >= 0))
+    for i, m in enumerate(data["metrics"]):
+        if not isinstance(m, dict) \
+                or not all(isinstance(m.get(k), str) for k in ("source", "name", "metric", "note")) \
+                or not count_or_none(m.get("value"), False) or not count_or_none(m.get("change"), True):
+            raise ConfigError(f"--render {path}: metrics[{i}] is not a metric")
+    return data
+
+
 def change(m: Metric, previous: dict[tuple[str, str, str], int] | None) -> int | None:
     """Movement since the last report: only for a running total known both times."""
     if previous is None or not m.cumulative or m.value is None:
@@ -498,11 +524,27 @@ def main(argv: list[str] | None = None, *, fetch=http_get, now: datetime | None 
                     help="an earlier --json report, to show the change in running totals")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
     ap.add_argument("--out", type=Path, metavar="FILE", help="write the report to FILE instead of stdout")
+    ap.add_argument("--render", type=Path, metavar="FILE",
+                    help="print a saved --json report as the table, fetching nothing")
     args = ap.parse_args(argv)
     # A reason from the operating system can hold characters the terminal cannot print.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
+
+    if args.render is not None:
+        # Rendering reads one file and fetches nothing, so the options that
+        # shape a fetch would be silently ignored. Refuse them instead.
+        clash = [o for o, v in (("--json", args.json), ("--previous", args.previous),
+                                ("--repo", args.repo)) if v]
+        try:
+            if clash:
+                raise ConfigError(f"--render fetches nothing; it cannot be used with {', '.join(clash)}")
+            emit(render(load_report(args.render)), args.out)
+        except ConfigError as e:
+            print(f"adoption_report: {e}", file=sys.stderr)
+            return 2
+        return 0
 
     when = now or datetime.now(timezone.utc)
     repo, origin = args.repo, "--repo"
