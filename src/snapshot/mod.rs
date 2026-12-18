@@ -20,6 +20,7 @@ pub mod keys;
 pub mod mapping;
 pub mod provenance_coverage;
 pub mod persist;
+pub mod replace;
 pub mod verify;
 pub mod results;
 pub mod v3;
