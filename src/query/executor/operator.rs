@@ -1316,7 +1316,10 @@ fn eval_unary_op(op: &UnaryOp, val: Value) -> ExecutionResult<Value> {
             Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(-f))),
             // -null is null, matching NOT above and the binary arithmetic ops (#457).
             Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-            _ => Err(ExecutionError::TypeError("Negation requires numeric type".to_string())),
+            other => Err(ExecutionError::TypeError(format!(
+                "Negation requires a number, got {}",
+                type_name_of(&other)
+            ))),
         },
     }
 }
@@ -8488,34 +8491,7 @@ impl FilterOperator {
             }
             Expression::Unary { op, expr } => {
                 let val = self.evaluate_expression(expr, record, store)?;
-                match op {
-                    UnaryOp::IsNull => {
-                        let is_null = matches!(val, Value::Null | Value::Property(PropertyValue::Null));
-                        Ok(Value::Property(PropertyValue::Boolean(is_null)))
-                    }
-                    UnaryOp::IsNotNull => {
-                        let is_null = matches!(val, Value::Null | Value::Property(PropertyValue::Null));
-                        Ok(Value::Property(PropertyValue::Boolean(!is_null)))
-                    }
-                    UnaryOp::Not => {
-                        match val {
-                            Value::Property(PropertyValue::Boolean(b)) => Ok(Value::Property(PropertyValue::Boolean(!b))),
-                            Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-                            _ => return Err(ExecutionError::TypeError("NOT requires boolean".to_string())),
-                        }
-                    }
-                    UnaryOp::Minus => {
-                        match val {
-                            Value::Property(PropertyValue::Integer(i)) => i
-                .checked_neg()
-                .map(|n| Value::Property(PropertyValue::Integer(n)))
-                .ok_or_else(|| ExecutionError::RuntimeError(format!("numeric value out of range: -({i})"))),
-                            Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(-f))),
-                            Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-                            _ => Err(ExecutionError::TypeError("Negation requires numeric type".to_string())),
-                        }
-                    }
-                }
+                eval_unary_op(op, val)
             }
             Expression::Case { operand, when_clauses, else_result } => {
                 eval_case(operand.as_deref(), when_clauses, else_result.as_deref(), |e| self.evaluate_expression(e, record, store))
@@ -30966,8 +30942,55 @@ mod tests {
 
     #[test]
     fn test_unary_op_minus_type_error() {
-        let result = eval_unary_op(&UnaryOp::Minus, Value::Property(PropertyValue::String("x".to_string())));
-        assert!(result.is_err());
+        let store = GraphStore::new();
+        for (operand, expected) in [
+            (PropertyValue::String("a".to_string()), "String"),
+            (PropertyValue::Boolean(true), "Boolean"),
+            (
+                PropertyValue::Array(vec![PropertyValue::Integer(1)]),
+                "Array",
+            ),
+        ] {
+            let expr = Expression::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(Expression::Literal(operand)),
+            };
+            let filter = FilterOperator::new(Box::new(SingleRowOperator::new()), expr.clone());
+            let record = Record::new();
+            let message = format!("Negation requires a number, got {expected}");
+            for result in [
+                eval_expression(&expr, &record, &store),
+                filter.evaluate_expression(&expr, &record, &store),
+            ] {
+                match result.unwrap_err() {
+                    ExecutionError::TypeError(actual) => assert_eq!(actual, message),
+                    error => panic!("expected a type error, got {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unary_op_minus_null() {
+        for operand in [Value::Null, Value::Property(PropertyValue::Null)] {
+            let result = eval_unary_op(&UnaryOp::Minus, operand).unwrap();
+            assert_eq!(result, Value::Property(PropertyValue::Null));
+        }
+    }
+
+    #[test]
+    fn test_unary_op_minus_overflow() {
+        let operand = Value::Property(PropertyValue::Integer(i64::MIN));
+        let error = eval_unary_op(&UnaryOp::Minus, operand).unwrap_err();
+        match error {
+            ExecutionError::RuntimeError(message) => {
+                assert_eq!(
+                    message,
+                    "numeric value out of range: -(-9223372036854775808)"
+                );
+            }
+            error => panic!("expected a runtime error, got {error}"),
+        }
     }
 
     // ========== eval_index + eval_list_slice tests ==========
