@@ -529,7 +529,7 @@ fn materialize_edges(
     // Existing target name -> id (immutable phase).
     let mut existing: HashMap<String, NodeId> = HashMap::new();
     if let Some(ids) = store.nodes_with_label(&tlabel) {
-        let ids: Vec<NodeId> = ids.iter().copied().collect();
+        let ids: Vec<NodeId> = ids.iter().collect();
         for tid in ids {
             if let Some(PropertyValue::String(nm)) =
                 store.node_properties_merged(tid).get(&mat.target_key)

@@ -107,7 +107,11 @@ pub enum IndexDefinition {
     ///
     /// Not written into a snapshot's catalog line: `.sgsnap` carries
     /// hierarchies in their own `"t":"h"` lines, which older importers read.
-    /// Last, for the reasons `VectorParams` is.
+    /// Appended after `Subgraph` for the reasons `VectorParams` is, and it
+    /// keeps that position: `Projection` and `Structure` below were added
+    /// later and go after it, never before. bincode writes a variant as its
+    /// index in this list, so moving this one would make every catalog already
+    /// on disk decode its hierarchies as something else (#2254, #1716).
     Hierarchy {
         name: String,
         edge_types: Vec<String>,
@@ -116,6 +120,24 @@ pub enum IndexDefinition {
         measure_property: Option<String>,
         ops: Vec<String>,
     },
+    /// A named in-memory graph projection. The view is rebuilt from the graph
+    /// on restore; the declaration is the reversible schema state.
+    Projection {
+        name: String,
+        node_label: Option<String>,
+        edge_type: Option<String>,
+        weight_property: Option<String>,
+    },
+    /// Declarative structural convention used to rebuild its spatial index.
+    Structure {
+        convention: crate::index::structure::StructuralConvention,
+    },
+    /// The unique constraint on `label.property` was declared with
+    /// `OPTIONS {onDuplicate: 'update'}`: a `CREATE` that repeats a key the
+    /// constraint already holds updates the holder instead of being refused
+    /// (#2176). A record of its own beside `UniqueConstraint`, not a field on
+    /// it, for the bincode reason `VectorParams` gives; last for the same one.
+    UniqueConstraintUpsert { label: String, property: String },
 }
 
 /// Every index declaration a tenant has, as one record.

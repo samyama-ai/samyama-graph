@@ -85,7 +85,7 @@ fn build_ranked(graph: &GraphStore) -> (Vec<Vec<u32>>, usize) {
         .expect("Person label");
     let mut by_id: Vec<(i64, NodeId)> = persons
         .iter()
-        .map(|&n| {
+        .map(|n| {
             // The **columnar** store, not `Node::get_property`. The LDBC
             // loader writes properties through `set_node_property`, which is
             // the path `CREATE` and snapshot import take; row storage is a

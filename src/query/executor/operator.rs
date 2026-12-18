@@ -92,6 +92,30 @@ use ndarray::Array1;
 /// resource limits must not be classified two different ways.
 ///
 /// Everything else keeps the class it had.
+/// The node a `CREATE` updates instead of making a new one, when a key it
+/// gives is held under a unique constraint declared
+/// `OPTIONS {onDuplicate: 'update'}` (#2176). The update is applied here --
+/// labels added, properties set, each a new version of the node -- and the
+/// node returned for the caller to bind. `None`: create as usual.
+fn create_as_update(
+    store: &mut GraphStore,
+    tenant_id: &str,
+    labels: &[Label],
+    literal: &HashMap<String, PropertyValue>,
+    evaluated: &HashMap<String, PropertyValue>,
+) -> ExecutionResult<Option<NodeId>> {
+    let properties = || literal.iter().chain(evaluated.iter());
+    let target = store
+        .upsert_target(labels, properties())
+        .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
+    if let Some(node_id) = target {
+        store
+            .upsert_node(tenant_id, node_id, labels, properties())
+            .map_err(|e| ExecutionError::GraphError(e.to_string()))?;
+    }
+    Ok(target)
+}
+
 fn write_error(e: crate::graph::GraphError) -> ExecutionError {
     if matches!(e, crate::graph::GraphError::QuotaExceeded(_)) {
         return ExecutionError::Coded {
@@ -2682,7 +2706,7 @@ fn sorted_keys(mut keys: Vec<PropertyValue>) -> Vec<PropertyValue> {
 /// every comparison confidently, including the ones Cypher says have no
 /// answer. Using it for a query-level comparison is what turned "unknown" into
 /// a definite `false`.
-fn cypher_ordering(left: &PropertyValue, right: &PropertyValue) -> Option<std::cmp::Ordering> {
+pub(crate) fn cypher_ordering(left: &PropertyValue, right: &PropertyValue) -> Option<std::cmp::Ordering> {
     use PropertyValue::*;
     match (left, right) {
         (Integer(l), Integer(r)) => Some(l.cmp(r)),
@@ -3179,7 +3203,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "point.distance", "point.withinbbox", "properties", "radians", "rand", "randomuuid",
     "range", "relationships", "rels", "replace", "reverse", "right", "round", "rtrim",
     "sign", "sin", "sinh", "size", "split", "sqrt", "startnode", "stdev", "stdevp",
-    "substring", "subsumes", "tail", "tan", "tanh", "time", "time.truncate",
+    "substring", "subsumes", "tail", "tan", "tanh", "temporal.within", "time", "time.truncate",
     "timestamp", "toboolean", "tobooleanornull", "tofloat", "tofloatornull", "toint",
     "tointeger", "tointegerornull", "tolower", "tolowercase", "tostring",
     "tostringornull", "toupper", "touppercase", "trim", "type", "valuetype",
@@ -3377,6 +3401,7 @@ const MIN_ARITY: &[(&str, usize)] = &[
     ("point.withinbbox", 3),
     ("feature.value", 2),
     ("feature.vector", 2),
+    ("temporal.within", 2),
     ("vector.similarity.cosine", 2),
     ("vector.similarity.euclidean", 2),
     ("vector.similarity.maxsim", 2),
@@ -4899,6 +4924,59 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             let a = as_point(&args[0], "point.distance")?;
             let b = as_point(&args[1], "point.distance")?;
             Ok(Value::Property(PropertyValue::Float(point_distance(&a, &b)?)))
+        }
+        // `x WITHIN d` (NDS-03b, #1665): `x` lies in `[now - d, now]`. A
+        // list is a series, true when any sample does; a sample is a time or a
+        // `[time, value, ...]` list. Three-valued like every comparison: an
+        // undecidable sample (null, or a time that does not compare with now)
+        // makes a "no" into null, never into a silent false.
+        "temporal.within" => {
+            let window = match &args[1] {
+                Value::Null | Value::Property(PropertyValue::Null) => return Ok(Value::Null),
+                Value::Property(d @ PropertyValue::Duration { .. }) => d.clone(),
+                other => {
+                    return Err(ExecutionError::TypeError(format!(
+                        "WITHIN takes a duration on its right, e.g. `x WITHIN duration({{days: 7}})`; \
+                         got {other:?}"
+                    )))
+                }
+            };
+            let now = eval_function("datetime", &[], store)?;
+            let since = eval_binary_op(&BinaryOp::Sub, now.clone(), Value::Property(window))?;
+            let in_window = |t: Value| -> ExecutionResult<Option<bool>> {
+                let after = eval_binary_op(&BinaryOp::Ge, t.clone(), since.clone())?;
+                let before = eval_binary_op(&BinaryOp::Le, t, now.clone())?;
+                Ok(match (after, before) {
+                    (Value::Property(PropertyValue::Boolean(a)), Value::Property(PropertyValue::Boolean(b))) => Some(a && b),
+                    _ => None,
+                })
+            };
+            let sample_time = |v: &PropertyValue| -> Value {
+                match v {
+                    PropertyValue::Array(xs) => xs.first().cloned().map(Value::Property).unwrap_or(Value::Null),
+                    other => Value::Property(other.clone()),
+                }
+            };
+            let answer = match &args[0] {
+                Value::Null | Value::Property(PropertyValue::Null) => None,
+                Value::Property(PropertyValue::Array(samples)) => {
+                    let mut unknown = false;
+                    let mut hit = false;
+                    for s in samples {
+                        match in_window(sample_time(s))? {
+                            Some(true) => {
+                                hit = true;
+                                break;
+                            }
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
+                    }
+                    if hit { Some(true) } else if unknown { None } else { Some(false) }
+                }
+                other => in_window(other.clone())?,
+            };
+            Ok(answer.map_or(Value::Null, |b| Value::Property(PropertyValue::Boolean(b))))
         }
         "point.withinbbox" => {
             let p = as_point(&args[0], "point.withinBBox")?;
@@ -7593,38 +7671,18 @@ impl NodeScanOperator {
         } else if self.labels.len() == 1 {
             self.node_ids = store.node_ids_by_label(&self.labels[0], self.early_limit);
         } else {
-            // Intersection, driven from the *smallest* label set: the answer
-            // is a subset of it, so every other label can only remove. That
-            // also makes this cheaper than the union it replaces, which always
-            // walked all of them.
+            // Intersection: the answer is a subset of the smallest label, so
+            // every other label can only remove. Done on the label bitmaps
+            // (#2488), smallest first, rather than by collecting each label
+            // into a `Vec` and all but one into a `HashSet`.
             //
-            // `early_limit` counts nodes that actually match. The union
-            // counted insertions, so with a LIMIT it could stop before finding
-            // any node carrying all the labels.
-            let mut sets: Vec<Vec<NodeId>> = self
-                .labels
-                .iter()
-                .map(|l| store.node_ids_by_label(l, None))
-                .collect();
-            sets.sort_unstable_by_key(|v| v.len());
-            let (smallest, rest) = sets.split_first().expect("labels.len() > 1");
-            // The driving set is whichever label is smallest, and with no limit
-            // the final sort below fixes the order anyway. With one, the prefix
-            // taken here is the answer, so it has to be a prefix of the same
-            // ascending order the unlimited scan produces (#1364).
-            let mut smallest = smallest.clone();
-            if self.early_limit.is_some() {
-                smallest.sort_unstable_by_key(|id| id.as_u64());
-            }
-            let rest: Vec<HashSet<NodeId>> =
-                rest.iter().map(|v| v.iter().copied().collect()).collect();
-            let cap = self.early_limit.unwrap_or(usize::MAX);
-            self.node_ids = smallest
-                .iter()
-                .copied()
-                .filter(|id| rest.iter().all(|s| s.contains(id)))
-                .take(cap)
-                .collect();
+            // `early_limit` counts nodes that actually match. The union this
+            // once was counted insertions, so with a LIMIT it could stop before
+            // finding any node carrying all the labels. And the prefix taken
+            // under a limit is the answer, so it is a prefix of the same
+            // ascending order the unlimited scan produces (#1364): the store
+            // returns ascending ids either way.
+            self.node_ids = store.node_ids_with_all_labels(&self.labels, self.early_limit);
         }
 
         // Sort only when no early_limit (preserves cache locality on full scans).
@@ -9081,11 +9139,76 @@ impl ExpandOperator {
         self
     }
 
+    /// Which halves of the type index this expand reads: `(outgoing, incoming)`.
+    ///
+    /// The walk's halves and the close's. **They are different questions.**
+    /// Asking only the first left a cyclic close whose direction wanted the
+    /// other half with an empty list: it skipped its test and did nothing, an
+    /// optimisation that compiles, looks implemented, and never runs. FinBench
+    /// CR-4's middle hop is `Outgoing` and its close needs `a`'s *incoming*
+    /// list, which is precisely that case (#1090). So the requirement is the
+    /// union.
+    fn type_index_halves(&self) -> (bool, bool) {
+        let (close_out, close_in) = match self.co_neighbour_var {
+            None => (false, false),
+            // The close runs `target -> co_var`, so an outgoing close is
+            // proved by `co_var`'s incoming list.
+            Some(_) => match self.co_neighbour_dir {
+                Direction::Outgoing => (false, true),
+                Direction::Incoming => (true, false),
+                Direction::Both => (true, true),
+            },
+        };
+        (
+            !matches!(self.direction, Direction::Incoming) || close_out,
+            !matches!(self.direction, Direction::Outgoing) || close_in,
+        )
+    }
+
     /// Rows after which the type index is worth its build.
     ///
     /// Below this the walk is cheaper than one pass over the adjacency; above
     /// it, decisively not. IC11 feeds this expand 13,306 rows.
     const TYPE_INDEX_AFTER_ROWS: usize = 512;
+
+    /// The type indexes this expand reads for edge type `t`, or `None` when
+    /// they cannot serve its walk.
+    ///
+    /// `build` asks the store to build a missing index; without it only an
+    /// index already built is returned.
+    ///
+    /// An undirected pattern walks both sides, so it needs both indexes or
+    /// neither -- half an index would mean half the walk takes the fast path
+    /// and the accounting for self-loops stops lining up.
+    ///
+    /// **The halves the walk needs and the halves the close needs are
+    /// different questions.** Asking only the first meant a cyclic close whose
+    /// direction wanted the other half found an empty list, skipped its test,
+    /// and did nothing -- an optimisation that compiles, looks implemented,
+    /// and never runs. FinBench CR-4's middle hop is `Outgoing` and its close
+    /// needs `a`'s *incoming* list, which is precisely that case (#1090). So
+    /// the request is the union.
+    fn type_index_pair(&self, t: u16, store: &GraphStore, build: bool) -> Option<TypeIndexPair> {
+        let (want_out, want_in) = self.type_index_halves();
+        let fetch = |outgoing: bool| {
+            if build {
+                store.type_adjacency(t, outgoing)
+            } else {
+                store.type_adjacency_if_built(t, outgoing)
+            }
+        };
+        let out = if want_out { fetch(true) } else { None };
+        let inc = if want_in { fetch(false) } else { None };
+        // Usability is judged on what the *walk* needs: the close is an
+        // optimisation and its absence costs rows, never answers, so a
+        // missing close-half must not disable the walk's fast path.
+        let usable = match self.direction {
+            Direction::Outgoing => out.is_some(),
+            Direction::Incoming => inc.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        };
+        usable.then_some((out, inc))
+    }
 
     /// Enforce relationship isomorphism for this expand.
     ///
@@ -9316,14 +9439,19 @@ impl ExpandOperator {
         // label. Measured, that grows 10.2 -> 36.7 ns per candidate edge as the
         // label goes from 300k to 1.2M nodes — 35% of the whole traversal —
         // while the storage walk under it stays flat (#730).
-        let label_sets: Option<Vec<std::sync::Arc<Vec<u64>>>> =
+        //
+        // Since #2488 the set is the label index's own `NodeIdSet`, borrowed
+        // rather than cloned into a derived bitset: no hash, and no rebuild
+        // after a label changes. A dense label still answers from a bitset,
+        // one the set updates on every write rather than one rebuilt here.
+        let label_sets: Option<Vec<&crate::graph::NodeIdSet>> =
             if self.target_labels.is_empty() {
                 None
             } else {
                 Some(
                     self.target_labels
                         .iter()
-                        .map(|l| store.label_bitset(l))
+                        .map(|l| store.nodes_with_label(l))
                         .collect::<Option<Vec<_>>>()
                         .unwrap_or_default(),
                 )
@@ -9370,51 +9498,48 @@ impl ExpandOperator {
             _ => None,
         };
         self.rows_seen += 1;
-        if self.type_index.is_none() && self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS {
+        // The threshold is there so a small query does not pay for a build.
+        // An index an earlier query already built costs nothing to use, so it
+        // is taken from the first row. Waiting cost a cyclic close the most:
+        // without the index each candidate walks its whole adjacency to find
+        // the closing edge, and on LDBC BI-17 the 512 rows before the switch
+        // were 25% of the query (1.7 s -> 1.27 s at SF1, #2248).
+        let already_built = self.type_index.is_none()
+            && self.rows_seen <= Self::TYPE_INDEX_AFTER_ROWS
+            && single_type.is_some_and(|t| {
+                let (out, inc) = self.type_index_halves();
+                (!out || store.type_adjacency_if_built(t, true).is_some())
+                    && (!inc || store.type_adjacency_if_built(t, false).is_some())
+            });
+        if self.type_index.is_none()
+            && (already_built || self.rows_seen > Self::TYPE_INDEX_AFTER_ROWS)
+        {
             if let Some(t) = single_type {
-                // An undirected pattern walks both sides, so it needs both
-                // indexes or neither — half an index would mean half the walk
-                // takes the fast path and the accounting for self-loops below
-                // stops lining up.
-                //
-                // **The halves the walk needs and the halves the close needs
-                // are different questions.** This asked only the first, so a
-                // cyclic close whose direction wanted the other half found an
-                // empty list, skipped its test, and did nothing — an
-                // optimisation that compiles, looks implemented, and never
-                // runs. FinBench CR-4's middle hop is `Outgoing` and its close
-                // needs `a`'s *incoming* list, which is precisely that case
-                // (#1090). So the requirement is the union.
-                let (close_out, close_in) = match self.co_neighbour_var {
-                    None => (false, false),
-                    // The close runs `target -> co_var`, so an outgoing close
-                    // is proved by `co_var`'s incoming list.
-                    Some(_) => match self.co_neighbour_dir {
-                        Direction::Outgoing => (false, true),
-                        Direction::Incoming => (true, false),
-                        Direction::Both => (true, true),
-                    },
-                };
-                let want_out = !matches!(self.direction, Direction::Incoming) || close_out;
-                let want_in = !matches!(self.direction, Direction::Outgoing) || close_in;
-                let out = if want_out { store.type_adjacency(t, true) } else { None };
-                let inc = if want_in { store.type_adjacency(t, false) } else { None };
-                // Usability is still judged on what the *walk* needs: the
-                // close is an optimisation and its absence costs rows, never
-                // answers, so a missing close-half must not disable the walk's
-                // fast path.
-                let usable = match self.direction {
-                    Direction::Outgoing => out.is_some(),
-                    Direction::Incoming => inc.is_some(),
-                    Direction::Both => out.is_some() && inc.is_some(),
-                };
-                self.type_index = Some(if usable { Some((out, inc)) } else { None });
+                self.type_index = Some(self.type_index_pair(t, store, true));
             }
         }
         let typed = match (&self.type_index, single_type) {
             (Some(Some(pair)), Some(_)) => Some(pair.clone()),
+            // Below the threshold this expand does not *build* an index, but it
+            // must not ignore one an earlier query already paid for. A
+            // single-anchor expand -- LDBC IS3's `(p {id})-[:KNOWS]-(friend)`
+            // -- otherwise never reaches row 512, so it type-checked every
+            // incident edge of `p`, all types and both directions, while the
+            // exact `KNOWS` lists sat in the store (#1066). The variable-length
+            // expand has read a built index from its first walk since #1197.
+            //
+            // Peeked per input row and not kept in `type_index`: the store
+            // drops its indexes on every write, and an `Arc` held across rows
+            // would go on serving the edges as they were. A peek is two
+            // read-locked hash lookups, and a row reaching it is about to walk
+            // a whole adjacency list.
+            (None, Some(t)) => self.type_index_pair(t, store, false),
             _ => None,
         };
+        #[cfg(test)]
+        if single_type.is_some() && typed.is_none() {
+            EXPAND_UNINDEXED_ROWS.with(|c| c.set(c.get() + 1));
+        }
         // Borrowed, not copied. These returned `Vec` and reached it with
         // `.to_vec()`, so taking the type-index fast path allocated and
         // memcpy'd the node's entire neighbour list once per input record --
@@ -9456,8 +9581,24 @@ impl ExpandOperator {
         // The half the *closing segment* requires, not the half this expand
         // walks. `(c)-[:R]->(a)` is proved by `a`'s incoming list; `(c)<-[:R]-(a)`
         // by its outgoing one; an undirected close by either.
+        //
+        // The index answers the close only when it holds *every* half the
+        // close reads. `usable` judged the walk's halves, not these (#1090).
+        // This used to test the halves the wrong way round -- an outgoing
+        // close asked for the outgoing index -- which never showed while the
+        // only index this expand saw was one it built itself, with the close
+        // halves included. An index peeked from the store (#1066) can hold
+        // the walk's half alone: the inverted test then took the close from
+        // an empty list and dropped every closing edge, and an undirected
+        // close with one half would have pruned on that half alone.
+        let close_dir = self.co_neighbour_dir.clone();
+        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| match close_dir {
+            Direction::Outgoing => inc.is_some(),
+            Direction::Incoming => out.is_some(),
+            Direction::Both => out.is_some() && inc.is_some(),
+        });
         let co_lists: Vec<&[(NodeId, crate::graph::EdgeId)]> = match co_node {
-            Some(c) if typed.is_some() => {
+            Some(c) if close_via_index => {
                 let mut v: Vec<&[(NodeId, crate::graph::EdgeId)]> = Vec::new();
                 if !matches!(self.co_neighbour_dir, Direction::Outgoing) {
                     let l = out_of(&typed, c);
@@ -9478,10 +9619,20 @@ impl ExpandOperator {
         // The bound side of each target comparison, read once for this row
         // rather than once per edge. One that cannot be evaluated is dropped
         // here and left to the filter, which raises whatever it raises.
-        let comparisons: Vec<(&TargetComparison, Value)> = self
+        //
+        // The target's column is looked up by name here too, once per row: per
+        // candidate it was a string hash and compare, ~8% of LDBC BI-17 (#2248).
+        let comparisons: Vec<(
+            &TargetComparison,
+            Value,
+            Option<crate::graph::storage::columnar::ColumnId>,
+        )> = self
             .target_comparisons
             .iter()
-            .filter_map(|c| Some((c, eval_expression(&c.bound, record, store).ok()?)))
+            .filter_map(|c| {
+                let bound = eval_expression(&c.bound, record, store).ok()?;
+                Some((c, bound, store.node_columns.column_id(&c.property)))
+            })
             .collect();
         let keeps = |target: NodeId, eid: crate::graph::EdgeId| -> bool {
             // The induced-edge rule: the type and the far end in the view.
@@ -9516,7 +9667,7 @@ impl ExpandOperator {
                 Some(sets) if sets.len() < self.target_labels.len() => false,
                 Some(sets) => sets
                     .iter()
-                    .all(|s| GraphStore::bitset_contains(s, target)),
+                    .all(|s| s.contains(&target)),
             };
             if !label_ok {
                 return false;
@@ -9540,9 +9691,45 @@ impl ExpandOperator {
             // Read and compared exactly as the filter does -- `resolve_property`
             // is what `read_property` returns for a node -- so a row is dropped
             // here only when the filter would drop it too.
-            for (c, bound) in &comparisons {
-                let own =
-                    Value::Property(Value::NodeRef(target).resolve_property(&c.property, store));
+            for (c, bound, column) in &comparisons {
+                // What `resolve_property` returns for a node: the column value,
+                // else the row's (`GraphStore::node_property`), else null.
+                let own = match column {
+                    Some(id) => {
+                        let v = store.node_columns.get_by_id(*id, target.as_u64() as usize);
+                        if v.is_null() {
+                            store
+                                .get_node(target)
+                                .and_then(|n| n.get_property(&c.property).cloned())
+                                .unwrap_or(PropertyValue::Null)
+                        } else {
+                            v
+                        }
+                    }
+                    None => Value::NodeRef(target).resolve_property(&c.property, store),
+                };
+                // Two integers -- every LDBC id -- compare directly; anything
+                // else goes through `eval_binary_op` exactly as before.
+                if let (PropertyValue::Integer(o), Value::Property(PropertyValue::Integer(b))) =
+                    (&own, bound)
+                {
+                    let (l, r) = if c.target_on_left { (*o, *b) } else { (*b, *o) };
+                    let holds = match c.op {
+                        BinaryOp::Lt => Some(l < r),
+                        BinaryOp::Le => Some(l <= r),
+                        BinaryOp::Gt => Some(l > r),
+                        BinaryOp::Ge => Some(l >= r),
+                        BinaryOp::Eq => Some(l == r),
+                        BinaryOp::Ne => Some(l != r),
+                        _ => None,
+                    };
+                    match holds {
+                        Some(false) => return false,
+                        Some(true) => continue,
+                        None => {}
+                    }
+                }
+                let own = Value::Property(own);
                 let (l, r) = if c.target_on_left {
                     (own, bound.clone())
                 } else {
@@ -9575,13 +9762,7 @@ impl ExpandOperator {
         // other and relationship isomorphism applies to it. A self-loop on the
         // closing node sits in both of its lists and is taken once (#640).
         let fused = self.fused_close.is_some();
-        let close_dir = self.co_neighbour_dir.clone();
-        // The index answers the close only when it holds the half the close
-        // reads. `usable` above judged the walk's halves, not these (#1090).
-        let close_via_index = typed.as_ref().is_some_and(|(out, inc)| {
-            (matches!(close_dir, Direction::Incoming) || out.is_some())
-                && (matches!(close_dir, Direction::Outgoing) || inc.is_some())
-        });
+        // `close_via_index` is resolved with `co_lists` above.
         let closing_edges = |target: NodeId, eid: crate::graph::EdgeId, out: &mut Vec<crate::graph::EdgeId>| {
             out.clear();
             let Some(c) = co_node else { return };
@@ -12655,9 +12836,16 @@ impl AggregatorState {
 /// 1.6 MB for the 3-hop, whatever the row count, and is still large enough
 /// that the per-batch costs -- a
 /// `Vec`, a call through the operator tree, the parallel record build in a
-/// scan, which starts at 1,024 rows -- stay amortised. The deadline is checked
-/// every ten batches, so it is now checked every 40,960 rows rather than every
-/// 655,360.
+/// scan, which starts at 1,024 rows -- stay amortised.
+///
+/// A sort and a `WITH` barrier hold their whole input too, and pull it in
+/// batches of this size as well (#2273). The deadline is checked after every
+/// batch -- it was every tenth in an aggregate and never in a sort -- because
+/// a batch is built in full before its consumer sees it: a query under a time
+/// limit built 65,536 expanded rows, most of a 59 MB sort, before anything
+/// could stop it. At 4,096 rows a batch is a few hundred microseconds of work
+/// in release, so an expired deadline stops the query with one batch built
+/// rather than its whole intermediate.
 const AGGREGATE_BATCH_ROWS: usize = 4096;
 
 /// Aggregate operator: GROUP BY + Aggregations
@@ -12821,7 +13009,8 @@ impl PhysicalOperator for AggregateOperator {
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         if !self.executed {
             let mut rows = Vec::new();
-            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, 65536)? {
+            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 rows.extend(batch.records);
             }
             self.input = Box::new(MaterializedOperator::new(rows));
@@ -13059,13 +13248,8 @@ impl AggregateOperator {
         let mut groups: rustc_hash::FxHashMap<IdentityKey, Vec<AggregatorState>> =
             rustc_hash::FxHashMap::default();
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 {
-                check_deadline()?;
-            }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 let key = IdentityKey::of(record.get(var));
                 let states = groups.entry(key).or_insert_with(|| {
@@ -13167,11 +13351,8 @@ impl AggregateOperator {
         // Probing first means the allocation happens once per group.
         let mut scratch: Vec<Value> = Vec::with_capacity(self.group_by.len());
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 scratch.clear();
                 for reader in key_readers.iter_mut() {
@@ -13230,11 +13411,8 @@ impl AggregateOperator {
 
         let all_simple_count = Self::all_simple_count(&self.aggregates);
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
             for record in batch.records {
                 let key = key_reader.read(&record, store)?;
 
@@ -13287,11 +13465,8 @@ impl AggregateOperator {
         let mut readers: Vec<RowReader> =
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
 
-        let batch_size = AGGREGATE_BATCH_ROWS;
-        let mut batch_count = 0u64;
-        while let Some(batch) = self.input.next_batch(store, batch_size)? {
-            batch_count += 1;
-            if batch_count % 10 == 0 { check_deadline()?; }
+        while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+            check_deadline()?;
 
             if all_simple_count {
                 // Ultra-fast: just count rows
@@ -13895,23 +14070,20 @@ impl AdjacencyCountAggregateOperator {
         // O(degree) rather than O(1), which is what a correct answer costs --
         // and still cheaper than materialising a row per edge.
         //
-        // The probe reads the **dense label bitset**, not the label's
-        // `HashSet<NodeId>` (#1812). It is one membership test per edge
-        // walked, so the probe's own cost is multiplied by the edge count:
-        // `label_index` is a `std::collections::HashSet`, whose hasher is
-        // SipHash, and at a billion edges that hash *is* the query. The bitset
-        // is a shift and a mask over a cached `Arc<Vec<u64>>`, it is the same
+        // The probe reads the label's `NodeIdSet`, never a hash set (#1812,
+        // #2488). It is one membership test per edge walked, so the probe's
+        // own cost is multiplied by the edge count: a SipHash'd `HashSet`
+        // probe at a billion edges *is* the query. On a dense label the set
+        // answers from a plain bitset kept in step with its bitmap, a shift
+        // and a mask; on a sparse one, from the bitmap. It is the same
         // structure the expand's membership test and `node_ids_by_label`
-        // already read, and it carries the same contract -- `None` means no
-        // node carries the label, which matches nothing, not "no label
-        // required" (#520). It is fetched once per grouped node, outside the
-        // walk, so the lock and the `Arc` clone are charged per node rather
-        // than per edge.
-        let Some(members) = store.label_bitset(label) else {
+        // read, and it carries the same contract -- `None` means no node
+        // carries the label, which matches nothing, not "no label required"
+        // (#520). It is fetched once per grouped node, outside the walk.
+        let Some(members) = store.nodes_with_label(label) else {
             // No node carries the label, so nothing matches.
             return 0;
         };
-        let members = members.as_slice();
         // `Some(&[])` matches no edge; a wildcard would be `None`, which is not
         // what an unknown edge type means (#520).
         let type_ids: Vec<u16> = store.edge_type_id(&self.edge_type).into_iter().collect();
@@ -13921,26 +14093,26 @@ impl AdjacencyCountAggregateOperator {
         match self.direction {
             Direction::Outgoing => {
                 store.for_each_outgoing_neighbor(node_id, filter, |target, _| {
-                    if GraphStore::bitset_contains(members, target) {
+                    if members.contains(&target) {
                         count += 1;
                     }
                 });
             }
             Direction::Incoming => {
                 store.for_each_incoming_neighbor(node_id, filter, |source, _| {
-                    if GraphStore::bitset_contains(members, source) {
+                    if members.contains(&source) {
                         count += 1;
                     }
                 });
             }
             Direction::Both => {
                 store.for_each_outgoing_neighbor(node_id, filter, |target, _| {
-                    if GraphStore::bitset_contains(members, target) {
+                    if members.contains(&target) {
                         count += 1;
                     }
                 });
                 store.for_each_incoming_neighbor(node_id, filter, |source, _| {
-                    if GraphStore::bitset_contains(members, source) {
+                    if members.contains(&source) {
                         count += 1;
                     }
                 });
@@ -14428,6 +14600,14 @@ impl<'s> SortKey<'s> {
             SortKey::Heap(parts) => parts,
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Rows a single-type `ExpandOperator` walked without the type index. A
+    /// test of *when* the index is taken cannot see it in the answer, which is
+    /// the same either way.
+    static EXPAND_UNINDEXED_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -15040,7 +15220,7 @@ impl SortOperator {
         // row and sort the resulting keys, rather than re-evaluating both
         // sides inside the comparator on every one of the ~n·log₂(n)
         // comparisons (#518).
-        let batch_size = 65536;
+        let batch_size = AGGREGATE_BATCH_ROWS;
         let bound = self.limit_hint;
 
         // With a bound, the buffer is trimmed back to k whenever it grows
@@ -15093,6 +15273,7 @@ impl SortOperator {
             let mut keys: Vec<SortKey<'_>> = Vec::new();
             let mut rows: Vec<Record> = Vec::new();
             while let Some(batch) = self.input.next_batch(store, batch_size)? {
+                check_deadline()?;
                 keys.reserve(batch.records.len());
                 rows.reserve(batch.records.len());
                 let mut known = known_values(&mut self.input, batch.records.len());
@@ -15102,6 +15283,9 @@ impl SortOperator {
                     rows.push(record);
                 }
             }
+            // Once more before ordering: the sort and the reordered copy of the
+            // rows are the last allocations of this operator.
+            check_deadline()?;
             let sort_items = &self.sort_items;
             // With an early-stopping consumer above -- `DISTINCT ... ORDER BY ...
             // LIMIT k`, whose limit cannot pass the Distinct (#522) -- order only
@@ -15160,6 +15344,7 @@ impl SortOperator {
         let mut keyed: Vec<(SortKey<'_>, usize, Record)> = Vec::new();
         let mut seq = 0usize;
         while let Some(batch) = self.input.next_batch(store, pull)? {
+            check_deadline()?;
             let mut known = known_values(&mut self.input, batch.records.len());
             for record in batch.records {
                 let r = retained_key.zip(known.next().flatten());
@@ -16691,18 +16876,12 @@ impl PhysicalOperator for CreateNodeOperator {
             // WithSkipLimit1 [1], WithSkipLimit2 [2]).
             let mut scope = Record::new();
             for (labels, properties, variable, property_exprs) in &self.nodes_to_create {
-                // The whole label set at once, which for `CREATE ({...})` is
-                // empty. Passing a "primary" label meant an unlabelled node was
-                // created with `Label("")` (#625).
-                // Refused before the node exists, not after it fails to persist: a
-                // quota breach is a rejected write, not a durability failure (#1483).
-                store.admit_node().map_err(write_error)?;
-                let node_id = store.create_node_with_labels(labels.iter().cloned());
-
                 // With no input row, only the nodes this CREATE has made so far are
                 // bound. Anything else a value refers to is an error rather than a
                 // silent null -- quietly storing nothing for a property is the failure
-                // this check exists to remove.
+                // this check exists to remove. Evaluated before the node exists: the
+                // node being created is not in `scope`, so nothing here can read it,
+                // and the values decide whether a node is created at all (#2176).
                 let mut evaluated: HashMap<String, PropertyValue> = HashMap::new();
                 if let Some(exprs) = property_exprs {
                     for (key, expr) in exprs {
@@ -16711,7 +16890,6 @@ impl PhysicalOperator for CreateNodeOperator {
                                 evaluated.insert(key.clone(), p);
                             }
                             None => {
-                                let _ = store.delete_node(tenant_id, node_id);
                                 return Err(ExecutionError::RuntimeError(format!(
                                     "CREATE property `{key}` refers to a variable that is not bound here; bind it first with MATCH, WITH or UNWIND"
                                 )));
@@ -16719,6 +16897,26 @@ impl PhysicalOperator for CreateNodeOperator {
                         }
                     }
                 }
+
+                // A key held under an `onDuplicate: 'update'` constraint: the
+                // holder is updated and bound in place of a new node (#2176).
+                if let Some(node_id) =
+                    create_as_update(store, tenant_id, labels, properties, &evaluated)?
+                {
+                    if let Some(v) = variable {
+                        scope.bind(v.clone(), Value::NodeRef(node_id));
+                    }
+                    self.created_nodes.push((node_id, variable.clone()));
+                    continue;
+                }
+
+                // The whole label set at once, which for `CREATE ({...})` is
+                // empty. Passing a "primary" label meant an unlabelled node was
+                // created with `Label("")` (#625).
+                // Refused before the node exists, not after it fails to persist: a
+                // quota breach is a rejected write, not a durability failure (#1483).
+                store.admit_node().map_err(write_error)?;
+                let node_id = store.create_node_with_labels(labels.iter().cloned());
 
                 // Set properties using store.set_node_property to trigger indexing
                 for (key, value) in properties.iter().chain(evaluated.iter()) {
@@ -17195,12 +17393,28 @@ impl PhysicalOperator for CompositeCreateIndexOperator {
 pub struct CreateConstraintOperator {
     label: Label,
     property: String,
+    on_duplicate: Option<crate::query::ast::OnDuplicate>,
     executed: bool,
 }
 
 impl CreateConstraintOperator {
     pub fn new(label: Label, property: String) -> Self {
-        Self { label, property, executed: false }
+        Self {
+            label,
+            property,
+            on_duplicate: None,
+            executed: false,
+        }
+    }
+
+    /// `OPTIONS {onDuplicate: ...}` from the DDL (#2176). `None` leaves an
+    /// existing constraint's mode alone.
+    pub fn with_on_duplicate(
+        mut self,
+        on_duplicate: Option<crate::query::ast::OnDuplicate>,
+    ) -> Self {
+        self.on_duplicate = on_duplicate;
+        self
     }
 }
 
@@ -17223,6 +17437,15 @@ impl PhysicalOperator for CreateConstraintOperator {
         store
             .create_unique_constraint(&self.label, &self.property)
             .map_err(ExecutionError::RuntimeError)?;
+        if let Some(mode) = self.on_duplicate {
+            store
+                .set_unique_constraint_on_duplicate(
+                    &self.label,
+                    &self.property,
+                    mode == crate::query::ast::OnDuplicate::Update,
+                )
+                .map_err(ExecutionError::RuntimeError)?;
+        }
 
         self.executed = true;
         Ok(Some(Record::new()))
@@ -17239,7 +17462,14 @@ impl PhysicalOperator for CreateConstraintOperator {
     fn describe(&self) -> OperatorDescription {
         OperatorDescription {
             name: "CreateConstraint".to_string(),
-            details: format!("UNIQUE :{}({})", self.label.as_str(), self.property),
+            details: match self.on_duplicate {
+                Some(crate::query::ast::OnDuplicate::Update) => format!(
+                    "UNIQUE :{}({}) ON DUPLICATE UPDATE",
+                    self.label.as_str(),
+                    self.property
+                ),
+                _ => format!("UNIQUE :{}({})", self.label.as_str(), self.property),
+            },
             children: Vec::new(),
         }
     }
@@ -18490,13 +18720,10 @@ impl PhysicalOperator for MatchCreateEdgeOperator {
                 // edge wiring below then treats it exactly like a matched variable.
                 let mut record = record;
                 for (handle, labels, properties, property_exprs) in &self.nodes_to_create {
-                    // Refused before the node exists, not after it fails to persist: a
-                    // quota breach is a rejected write, not a durability failure (#1483).
-                    store.admit_node().map_err(write_error)?;
-                    let node_id = store.create_node_with_labels(labels.iter().cloned());
                     // Non-literal property values (`{id: row.id}`) are evaluated against
                     // this row, so each created node gets the value belonging to its own
-                    // match rather than a constant.
+                    // match rather than a constant. Before the node exists, because the
+                    // values decide whether one is created (#2176).
                     let mut evaluated: HashMap<String, PropertyValue> = HashMap::new();
                     if let Some(exprs) = property_exprs {
                         for (key, expr) in exprs {
@@ -18515,6 +18742,21 @@ impl PhysicalOperator for MatchCreateEdgeOperator {
                             evaluated.insert(key.clone(), pv);
                         }
                     }
+                    // A key held under an `onDuplicate: 'update'` constraint: the
+                    // holder is updated and bound for this row (#2176).
+                    if let Some(node_id) =
+                        create_as_update(store, tenant_id, labels, properties, &evaluated)?
+                    {
+                        if let Some(node) = store.get_node(node_id) {
+                            record
+                                .bind(handle.clone(), Value::Node(node_id, Box::new(node.clone())));
+                        }
+                        continue;
+                    }
+                    // Refused before the node exists, not after it fails to persist: a
+                    // quota breach is a rejected write, not a durability failure (#1483).
+                    store.admit_node().map_err(write_error)?;
+                    let node_id = store.create_node_with_labels(labels.iter().cloned());
                     for (key, value) in properties.iter().chain(evaluated.iter()) {
                         if let Err(e) = store.set_node_property(tenant_id, node_id, key.clone(), value.clone())
                         {
@@ -19080,6 +19322,9 @@ pub struct AlgorithmOperator {
     /// for is refused instead of silently ignored. A `Cell` because the view
     /// is handed out from `&self`.
     projection_used: std::cell::Cell<bool>,
+    /// Called as `gds.<name>.mutate`: answer with GDS's one summary row
+    /// rather than the per-node rows (ALGO-06, #2263).
+    gds_mutate_summary: bool,
 }
 
 /// The graph an algorithm runs on: built for this call, or a named projection's.
@@ -19169,7 +19414,14 @@ impl AlgorithmOperator {
 
     pub fn new(name: String, args: Vec<crate::query::ast::Expression>) -> Self {
         Self { name, args, results: Vec::new(), current: 0, executed: false,
-               aliases: Vec::new(), projection_used: std::cell::Cell::new(false) }
+               aliases: Vec::new(), projection_used: std::cell::Cell::new(false),
+               gds_mutate_summary: false }
+    }
+
+    /// Answer as `gds.<name>.mutate` does: one summary row (ALGO-06, #2263).
+    pub fn with_gds_mutate_summary(mut self) -> Self {
+        self.gds_mutate_summary = true;
+        self
     }
 
     /// Record the `YIELD` aliases so the produced records carry them.
@@ -19188,6 +19440,13 @@ impl AlgorithmOperator {
     /// they all bind their own column names and every one of them would have to
     /// remember. A rename at the single point they converge on cannot be
     /// forgotten by the next algorithm added.
+    /// The next result row, if any, moving past it.
+    fn next_result(&mut self) -> Option<Record> {
+        let record = self.results.get(self.current).cloned()?;
+        self.current += 1;
+        Some(record)
+    }
+
     fn apply_yield_aliases(&mut self) {
         if self.aliases.is_empty() {
             return;
@@ -19293,6 +19552,16 @@ impl AlgorithmOperator {
     /// `CALL algo.pageRank({graph: 'social'})`.
     pub const GRAPH_KEY: &'static str = "graph";
 
+    /// The config key that asks an algorithm to keep its result in the graph
+    /// projection it ran on, and nowhere else: GDS's mutate mode (ALGO-06,
+    /// #2263). `CALL algo.pageRank({graph: 'social', mutateProperty: 'rank'})`.
+    pub const MUTATE_PROPERTY_KEY: &'static str = "mutateProperty";
+
+    /// The procedure that reads a mutated property back out of a projection:
+    /// `CALL algo.graph.nodeProperty('social', 'rank') YIELD node, value`.
+    /// Not an algorithm, so it is not in the catalogue; matched on the
+    /// canonical name before dispatch.
+    const PROJECTION_NODE_PROPERTY: &'static str = "graph.nodeproperty";
     /// The config key that keeps an algorithm's state with the graph between
     /// calls and updates it from what was added (ALGO-14, #1697):
     /// `CALL algo.pageRank({incremental: true})`. Read by `algo.pageRank`,
@@ -19383,6 +19652,13 @@ impl AlgorithmOperator {
         ("contaminationcheck", "it compares node text properties, which a projection does not keep"),
         ("or.constrainedshortestpath", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
         ("or.shortestpathwithconstraints", "it reads two relationship properties, a cost and a resource, and a projection keeps one weight"),
+        ("or.remediationcut", "it reads a cost on nodes as well as on relationships, and a projection keeps neither node properties nor which relationships have no cost"),
+        ("or.facilitylocation", "it reads labelled nodes and their properties, which a projection does not keep"),
+        ("or.pmedian", "it reads labelled nodes and their properties, which a projection does not keep"),
+        ("or.setcover", "it reads labelled nodes and their properties, which a projection does not keep"),
+        ("or.maxcoverage", "it reads labelled nodes and their properties, which a projection does not keep"),
+        ("or.assignment", "it reads labelled nodes and relationship properties, which a projection does not keep"),
+        ("or.mincostflow", "it reads node supplies and two relationship properties, which a projection does not keep"),
     ];
 
     /// The projection `graph` names, or `None` when the call names none.
@@ -19505,6 +19781,10 @@ impl AlgorithmOperator {
     pub fn call_writes(name: &str, args: &[Expression]) -> bool {
         (Self::procedure_is_mutating(name) && !Self::embedding_streams(name, args))
             || Self::config_has_key(args, Self::WRITE_PROPERTY_KEY)
+            // Mutate changes no data, but it changes a projection that later
+            // queries read, as `REFRESH GRAPH PROJECTION` does, and takes the
+            // same path.
+            || Self::config_has_key(args, Self::MUTATE_PROPERTY_KEY)
     }
 
     /// Whether any literal config map among `args` holds `key`.
@@ -19625,6 +19905,181 @@ impl AlgorithmOperator {
         }
     }
 
+    /// The projection, property and column for a mutate-mode call; `None`
+    /// when it is not one.
+    ///
+    /// Refused before anything runs when it cannot be honoured: a
+    /// `mutateProperty` that is not a non-empty string, no `graph` to keep it
+    /// in (mutate is projection-only, so without one there is nowhere for it
+    /// to go), `writeProperty` alongside it (two modes at once), a GDS
+    /// `.stream` call, and an algorithm with no one value per node.
+    fn mutate_plan(&self) -> ExecutionResult<Option<(String, String, &'static str)>> {
+        if Self::procedure_is_mutating(&self.name) {
+            // fastRP, node2vec and or.solve write the store by design. The key
+            // is allowed for every algorithm, so without this it would be
+            // accepted here and quietly ignored.
+            if Self::config_has_key(&self.args, Self::MUTATE_PROPERTY_KEY) {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{} does not support `{}`: it writes its result to the nodes in the store, \
+                     not into a projection",
+                    self.name,
+                    Self::MUTATE_PROPERTY_KEY
+                )));
+            }
+            return Ok(None);
+        }
+        let config_string = |key: &str| -> ExecutionResult<Option<String>> {
+            let mut found = None;
+            for arg in &self.args {
+                if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                    match m.get(key) {
+                        None => {}
+                        Some(PropertyValue::String(p)) if !p.trim().is_empty() => {
+                            found = Some(p.clone())
+                        }
+                        Some(other) => {
+                            return Err(ExecutionError::bad_argument(format!(
+                                "{}: `{key}` must be a non-empty name, got {other:?}",
+                                self.name
+                            )))
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        };
+        let Some(property) = config_string(Self::MUTATE_PROPERTY_KEY)? else {
+            return Ok(None);
+        };
+        let Some(graph) = config_string(Self::GRAPH_KEY)? else {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `{}` keeps the result in a graph projection, and no projection is named. \
+                 Add `{}: '<name>'` (CREATE GRAPH PROJECTION makes one), or use `{}` to store \
+                 it on the nodes instead.",
+                self.name,
+                Self::MUTATE_PROPERTY_KEY,
+                Self::GRAPH_KEY,
+                Self::WRITE_PROPERTY_KEY
+            )));
+        };
+        if Self::config_has_key(&self.args, Self::WRITE_PROPERTY_KEY) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: `{}` and `{}` are two modes; pick one. `{}` stores the result on the nodes, \
+                 `{}` only in the projection.",
+                self.name,
+                Self::WRITE_PROPERTY_KEY,
+                Self::MUTATE_PROPERTY_KEY,
+                Self::WRITE_PROPERTY_KEY,
+                Self::MUTATE_PROPERTY_KEY
+            )));
+        }
+        let lower = self.name.to_lowercase();
+        if lower.starts_with("gds.") && lower.ends_with(&format!(".{}", Self::GDS_STREAMING_MODE)) {
+            return Err(ExecutionError::bad_argument(format!(
+                "`{}` is a stream call, and GDS's stream mode does not mutate. Call \
+                 `gds.{}.mutate` or `algo.{}` with `{}`.",
+                self.name,
+                Self::canonical_name(&self.name),
+                Self::canonical_name(&self.name),
+                Self::MUTATE_PROPERTY_KEY
+            )));
+        }
+        match Self::write_back_column(&Self::canonical_name(&self.name)) {
+            Some(column) => Ok(Some((graph, property, column))),
+            None => Err(ExecutionError::bad_argument(format!(
+                "{} does not support `{}`: it does not return one value per node, so there is \
+                 no value for each node of the projection to hold.",
+                self.name,
+                Self::MUTATE_PROPERTY_KEY
+            ))),
+        }
+    }
+
+    /// Keep each result row's `column` value in projection `graph` as its
+    /// node property `property`. The store is not touched.
+    ///
+    /// The same per-row checks as `write_back`: every row names a node, has
+    /// the column, holds a property value, and no node appears twice.
+    fn mutate(&self, store: &GraphStore, graph: &str, property: &str, column: &str) -> ExecutionResult<()> {
+        let mut values = std::collections::BTreeMap::new();
+        for record in &self.results {
+            let id = match record.get("node") {
+                Some(Value::Node(id, _)) | Some(Value::NodeRef(id)) => *id,
+                _ => {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "{}: a result row has no `node` to keep `{property}` for",
+                        self.name
+                    )))
+                }
+            };
+            let value = match record.get(column) {
+                Some(Value::Property(p)) => p.clone(),
+                Some(Value::Null) => PropertyValue::Null,
+                None => {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "{}: a result row has no `{column}` column to keep as `{property}`",
+                        self.name
+                    )))
+                }
+                Some(other) => {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "{}: `{column}` is not a property value ({other:?}), so it cannot be \
+                         kept as `{property}`",
+                        self.name
+                    )))
+                }
+            };
+            if values.insert(id.as_u64(), value).is_some() {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "{}: node {} appears in two result rows, so `{property}` has no single \
+                     value to hold",
+                    self.name,
+                    id.as_u64()
+                )));
+            }
+        }
+        store
+            .graph_projections
+            .mutate(graph, property, values)
+            .map(|_| ())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))
+    }
+
+    /// `algo.graph.nodeProperty(graph, property)`: a node property mutate mode
+    /// kept in a projection, one row per node, in node id order. A node
+    /// deleted from the store since has no row: there is nothing to bind.
+    fn execute_projection_node_property(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let call = "algo.graph.nodeProperty";
+        let names: Vec<String> = self
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                Expression::Literal(PropertyValue::String(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        if self.args.len() != 2 || names.len() != 2 {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call} takes (graph, property): the projection's name and the property a \
+                 `{}` call kept in it, both strings",
+                Self::MUTATE_PROPERTY_KEY
+            )));
+        }
+        let values = store
+            .graph_projections
+            .node_property(&names[0], &names[1])
+            .map_err(|e| ExecutionError::bad_argument(format!("{call}: {e}")))?;
+        for (&id, value) in values.iter() {
+            let nid = NodeId::new(id);
+            let Some(node) = store.get_node(nid) else { continue };
+            let mut rec = Record::new();
+            rec.bind("node".to_string(), Value::Node(nid, Box::new(node.clone())));
+            rec.bind("value".to_string(), Value::Property(value.clone()));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
     /// Store each result row's `column` value on its node as `property`.
     ///
     /// Runs after the algorithm has finished, so the result is computed from
@@ -19730,6 +20185,7 @@ impl AlgorithmOperator {
                     .keys()
                     .filter(|k| {
                         k.as_str() != Self::WRITE_PROPERTY_KEY
+                            && k.as_str() != Self::MUTATE_PROPERTY_KEY
                             && k.as_str() != Self::GRAPH_KEY
                             && !allowed.contains(&k.as_str())
                     })
@@ -19749,10 +20205,8 @@ impl AlgorithmOperator {
                         },
                         allowed.join(", "),
                         if unknown.iter().any(|k| k.starts_with("mutate")) {
-                            " `mutate` mode writes the result into a graph projection, and a \
-                             projection cannot hold a written property yet (ALGO-06); \
-                             `writeProperty` stores the result on the nodes instead, and \
-                             `graph` runs the algorithm on a projection."
+                            " Mutate mode's key is `mutateProperty`, with `graph` naming the \
+                             projection to keep the result in."
                         } else {
                             ""
                         },
@@ -19949,8 +20403,11 @@ impl AlgorithmOperator {
 
         // Build view and run WCC
         let view = self.view(store, label.as_deref(), edge_type.as_deref(), None)?;
-        let result = crate::algo::weakly_connected_components(&view);
-        self.push_component_rows(store, result.node_component)
+        // Labels by dense index: the rows are built straight from them, so
+        // the two maps `weakly_connected_components` returns are not built.
+        let labels = crate::algo::weakly_connected_component_labels(&view);
+        let rows = labels.into_iter().enumerate().map(|(i, c)| (view.index_to_node[i], c));
+        self.push_component_rows(store, rows)
     }
 
     /// One `(node, componentId)` row per node, by component then node id.
@@ -21447,6 +21904,444 @@ impl AlgorithmOperator {
             let mut rec = Record::new();
             self.bind_node(store, &mut rec, "node", id);
             rec.bind("step".to_string(), Value::Property(PropertyValue::Integer(i as i64)));
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.graphRag({query, label, property, strategy, ...})`, also
+    /// `algo.retrieve` -- GraphRAG retrieval in one call (AI-07, #1702).
+    ///
+    /// Composes the four things a GraphRAG pipeline used to stitch together
+    /// outside the engine:
+    ///
+    /// 1. **Vector search** for the `k` nodes of `:label` whose `property`
+    ///    is nearest `query` (the seeds), with the index's own similarity;
+    /// 2. **Hierarchy**: `hierarchy` and `under` keep the seeds to the subtree
+    ///    under one node of a hierarchy index;
+    /// 3. **Time**: `timeProperty` with `since` and/or `until` keeps every
+    ///    node -- seed or reached -- to that window, and the walk does not pass
+    ///    through a node outside it;
+    /// 4. **Graph expansion** by `strategy` (`local`, `global`, `drift`; see
+    ///    `samyama_graph_algorithms::graphrag`), over `edgeType` if given.
+    ///
+    /// One row per retrieved node: `node, score, hops, seed, community, path`,
+    /// highest score first. The question arrives as an embedding: the engine
+    /// does not call a model, so the same call gives the same rows.
+    fn execute_graphrag(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use samyama_graph_algorithms::graphrag::{RetrievalConfig, Seed, Strategy};
+        const DEFAULT_K: i64 = 5;
+        const DEFAULT_HOPS: i64 = 2;
+        const DEFAULT_DECAY: f64 = 0.5;
+        const DEFAULT_COMMUNITIES: i64 = 3;
+        const DEFAULT_LIMIT: i64 = 50;
+        /// Past this the walk covers most of any real graph from every seed;
+        /// a caller asking for more has made a mistake worth reporting.
+        const MAX_HOPS: i64 = 10;
+        /// A seed costs a walk; this bounds the work one call can ask for.
+        const MAX_SEEDS: i64 = 1000;
+        /// Louvain's pass limit, as `algo.louvain` uses it.
+        const LOUVAIN_PASSES: usize = 20;
+        let call = self.name.clone();
+        Self::reject_unknown_config_keys(
+            &self.args,
+            &call,
+            &[
+                "communities", "decay", "edgeType", "hierarchy", "hops", "k", "label", "limit", "property",
+                "query", "since", "strategy", "timeProperty", "under", "until",
+            ],
+        )?;
+        let mut config: std::collections::HashMap<String, PropertyValue> = std::collections::HashMap::new();
+        for arg in &self.args {
+            match arg {
+                Expression::Literal(PropertyValue::Map(m)) => config.extend(m.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                _ => {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "{call}: takes one config map, e.g. {{query: [..], label: 'Chunk', property: 'embedding'}}"
+                    )))
+                }
+            }
+        }
+        let bad = |key: &str, want: &str, got: &PropertyValue| {
+            ExecutionError::bad_argument(format!("{call}: `{key}` must be {want}, got {got:?}"))
+        };
+        let string = |key: &str| -> ExecutionResult<Option<String>> {
+            match config.get(key) {
+                None => Ok(None),
+                Some(PropertyValue::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+                Some(other) => Err(bad(key, "a non-empty string", other)),
+            }
+        };
+        let integer = |key: &str, default: i64, min: i64, max: i64| -> ExecutionResult<i64> {
+            match config.get(key) {
+                None => Ok(default),
+                Some(PropertyValue::Integer(i)) if (min..=max).contains(i) => Ok(*i),
+                Some(other) => Err(bad(key, &format!("an integer from {min} to {max}"), other)),
+            }
+        };
+        let number = |key: &str| -> ExecutionResult<Option<f64>> {
+            match config.get(key) {
+                None => Ok(None),
+                Some(PropertyValue::Integer(i)) => Ok(Some(*i as f64)),
+                Some(PropertyValue::Float(f)) if f.is_finite() => Ok(Some(*f)),
+                Some(other) => Err(bad(key, "a finite number", other)),
+            }
+        };
+
+        let query: Vec<f32> = match config.get("query") {
+            Some(PropertyValue::Vector(v)) if !v.is_empty() => v.clone(),
+            Some(PropertyValue::Array(items)) if !items.is_empty() => items
+                .iter()
+                .map(|x| match x {
+                    PropertyValue::Float(f) if f.is_finite() => Ok(*f as f32),
+                    PropertyValue::Integer(i) => Ok(*i as f32),
+                    other => Err(bad("query", "a list of numbers (the question's embedding)", other)),
+                })
+                .collect::<ExecutionResult<_>>()?,
+            Some(other) => return Err(bad("query", "a non-empty list of numbers (the question's embedding)", other)),
+            None => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: `query` is required: the question's embedding, as a list of numbers. \
+                     The engine does not embed text; embed the question with the model that \
+                     embedded `property`."
+                )))
+            }
+        };
+        let (Some(label), Some(property)) = (string("label")?, string("property")?) else {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: `label` and `property` are required: the vector index to search, \
+                 e.g. {{label: 'Chunk', property: 'embedding'}}"
+            )));
+        };
+        let strategy_name = string("strategy")?.unwrap_or_else(|| Strategy::NAMES[0].to_string());
+        let strategy = Strategy::parse(&strategy_name).ok_or_else(|| {
+            ExecutionError::bad_argument(format!(
+                "{call}: unknown strategy `{strategy_name}`; use one of {}",
+                Strategy::NAMES.map(|s| format!("`{s}`")).join(", ")
+            ))
+        })?;
+        let k = integer("k", DEFAULT_K, 1, MAX_SEEDS)? as usize;
+        let hops = integer("hops", DEFAULT_HOPS, 0, MAX_HOPS)? as usize;
+        let communities = integer("communities", DEFAULT_COMMUNITIES, 1, i64::MAX)? as usize;
+        let limit = integer("limit", DEFAULT_LIMIT, 1, i64::MAX)? as usize;
+        let decay = number("decay")?.unwrap_or(DEFAULT_DECAY);
+        if !(decay > 0.0 && decay <= 1.0) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: `decay` must be above 0 and at most 1, got {decay}"
+            )));
+        }
+        let edge_type = string("edgeType")?;
+
+        // The time window, read off each node. A node without the property,
+        // or with one that is not a time, is outside any window: "facts from
+        // 2024 on" does not include facts with no date.
+        let time_property = string("timeProperty")?;
+        let (since, until) = (number("since")?, number("until")?);
+        if time_property.is_some() != (since.is_some() || until.is_some()) {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: `timeProperty` and a bound (`since`, `until` or both) go together: \
+                 one names what to compare, the other what to compare it with"
+            )));
+        }
+        let in_window = |id: NodeId| -> bool {
+            let Some(prop) = &time_property else { return true };
+            let t = match store.node_property(id, prop) {
+                Some(PropertyValue::Integer(i)) => i as f64,
+                Some(PropertyValue::Float(f)) => f,
+                Some(PropertyValue::DateTime(ms)) => ms as f64,
+                Some(PropertyValue::Date(days)) => days as f64,
+                _ => return false,
+            };
+            since.is_none_or(|s| t >= s) && until.is_none_or(|u| t <= u)
+        };
+
+        // Seeds, restricted to a hierarchy subtree when one is named.
+        let hierarchy = string("hierarchy")?;
+        let under = match config.get("under") {
+            None => None,
+            Some(PropertyValue::Integer(i)) if *i >= 0 => Some(NodeId::new(*i as u64)),
+            Some(other) => return Err(bad("under", "a node id", other)),
+        };
+        let seeds = match (&hierarchy, under) {
+            (None, None) => store.vector_search_where(&label, &property, &query, k, None, in_window),
+            (Some(name), Some(root)) => {
+                let entry = store.hierarchy_index.usable_named(name).ok_or_else(|| {
+                    ExecutionError::bad_argument(format!("{call}: no usable hierarchy index named `{name}`"))
+                })?;
+                let guard = entry.read().unwrap_or_else(|e| e.into_inner());
+                let index = guard.index.as_ref().ok_or_else(|| {
+                    ExecutionError::bad_argument(format!("{call}: hierarchy index `{name}` was not built"))
+                })?;
+                let root_idx = index.poset().idx(root).ok_or_else(|| {
+                    ExecutionError::bad_argument(format!(
+                        "{call}: node {} is not in hierarchy `{name}`",
+                        root.as_u64()
+                    ))
+                })?;
+                let candidates: Vec<NodeId> =
+                    index.descendants(root_idx).into_iter().map(|i| index.poset().node_at(i)).collect();
+                store.vector_search_among(&label, &property, &query, k, &candidates, in_window)
+            }
+            _ => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: `hierarchy` and `under` go together: the index, and the node whose \
+                     subtree the seeds must come from"
+                )))
+            }
+        }
+        .map_err(|e| ExecutionError::bad_argument(format!("{call}: {e}")))?;
+        let metric = store.vector_index.metric(&label, &property).ok_or_else(|| {
+            ExecutionError::bad_argument(format!("{call}: no vector index on :{label}({property})"))
+        })?;
+
+        let view = self.view(store, None, edge_type.as_deref(), None)?;
+        let seeds: Vec<Seed> = seeds
+            .into_iter()
+            .filter_map(|(id, distance)| {
+                let index = *view.node_to_index.get(&id.as_u64())?;
+                Some(Seed { index, similarity: metric.score(distance) })
+            })
+            .collect();
+        let partition = strategy.needs_communities().then(|| crate::algo::louvain(&view, LOUVAIN_PASSES));
+        let admit = |i: usize| in_window(NodeId::new(view.index_to_node[i]));
+        let hits = samyama_graph_algorithms::graphrag::retrieve(
+            &view,
+            &seeds,
+            partition.as_deref(),
+            &admit,
+            &RetrievalConfig { strategy, hops, decay, communities, limit },
+        );
+
+        let id_of = |i: usize| view.index_to_node[i];
+        let int_or_null =
+            |v: Option<u64>| Value::Property(v.map_or(PropertyValue::Null, |x| PropertyValue::Integer(x as i64)));
+        for hit in hits {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "node", id_of(hit.index));
+            rec.bind("score".to_string(), Value::Property(PropertyValue::Float(hit.score)));
+            rec.bind("hops".to_string(), int_or_null(hit.hops.map(|h| h as u64)));
+            rec.bind("seed".to_string(), int_or_null(hit.seed.map(id_of)));
+            rec.bind("community".to_string(), int_or_null(hit.community.map(|c| c as u64)));
+            rec.bind(
+                "path".to_string(),
+                Value::Property(PropertyValue::Array(
+                    hit.path.iter().map(|&i| PropertyValue::Integer(id_of(i) as i64)).collect(),
+                )),
+            );
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// The config map of a structural call, merged, and its `structure`.
+    fn structural_config(
+        &self,
+        allowed: &[&str],
+    ) -> ExecutionResult<(std::collections::HashMap<String, PropertyValue>, Option<String>)> {
+        Self::reject_unknown_config_keys(&self.args, &self.name, allowed)?;
+        let mut config = std::collections::HashMap::new();
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                config.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        let structure = match config.get("structure") {
+            None => None,
+            Some(PropertyValue::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `structure` must be a structure's name, got {other:?}",
+                    self.name
+                )))
+            }
+        };
+        Ok((config, structure))
+    }
+
+    /// A string config value, refused when it is not one.
+    fn structural_config_string(&self, config: &std::collections::HashMap<String, PropertyValue>, key: &str) -> ExecutionResult<Option<String>> {
+        match config.get(key) {
+            None => Ok(None),
+            Some(PropertyValue::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{}: `{key}` must be a non-empty string, got {other:?}",
+                self.name
+            ))),
+        }
+    }
+
+    /// `algo.structural.astar(source, target, {structure, cost, edgeType, undirected})`
+    /// -- the shortest path guided by the straight line to the target (#2037).
+    ///
+    /// One row: `path` (node ids), `hops`, `length` (the path's straight-line
+    /// length), `direct` (source to target), `stretch` (`length / direct`),
+    /// and `expanded` against `expandedUnguided` -- the work the guide saved,
+    /// measured on this call. No row when no path joins them. See
+    /// `crate::algo::structural` for why only positioned nodes are walked.
+    fn execute_structural_astar(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{astar, PathCost, Structure};
+        let (config, structure) = self.structural_config(&["cost", "edgeType", "structure", "undirected"])?;
+        let ids: Vec<NodeId> = self
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                Expression::Literal(PropertyValue::Integer(i)) if *i >= 0 => Some(NodeId::new(*i as u64)),
+                _ => None,
+            })
+            .collect();
+        let [source, target] = ids[..] else {
+            return Err(ExecutionError::bad_argument(format!(
+                "{}: takes a source and a target node id, then an optional config map, \
+                 e.g. {}(id(a), id(b), {{structure: 'pdb'}})",
+                self.name, self.name
+            )));
+        };
+        let cost_name = self.structural_config_string(&config, "cost")?.unwrap_or_else(|| PathCost::NAMES[1].to_string());
+        let cost = PathCost::parse(&cost_name).ok_or_else(|| {
+            ExecutionError::bad_argument(format!(
+                "{}: unknown cost `{cost_name}`; use `hops` (fewest relationships) or `length` \
+                 (shortest total distance)",
+                self.name
+            ))
+        })?;
+        let undirected = match config.get("undirected") {
+            None => true,
+            Some(PropertyValue::Boolean(b)) => *b,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `undirected` must be true or false, got {other:?}",
+                    self.name
+                )))
+            }
+        };
+        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let structure = Structure::resolve(store, structure.as_deref())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let route = astar(&structure, &view, source, target, cost, undirected)
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        if let Some(r) = route {
+            let mut rec = Record::new();
+            let float = |f: f64| Value::Property(PropertyValue::Float(f));
+            rec.bind(
+                "path".to_string(),
+                Value::Property(PropertyValue::Array(
+                    r.path.iter().map(|id| PropertyValue::Integer(id.as_u64() as i64)).collect(),
+                )),
+            );
+            rec.bind("hops".to_string(), Value::Property(PropertyValue::Integer(r.hops as i64)));
+            rec.bind("length".to_string(), float(r.length));
+            rec.bind("direct".to_string(), float(r.direct));
+            rec.bind("stretch".to_string(), r.stretch.map_or(Value::Property(PropertyValue::Null), float));
+            rec.bind("expanded".to_string(), Value::Property(PropertyValue::Integer(r.expanded as i64)));
+            rec.bind(
+                "expandedUnguided".to_string(),
+                Value::Property(PropertyValue::Integer(r.expanded_unguided as i64)),
+            );
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.structural.spatialLouvain({structure, bins, edgeType})` -- Louvain
+    /// against a null model that expects near nodes to link more (#2037).
+    ///
+    /// One row per positioned node: `node, communityId, modularity`, as
+    /// `algo.louvain` yields them; `modularity` is the partition's spatial
+    /// modularity, the same on every row, null with no relationships. `bins`
+    /// (default 20) is how many distance bands the deterrence is measured in.
+    fn execute_structural_spatial_louvain(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{spatial_communities, Structure};
+        /// Bands the deterrence is measured in, by default: enough to follow
+        /// the fall-off, few enough that each holds pairs to measure.
+        const DEFAULT_BINS: i64 = 20;
+        /// More bands than this leaves most of them empty on any graph the
+        /// node limit allows.
+        const MAX_BINS: i64 = 1000;
+        let (config, structure) = self.structural_config(&["bins", "edgeType", "structure"])?;
+        let bins = match config.get("bins") {
+            None => DEFAULT_BINS,
+            Some(PropertyValue::Integer(b)) if (1..=MAX_BINS).contains(b) => *b,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `bins` must be an integer from 1 to {MAX_BINS}, got {other:?}",
+                    self.name
+                )))
+            }
+        } as usize;
+        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let structure = Structure::resolve(store, structure.as_deref())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let (rows, modularity) = spatial_communities(&structure, &view, bins)
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let q = Value::Property(modularity.map_or(PropertyValue::Null, PropertyValue::Float));
+        for (id, community) in rows {
+            let mut rec = Record::new();
+            self.bind_node(store, &mut rec, "node", id.as_u64());
+            rec.bind("communityId".to_string(), Value::Property(PropertyValue::Integer(community as i64)));
+            rec.bind("modularity".to_string(), q.clone());
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
+    /// `algo.structural.stress({structure, radius, edgeType, limit})` -- pairs
+    /// close in space but far apart in the graph (#2037).
+    ///
+    /// One row per pair of positioned nodes within `radius` (default: the
+    /// structure's declared contact radius) that no relationship joins:
+    /// `source, target, distance, pathLength, hops, stretch`, unreachable
+    /// pairs first (`pathLength`, `hops` and `stretch` null), then the highest
+    /// stretch.
+    fn execute_structural_stress(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{stress, Structure};
+        const DEFAULT_LIMIT: i64 = 100;
+        let (config, structure) = self.structural_config(&["edgeType", "limit", "radius", "structure"])?;
+        let limit = match config.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(PropertyValue::Integer(i)) if *i >= 1 => *i,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `limit` must be a positive integer, got {other:?}",
+                    self.name
+                )))
+            }
+        } as usize;
+        let edge_type = self.structural_config_string(&config, "edgeType")?;
+        let structure = Structure::resolve(store, structure.as_deref())
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        let radius = match config.get("radius") {
+            Some(PropertyValue::Float(f)) => *f,
+            Some(PropertyValue::Integer(i)) => *i as f64,
+            Some(other) => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: `radius` must be a number, got {other:?}",
+                    self.name
+                )))
+            }
+            None => structure.contact_radius().ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "{}: give a `radius`: structure `{}` was declared without a contact radius",
+                    self.name, structure.convention.name
+                ))
+            })?,
+        };
+        let view = self.view(store, structure.convention.label.as_deref(), edge_type.as_deref(), None)?;
+        let pairs = stress(&structure, &view, radius)
+            .map_err(|e| ExecutionError::bad_argument(format!("{}: {e}", self.name)))?;
+        for p in pairs.into_iter().take(limit) {
+            let mut rec = Record::new();
+            let opt_float = |f: Option<f64>| Value::Property(f.map_or(PropertyValue::Null, PropertyValue::Float));
+            self.bind_node(store, &mut rec, "source", p.a.as_u64());
+            self.bind_node(store, &mut rec, "target", p.b.as_u64());
+            rec.bind("distance".to_string(), Value::Property(PropertyValue::Float(p.distance)));
+            rec.bind("pathLength".to_string(), opt_float(p.path_length));
+            rec.bind(
+                "hops".to_string(),
+                Value::Property(p.hops.map_or(PropertyValue::Null, |h| PropertyValue::Integer(h as i64))),
+            );
+            rec.bind("stretch".to_string(), opt_float(p.stretch));
             self.results.push(rec);
         }
         Ok(())
@@ -23047,6 +23942,175 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// `algo.or.remediationCut(sources, targets, {nodeCost, edgeCost [,
+    /// label, edgeType]})` (OPT-06, #2213).
+    ///
+    /// The cheapest set of nodes and relationships whose removal leaves no
+    /// path from any source to any target, following relationship direction.
+    /// A node costs `nodeCost` to cut and a relationship `edgeCost`; one
+    /// without the property cannot be cut. Exact: a minimum cut, see
+    /// `samyama_graph_algorithms::remediation_cut`.
+    ///
+    /// Always one row: `nodes` and `relationships` (ids) and `cost`, then the
+    /// result envelope (OPT-09): `objective` (the cost), `feasible`, `gap`
+    /// (0), `iterations` (augmenting paths) and `total_time_ms`. When nothing
+    /// that can be cut separates them, `feasible` is false and the rest null.
+    fn execute_remediation_cut(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let call = "algo.or.remediationCut";
+        Self::reject_unknown_config_keys(&self.args, call, &["edgeCost", "edgeType", "label", "nodeCost"])?;
+        let ids = |i: usize, what: &str| -> ExecutionResult<Vec<u64>> {
+            let bad = |got: &dyn std::fmt::Debug| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: {what} must be a node id or a list of node ids, got {got:?}"
+                ))
+            };
+            match self.args.get(i) {
+                Some(Expression::Literal(PropertyValue::Integer(id))) if *id >= 0 => Ok(vec![*id as u64]),
+                Some(Expression::Literal(PropertyValue::Array(items))) => items
+                    .iter()
+                    .map(|v| match v {
+                        PropertyValue::Integer(id) if *id >= 0 => Ok(*id as u64),
+                        other => Err(bad(other)),
+                    })
+                    .collect(),
+                other => Err(bad(&other)),
+            }
+        };
+        let (sources, targets) = (ids(0, "the sources")?, ids(1, "the targets")?);
+        let config = match self.args.get(2) {
+            Some(Expression::Literal(PropertyValue::Map(m))) => m.clone(),
+            _ => {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{call}: the third argument must be a map naming what each cut costs, \
+                     e.g. {{nodeCost: 'fix_hours', edgeCost: 'close_hours'}}. A parameter inside \
+                     the map is not read here; pass the whole map as one parameter instead"
+                )))
+            }
+        };
+        let text = |key: &str| match config.get(key) {
+            None => Ok(None),
+            Some(PropertyValue::String(v)) if !v.trim().is_empty() => Ok(Some(v.clone())),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` must be a non-empty string, got {other:?}"
+            ))),
+        };
+        let (node_cost, edge_cost) = (text("nodeCost")?, text("edgeCost")?);
+        let (label, edge_type) = (text("label")?, text("edgeType")?);
+        if node_cost.is_none() && edge_cost.is_none() {
+            return Err(ExecutionError::bad_argument(format!(
+                "{call}: give `nodeCost`, `edgeCost` or both: the property that says what cutting \
+                 a node or a relationship costs. Without either, nothing can be cut"
+            )));
+        }
+        let number = |what: &str, key: &str, v: Option<PropertyValue>| match v {
+            None | Some(PropertyValue::Null) => Ok(None),
+            Some(PropertyValue::Integer(x)) => Ok(Some(x as f64)),
+            Some(PropertyValue::Float(x)) => Ok(Some(x)),
+            Some(other) => Err(ExecutionError::bad_argument(format!(
+                "{call}: `{key}` on {what} must be a number, got {other:?}"
+            ))),
+        };
+
+        // The network, read from the store rather than a view: a view gives
+        // a relationship without the property a default weight, and here
+        // "no cost" has to mean "cannot be cut", not "costs 1".
+        let mut ids_in: Vec<NodeId> = match &label {
+            Some(l) => store.get_nodes_by_label(&Label::new(l.as_str())).into_iter().map(|n| n.id).collect(),
+            None => store.all_nodes().into_iter().map(|n| n.id).collect(),
+        };
+        ids_in.sort_unstable();
+        let index: std::collections::HashMap<NodeId, usize> =
+            ids_in.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let mut net = crate::algo::CutNetwork { node_count: ids_in.len(), ..Default::default() };
+        let mut edge_ids = Vec::new();
+        for (i, &id) in ids_in.iter().enumerate() {
+            if i % 4096 == 0 {
+                check_deadline()?;
+            }
+            let cost = match &node_cost {
+                Some(key) => number(&format!("node {}", id.as_u64()), key, store.node_property(id, key))?,
+                None => None,
+            };
+            net.node_cost.push(cost);
+            let mut out = store.get_outgoing_edges(id);
+            out.sort_unstable_by_key(|e| e.id);
+            for edge in out {
+                if edge_type.as_deref().is_some_and(|t| edge.edge_type.as_str() != t) {
+                    continue;
+                }
+                let Some(&to) = index.get(&edge.target) else { continue };
+                let cost = match &edge_cost {
+                    Some(key) => number(
+                        &format!("relationship {}", edge.id.as_u64()),
+                        key,
+                        store.edge_properties_merged(edge.id).get(key).cloned(),
+                    )?,
+                    None => None,
+                };
+                net.edges.push((i, to, cost));
+                edge_ids.push(edge.id);
+            }
+        }
+        let place = |id: u64, what: &str| {
+            index.get(&NodeId::new(id)).copied().ok_or_else(|| {
+                ExecutionError::bad_argument(format!(
+                    "{call}: {what} {id} is not a node{}",
+                    label.as_deref().map(|l| format!(" labelled :{l}")).unwrap_or_default()
+                ))
+            })
+        };
+        net.sources = sources.iter().map(|&id| place(id, "source")).collect::<ExecutionResult<_>>()?;
+        net.targets = targets.iter().map(|&id| place(id, "target")).collect::<ExecutionResult<_>>()?;
+
+        let started = std::time::Instant::now();
+        let cut = crate::algo::min_remediation_cut(&net, &|| check_deadline().is_err()).map_err(|e| match e {
+            crate::algo::CutError::Interrupted => {
+                ExecutionError::RuntimeError(format!("Query timed out: {call} was still searching"))
+            }
+            other => ExecutionError::bad_argument(format!("{call}: {other}")),
+        })?;
+        let total_time_ms = duration_ms(started.elapsed());
+
+        let mut record = Record::new();
+        let float = |v: f64| Value::Property(PropertyValue::Float(v));
+        let null = || Value::Property(PropertyValue::Null);
+        let list = |xs: Vec<u64>| {
+            Value::Property(PropertyValue::Array(xs.into_iter().map(|x| PropertyValue::Integer(x as i64)).collect()))
+        };
+        match cut.cost {
+            Some(cost) => {
+                record.bind("nodes".to_string(), list(cut.nodes.iter().map(|&i| ids_in[i].as_u64()).collect()));
+                record.bind(
+                    "relationships".to_string(),
+                    list(cut.edges.iter().map(|&i| edge_ids[i].as_u64()).collect()),
+                );
+                record.bind("cost".to_string(), float(cost));
+                Self::bind_result_envelope(
+                    &mut record,
+                    float(cost),
+                    Value::Property(PropertyValue::Boolean(true)),
+                    float(0.0),
+                    total_time_ms,
+                );
+            }
+            None => {
+                for column in ["nodes", "relationships", "cost"] {
+                    record.bind(column.to_string(), null());
+                }
+                Self::bind_result_envelope(
+                    &mut record,
+                    null(),
+                    Value::Property(PropertyValue::Boolean(false)),
+                    null(),
+                    total_time_ms,
+                );
+            }
+        }
+        record.bind("iterations".to_string(), Value::Property(PropertyValue::Integer(cut.augmentations as i64)));
+        self.results.push(record);
+        Ok(())
+    }
+
     fn execute_weighted_path(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         // Arguments: (source_node_id, target_node_id, weight_property)
         if self.args.len() < 3 {
@@ -23935,6 +24999,22 @@ impl PhysicalOperator for AlgorithmOperator {
                     return Err(ExecutionError::RuntimeError(why.to_string()));
                 }
             }
+            // A mutate-mode call changes a projection later queries read, so
+            // it takes the write path too (ALGO-06, #2263).
+            if let Some((graph, property, _)) = self.mutate_plan()? {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "{} with `{}` requires write access (MutQueryExecutor): it keeps `{property}` \
+                     in graph projection `{graph}`",
+                    self.name,
+                    Self::MUTATE_PROPERTY_KEY
+                )));
+            }
+            if Self::canonical_name(&self.name) == Self::PROJECTION_NODE_PROPERTY {
+                self.execute_projection_node_property(store)?;
+                self.apply_yield_aliases();
+                self.executed = true;
+                return Ok(self.next_result());
+            }
             // Likewise a write-back call (ALGO-06), which `Query::is_write()`
             // routes to the write executor.
             if let Some((property, _)) = self.write_back_plan()? {
@@ -23952,9 +25032,15 @@ impl PhysicalOperator for AlgorithmOperator {
                 "wcc" => self.execute_wcc(store)?,
                 "scc" => self.execute_scc(store)?,
                 "weightedpath" => self.execute_weighted_path(store)?,
+                "or.facilitylocation" | "or.pmedian" => self.execute_facility_location(store)?,
+                "or.setcover" => self.execute_set_cover(store)?,
+                "or.maxcoverage" => self.execute_max_coverage(store)?,
+                "or.assignment" => self.execute_assignment(store)?,
+                "or.mincostflow" => self.execute_min_cost_flow(store)?,
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -24008,6 +25094,10 @@ impl PhysicalOperator for AlgorithmOperator {
                     self.execute_subgraph_sampling(store, SubgraphMethod::Stratified)?
                 }
                 "negativesampling" | "negativesamples" => self.execute_negative_sampling(store)?,
+                "graphrag" | "retrieve" => self.execute_graphrag(store)?,
+                "structural.astar" => self.execute_structural_astar(store)?,
+                "structural.stress" => self.execute_structural_stress(store)?,
+                "structural.spatiallouvain" => self.execute_structural_spatial_louvain(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -24065,6 +25155,13 @@ impl PhysicalOperator for AlgorithmOperator {
             // Refused before the algorithm runs, so a request that cannot be
             // honoured costs nothing.
             let write_back = self.write_back_plan()?;
+            let mutate = self.mutate_plan()?;
+            if Self::canonical_name(&self.name) == Self::PROJECTION_NODE_PROPERTY {
+                self.execute_projection_node_property(store)?;
+                self.apply_yield_aliases();
+                self.executed = true;
+                return Ok(self.next_result());
+            }
             self.check_projection_support()?;
             match Self::canonical_name(&self.name).as_str() {
                 "or.solve" => self.execute_or_solve(store, tenant_id)?,
@@ -24078,9 +25175,15 @@ impl PhysicalOperator for AlgorithmOperator {
                 "wcc" => self.execute_wcc(store)?,
                 "scc" => self.execute_scc(store)?,
                 "weightedpath" => self.execute_weighted_path(store)?,
+                "or.facilitylocation" | "or.pmedian" => self.execute_facility_location(store)?,
+                "or.setcover" => self.execute_set_cover(store)?,
+                "or.maxcoverage" => self.execute_max_coverage(store)?,
+                "or.assignment" => self.execute_assignment(store)?,
+                "or.mincostflow" => self.execute_min_cost_flow(store)?,
                 "or.constrainedshortestpath" | "or.shortestpathwithconstraints" => {
                     self.execute_constrained_shortest_path(store)?
                 }
+                "or.remediationcut" => self.execute_remediation_cut(store)?,
                 "maxflow" => self.execute_max_flow(store)?,
                 "mst" => self.execute_mst(store)?,
                 "trianglecount" => self.execute_triangle_count(store)?,
@@ -24139,6 +25242,10 @@ impl PhysicalOperator for AlgorithmOperator {
                     self.execute_subgraph_sampling(store, SubgraphMethod::Stratified)?
                 }
                 "negativesampling" | "negativesamples" => self.execute_negative_sampling(store)?,
+                "graphrag" | "retrieve" => self.execute_graphrag(store)?,
+                "structural.astar" => self.execute_structural_astar(store)?,
+                "structural.stress" => self.execute_structural_stress(store)?,
+                "structural.spatiallouvain" => self.execute_structural_spatial_louvain(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -24174,6 +25281,25 @@ impl PhysicalOperator for AlgorithmOperator {
             self.check_projection_used()?;
             if let Some((property, column)) = write_back {
                 self.write_back(store, tenant_id, &property, column)?;
+            }
+            if let Some((graph, property, column)) = mutate {
+                let started = std::time::Instant::now();
+                self.mutate(store, &graph, &property, column)?;
+                if self.gds_mutate_summary {
+                    // GDS's mutate answers with a summary, not the rows: how
+                    // many node properties it wrote and how long that took.
+                    let written = self.results.len() as i64;
+                    let mut summary = Record::new();
+                    summary.bind(
+                        "nodePropertiesWritten".to_string(),
+                        Value::Property(PropertyValue::Integer(written)),
+                    );
+                    summary.bind(
+                        "mutateMillis".to_string(),
+                        Value::Property(PropertyValue::Integer(started.elapsed().as_millis() as i64)),
+                    );
+                    self.results = vec![summary];
+                }
             }
             self.apply_yield_aliases();
             self.executed = true;
@@ -27020,8 +28146,8 @@ impl WithBarrierOperator {
             // Aggregation path: group by non-aggregate items
             let mut groups: HashMap<Vec<Value>, Vec<AggregatorState>> = HashMap::new();
 
-            let batch_size = AGGREGATE_BATCH_ROWS;
-            while let Some(batch) = self.input.next_batch(store, batch_size)? {
+            while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 for record in batch.records {
                     let mut key = Vec::new();
                     for (expr, _) in &self.group_by {
@@ -27104,8 +28230,8 @@ impl WithBarrierOperator {
             };
 
             let mut records = Vec::new();
-            let batch_size = 65536;
-            'outer: while let Some(batch) = self.input.next_batch(store, batch_size)? {
+            'outer: while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 for record in batch.records {
                     let mut new_record = Record::new();
                     for (expr, alias) in &self.items {
@@ -27244,7 +28370,8 @@ impl PhysicalOperator for WithBarrierOperator {
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         if !self.executed {
             let mut rows = Vec::new();
-            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, 65536)? {
+            while let Some(batch) = self.input.next_batch_mut(store, tenant_id, AGGREGATE_BATCH_ROWS)? {
+                check_deadline()?;
                 rows.extend(batch.records);
             }
             self.input = Box::new(MaterializedOperator::new(rows));
@@ -30575,6 +31702,78 @@ mod filter_sort_single_read {
     }
 }
 
+/// An expand takes a type index an earlier query already built from its
+/// first row, not after the build threshold (#2248).
+#[cfg(test)]
+mod expand_takes_a_built_type_index_at_once {
+    use super::*;
+    use crate::query::executor::QueryExecutor;
+    use crate::query::parser::parse_query;
+
+    /// `(count, rows walked without the type index)`.
+    fn run(store: &GraphStore, cypher: &str) -> (i64, u64) {
+        let q = parse_query(cypher).unwrap_or_else(|e| panic!("`{cypher}`: {e}"));
+        EXPAND_UNINDEXED_ROWS.with(|c| c.set(0));
+        let out = QueryExecutor::new(store).execute(&q).unwrap();
+        let walked = EXPAND_UNINDEXED_ROWS.with(|c| c.get());
+        match out.records[0].get("n") {
+            Some(Value::Property(PropertyValue::Integer(n))) => (*n, walked),
+            other => panic!("a count expected, got {other:?}"),
+        }
+    }
+
+    /// A ring of `KNOWS` where each person also knows the one two along, so
+    /// every three neighbours are a triangle, and `LIKES` noise that the
+    /// walk without the index has to step over.
+    fn ring() -> GraphStore {
+        const PEOPLE: usize = 600;
+        let mut store = GraphStore::new();
+        let ps: Vec<NodeId> = (0..PEOPLE).map(|_| store.create_node("P")).collect();
+        for (i, &p) in ps.iter().enumerate() {
+            store.set_node_property("default", p, "id", i as i64).unwrap();
+        }
+        for i in 0..PEOPLE {
+            store.create_edge(ps[i], ps[(i + 1) % PEOPLE], "KNOWS").unwrap();
+            store.create_edge(ps[i], ps[(i + 2) % PEOPLE], "KNOWS").unwrap();
+            for d in 3..6 {
+                store.create_edge(ps[i], ps[(i + d * 7) % PEOPLE], "LIKES").unwrap();
+            }
+        }
+        store
+    }
+
+    #[test]
+    fn a_second_run_of_a_cyclic_close_never_walks_without_the_index() {
+        let store = ring();
+        let cypher = "MATCH (a:P)-[:KNOWS]-(b:P)-[:KNOWS]-(c:P)-[:KNOWS]-(a) \
+                      WHERE a.id < b.id AND b.id < c.id RETURN count(a) AS n";
+        // Cold: nothing built, so the first rows walk and the threshold builds.
+        let (cold, cold_walked) = run(&store, cypher);
+        // Warm: the index is there, so no row should walk without it.
+        let (warm, warm_walked) = run(&store, cypher);
+        assert_eq!(cold, 600, "one triangle per three consecutive people");
+        assert_eq!(warm, cold);
+        assert!(cold_walked > 0, "the cold run should start without the index");
+        assert_eq!(warm_walked, 0, "a built index waited {warm_walked} rows to be used");
+    }
+
+    #[test]
+    fn a_query_too_small_for_the_threshold_still_builds_nothing() {
+        let store = ring();
+        // One anchor: a few rows, far under the threshold.
+        let (n, walked) =
+            run(&store, "MATCH (a:P {id: 7})-[:KNOWS]-(b:P) RETURN count(b) AS n");
+        assert_eq!(n, 4);
+        assert!(walked > 0);
+        let t = store.edge_type_id(&EdgeType::new("KNOWS")).expect("KNOWS is interned");
+        assert!(
+            store.type_adjacency_if_built(t, true).is_none()
+                && store.type_adjacency_if_built(t, false).is_none(),
+            "a small query must not pay for an index build"
+        );
+    }
+}
+
 /// A comparison against an already-bound variable reads the bound side once
 /// per input row, not once per edge (#1069).
 #[cfg(test)]
@@ -30634,11 +31833,59 @@ mod expand_bound_comparison_reads {
         // the residual filter reads both again for the rows that survive.
         assert_eq!(pushed, NODES + edges + 2 * kept);
     }
+
+    /// The integer fast path answers what `eval_binary_op` answers, and every
+    /// other pairing still goes through it: integers, floats, strings,
+    /// booleans and a missing value, against each operator, pushed into the
+    /// walk and evaluated after a `WITH` that stops the push (#2248).
+    #[test]
+    fn mixed_types_compare_the_same_pushed_or_not() {
+        const NODES: usize = 120;
+        let mut store = GraphStore::new();
+        let ns: Vec<NodeId> = (0..NODES).map(|_| store.create_node("N")).collect();
+        for (i, &n) in ns.iter().enumerate() {
+            let v = match i % 6 {
+                0 | 1 => PropertyValue::Integer((i * 37 % 50) as i64),
+                2 => PropertyValue::Float((i * 37 % 50) as f64 + 0.5),
+                3 => PropertyValue::String(format!("{}", i % 50)),
+                4 => PropertyValue::Boolean(i % 2 == 0),
+                _ => continue, // no `p` at all
+            };
+            store.set_node_property("default", n, "p", v).unwrap();
+        }
+        for i in 0..NODES {
+            for d in 1..=5 {
+                store
+                    .create_edge(ns[i], ns[(i + d * 13) % NODES], "R")
+                    .unwrap();
+            }
+        }
+        for op in ["<", "<=", ">", ">=", "=", "<>"] {
+            for (l, r) in [("b.p", "a.p"), ("a.p", "b.p")] {
+                let (pushed, _) = run(
+                    &store,
+                    &format!("MATCH (a:N)-[:R]->(b:N) WHERE {l} {op} {r} RETURN count(*) AS n"),
+                );
+                let (after, _) = run(
+                    &store,
+                    &format!(
+                        "MATCH (a:N)-[:R]->(b:N) WITH a, b WHERE {l} {op} {r} RETURN count(*) AS n"
+                    ),
+                );
+                assert_eq!(pushed, after, "`{l} {op} {r}`");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "operator_cov_tests_a.rs"]
 mod cov_tests_a;
+
+// The graph-native optimisation templates (OPT-06, #1770): a child module so
+// it can use this operator's helpers without growing this file further.
+#[path = "or_template_ops.rs"]
+mod or_template_ops;
 
 #[cfg(test)]
 #[path = "operator_cov_tests_b.rs"]
