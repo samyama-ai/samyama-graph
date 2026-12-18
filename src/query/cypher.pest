@@ -415,7 +415,9 @@ term = { unary_op* ~ primary ~ (index_op | member_op)* ~ postfix_op? }
 // `n:Label` used as a *value*, not as a pattern: `WHERE n:Person`,
 // `RETURN n:Person AS isPerson`. It is a postfix on a term, which gives it a
 // tighter binding than any comparison — the same shape as `IS NULL`.
-postfix_op = { label_check | (^"IS" ~ ^"NOT" ~ ^"NULL") | (^"IS" ~ ^"NULL") }
+postfix_op = _{ label_check | is_not_null | is_null }
+is_not_null = { ^"IS" ~ ^"NOT" ~ ^"NULL" }
+is_null = { ^"IS" ~ ^"NULL" }
 label_check = { (":" ~ label)+ }
 index_op = { "[" ~ (slice_op | expression) ~ "]" }
 // `.name` applied to whatever the term has produced so far.

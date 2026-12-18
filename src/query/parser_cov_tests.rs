@@ -749,6 +749,29 @@ fn postfix_label_checks_and_null_tests() {
 }
 
 #[test]
+fn unary_minus_binds_before_null_predicates() {
+    use crate::graph::GraphStore;
+    use crate::query::executor::{QueryExecutor, Value};
+
+    let store = GraphStore::new();
+    let executor = QueryExecutor::new(&store);
+    for operand in ["-2", "-1.5", "-9223372036854775808"] {
+        for (predicate, expected) in [("IS NULL", false), ("IS NOT NULL", true)] {
+            let cypher = format!("RETURN {operand} {predicate} AS result");
+            let batch = executor
+                .execute(&ok(&cypher))
+                .unwrap_or_else(|e| panic!("{cypher}: {e}"));
+            assert_eq!(batch.records.len(), 1, "{cypher}");
+            let result = batch.records[0].get("result");
+            assert!(
+                matches!(result, Some(Value::Property(PropertyValue::Boolean(value))) if *value == expected),
+                "{cypher}: expected {expected}, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn map_projections() {
     match ret_expr("MATCH (n) WITH n, 1 AS other RETURN n {.name, k: 1, other} AS m") {
         Expression::Case {
