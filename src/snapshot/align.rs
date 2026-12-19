@@ -726,7 +726,7 @@ impl Alignment {
             let Some(ids) = store.nodes_with_label(&Label::new(s.label.as_str())) else {
                 continue;
             };
-            let mut ids: Vec<NodeId> = ids.iter().copied().collect();
+            let mut ids: Vec<NodeId> = ids.iter().collect();
             ids.sort();
             for id in ids {
                 let Some(text) = store
