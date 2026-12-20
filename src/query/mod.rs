@@ -155,16 +155,24 @@ impl CacheStats {
 
 /// Whether reads are planned by the graph-native, cost-based planner (#1729).
 ///
-/// On by default: it is the planner that enumerates candidate plans and
-/// reports their cost (`Candidates evaluated`, `Chosen plan cost`), which the
-/// plan diagram (VIS-06) and EXPLAIN's cost block read, and a default server
-/// used to show none of it. `SAMYAMA_GRAPH_NATIVE=false` (or `0`) falls back to
-/// the rule-based planner, for a workload that plans worse under the new one.
+/// Off by default, and opt-in with `SAMYAMA_GRAPH_NATIVE=true` (or `1`, `on`,
+/// `yes`). It was the default from #1729 until the CH-REGRESS run for v1.18.0
+/// measured 12 regressions against the LDBC BI corpus -- every regression in
+/// the BI family, BI-3 at 136.6x -- while the IC, IS, CR and RW families were
+/// unmoved. That is a cost-model error choosing a bad plan for one query
+/// shape, not execution that got slower, so the default is opt-in again until
+/// the BI shapes are priced right. Tracked on #1729.
+///
+/// Turning it off server-wide does **not** take away the cost block that the
+/// plan diagram (VIS-06) and EXPLAIN read: `CYPHER planner=cost` asks for the
+/// enumerator per query and `dispatch_plan_match_inner` honours that over this
+/// default, so a caller that wants plan costs names the planner it wants.
+///
 /// Read on every query, so it can be changed without a restart.
 pub fn graph_native_enabled() -> bool {
-    !matches!(
+    matches!(
         std::env::var("SAMYAMA_GRAPH_NATIVE").as_deref().map(str::trim),
-        Ok("false" | "0" | "off" | "no")
+        Ok("true" | "1" | "on" | "yes")
     )
 }
 
@@ -237,6 +245,9 @@ struct ResultKey {
     /// `GraphStore::features`' generation: a `feature.get` answered before
     /// the latest materialization is not served after it (ML-07).
     features: u64,
+    /// The user-function registry's generation (LANG-10, #1674): an answer
+    /// computed before a function was replaced or removed is not served after.
+    udf: u64,
     /// The GraphRAG retrieval rules the answer was computed under (#2233), so
     /// one principal's retrieval is never served to another with fewer rules.
     rag_policy: Option<String>,
@@ -779,6 +790,7 @@ impl QueryEngine {
             epoch: store.epoch(),
             projections: store.graph_projections.generation(),
             features: store.features.generation(),
+            udf: crate::udf::generation(),
             rag_policy: executor::rag_policy::active_fingerprint(),
         };
 
@@ -808,6 +820,7 @@ impl QueryEngine {
         if store.epoch() == key.epoch
             && store.graph_projections.generation() == key.projections
             && store.features.generation() == key.features
+            && crate::udf::generation() == key.udf
         {
             self.insert_with_budget(key, batch.clone());
         }

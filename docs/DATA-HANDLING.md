@@ -61,6 +61,24 @@ per million input and output tokens:
 provider that reports no token counts, gives `cost_usd: null`, never a guess.
 `claudecode` reads its counts from the CLI's `--output-format json` output.
 
+**How the answer was held to shape** (EVAL-09, #1743). `/api/nlq` also
+returns `decoding`, which says how the model produced its answer:
+
+| `decoding` | What happened |
+|---|---|
+| `json_schema` | The provider was sent a JSON Schema and the model answered in it: constrained while it wrote. `openai`, `ollama` and `gemini` are asked this way. |
+| `schema_ignored` | A schema was sent, but the endpoint answered with text anyway (LocalAI, llama.cpp and gateways that strip the field do this). The text was read as Cypher. |
+| `unconstrained` | The provider takes no schema (`claudecode`, `mock`), so it was asked for text. |
+| `cached` | No model was called; the answer came from the translation cache. |
+
+In all four cases the Cypher has been through the engine's own parser and is
+one read-only statement; anything else is refused, never returned. The schema
+constrains the answer's envelope (one object holding a `cypher` string), not
+the Cypher grammar inside it: none of these providers takes a grammar for the
+text of a field. So the grammar is enforced after decoding, with up to two
+repair attempts in which the model is told what failed. A benchmark that wants
+"constrained at decode time" counts `json_schema` and nothing else.
+
 **There is no default.** An unset or unrecognised provider is refused with the
 list of accepted names: the NLQ request fails, and a server started with
 `EMBED_ENABLED=true` and an unusable `EMBED_PROVIDER` exits rather than
@@ -162,6 +180,53 @@ scan — which is what the scan is for. Four of the eighteen entries are marked
 `NOT accepted personal data`: they are residual false positives on free text
 (a twelve-digit run that satisfies Verhoeff, a drug code shaped like a PAN),
 pinned at one occurrence so a second still fails.
+
+### Agent memory (#2242)
+
+Agent memory -- the labels listed once in `src/agent/memory_labels.rs`:
+`AgentDecision`, `AgentQuestion`, `AgentTool`, the Smriti memory
+`AgentEpisode`, `AgentFact`, `AgentEntity`, `AgentProceduralRule`,
+`AgentConsolidationRun`, and the extraction telemetry `ExtractionAttempt`,
+`ExtractionSource`, `VerifiedExtractionDemo` -- shares the tenant with the
+domain data and can hold user conversations and agent decisions. Export, the
+publish gates, the memory procedures (archive, memory snapshots) and the
+`samyama_agent_memory_nodes` metric all read that one list. Three rules keep
+memory out of what leaves the machine:
+
+- **A default export leaves it out.** `POST /api/snapshot/export` and
+  `samyama-cli snapshot export` write no memory node and no relationship that
+  touches one; a data node linked to memory exports without the link. The
+  snapshot's `dropped` list counts both (`agent_memory_nodes`,
+  `agent_memory_edges`), and the HTTP response repeats it in
+  `x-samyama-export-dropped`. Both `.sgsnap` versions (v2 and v3) follow the
+  rule, and so does `samyama convert`: GraphML and CSV output leave memory out
+  and report it in the same rows, and RDF output, which cannot leave it out
+  yet, refuses a graph that holds memory.
+- **A full backup asks for it.** `?include_agent_memory=true`, or
+  `--include-agent-memory`, writes memory too, so restoring that backup loses
+  nothing. The server's own memory archive and memory snapshots
+  (`agent_memory/`) are written this way.
+- **Publishing refuses it.** `samyama pii-scan` reports any memory node as
+  `REFUSED` and exits non-zero, even for a snapshot exported with
+  `include_agent_memory`. No waiver accepts it: the label says what the node
+  is, so there is no false positive to waive. `samyama catalog-gate --snapshot`
+  refuses a snapshot whose header lists a memory label.
+
+Restoring a knowledge-graph snapshot does not touch the memory already in the
+graph: import merges into the tenant rather than replacing it.
+
+The plan executor's telemetry used to be labelled `Question` and `Tool`, which
+are ordinary domain labels too. It is now `AgentQuestion` and `AgentTool`, so a
+domain graph's own `Question` and `Tool` nodes are never mistaken for memory.
+Telemetry written before the rename is not migrated: by label it cannot be told
+from a domain `Question` or `Tool`, so nothing renames it automatically. A
+graph known to hold only telemetry under those labels can be moved by hand,
+e.g. `MATCH (q:Question) WHERE q.qid IS NOT NULL SET q:AgentQuestion
+REMOVE q:Question`, after checking which properties the old nodes carry.
+
+Query-result exports (Arrow, Parquet and CSV of a query's rows, over HTTP or
+the SDK) are not filtered: they return what the query asked for. The embedded
+SDK's `export_snapshot` uses the default export, so it leaves memory out.
 
 ### Question catalogs (`.sgqueries`, #1159)
 

@@ -942,7 +942,8 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
 /// Named procedures outside `db.*`, offered as "did you mean" beside
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
-pub const KNOWN_OTHER_PROCEDURES: &[&str] = &["ai.rag.retrieve", "ai.rag.withheld"];
+pub const KNOWN_OTHER_PROCEDURES: &[&str] =
+    &["ai.rag.retrieve", "ai.rag.withheld", "ai.rag.verify_or_refuse", "eval.checkConsistency"];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
@@ -951,6 +952,7 @@ pub fn unknown_procedure_message(name: &str) -> String {
         .iter()
         .chain(KNOWN_OTHER_PROCEDURES)
         .chain(super::feature_ops::FeatureProcedure::NAMES)
+        .chain(super::memory_ops::MemoryProcedure::NAMES)
         .copied();
     match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),
@@ -1152,17 +1154,84 @@ impl QueryPlanner {
                 negated,
                 output,
             } => {
-                // Scan the tested side once and filter it with an O(1) interval check,
-                // instead of evaluating `subsumes()` as a generic expression per row.
-                let scan: OperatorBox = Box::new(NodeScanOperator::new(var.clone(), labels));
-                let filtered: OperatorBox =
+                // Positive subsumption is exactly a subtree scan, avoiding a full label
+                // scan (H1-08). The complement still needs a label scan plus an O(1) test.
+                let filtered: OperatorBox = if negated {
+                    let scan: OperatorBox = Box::new(NodeScanOperator::new(var.clone(), labels));
                     Box::new(super::hierarchy_ops::HierarchyOrderTestOperator::new(
                         scan,
                         index_name,
                         var.clone(),
                         root,
-                        negated,
-                    ));
+                        true,
+                    ))
+                } else {
+                    Box::new(
+                        super::hierarchy_ops::HierarchyDescendantScanOperator::new(
+                            index_name,
+                            root,
+                            var.clone(),
+                        )
+                        .with_labels(labels),
+                    )
+                };
+                match output {
+                    OrderTestOutput::Count(alias) => ExecutionPlan {
+                        root: Box::new(AggregateOperator::new(
+                            filtered,
+                            Vec::new(),
+                            vec![AggregateFunction {
+                                func: AggregateType::Count,
+                                expr: Expression::Variable(var),
+                                alias: alias.clone(),
+                                distinct: false,
+                                percentile: None,
+                            }],
+                        )),
+                        output_columns: vec![alias],
+                        is_write: false,
+                        candidates_evaluated: 1,
+                        chosen_plan_cost: super::cost_model::HIERARCHY_DESCENDANT_SCAN_COST,
+                        candidate_costs: Vec::new(),
+                    },
+                    OrderTestOutput::Nodes => ExecutionPlan {
+                        root: filtered,
+                        output_columns: vec![var],
+                        is_write: false,
+                        candidates_evaluated: 1,
+                        chosen_plan_cost: super::cost_model::HIERARCHY_DESCENDANT_SCAN_COST,
+                        candidate_costs: Vec::new(),
+                    },
+                }
+            }
+            HierarchyRewrite::SubtreeDifference {
+                index_name,
+                root,
+                excluded_root,
+                var,
+                labels,
+                output,
+            } => {
+                // H6 asks for one hierarchy subtree minus a nested subtree. Enumerate only
+                // the included subtree, then reject the excluded interval in O(1).
+                let scan: OperatorBox = Box::new(
+                    super::hierarchy_ops::HierarchyDescendantScanOperator::new(
+                        index_name.clone(),
+                        root,
+                        var.clone(),
+                    )
+                    .with_labels(labels),
+                );
+                let filtered: OperatorBox =
+                    Box::new(
+                    super::hierarchy_ops::HierarchyOrderTestOperator::new(
+                        scan,
+                        index_name,
+                        var.clone(),
+                        excluded_root,
+                        true,
+                    ),
+                );
                 match output {
                     OrderTestOutput::Count(alias) => ExecutionPlan {
                         root: Box::new(AggregateOperator::new(
@@ -1857,10 +1926,10 @@ impl QueryPlanner {
         // Handle CREATE CONSTRAINT
         if let Some(clause) = &query.create_constraint_clause {
             return Ok(ExecutionPlan {
-                root: Box::new(CreateConstraintOperator::new(
-                    clause.label.clone(),
-                    clause.property.clone(),
-                )),
+                root: Box::new(
+                    CreateConstraintOperator::new(clause.label.clone(), clause.property.clone())
+                        .with_on_duplicate(clause.on_duplicate),
+                ),
                 output_columns: vec![],
                 is_write: true, candidates_evaluated: 0, chosen_plan_cost: 0.0, candidate_costs: Vec::new(),
             });
@@ -2450,7 +2519,10 @@ impl QueryPlanner {
                     continue;
                 }
             }
-            if Self::can_pushdown_match(match_clause, &known_vars) && operator.is_some() {
+            if Self::can_pushdown_match(match_clause, &known_vars)
+                && !Self::prefers_anchored_join(match_clause, &known_vars)
+                && operator.is_some()
+            {
                 let upstream = operator.take().unwrap();
                 let (current_op, new_vars) = self.plan_pushed_down_match(
                     match_clause,
@@ -3203,7 +3275,13 @@ impl QueryPlanner {
         // 2. Handle CALL if present
         if let Some(call_clause) = &query.call_clause {
             let scope = Self::vector_hierarchy_scope(query, call_clause, store);
-            let pushdown = Self::vector_call_pushdown(query, call_clause, scope.is_some());
+            // With a MATCH that is not just the hierarchy anchor, the MATCH
+            // and its WHERE decide which nodes count towards k (#2256).
+            let pushdown = if query.match_clauses.is_empty() || scope.is_some() {
+                Self::vector_call_pushdown(query, call_clause, scope.is_some())
+            } else {
+                self.vector_match_pushdown(query, call_clause)
+            };
             let call_op = self.plan_call_filtered(call_clause, store, pushdown, scope)?;
             if let Some(existing_op) = operator {
                 // Check for shared variables to decide between Join and Cartesian Product
@@ -4241,6 +4319,20 @@ impl QueryPlanner {
             )?));
         }
 
+        // Agent memory: remember, recall and decision traces (#2099).
+        if let Some(procedure) = super::memory_ops::MemoryProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::memory_ops::MemoryOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
         // BM25 + vector + local expansion, fused and reranked (#1279).
         if super::hybrid_ops::is_procedure(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -4263,6 +4355,51 @@ impl QueryPlanner {
                 .collect();
             return Ok(Box::new(super::vector_ops::VectorSimilarityGraphOperator::new(
                 procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        if call_clause.procedure_name == super::consistency_ops::NAME {
+            // One optional map of rules (EVAL-08, #1737), read once here so a
+            // mistyped rule is refused before anything runs.
+            let config = match call_clause.arguments.as_slice() {
+                [] => PropertyValue::Null,
+                [arg] => match super::operator::eval_expression(arg, &super::Record::new(), store)? {
+                    super::Value::Property(p) => p,
+                    _ => {
+                        return Err(ExecutionError::bad_argument(format!(
+                            "{}: takes one map of rules",
+                            super::consistency_ops::NAME
+                        )))
+                    }
+                },
+                _ => {
+                    return Err(ExecutionError::bad_argument(format!(
+                        "{}: takes one map of rules, e.g. `{{label: 'Person', temporal: [['born', 'died']]}}`",
+                        super::consistency_ops::NAME
+                    )))
+                }
+            };
+            let rules = super::consistency_ops::Rules::from_config(&config)?;
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(
+                super::consistency_ops::ConsistencyCheckOperator::new(rules, &yields)?,
+            ));
+        }
+
+        // The check-or-refuse gate over a retrieval's evidence (#2234).
+        if call_clause.procedure_name == super::rag_verify::NAME {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::rag_verify::RagVerifyOperator::new(
                 call_clause.arguments.clone(),
                 &yields,
             )?));
@@ -4698,6 +4835,20 @@ impl QueryPlanner {
                 // Without this the aliases were parsed and dropped (#1318).
                 .with_aliases(&call_clause.yield_items),
             ))
+        } else if let Some(procedure) = crate::udf::procedure(&call_clause.procedure_name) {
+            // A procedure registered from Rust (LANG-10, #1674). After every
+            // built-in, and registering a built-in's name is refused.
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            Ok(Box::new(super::udf_ops::UserProcedureOperator::new(
+                procedure,
+                &call_clause.arguments,
+                &yields,
+                store,
+            )?))
         } else {
             // Its own code: the procedure surface is fine and this name is not
             // on it, which is a different recovery from "the planner could not
@@ -5079,7 +5230,8 @@ impl QueryPlanner {
             // which counts parallel relationships correctly. The enumerator's
             // plan closes it with an ExpandInto behind relationship-uniqueness
             // Filters, which its TrieJoin rewrite cannot merge across, so with
-            // the graph-native planner on (the default since #1729) cyclic
+            // the graph-native planner on (the default from #1729 until
+            // v1.18.0, opt-in since) cyclic
             // patterns lost their worst-case-optimal join (#2249, PERF-07).
             // Until the enumerator's TrieJoin binds relationships with their
             // multiplicity, a cycle goes to the planner that plans it right.
@@ -11083,13 +11235,144 @@ impl QueryPlanner {
         if !Self::can_pushdown_match(&query.match_clauses[0], &yielded) {
             return Ok(None);
         }
-        let mut call_op = self.plan_call(call, store)?;
+        let pushdown = self.vector_match_pushdown(query, call);
+        let mut call_op = self.plan_call_filtered(call, store, pushdown, None)?;
         let required: Vec<MatchClause> =
             query.match_clauses.iter().filter(|mc| !mc.optional).cloned().collect();
         if let Some(pred) = self.bound_node_constraints(&required, &yielded) {
             call_op = Box::new(FilterOperator::new(call_op, pred));
         }
         Ok(Some((call_op, yielded)))
+    }
+
+    /// What a vector search followed by a MATCH can apply itself, so the
+    /// nodes it counts towards k are ones that can yield a row (#2256). Used
+    /// both when the search seeds the MATCH (`vector_call_seed`) and when the
+    /// two are joined.
+    ///
+    /// `CALL ... YIELD node, score MATCH (node)-[:T]->(c) WHERE node.topic = 0`
+    /// used to take the k nearest of all nodes and filter them afterwards:
+    /// at 2% selectivity and k = 200, about four rows survived. #1969 made a
+    /// WHERE directly on the CALL decide which nodes count towards k; this
+    /// does the same for the WHERE of a MATCH that follows it. Three parts:
+    ///
+    /// - conjuncts of the WHERE that name only the yielded node;
+    /// - the labels and inline properties the MATCH gives that node;
+    /// - with a single MATCH clause, the clause itself as an existence test
+    ///   on the node, with the conjuncts that name only its variables:
+    ///   `EXISTS { (node)-[:TAGGED_WITH]->(c), (r {code: 'C1'}) WHERE
+    ///   subsumes(c, r) }`. A node for which that is false yields no row.
+    ///
+    /// The MATCH and the whole WHERE still run above the search, so no row
+    /// passes that did not before; the search only stops spending its k on
+    /// nodes the MATCH would drop. Nothing is pushed when any MATCH is
+    /// OPTIONAL (its WHERE does not remove rows) or a WITH follows the CALL
+    /// (a WITH keeps the k it was handed, as before), and no conjunct that
+    /// is volatile or a full-body `EXISTS` (planned as a semi-join, #1211).
+    fn vector_match_pushdown(&self, query: &Query, call: &CallClause) -> Option<Expression> {
+        if call.procedure_name != "db.index.vector.queryNodes"
+            || query.with_clause.is_some()
+            || query.match_clauses.iter().any(|mc| mc.optional)
+        {
+            return None;
+        }
+        let node_var = Self::vector_node_var(call);
+        let only_node: HashSet<String> = std::iter::once(node_var.clone()).collect();
+        let vars_of = |e: &Expression| {
+            let mut vars = HashSet::new();
+            Self::collect_expression_variables(e, &mut vars);
+            vars
+        };
+        let conjuncts: Vec<Expression> = query
+            .where_clause
+            .as_ref()
+            .map(|wc| flatten_and_predicates(&wc.predicate))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| !is_volatile(c) && exists_body_of(c).is_none())
+            .collect();
+
+        let mut parts: Vec<Expression> = conjuncts
+            .iter()
+            .filter(|c| vars_of(c) == only_node)
+            .cloned()
+            .collect();
+        if let Some(pred) = self.bound_node_constraints(&query.match_clauses, &only_node) {
+            parts.push(pred);
+        }
+        if let [mc] = query.match_clauses.as_slice() {
+            if let Some(reach) = Self::vector_seed_reach(mc, &node_var, &conjuncts, &vars_of) {
+                parts.push(reach);
+            }
+        }
+        parts.into_iter().reduce(|left, right| Expression::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        })
+    }
+
+    /// The one MATCH clause after a vector search as an `EXISTS` on the
+    /// yielded node (#2256), with the WHERE conjuncts that name only the
+    /// clause's own variables. `None` when the clause names nothing but the
+    /// node, or has a shape an `EXISTS` does not evaluate the same way: a
+    /// path variable, a shortest-path form, or a written restrictor or
+    /// selector.
+    fn vector_seed_reach(
+        mc: &MatchClause,
+        node_var: &str,
+        conjuncts: &[Expression],
+        vars_of: &dyn Fn(&Expression) -> HashSet<String>,
+    ) -> Option<Expression> {
+        let mut pattern_vars: HashSet<String> = HashSet::new();
+        for path in &mc.pattern.paths {
+            if path.path_variable.is_some()
+                || !matches!(path.path_type, PathType::Normal)
+                || path.restrictor_explicit
+                || !matches!(path.selector, PathSelector::All)
+            {
+                return None;
+            }
+            // An inline property given by an expression can name a variable
+            // bound outside the clause, which the `EXISTS` would not have.
+            let computed = |exprs: &Option<HashMap<String, Expression>>| exprs.as_ref().is_some_and(|e| !e.is_empty());
+            if computed(&path.start.property_exprs)
+                || path
+                    .segments
+                    .iter()
+                    .any(|s| computed(&s.node.property_exprs) || computed(&s.edge.property_exprs))
+            {
+                return None;
+            }
+            pattern_vars.extend(path.start.variable.iter().cloned());
+            for seg in &path.segments {
+                pattern_vars.extend(seg.node.variable.iter().cloned());
+                pattern_vars.extend(seg.edge.variable.iter().cloned());
+            }
+        }
+        let has_segments = mc.pattern.paths.iter().any(|p| !p.segments.is_empty());
+        if !pattern_vars.contains(node_var) || (pattern_vars.len() == 1 && !has_segments) {
+            return None;
+        }
+        let local = conjuncts
+            .iter()
+            .filter(|c| {
+                let vars = vars_of(c);
+                !vars.is_empty() && vars.is_subset(&pattern_vars)
+            })
+            .cloned()
+            .reduce(|left, right| Expression::Binary {
+                left: Box::new(left),
+                op: BinaryOp::And,
+                right: Box::new(right),
+            });
+        Some(Expression::ExistsSubquery {
+            pattern: mc.pattern.clone(),
+            where_clause: local.map(|predicate| Box::new(WhereClause { predicate })),
+            bare_pattern: false,
+            count: false,
+            body: None,
+        })
     }
 
     /// The labels and inline properties `clauses` give a variable already in
@@ -11415,6 +11698,45 @@ impl QueryPlanner {
             op = Box::new(FilterOperator::new(op, wc.predicate.clone()));
         }
         (op, new_vars)
+    }
+
+    /// A clause that hangs off one bound variable but has its own anchor at the
+    /// far end is cheaper planned on its own and hash-joined than chained.
+    ///
+    /// Chained, the walk from the bound end runs once per upstream row and
+    /// only meets the anchor's predicate at the last hop. SNB BI-9 at SF1:
+    /// `MATCH (f)-[:CONTAINER_OF]->(p2:Post)-[:HAS_TAG]->(t2:Tag {name: ...})`
+    /// after 4,058 upstream rows expanded 266,097 posts and checked 870,866
+    /// tags to keep 332 rows (95% of the query). From `t2` the same clause is
+    /// 328 posts, joined on `f` (#2248).
+    ///
+    /// Only for a plain path of two or more single hops whose far end is
+    /// labelled and pinned by a literal property map: one hop is an expand
+    /// either way, and a far end without its own predicate has nothing better
+    /// to start from than the bound end.
+    fn prefers_anchored_join(match_clause: &MatchClause, known_vars: &HashSet<String>) -> bool {
+        if match_clause.optional || match_clause.pattern.paths.len() != 1 {
+            return false;
+        }
+        let path = &match_clause.pattern.paths[0];
+        if path.path_variable.is_some()
+            || !matches!(path.path_type, PathType::Normal)
+            || path.segments.len() < 2
+            || path.segments.iter().any(|s| s.edge.length.is_some())
+        {
+            return false;
+        }
+        let bound = |n: &NodePattern| n.variable.as_ref().is_some_and(|v| known_vars.contains(v));
+        let anchored = |n: &NodePattern| {
+            !bound(n)
+                && !n.labels.is_empty()
+                && n.properties.as_ref().is_some_and(|p| !p.is_empty())
+        };
+        let last = &path.segments.last().unwrap().node;
+        // A bound variable anywhere else already sends the clause to a join:
+        // `can_pushdown_match` runs first and declines it.
+        let (near, far) = if bound(&path.start) { (&path.start, last) } else { (last, &path.start) };
+        bound(near) && anchored(far)
     }
 
     fn can_pushdown_match(match_clause: &MatchClause, known_vars: &HashSet<String>) -> bool {
