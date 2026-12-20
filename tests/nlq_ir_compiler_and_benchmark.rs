@@ -337,12 +337,15 @@ fn benchmark_corpus_20() -> Vec<BenchmarkCase> {
                 ..Default::default()
             },
         },
-        // 2. HAVING / post-aggregation filter (classic direct-Cypher WHERE-after-RETURN bug!)
+        // 2. HAVING / post-aggregation filter. WHERE after RETURN is not
+        // openCypher, but the engine's clause-sequence grammar (`pipeline_query`,
+        // #617) accepts it and filters the returned rows, so this direct query
+        // now parses and returns the gold rows.
         BenchmarkCase {
             id: "Q02_sponsors_with_at_least_two_trials",
             gold_cypher: "MATCH (s:Sponsor)-[:SPONSORS]->(t:Trial) WITH s.name AS sponsor, count(t) AS cnt WHERE cnt >= 2 RETURN sponsor, cnt ORDER BY sponsor ASC",
             direct_lm_cypher: "MATCH (s:Sponsor)-[:SPONSORS]->(t:Trial) RETURN s.name AS sponsor, count(t) AS cnt WHERE cnt >= 2 ORDER BY sponsor ASC",
-            direct_failure_cause: Some("syntax_scoping"),
+            direct_failure_cause: None,
             ir: QueryIr {
                 nodes: vec![
                     NodeBinding { var: "s".into(), label: Some("Sponsor".into()) },
@@ -846,14 +849,24 @@ fn ab_benchmark_20_queries_ir_compiler_vs_direct_cypher_execution_accuracy() {
         if parse_query(case.direct_lm_cypher).is_ok() {
             direct_syntax_valid += 1;
         }
-        match exec_rows(&store, case.direct_lm_cypher, None) {
-            Ok(rows) if rows == gold_rows => {
-                direct_exec_accurate += 1;
-            }
-            _ => {
-                let bucket = case.direct_failure_cause.unwrap_or("unknown");
-                *direct_failure_taxonomy.entry(bucket).or_insert(0) += 1;
-            }
+        let direct_ok = matches!(exec_rows(&store, case.direct_lm_cypher, None), Ok(rows) if rows == gold_rows);
+        // Each case says whether its direct query fails. Checking that per case
+        // names the query an engine change affected, where a total only says
+        // that some count moved.
+        assert_eq!(
+            direct_ok,
+            case.direct_failure_cause.is_none(),
+            "[{}] direct Cypher {} the gold rows, but the case is annotated {:?}: `{}`",
+            case.id,
+            if direct_ok { "returns" } else { "does not return" },
+            case.direct_failure_cause,
+            case.direct_lm_cypher
+        );
+        if direct_ok {
+            direct_exec_accurate += 1;
+        } else {
+            let bucket = case.direct_failure_cause.unwrap_or("unknown");
+            *direct_failure_taxonomy.entry(bucket).or_insert(0) += 1;
         }
 
         // --- Path B: Structured QueryIr + Deterministic Compiler ---
@@ -900,14 +913,18 @@ fn ab_benchmark_20_queries_ir_compiler_vs_direct_cypher_execution_accuracy() {
     assert_eq!(ir_syntax_valid, 20, "IR compiler must achieve 100% Pest syntax validity");
     assert_eq!(ir_param_exec_accurate, 20, "Parameterized IR must achieve 20/20 EX");
     assert_eq!(ir_inline_exec_accurate, 20, "Inline IR must achieve 20/20 EX");
-    assert_eq!(direct_syntax_valid, 18, "Direct Cypher loses 2 queries to clause/WHERE syntax");
-    assert_eq!(direct_exec_accurate, 14, "Direct Cypher loses 6 queries total (3 scoping + 3 reversed arrows)");
-    assert_eq!(direct_failure_taxonomy.get("syntax_scoping"), Some(&3));
+    // Q11 aggregates in WHERE, which the parser rejects; Q02's WHERE after
+    // RETURN is accepted (see the case). Whether a query is right is asserted
+    // per case above.
+    assert_eq!(direct_syntax_valid, 19, "Direct Cypher: only Q11 fails to parse");
+    assert_eq!(direct_exec_accurate, 15, "Direct Cypher loses 5 queries (2 scoping + 3 reversed arrows)");
+    assert_eq!(direct_failure_taxonomy.get("syntax_scoping"), Some(&2));
     assert_eq!(direct_failure_taxonomy.get("reversed_topology"), Some(&3));
-    assert!(
-        avg_compile_us < 500.0,
-        "Expected deterministic IR compilation < 500 us/query, got {avg_compile_us:.2} us"
-    );
+    assert!(ir_param_exec_accurate > direct_exec_accurate, "the IR path must beat direct Cypher");
+    // Reported, not asserted: a wall-clock bound encodes the machine and the
+    // build profile (CLAUDE.md, "Do not assert wall-clock times in tests").
+    // This bound was 500 us; a debug build measures ~1.6 ms per query.
+    eprintln!("avg IR compile time: {avg_compile_us:.2} us/query");
 }
 
 async fn spawn_mock_openai_server(responses: Vec<String>) -> String {
