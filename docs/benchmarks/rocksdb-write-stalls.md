@@ -48,8 +48,18 @@ passed within seconds of ingestion and every later write would be refused.
 
 Options: `--people`, `--fanout` (seed graph), `--readers`, `--phase-secs`,
 `--batch` (rows per statement), `--value-bytes`, `--write-pause-ms`,
-`--sample-ms` (stall sampling interval, default 50), `--data-dir` (default: a
-temporary directory).
+`--sample-ms` (stall sampling interval, default 50), `--grace-secs` (default
+30), `--data-dir` (default: a temporary directory).
+
+A phase runs for `--phase-secs` and then, if a number it reports has not been
+measured yet -- no reader has completed a read, or the writer has not completed
+a statement -- for up to `--grace-secs` longer, until it has one. On a host
+that is keeping up nothing waits and the grace is unused; the figures below are
+unaffected by it. It exists because ending a phase on the clock alone made
+"every number was measured" a property of the machine rather than of the
+harness, which is how two of these numbers came back as zero on a slow CI
+runner (#2470). The per-phase `elapsed` line reports what a phase actually
+took, so a run that used its grace says so.
 
 ## Reading the output
 

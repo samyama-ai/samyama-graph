@@ -25,9 +25,24 @@
   accepted (and labelled with a horizon, see [ROADMAP.md](ROADMAP.md)), it is a
   duplicate, or it is not something we will do, and why.
 
-It covers issues in this repository. It does not cover pull requests, the
-community chat, or security reports, which [SECURITY.md](SECURITY.md) handles
-under a separate promise: acknowledgement within 3 business days, triage within 7.
+It covers issues in this repository. The community chat has its own promise,
+below. Pull requests are not covered. Security reports are covered by
+[SECURITY.md](SECURITY.md) instead, under a separate promise: acknowledgement
+within 3 business days, triage within 7.
+
+## What to expect in the community chat
+
+**A maintainer replies to every question in the community chat within 2 business days.**
+
+- **A reply** is a message from a maintainer that answers the question or says
+  where it goes next, for example "please open an issue with the query and its
+  output". A reaction or an emoji is not a reply.
+- **Business days** and **a maintainer** mean the same as for issues, above.
+- A bug report or a feature request raised in the chat is moved to an issue.
+  From then on, the issue promise above applies.
+
+The chat's promise is checked by hand. The chat has no interface the Triage SLA
+workflow can read, so the measurement below covers issues only.
 
 ## How it is measured
 

@@ -18,6 +18,11 @@
 //!   cargo bench --release --bench graphalytics_benchmark -- --all
 //!   cargo bench --release --bench graphalytics_benchmark -- --dataset example-directed --algo BFS
 //!   cargo bench --release --bench graphalytics_benchmark -- --data-dir data/graphalytics/ --all
+//!   cargo bench --release --bench graphalytics_benchmark -- --all --runs 3
+//!
+//! `--runs N` times every algorithm N times. The time reported is the median,
+//! with the count and the range beside it, so a reader can tell a median of
+//! three from a single run (EVAL-11, #1010).
 
 use std::collections::{HashMap, VecDeque, BinaryHeap};
 use std::cmp::Ordering;
@@ -40,6 +45,7 @@ use graphalytics_common::{
     load_graphalytics_dataset, find_dataset_files, find_properties_file,
     parse_properties, load_validation, DatasetProperties,
     format_num, format_duration, scale, size_class, class_rank, scale_covered,
+    parse_runs, timed, Timings,
 };
 
 // ============================================================================
@@ -189,6 +195,13 @@ fn main() {
     let run_all = args.iter().any(|a| a == "--all");
     let validate = !args.iter().any(|a| a == "--no-validate");
     let json_out = get_arg(&args, "--json");
+    let runs = match parse_runs(get_arg(&args, "--runs").as_deref()) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }
+    };
 
     if !run_all && dataset_arg.is_none() && algo_arg.is_none() {
         print_usage();
@@ -242,6 +255,7 @@ fn main() {
     println!("  Datasets:       {:?}", datasets);
     println!("  Algorithms:     {:?}", algos);
     println!("  Validation:     {}", if validate { "enabled" } else { "disabled" });
+    println!("  Runs:           {} per algorithm (time is the median)", runs);
     println!();
 
     let data_path = Path::new(&data_dir);
@@ -341,7 +355,7 @@ fn main() {
                     continue;
                 }
             }
-            let result = run_algorithm(algo, view, dataset, &props, data_path, validate, directed);
+            let result = run_algorithm(algo, view, dataset, &props, data_path, directed, RunOptions { validate, runs });
             let Some(mut r) = result else {
                 run.all_passed = false;
                 continue;
@@ -364,9 +378,10 @@ fn main() {
                 ""
             };
             println!(
-                "  {:>6}  {:>12}  {}{}",
+                "  {:>6}  {:>12}  ({})  {}{}",
                 r.algorithm,
-                format_duration(r.duration),
+                format_duration(r.timings.median()),
+                r.timings.describe(),
                 r.summary,
                 status,
             );
@@ -385,6 +400,8 @@ fn main() {
         println!("================================================================");
         println!("  SUMMARY");
         println!("================================================================");
+        println!();
+        println!("  Time: median of {} run(s) per algorithm; --json has every run.", runs);
         println!();
         let row = ["Dataset", "Algo", "Vertices", "Time", "Valid", "Result"];
         println!(
@@ -407,7 +424,7 @@ fn main() {
                 r.dataset,
                 r.algorithm,
                 format_num(r.vertex_count),
-                format_duration(r.duration),
+                format_duration(r.timings.median()),
                 valid_str,
                 r.summary,
             );
@@ -439,6 +456,7 @@ fn main() {
         let summary = serde_json::json!({
             "scale_covered": covered,
             "validation": validate,
+            "runs": runs,
             "datasets": dataset_runs.iter().map(|d| serde_json::json!({
                 "dataset": d.dataset,
                 "class": d.class,
@@ -450,7 +468,16 @@ fn main() {
                 "note": d.note,
                 "algorithms": results.iter().filter(|r| r.dataset == d.dataset).map(|r| serde_json::json!({
                     "algorithm": r.algorithm,
-                    "ms": r.duration.as_secs_f64() * 1000.0,
+                    // The median, so `ms` keeps meaning one number per run
+                    // of the bench; `samples` says how many runs it is the
+                    // median of and how far apart they were (EVAL-11, #1010).
+                    "ms": ms(r.timings.median()),
+                    "samples": {
+                        "n": r.timings.n(),
+                        "min": ms(r.timings.min()),
+                        "max": ms(r.timings.max()),
+                        "ms": r.timings.samples().iter().map(|d| ms(*d)).collect::<Vec<_>>(),
+                    },
                     "validated": r.validated,
                     "passed": r.validated && r.validation_passed,
                     "summary": r.summary,
@@ -510,10 +537,19 @@ struct BenchmarkResult {
     dataset: String,
     algorithm: String,
     vertex_count: usize,
-    duration: std::time::Duration,
+    /// Every run's time; reports use the median, with the count and range.
+    timings: Timings,
     summary: String,
     validated: bool,
     validation_passed: bool,
+}
+
+/// How every algorithm is run: checked against its reference or not, and
+/// timed how many times (`--runs`, EVAL-11, #1010).
+#[derive(Clone, Copy)]
+struct RunOptions {
+    validate: bool,
+    runs: usize,
 }
 
 fn run_algorithm(
@@ -522,18 +558,17 @@ fn run_algorithm(
     dataset: &str,
     props: &DatasetProperties,
     data_dir: &Path,
-    validate: bool,
     directed: bool,
+    options: RunOptions,
 ) -> Option<BenchmarkResult> {
+    let RunOptions { validate, runs } = options;
     match algo {
         "BFS" => {
             let source_id = props.bfs_source.unwrap_or_else(|| {
                 if view.node_count > 0 { view.index_to_node[0] } else { 0 }
             });
 
-            let start = Instant::now();
-            let distances = bfs_single_source(view, source_id);
-            let duration = start.elapsed();
+            let (distances, timings) = timed(runs, || bfs_single_source(view, source_id));
 
             let reachable = distances.values().filter(|&&d| d < u64::MAX).count();
             let max_dist = distances.values().filter(|&&d| d < u64::MAX).max().copied().unwrap_or(0);
@@ -549,7 +584,7 @@ fn run_algorithm(
                 dataset: dataset.to_string(),
                 algorithm: "BFS".to_string(),
                 vertex_count: view.node_count,
-                duration,
+                timings,
                 summary: format!(
                     "source={}, reachable={}, max_depth={}",
                     source_id, format_num(reachable), max_dist
@@ -563,16 +598,16 @@ fn run_algorithm(
             let damping = props.pr_damping.unwrap_or(0.85);
             let iterations = props.pr_iterations.unwrap_or(20);
 
-            let config = PageRankConfig {
+            // Built per run: `page_rank` takes its config by value, and
+            // building four fields costs nothing beside the iterations.
+            let config = || PageRankConfig {
                 damping_factor: damping,
                 iterations, // Use exact iteration count from LDBC properties
                 tolerance: 0.0, // No early termination — run exactly num-iterations
                 dangling_redistribution: true, // LDBC reference outputs include dangling mass redistribution
             };
 
-            let start = Instant::now();
-            let scores = page_rank(view, config);
-            let duration = start.elapsed();
+            let (scores, timings) = timed(runs, || page_rank(view, config()));
 
             let max_score = scores.values().cloned().fold(0.0f64, f64::max);
             let min_score = scores.values().cloned().fold(f64::MAX, f64::min);
@@ -587,7 +622,7 @@ fn run_algorithm(
                 dataset: dataset.to_string(),
                 algorithm: "PR".to_string(),
                 vertex_count: view.node_count,
-                duration,
+                timings,
                 summary: format!(
                     "iters={}, d={}, min={:.6}, max={:.6}",
                     iterations, damping, min_score, max_score
@@ -598,9 +633,7 @@ fn run_algorithm(
         }
 
         "WCC" => {
-            let start = Instant::now();
-            let wcc = weakly_connected_components(view);
-            let duration = start.elapsed();
+            let (wcc, timings) = timed(runs, || weakly_connected_components(view));
 
             let num_components = wcc.components.len();
             let largest = wcc.components.values().map(|v| v.len()).max().unwrap_or(0);
@@ -617,7 +650,7 @@ fn run_algorithm(
                 dataset: dataset.to_string(),
                 algorithm: "WCC".to_string(),
                 vertex_count: view.node_count,
-                duration,
+                timings,
                 summary: format!(
                     "components={}, largest={}",
                     format_num(num_components), format_num(largest)
@@ -633,9 +666,7 @@ fn run_algorithm(
                 max_iterations: max_iters,
             };
 
-            let start = Instant::now();
-            let result = cdlp(view, &config);
-            let duration = start.elapsed();
+            let (result, timings) = timed(runs, || cdlp(view, &config));
 
             // Count distinct communities
             let mut community_counts: HashMap<u64, usize> = HashMap::new();
@@ -656,7 +687,7 @@ fn run_algorithm(
                 dataset: dataset.to_string(),
                 algorithm: "CDLP".to_string(),
                 vertex_count: view.node_count,
-                duration,
+                timings,
                 summary: format!(
                     "communities={}, largest={}, iters={}",
                     format_num(num_communities), format_num(largest), result.iterations,
@@ -667,14 +698,13 @@ fn run_algorithm(
         }
 
         "LCC" => {
-            let start = Instant::now();
             // LDBC's definition, because this bench is judged against LDBC's
             // expected-output files. The default (Fagiolo) is what
             // CH-ALGO-PARITY compares to NetworkX -- a different question with
             // a different right answer (#916).
             let definition = if directed { DirectedLcc::Ldbc } else { DirectedLcc::default() };
-            let result = local_clustering_coefficient_with(view, directed, definition);
-            let duration = start.elapsed();
+            let (result, timings) =
+                timed(runs, || local_clustering_coefficient_with(view, directed, definition));
 
             let non_zero = result.coefficients.values().filter(|&&cc| cc > 0.0).count();
 
@@ -688,7 +718,7 @@ fn run_algorithm(
                 dataset: dataset.to_string(),
                 algorithm: "LCC".to_string(),
                 vertex_count: view.node_count,
-                duration,
+                timings,
                 summary: format!(
                     "avg_cc={:.6}, non_zero={}",
                     result.average, format_num(non_zero),
@@ -703,9 +733,7 @@ fn run_algorithm(
                 if view.node_count > 0 { view.index_to_node[0] } else { 0 }
             });
 
-            let start = Instant::now();
-            let distances = sssp_single_source(view, source_id);
-            let duration = start.elapsed();
+            let (distances, timings) = timed(runs, || sssp_single_source(view, source_id));
 
             let reachable = distances.values().filter(|&&d| d < f64::INFINITY).count();
             let max_dist = distances
@@ -724,7 +752,7 @@ fn run_algorithm(
                 dataset: dataset.to_string(),
                 algorithm: "SSSP".to_string(),
                 vertex_count: view.node_count,
-                duration,
+                timings,
                 summary: format!(
                     "source={}, reachable={}, max_dist={:.4}",
                     source_id, format_num(reachable), max_dist,
@@ -990,6 +1018,11 @@ fn get_arg(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
+/// Milliseconds, as the JSON report states every time.
+fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
 fn print_usage() {
     println!("LDBC Graphalytics Benchmark for Samyama Graph Database");
     println!();
@@ -1007,6 +1040,8 @@ fn print_usage() {
     println!("                     (2XS, XS, S, M, L, XL, 2XL), computed from its");
     println!("                     .properties vertex and edge counts; or all of them");
     println!("  --json <path>      Also write the results and scale_covered as JSON");
+    println!("  --runs <n>         Time each algorithm n times (default 1); the time shown");
+    println!("                     is the median, with n and the range beside it");
     println!("  --data-dir <path>  Dataset directory (default: data/graphalytics/)");
     println!("  --no-validate      Skip result validation against expected outputs");
     println!();

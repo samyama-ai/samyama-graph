@@ -246,7 +246,7 @@ fn a_materialized_target_and_its_edge_are_both_tagged() {
 
     let target = store
         .nodes_with_label(&Label::new("Indication"))
-        .map(|s| s.iter().copied().collect::<Vec<_>>())
+        .map(|s| s.iter().collect::<Vec<_>>())
         .unwrap_or_default();
     assert_eq!(target.len(), 1);
     let g = generated_map(&store, target[0]).expect("the target node is tagged");

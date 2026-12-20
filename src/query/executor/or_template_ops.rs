@@ -80,7 +80,7 @@ impl AlgorithmOperator {
     fn labelled(store: &GraphStore, call: &str, label: &str) -> ExecutionResult<Vec<NodeId>> {
         let mut ids: Vec<NodeId> = store
             .nodes_with_label(&Label::new(label))
-            .map(|s| s.iter().copied().collect())
+            .map(|s| s.iter().collect())
             .unwrap_or_default();
         ids.sort_unstable();
         if ids.is_empty() {

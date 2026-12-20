@@ -6,8 +6,11 @@ members = [
     "crates/samyama-convert",
     "crates/samyama-gpu",
     "crates/samyama-cli",
+    "crates/samyama-observability",
 ]
-exclude = ["sdk/python"]
+# `fuzz/` and `soundness/miri/` are their own crates (#2206): cargo-fuzz and
+# Miri need a nightly toolchain, and neither belongs in an ordinary build.
+exclude = ["sdk/python", "fuzz", "soundness/miri"]
 
 # Single source of truth for the release version. Every workspace crate
 # inherits it via `version.workspace = true`, so a release is one edit here
@@ -15,7 +18,7 @@ exclude = ["sdk/python"]
 # check. sdk/python is its own workspace (excluded above) and is kept in
 # lockstep by hand — the same guard covers it.
 [workspace.package]
-version = "1.17.0"
+version = "1.20.0"
 
 [package]
 name = "samyama"
@@ -96,6 +99,9 @@ sha2 = "0.10"
 # token there is nothing to guess. The two live in one file and are told apart
 # by the hash format.
 argon2 = "0.5"
+# Ed25519 for agent capability grants (#2216). Already in the lockfile through
+# rcgen (a dev-dependency), so this vets no new crate: only the edge is new.
+ring = "0.17"
 
 # Arrow + Parquet export (INT-05 / ML-01, #1097). Version 53 matches what
 # samyama-graph-enterprise already vets and ships, so this adds no new licence
@@ -171,21 +177,22 @@ chacha20poly1305 = "0.10"
 rayon = "1.10"
 
 # Optimization Engine (Phase 7)
-samyama-optimization = { path = "crates/samyama-optimization", version = "1.17.0" }
+samyama-optimization = { path = "crates/samyama-optimization", version = "1.20.0" }
 uuid = { version = "1.8", features = ["v4"] }
 tokio-stream = "0.1"
 futures = "0.3"
-samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.17.0" }
+samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.20.0" }
 ndarray = "0.15"
 reqwest = { version = "0.13.1", features = ["json"] }
 
 # GPU acceleration (optional; pulls the wgpu/cudarc dep tree only under --features gpu)
-samyama-gpu = { path = "crates/samyama-gpu", version = "1.17.0", optional = true }
+samyama-gpu = { path = "crates/samyama-gpu", version = "1.20.0", optional = true }
 probe = "0.5.2"
 # Fault injection (#2208). Optional and off by default: without the
 # `failpoints` feature this crate is not compiled and every `failpoint!` in the
 # engine expands to nothing, so a release build carries no trace of it.
 fail = { version = "0.5", optional = true }
+roaring = "0.12"
 
 [features]
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
@@ -248,6 +255,12 @@ turmoil = "0.7.2"
 # The simulated client speaks HTTP/1 over turmoil's TCP, which reqwest cannot.
 hyper = { version = "1", features = ["client", "server", "http1"] }
 
+# Property tests (#2206): the parsers and decoders never panic on arbitrary
+# input, and the RESP codec round-trips. `std` only: the default `fork` and
+# `timeout` features pull in rusty-fork and wait-timeout, and nothing here
+# runs a case in a subprocess.
+proptest = { version = "1.5", default-features = false, features = ["std"] }
+
 # The fault suites (#2208). They need the `failpoints` feature, so a plain
 # `cargo test --workspace` does not build them; CI's `fault-injection` job and
 # the nightly run them with `--features failpoints`.
@@ -276,6 +289,10 @@ test = true
 
 [[example]]
 name = "edge_iot_bridge"
+test = true
+
+[[example]]
+name = "edge_hub_sync"
 test = true
 
 [[example]]
@@ -356,6 +373,10 @@ name = "hierarchy_benchmark"
 harness = false
 
 [[bench]]
+name = "label_index_benchmark"
+harness = false
+
+[[bench]]
 name = "graph_benchmarks"
 harness = false
 
@@ -392,6 +413,14 @@ harness = false
 # tested by tests/vector_scale.rs.
 [[bench]]
 name = "vector_scale_benchmark"
+harness = false
+
+# Vector search at biomedical scale (#1281): concept- and article-level
+# embeddings, type-filtered search, memory, checkpoint size and the recall
+# cost of each quantization. Its pure logic is in
+# benches/biomedical_vector_common, tested by tests/biomedical_vectors.rs.
+[[bench]]
+name = "biomedical_vectors"
 harness = false
 
 [[bench]]
@@ -487,6 +516,13 @@ harness = false
 name = "sort_topn"
 harness = false
 
+# Retrieval quality on BEIR / MS MARCO (#1988): nDCG@10, recall@100 and
+# latency for BM25, dense and client-side RRF. Its metrics and parsing are in
+# benches/retrieval_common, tested by tests/retrieval_quality_metrics.rs.
+[[bench]]
+name = "retrieval_quality_benchmark"
+harness = false
+
 [[bench]]
 name = "filtered_ann_benchmark"
 harness = false
@@ -499,4 +535,8 @@ harness = false
 
 [[bench]]
 name = "hybrid_retrieval_benchmark"
+harness = false
+
+[[bench]]
+name = "checkpoint_rollback_benchmark"
 harness = false
