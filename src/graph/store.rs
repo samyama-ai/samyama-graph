@@ -2367,7 +2367,7 @@ NodeDeleted { id, .. } => {
                         .into_iter()
                         .filter(|&id| {
                             self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(holder) = holder {
@@ -7479,7 +7479,7 @@ NodeDeleted { id, .. } => {
                         .filter(|&id| {
                             id != node_id
                                 && self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(other) = other {
@@ -7540,7 +7540,7 @@ NodeDeleted { id, .. } => {
             .into_iter()
             .filter(|&id| {
                 self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                    && self.node_property(id, property).as_ref() == Some(value)
+                    && PropertyValue::matches_stored(self.node_property(id, property).as_ref(), value)
             })
             .collect();
         holders.sort();
