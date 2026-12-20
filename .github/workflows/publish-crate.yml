@@ -70,7 +70,9 @@ jobs:
       # real upload; only a dispatch can ask for a dry run.
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
     permissions:
-      id-token: write   # crates-io-auth-action exchanges this for a 30-minute crates.io token
+      id-token: write   # crates-io-auth-action exchanges this for a 30-minute crates.io token,
+                        # and Sigstore signs the crates' build provenance with it (#2198)
+      attestations: write
       contents: read
 
     steps:
@@ -82,15 +84,17 @@ jobs:
       # fix landed on main in #1845, and the tag could not reach it. Same input
       # and same reason as publish-pypi.yml and publish-docker.yml (#1524).
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # The engine crate links 412 test binaries, and this job builds them and
       # then packages seven crates on the same disk. The hosted image ships
@@ -242,6 +246,53 @@ jobs:
           for crate in $CRATES; do ARGS+=(-p "$crate"); done
           cargo package "${ARGS[@]}"
 
+      # SLSA build provenance for every crate (#2198). crates.io stores no
+      # attestation, so it lives in GitHub's attestation store, keyed by the
+      # .crate's digest: `gh attestation verify <name>-<ver>.crate --repo
+      # samyama-ai/samyama-graph` on the file cargo downloads into
+      # ~/.cargo/registry/cache.
+      #
+      # This attests the files the step above packaged, and `cargo publish`
+      # below packages again rather than uploading them. That holds because
+      # cargo's packaging is reproducible: `cargo package` of v1.18.0 on
+      # another machine, with a newer cargo, gives samyama-gpu and
+      # samyama-graph-algorithms byte for byte what crates.io serves. "crates.io
+      # serves the attested bytes" below checks it on every release instead of
+      # trusting it.
+      #
+      # Written to RUNNER_TEMP, not the repo: the checksum file used to land at
+      # the repo root, which is the `samyama` package directory, so `cargo
+      # publish -p samyama` stopped on "1 files in the working directory contain
+      # changes that were not yet committed into git". v1.20.0 published the three
+      # crates under crates/ and then failed on the root crate for exactly this
+      # reason -- cargo checks dirtiness per package directory, so the leaves
+      # never saw it and the one crate that gates the other three did.
+      #
+      # An explicit list, not a target/package/*.crate glob: rust-cache restores
+      # target/, and a glob would attest whatever an earlier version left there.
+      # Before authenticating, so it does not spend the crates.io token's clock.
+      - name: Digest every packaged crate
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          V=$(cargo metadata --no-deps --format-version 1 \
+                | jq -r '.packages[] | select(.name == "samyama") | .version')
+          SUMS="$RUNNER_TEMP/crates.sha256"
+          : > "$SUMS"
+          for crate in $CRATES; do
+            f="$crate-$V.crate"
+            test -f "target/package/$f" || { echo "::error::target/package/$f was not packaged"; exit 1; }
+            (cd target/package && sha256sum "$f") >> "$SUMS"
+          done
+          cat "$SUMS"
+
+      - name: Attest every crate
+        if: env.DRY_RUN != 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-checksums: ${{ runner.temp }}/crates.sha256
+
       # Exchanges this job's GitHub OIDC identity for a 30-minute crates.io
       # token, scoped to the crates whose trusted-publisher settings name this
       # repo + workflow file + `crates` environment. Nothing is written to
@@ -262,7 +313,7 @@ jobs:
       - name: Authenticate with crates.io
         id: auth
         if: env.DRY_RUN != 'true'
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish to crates.io
         if: env.DRY_RUN != 'true'
@@ -308,6 +359,106 @@ jobs:
 
           echo "all crates published"
 
+      # The attestation above names the digests this job packaged. If crates.io
+      # holds different bytes -- cargo's packaging stopped being reproducible,
+      # or a re-run skipped a crate someone uploaded by hand -- then what users
+      # download has no attestation, and the release should say so in red
+      # rather than look covered.
+      - name: crates.io serves the attested bytes
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=0
+          while read -r want file; do
+            crate=${file%-*}
+            got=""
+            # The index confirms an upload before the CDN serves the file.
+            # pipefail makes a failed curl fail the substitution, so a 404
+            # retries instead of hashing an empty body.
+            for _ in 1 2 3 4 5 6; do
+              got=$(curl -sfL "https://static.crates.io/crates/$crate/$file" | sha256sum | cut -d' ' -f1) && break
+              got=""; sleep 10
+            done
+            if [ "$got" = "$want" ]; then
+              echo "ok  $file  $want"
+            else
+              echo "::error::$file: attested $want, crates.io serves ${got:-nothing}"
+              bad=1
+            fi
+          done < "$RUNNER_TEMP/crates.sha256"
+          exit "$bad"
+
       - name: Dry run summary
         if: env.DRY_RUN == 'true'
         run: echo "DRY_RUN set — every crate tested, packaged and verified; nothing uploaded"
+
+  # Every crate crates.io has at this version carries provenance that
+  # satisfies the release policy (#2198). Also after a failed publish, which
+  # may have uploaded some crates before it stopped (v1.18.0: 3 of 7); never
+  # for a dry run, which uploads nothing.
+  verify:
+    name: Verify the crates' attestations
+    needs: publish
+    if: >-
+      ${{ !cancelled()
+          && needs.publish.result != 'skipped'
+          && (github.event_name == 'release' || (inputs.dry_run == false
+              && (startsWith(inputs.ref, 'v') || github.ref_type == 'tag'))) }}
+    permissions:
+      contents: read
+      attestations: read
+      packages: read
+    uses: ./.github/workflows/verify-release.yml
+    with:
+      version: ${{ github.event.release.tag_name || inputs.ref || github.ref_name }}
+      only: crates
+
+  notify-clients:
+    name: Prepare the matching clients release
+    needs: [publish, verify]
+    # The tag-release workflow dispatches this publisher explicitly because
+    # releases created with GITHUB_TOKEN do not start other workflows. Notify
+    # clients only after a real engine publish succeeded and the crates it
+    # uploaded passed `verify` -- a clients release pins these exact versions.
+    #
+    # tag-release runs `gh workflow run publish-crate.yml --ref vX.Y.Z` and
+    # does not set the `ref` input, so the tag is github.ref_name there; a
+    # hand dispatch may name it in `ref` instead. Reading `inputs.ref` alone
+    # skipped this job on every real release.
+    if: >-
+      needs.publish.result == 'success'
+      && needs.verify.result == 'success'
+      && vars.CLIENTS_RELEASE_ENABLED == 'true'
+      && ((github.event_name == 'release'
+           && startsWith(github.event.release.tag_name, 'v'))
+          || (github.event_name == 'workflow_dispatch'
+              && inputs.dry_run == false
+              && startsWith(inputs.ref || github.ref_name, 'v')))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Dispatch the engine release to samyama-clients
+        env:
+          GH_TOKEN: ${{ secrets.CLIENTS_RELEASE_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::CLIENTS_RELEASE_TOKEN is required when CLIENTS_RELEASE_ENABLED is true"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG"
+          else
+            TAG="${INPUT_REF:-$GITHUB_REF_NAME}"
+          fi
+          VERSION=${TAG#v}
+          gh api repos/samyama-ai/samyama-clients/dispatches \
+            --method POST \
+            -f event_type=engine-released \
+            -f "client_payload[version]=$VERSION" \
+            -f 'client_payload[repository]=samyama-ai/samyama-graph'

@@ -396,6 +396,19 @@ pub struct CreateConstraintClause {
     pub variable: String,
     pub label: Label,
     pub property: String,
+    /// `OPTIONS {onDuplicate: ...}`, when given. `None` leaves an existing
+    /// constraint's mode as it is and declares a new one as `Error` (#2176).
+    pub on_duplicate: Option<OnDuplicate>,
+}
+
+/// What a `CREATE` repeating a key of a unique constraint does (#2176).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDuplicate {
+    /// Refused as a constraint violation. The default, and openCypher's.
+    Error,
+    /// The node holding the key is updated with the `CREATE`'s labels and
+    /// properties, as a new version, instead of a second node being made.
+    Update,
 }
 
 /// CALL clause: CALL db.index.vector.queryNodes('Person', 'embedding', [...], 10) YIELD node, score
@@ -701,11 +714,12 @@ impl PathSelector {
     /// depth zero and can never reach it again, so the `(v, v)` pair a cycle
     /// produces was lost. `(source, 0)` and `(source, min_hops)` are different states.
     ///
-    /// `ALL SHORTEST` is excluded. It wants *every* minimum-length walk and this
-    /// search keeps one, so answering from it would be a wrong answer rather than a
-    /// different legal choice.
+    /// `ALL SHORTEST` is also answered (#2596): Bellman-Optimal Tropical-Counting
+    /// Semiring BFS over product states `(node, q)` expands each state once at its
+    /// minimum depth, finding all shortest walks without enumerating non-shortest
+    /// candidates. Only `ALL` remains unbounded under `WALK`.
     pub fn bounds_an_unbounded_search(self) -> bool {
-        self.is_single()
+        !matches!(self, PathSelector::All)
     }
 }
 
@@ -1520,12 +1534,26 @@ impl Query {
         }) || self.calls_a_writing_vector_procedure()
             || self.calls_a_writing_feature_procedure()
             || self.calls_a_writing_retention_procedure()
+            || self.calls_a_writing_memory_procedure()
     }
 
     /// `db.retention.set` / `db.retention.drop` (#2217), which change what
     /// later sweeps delete.
     fn calls_a_writing_retention_procedure(&self) -> bool {
         use crate::query::executor::retention_ops::call_writes;
+        self.call_clause
+            .as_ref()
+            .is_some_and(|c| call_writes(&c.procedure_name))
+            || self.clauses.iter().any(|c| match c {
+                Clause::Call(call) => call_writes(&call.procedure_name),
+                _ => false,
+            })
+    }
+
+    /// `agent.memory.remember` / `agent.memory.record_decision` (#2099),
+    /// which write agent memory.
+    fn calls_a_writing_memory_procedure(&self) -> bool {
+        use crate::query::executor::memory_ops::call_writes;
         self.call_clause
             .as_ref()
             .is_some_and(|c| call_writes(&c.procedure_name))

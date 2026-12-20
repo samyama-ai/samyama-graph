@@ -43,6 +43,7 @@ pub fn projection_columns() -> Vec<String> {
         "bytes",
         "stale",
         "status",
+        "node_properties",
     ]
     .iter()
     .map(|c| c.to_string())
@@ -95,6 +96,16 @@ pub fn projection_record(info: ProjectionInfo, status: &str) -> Record {
         "status".to_string(),
         Value::Property(PropertyValue::String(status.to_string())),
     );
+    // What mutate mode has written into it (ALGO-06), by name.
+    record.bind(
+        "node_properties".to_string(),
+        Value::List(
+            info.node_properties
+                .into_iter()
+                .map(|p| Value::Property(PropertyValue::String(p)))
+                .collect(),
+        ),
+    );
     record
 }
 
@@ -134,10 +145,13 @@ impl GraphProjectionOperator {
                 spec,
                 if_not_exists,
             } => {
-                match projections
+                let created = projections
                     .create(store, name, spec.clone(), *if_not_exists)
-                    .map_err(refused)?
-                {
+                    .map_err(refused)?;
+                if matches!(&created, Created::Built(_)) {
+                    store.mark_index_catalog_changed();
+                }
+                match created {
                     Created::Built(info) => vec![projection_record(info, STATUS_CREATED)],
                     Created::AlreadyThere(info) => {
                         vec![projection_record(info, STATUS_ALREADY_EXISTS)]
@@ -151,9 +165,12 @@ impl GraphProjectionOperator {
                 )]
             }
             GraphProjectionDdl::Drop { name, if_exists } => {
-                projections
+                let dropped = projections
                     .drop_projection(name, *if_exists)
                     .map_err(refused)?;
+                if dropped {
+                    store.mark_index_catalog_changed();
+                }
                 Vec::new()
             }
             GraphProjectionDdl::Show => Self::show(store),

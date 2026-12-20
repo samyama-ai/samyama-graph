@@ -70,22 +70,8 @@ pub struct Record {
     /// copies a vector of pointer pairs and bumps refcounts, where before it
     /// allocated a fresh `String` for every variable name on every row.
     bindings: Vec<(Arc<str>, Value)>,
-    /// Relationships already traversed by the MATCH pattern being matched.
-    ///
-    /// openCypher uses **relationship isomorphism**: one edge may not appear
-    /// twice in a single pattern. Without this, `MATCH (a)-[:R]-(b)-[:R]-(c)`
-    /// over a three-node chain returned 6 rows where Cypher gives 2 — every
-    /// two-hop undirected pattern was inflated by walking an edge back on
-    /// itself (#684).
-    ///
-    /// A `Vec` rather than a set: patterns bind a handful of relationships, so
-    /// a linear scan over a few `u64`s beats hashing, and an **empty `Vec`
-    /// does not allocate** — single-hop patterns, which cannot violate the
-    /// rule, pay only the 24 bytes in the struct and a null clone.
-    ///
-    /// Scoped to one clause. `MATCH (a)-[:R]-(b) MATCH (b)-[:R]-(c)` *may*
-    /// reuse the edge (Neo4j agrees), so a clause boundary clears this.
     used_edges: Vec<crate::graph::EdgeId>,
+    multiplicity: u64,
 }
 
 /// Value types that can be bound to variables in a query record.
@@ -266,6 +252,7 @@ impl Record {
         Self {
             bindings: Vec::new(),
             used_edges: Vec::new(),
+            multiplicity: 1,
         }
     }
 
@@ -283,7 +270,23 @@ impl Record {
     pub fn clone_with_capacity(&self, extra: usize) -> Record {
         let mut bindings = Vec::with_capacity(self.bindings.len() + extra);
         bindings.extend(self.bindings.iter().cloned());
-        Record { bindings, used_edges: self.used_edges.clone() }
+        Record {
+            bindings,
+            used_edges: self.used_edges.clone(),
+            multiplicity: self.multiplicity,
+        }
+    }
+
+    /// Factorized bag multiplicity represented by this tuple (#2596).
+    #[inline]
+    pub fn multiplicity(&self) -> u64 {
+        self.multiplicity
+    }
+
+    /// Set the factorized bag multiplicity represented by this tuple (#2596).
+    #[inline]
+    pub fn set_multiplicity(&mut self, m: u64) {
+        self.multiplicity = m;
     }
 
     /// Has this relationship already been traversed by the current pattern?
@@ -387,9 +390,11 @@ impl Record {
         let mut new_record = Record::new();
         for var in variables {
             if let Some((name, value)) = self.bindings.iter().find(|(n, _)| &**n == var.as_str()) {
-                new_record.bind(name.clone(), value.clone());
+                new_record.multiplicity = self.multiplicity;
+        new_record.bind(name.clone(), value.clone());
             }
         }
+        new_record.multiplicity = self.multiplicity;
         new_record
     }
 
@@ -538,14 +543,7 @@ impl Value {
                 }
             }
             Value::NodeRef(id) => {
-                let prop = store.node_columns.get_property(id.as_u64() as usize, property);
-                if !prop.is_null() {
-                    prop
-                } else if let Some(node) = store.get_node(*id) {
-                    node.get_property(property).cloned().unwrap_or(PropertyValue::Null)
-                } else {
-                    PropertyValue::Null
-                }
+                store.node_property(*id, property).unwrap_or(PropertyValue::Null)
             }
             Value::Edge(id, edge) => {
                 let prop = store.edge_columns.get_property(id.as_u64() as usize, property);
