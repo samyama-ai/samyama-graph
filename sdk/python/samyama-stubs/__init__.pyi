@@ -18,7 +18,11 @@ argument gets one value and is told another.
 """
 
 import os
-from typing import Any, Final
+from typing import Any, Dict, Final
+
+# A query's `$name` values. An alias rather than `dict[str, Any]` inline, so a
+# signature's arguments still split on commas (see the module docstring).
+Params = Dict[str, Any]
 
 __all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError", "SamyamaEnv"]
 
@@ -146,17 +150,27 @@ class SamyamaClient:
         ...
 
     def query(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
-    ) -> QueryResult: ...
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: Params | None = None,
+    ) -> QueryResult:
+        """`params` are bound as `$name`, never written into the query text."""
+        ...
     def query_with_idempotency_key(
         self, cypher: str, key: str, graph: str = "default"
     ) -> QueryResult:
         """Run a write that is safe to send again under the same key (#2176)."""
         ...
     def query_readonly(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: Params | None = None,
     ) -> QueryResult:
-        """Refuses a write rather than performing one."""
+        """Refuses a write rather than performing one. `params` as for `query`."""
         ...
     def query_stream(
         self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
