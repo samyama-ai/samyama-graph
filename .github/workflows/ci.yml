@@ -924,6 +924,22 @@ jobs:
           cargo build --release --bin samyama
           python3 scripts/api_stability.py --check
 
+      - name: CH-USDT-ABI — the release binary carries every documented probe
+        id: ch_usdt_abi
+        continue-on-error: true
+        # #2219 (REL-10): `readelf -n` on the `--release` binary that ships
+        # must list every probe in src/usdt.rs's PROBES under provider
+        # `samyama`, with its argument count, and nothing undocumented. Here
+        # because this job runs on both x86_64 and aarch64 with a release
+        # build; tests/usdt_probes.rs reads only the debug binary, and the
+        # bpftrace job only the x86_64 one. The build is a no-op after
+        # CH-API-STABILITY's, and runs here in case that step failed first.
+        run: |
+          set -euo pipefail
+          python3 scripts/test_usdt_abi_check.py
+          cargo build --release --bin samyama
+          python3 scripts/usdt_abi_check.py --bin target/release/samyama
+
       - name: GATES — every gate this architecture runs ran, and every one passed
         # Each gate is `continue-on-error` so that one red does not skip the
         # rest. This step is what makes the job fail, and it is the only place
@@ -957,6 +973,7 @@ jobs:
           SEC_SEMGREP_OUTCOME: ${{ steps.sec_semgrep.outcome }}
           CH_ALGO_PARITY_OUTCOME: ${{ steps.ch_algo_parity.outcome }}
           CH_API_STABILITY_OUTCOME: ${{ steps.ch_api_stability.outcome }}
+          CH_USDT_ABI_OUTCOME: ${{ steps.ch_usdt_abi.outcome }}
           IS_X86: ${{ matrix.os == 'ubuntu-24.04' }}
         run: |
           failed=""
@@ -980,6 +997,7 @@ jobs:
           check ch_determ_threads "CH-DETERM-THREADS"
           check ch_algo_parity "CH-ALGO-PARITY"
           check ch_api_stability "CH-API-STABILITY"
+          check ch_usdt_abi "CH-USDT-ABI"
           # Architecture-independent, so x86 only -- and asserted to be absent
           # on ARM rather than merely left out.
           if [ "$IS_X86" = "true" ]; then
@@ -1151,8 +1169,10 @@ jobs:
   # CH-OBS (#2219, REL-10): the shipped bpftrace scripts against a live server.
   # bpftrace must list every USDT probe in src/usdt.rs; samyama-tail-latency.bt
   # must attribute an fsync stall injected with strace to `fsync`, and a
-  # CPU-bound read to `oncpu`; samyama-mmap-faults.bt must report a large
-  # write's faults against its spans. See scripts/bpftrace_check.py.
+  # CPU-bound read to `oncpu`, and a read queued behind an open transaction
+  # to `lock`; samyama-mmap-faults.bt must report a large write's faults
+  # against its spans; samyama-lock-convoy.bt must report the queued reads
+  # behind the transaction that held the lock. See scripts/bpftrace_check.py.
   bpftrace:
     name: bpftrace (shipped scripts against a live server)
     needs: [changes, gates]
@@ -1292,7 +1312,10 @@ jobs:
         # each inside the function that needs it -- but without them installed
         # here the Arrow helper's suite `importorskip`s itself and reports as
         # passed while asserting nothing (#1097).
-        run: pip install pytest fastmcp pyyaml pyarrow pandas
+        # langchain-core and llama-index-core are not SDK dependencies either
+        # (extras), but the adapters' wiring suite imports them, and is not
+        # allowed to skip itself when they are missing.
+        run: pip install pytest fastmcp pyyaml pyarrow pandas langchain-core llama-index-core
       - name: python -- tests
         id: py_tests
         continue-on-error: true
@@ -1310,7 +1333,9 @@ jobs:
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
             tests/test_samyama_mcp_launcher.py \
-            tests/test_arrow_helper.py
+            tests/test_arrow_helper.py \
+            tests/test_integrations_cypher.py \
+            tests/test_integrations_wiring.py
 
       - name: SDKS -- every step above ran, and every one of them passed
         # The only step that fails this job. See the comment on the job.
@@ -2430,6 +2455,33 @@ jobs:
     permissions:
       contents: read
 
+  secrets:
+    # SEC-GITLEAKS (#2209, REL-12). Every pull request, whatever it touches: a
+    # key pasted into a README is as public as one in src/. The whole history
+    # is scanned, because a secret added and then removed is still published.
+    name: secrets (gitleaks over the git history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: SEC-GITLEAKS
+        # Pinned and checksummed: another version has other rules, and the
+        # verdict would move without a change here.
+        env:
+          GITLEAKS_VERSION: 8.21.2
+          GITLEAKS_SHA256: 5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum -c -
+          tar xzf "$tarball" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/check_gitleaks.py --gitleaks "$RUNNER_TEMP/gitleaks"
+
   ci-ok:
     name: ci-ok
     # always() is load-bearing. Without it a failed dependency SKIPS this job, and
@@ -2458,6 +2510,7 @@ jobs:
       - tls-scan
       - semver
       - openapi-breaking
+      - secrets
     runs-on: ubuntu-24.04
     steps:
       - name: Every suite either succeeded or was skipped

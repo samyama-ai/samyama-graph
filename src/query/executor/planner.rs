@@ -943,7 +943,13 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
 pub const KNOWN_OTHER_PROCEDURES: &[&str] =
-    &["ai.rag.retrieve", "ai.rag.withheld", "ai.rag.verify_or_refuse", "eval.checkConsistency"];
+    &[
+        "ai.rag.retrieve",
+        "ai.rag.withheld",
+        "ai.rag.verify_or_refuse",
+        "eval.checkConsistency",
+        "eval.verifyClaim",
+    ];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
@@ -1154,17 +1160,84 @@ impl QueryPlanner {
                 negated,
                 output,
             } => {
-                // Scan the tested side once and filter it with an O(1) interval check,
-                // instead of evaluating `subsumes()` as a generic expression per row.
-                let scan: OperatorBox = Box::new(NodeScanOperator::new(var.clone(), labels));
-                let filtered: OperatorBox =
+                // Positive subsumption is exactly a subtree scan, avoiding a full label
+                // scan (H1-08). The complement still needs a label scan plus an O(1) test.
+                let filtered: OperatorBox = if negated {
+                    let scan: OperatorBox = Box::new(NodeScanOperator::new(var.clone(), labels));
                     Box::new(super::hierarchy_ops::HierarchyOrderTestOperator::new(
                         scan,
                         index_name,
                         var.clone(),
                         root,
-                        negated,
-                    ));
+                        true,
+                    ))
+                } else {
+                    Box::new(
+                        super::hierarchy_ops::HierarchyDescendantScanOperator::new(
+                            index_name,
+                            root,
+                            var.clone(),
+                        )
+                        .with_labels(labels),
+                    )
+                };
+                match output {
+                    OrderTestOutput::Count(alias) => ExecutionPlan {
+                        root: Box::new(AggregateOperator::new(
+                            filtered,
+                            Vec::new(),
+                            vec![AggregateFunction {
+                                func: AggregateType::Count,
+                                expr: Expression::Variable(var),
+                                alias: alias.clone(),
+                                distinct: false,
+                                percentile: None,
+                            }],
+                        )),
+                        output_columns: vec![alias],
+                        is_write: false,
+                        candidates_evaluated: 1,
+                        chosen_plan_cost: super::cost_model::HIERARCHY_DESCENDANT_SCAN_COST,
+                        candidate_costs: Vec::new(),
+                    },
+                    OrderTestOutput::Nodes => ExecutionPlan {
+                        root: filtered,
+                        output_columns: vec![var],
+                        is_write: false,
+                        candidates_evaluated: 1,
+                        chosen_plan_cost: super::cost_model::HIERARCHY_DESCENDANT_SCAN_COST,
+                        candidate_costs: Vec::new(),
+                    },
+                }
+            }
+            HierarchyRewrite::SubtreeDifference {
+                index_name,
+                root,
+                excluded_root,
+                var,
+                labels,
+                output,
+            } => {
+                // H6 asks for one hierarchy subtree minus a nested subtree. Enumerate only
+                // the included subtree, then reject the excluded interval in O(1).
+                let scan: OperatorBox = Box::new(
+                    super::hierarchy_ops::HierarchyDescendantScanOperator::new(
+                        index_name.clone(),
+                        root,
+                        var.clone(),
+                    )
+                    .with_labels(labels),
+                );
+                let filtered: OperatorBox =
+                    Box::new(
+                    super::hierarchy_ops::HierarchyOrderTestOperator::new(
+                        scan,
+                        index_name,
+                        var.clone(),
+                        excluded_root,
+                        true,
+                    ),
+                );
                 match output {
                     OrderTestOutput::Count(alias) => ExecutionPlan {
                         root: Box::new(AggregateOperator::new(
@@ -4325,6 +4398,40 @@ impl QueryPlanner {
             ));
         }
 
+        if call_clause.procedure_name == super::claim_ops::NAME {
+            // (claims, options) (EVAL-07, #1731), read once here so a
+            // malformed claim is refused before anything runs.
+            let args = &call_clause.arguments;
+            if args.is_empty() || args.len() > 2 {
+                return Err(ExecutionError::bad_argument(format!(
+                    "{}: takes a claim (or a list of claims) and an optional map of options, \
+                     e.g. `{{subject: {{name: 'Alice'}}, predicate: 'WORKS_AT', object: {{name: 'Acme'}}}}, {{functional: true}}`",
+                    super::claim_ops::NAME
+                )));
+            }
+            let none = super::Record::new();
+            let read = |arg| match super::operator::eval_expression(arg, &none, store)? {
+                super::Value::Property(p) => Ok(p),
+                _ => Err(ExecutionError::bad_argument(format!(
+                    "{}: takes maps, not nodes or relationships",
+                    super::claim_ops::NAME
+                ))),
+            };
+            let claims = super::claim_ops::Claim::many_from_value(&read(&args[0])?)?;
+            let options = match args.get(1) {
+                Some(arg) => super::claim_ops::Options::from_value(&read(arg)?)?,
+                None => super::claim_ops::Options::default(),
+            };
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::claim_ops::VerifyClaimOperator::new(
+                claims, options, &yields,
+            )?));
+        }
+
         // The check-or-refuse gate over a retrieval's evidence (#2234).
         if call_clause.procedure_name == super::rag_verify::NAME {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -4768,6 +4875,20 @@ impl QueryPlanner {
                 // Without this the aliases were parsed and dropped (#1318).
                 .with_aliases(&call_clause.yield_items),
             ))
+        } else if let Some(procedure) = crate::udf::procedure(&call_clause.procedure_name) {
+            // A procedure registered from Rust (LANG-10, #1674). After every
+            // built-in, and registering a built-in's name is refused.
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            Ok(Box::new(super::udf_ops::UserProcedureOperator::new(
+                procedure,
+                &call_clause.arguments,
+                &yields,
+                store,
+            )?))
         } else {
             // Its own code: the procedure surface is fine and this name is not
             // on it, which is a different recovery from "the planner could not
@@ -6390,7 +6511,7 @@ impl QueryPlanner {
         Some(
             nodes
                 .iter()
-                .filter(|n| store.node_property(n.id, key).as_ref() == Some(value))
+                .filter(|n| PropertyValue::matches_stored(store.node_property(n.id, key).as_ref(), value))
                 .map(|n| n.id)
                 .collect(),
         )
