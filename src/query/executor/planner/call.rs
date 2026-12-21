@@ -878,7 +878,7 @@ impl QueryPlanner {
                 .iter()
                 .map(|item| (item.name.clone(), item.alias.clone()))
                 .collect();
-            Ok(Box::new(super::udf_ops::UserProcedureOperator::new(
+            Ok(Box::new(crate::query::executor::udf_ops::UserProcedureOperator::new(
                 procedure,
                 &call_clause.arguments,
                 &yields,
