@@ -196,3 +196,64 @@ def test_errors(snapshot, tasks, tmp_path, env):
         env.step({"answer": [object()]})
     with pytest.raises(TypeError, match="list of values"):
         env.verify("Bob")
+
+
+# ---- #2131: a verified reward lands on the agent run's telemetry ----------
+
+QID, TRACE = "abc123", "deadbeef"
+
+
+@pytest.fixture
+def telemetry():
+    """A graph holding one agent run's telemetry, as the executor writes it:
+    a question, two tool calls, one trace."""
+    client = samyama.SamyamaClient.embedded()
+    client.query(
+        f"CREATE (q:AgentQuestion {{qid: '{QID}', text: 'Who does Alice know?'}}), "
+        "(g:AgentTool {tid: 'graph_query'}), (v:AgentTool {tid: 'vector_search'}), "
+        f"(q)-[:USED_TOOL {{slot: 0, trace_id: '{TRACE}', hit_rate: 1.0, token_cost: 5}}]->(g), "
+        f"(q)-[:USED_TOOL {{slot: 1, trace_id: '{TRACE}', hit_rate: 1.0, token_cost: 9}}]->(v)"
+    )
+    return client
+
+
+def rewards(client):
+    r = client.query(
+        "MATCH (:AgentQuestion)-[u:USED_TOOL]->(t:AgentTool) "
+        "RETURN t.tid AS tool, u.reward AS reward, u.reward_source AS source, u.attested AS attested ORDER BY tool"
+    )
+    return [dict(zip(r.columns, row)) for row in r.records]
+
+
+def test_record_outcome_writes_the_verified_reward_onto_the_run(env, telemetry):
+    env.reset("friends")
+    out = env.record_outcome(telemetry, ["Bob", "Carol"], QID, TRACE, used_slots=[0])
+    assert out["reward"] == 1.0
+    assert out["score"]["reward"] == 1.0
+    assert (out["used"], out["unused"], out["attested"]) == (1, 1, False)
+    assert rewards(telemetry) == [
+        {"tool": "graph_query", "reward": 1.0, "source": "verifier", "attested": False},
+        {"tool": "vector_search", "reward": 0.0, "source": "verifier", "attested": False},
+    ]
+
+
+def test_a_wrong_answer_records_a_lower_reward(env, telemetry):
+    env.reset("friends")
+    out = env.record_outcome(telemetry, ["Dan"], QID, TRACE)
+    assert out["reward"] < 1.0
+    assert all(r["reward"] == out["reward"] for r in rewards(telemetry)), "all slots used by default"
+
+
+def test_record_outcome_refuses_an_id_that_is_not_hex(env, telemetry):
+    env.reset("friends")
+    with pytest.raises(ValueError, match="question_id"):
+        env.record_outcome(telemetry, ["Bob"], "x' OR 1=1 //", TRACE)
+    with pytest.raises(ValueError, match="trace_id"):
+        env.record_outcome(telemetry, ["Bob"], QID, "")
+    assert all(r["reward"] is None for r in rewards(telemetry)), "nothing written"
+
+
+def test_record_outcome_for_an_unknown_run_is_an_error(env, telemetry):
+    env.reset("friends")
+    with pytest.raises(Exception, match="no run"):
+        env.record_outcome(telemetry, ["Bob"], QID, "feedface")

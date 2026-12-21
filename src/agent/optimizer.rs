@@ -92,6 +92,25 @@ pub struct Outcome {
     pub source: RewardSource,
 }
 
+impl Outcome {
+    /// A judgement by environment verification (`SamyamaEnv::verify`, #2095):
+    /// the verifier's reward for the run's answer, source `verifier`.
+    pub fn verified(
+        question_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        reward: f64,
+        used_slots: Option<Vec<usize>>,
+    ) -> Self {
+        Self {
+            question_id: question_id.into(),
+            trace_id: trace_id.into(),
+            reward,
+            used_slots,
+            source: RewardSource::Verifier,
+        }
+    }
+}
+
 /// What [`record_outcome_in`] wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeRecorded {
