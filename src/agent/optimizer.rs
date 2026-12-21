@@ -439,10 +439,19 @@ pub fn select_demos(store: &GraphStore, query: &SelectQuery) -> Result<Vec<Demon
     if [w.similarity, w.reward, w.token_cost, w.coverage].iter().any(|x| !x.is_finite() || *x < 0.0) {
         return Err("weights must be finite and not negative".into());
     }
-    let q = words(&query.text);
-    let mut pool: Vec<Demonstration> = judged_runs(store)
+    let pool: Vec<Demonstration> = judged_runs(store)
         .into_iter()
         .filter(|d| d.reward >= query.min_reward && (d.attested || !query.require_attested))
+        .collect();
+    Ok(select_from(pool, query))
+}
+
+/// [`select_demos`] over `pool`, which the caller has already filtered.
+fn select_from(pool: Vec<Demonstration>, query: &SelectQuery) -> Vec<Demonstration> {
+    let w = query.weights;
+    let q = words(&query.text);
+    let mut pool: Vec<Demonstration> = pool
+        .into_iter()
         .map(|mut d| {
             d.similarity = cosine(&q, &words(&d.question));
             d
@@ -480,5 +489,365 @@ pub fn select_demos(store: &GraphStore, query: &SelectQuery) -> Result<Vec<Demon
         covered.extend(d.tools.iter().filter(|t| scope.contains(t.as_str())).cloned());
         chosen.push(d);
     }
-    Ok(chosen)
+    chosen
+}
+
+// ---------------------------------------------------------------- compile --
+//
+// Part 3 of #2131: `CALL agent.optimizer.compile`. Judged, attested runs are
+// split into a training and a validation slice (by a hash of the run, so the
+// split is the same on every call). Each candidate configuration -- a choice
+// of selection weights and of k -- picks examples from the training slice
+// for every validation question, and an [`Evaluator`] scores what those
+// examples would lead to. The baseline is no examples at all. The best
+// candidate within the token budget is kept as a `:PromptVersion` node.
+//
+// The default evaluator, [`PlanMatch`], needs no model: it predicts the
+// validation question's tool plan from its examples (each example's plan,
+// weighted by its gain) and scores 1 when that is the plan that was attested,
+// so a lift is measured, not asserted. A model-backed evaluator replaces it
+// by implementing [`Evaluator`].
+//
+// Evaluation reads and does not write, so it needs no checkpoint; the one
+// write is the winning `:PromptVersion` and its `USES_DEMO` edges.
+
+/// The label a compiled configuration is kept under. Not a memory label: a
+/// prompt version is what a replay needs, so it is exported with the graph
+/// (spec §8). Its examples are copied onto it (`demo_questions`,
+/// `demo_tools`), since the runs they came from are agent memory and are
+/// left out of exports by default (#2242).
+pub const PROMPT_VERSION: &str = "PromptVersion";
+/// `(:PromptVersion)-[:USES_DEMO {trace_id}]->(:AgentQuestion)`.
+pub const USES_DEMO: &str = "USES_DEMO";
+
+/// Scores what a set of examples would lead to for one validation run.
+pub trait Evaluator {
+    /// 0 to 1: how good the answer to `validation` would be, given `demos`
+    /// (empty for the baseline) and `train` (the whole training slice).
+    fn score(&self, validation: &Demonstration, demos: &[Demonstration], train: &[Demonstration]) -> f64;
+}
+
+/// Predict the plan from the examples, and score whether it is the attested
+/// one. With no examples, the training slice's most common plan.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanMatch;
+
+impl PlanMatch {
+    /// The plan the examples point at: each example's tools, weighted by its
+    /// gain (at least a small positive weight), ties to the first chosen.
+    pub fn predict(demos: &[Demonstration], train: &[Demonstration]) -> Vec<String> {
+        let mut votes: Vec<(Vec<String>, f64, usize)> = Vec::new();
+        let source: Vec<(&Demonstration, f64)> = if demos.is_empty() {
+            train.iter().map(|d| (d, 1.0)).collect()
+        } else {
+            demos.iter().map(|d| (d, d.gain.max(1e-6))).collect()
+        };
+        for (order, (d, w)) in source.into_iter().enumerate() {
+            match votes.iter_mut().find(|v| v.0 == d.tools) {
+                Some(v) => v.1 += w,
+                None => votes.push((d.tools.clone(), w, order)),
+            }
+        }
+        votes
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.2.cmp(&a.2)))
+            .map(|v| v.0)
+            .unwrap_or_default()
+    }
+}
+
+impl Evaluator for PlanMatch {
+    fn score(&self, validation: &Demonstration, demos: &[Demonstration], train: &[Demonstration]) -> f64 {
+        f64::from(u8::from(Self::predict(demos, train) == validation.tools))
+    }
+}
+
+/// What to compile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompileParams {
+    /// The signature the prompt is for (`SignatureSpec::id`).
+    pub signature_id: String,
+    /// The instruction kept with the version; `None` keeps none.
+    pub instruction: Option<String>,
+    /// The share of runs held out for validation, in (0, 1).
+    pub val_fraction: f64,
+    /// The most example tokens a candidate may add per question, on average.
+    pub budget_tokens: Option<u64>,
+    pub min_reward: f64,
+    /// The largest k tried.
+    pub k_max: usize,
+}
+
+impl Default for CompileParams {
+    fn default() -> Self {
+        Self {
+            signature_id: String::new(),
+            instruction: None,
+            val_fraction: 0.25,
+            budget_tokens: None,
+            min_reward: 0.7,
+            k_max: 5,
+        }
+    }
+}
+
+/// What [`compile_in`] found and kept.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compiled {
+    pub prompt_version: NodeId,
+    pub version_hash: String,
+    /// True when an identical version already existed and was kept.
+    pub reused: bool,
+    pub baseline_score: f64,
+    pub compiled_score: f64,
+    /// Mean example tokens per validation question: 0 for the baseline.
+    pub mean_tokens: f64,
+    pub k: usize,
+    pub weights: SelectionWeights,
+    pub train_runs: usize,
+    pub val_runs: usize,
+    pub candidates_tried: usize,
+}
+
+/// Where a run falls: a hash of its question, as a fraction of the range.
+/// By question and not by run, so the split is the same on every call (a
+/// run's trace id is random) and every run of one question lands in the same
+/// slice: a question validated against its own earlier run would measure
+/// recall of that run, not what the examples teach.
+fn split_point(d: &Demonstration) -> f64 {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(d.question_id.as_bytes());
+    let n = u64::from_be_bytes(h[..8].try_into().expect("8 bytes"));
+    n as f64 / u64::MAX as f64
+}
+
+/// The selection weights tried, besides k.
+fn weight_grid() -> Vec<SelectionWeights> {
+    let mut grid = Vec::new();
+    for reward in [0.0, 1.0] {
+        for token_cost in [0.0, 0.25, 1.0] {
+            for coverage in [0.0, 0.5] {
+                grid.push(SelectionWeights { similarity: 1.0, reward, token_cost, coverage });
+            }
+        }
+    }
+    grid
+}
+
+/// One configuration's score and mean example tokens over the validation
+/// slice, and the examples it used.
+fn evaluate(
+    evaluator: &dyn Evaluator,
+    train: &[Demonstration],
+    val: &[Demonstration],
+    scope: &[String],
+    weights: SelectionWeights,
+    k: usize,
+) -> (f64, f64, Vec<Demonstration>) {
+    let (mut score, mut tokens, mut used) = (0.0, 0.0, Vec::new());
+    for v in val {
+        let demos = if k == 0 {
+            Vec::new()
+        } else {
+            let q = SelectQuery {
+                text: v.question.clone(),
+                tools_in_scope: scope.to_vec(),
+                k,
+                min_reward: 0.0,
+                require_attested: false,
+                weights,
+            };
+            select_from(train.to_vec(), &q)
+        };
+        score += evaluator.score(v, &demos, train);
+        tokens += demos.iter().map(|d| d.token_cost as f64).sum::<f64>();
+        used.extend(demos);
+    }
+    let n = val.len().max(1) as f64;
+    (score / n, tokens / n, used)
+}
+
+/// Compile and keep a `:PromptVersion` for `params.signature_id`, inside a
+/// transaction the caller holds (`CALL agent.optimizer.compile`, or a
+/// `PersistedWriter::write` body). `now` is the write's time.
+pub fn compile_in(
+    store: &mut GraphStore,
+    tenant: &str,
+    params: &CompileParams,
+    evaluator: &dyn Evaluator,
+    now: i64,
+) -> Result<Compiled, String> {
+    if params.signature_id.trim().is_empty() {
+        return Err("signature_id is empty".into());
+    }
+    if !(params.val_fraction > 0.0 && params.val_fraction < 1.0) {
+        return Err(format!("val_fraction must be between 0 and 1, got {}", params.val_fraction));
+    }
+    if !(0.0..=1.0).contains(&params.min_reward) {
+        return Err(format!("min_reward must be between 0 and 1, got {}", params.min_reward));
+    }
+    if params.k_max == 0 || params.k_max > MAX_DEMOS {
+        return Err(format!("k_max must be 1 to {MAX_DEMOS}, got {}", params.k_max));
+    }
+    let eligible: Vec<Demonstration> = judged_runs(store)
+        .into_iter()
+        .filter(|d| d.attested && d.reward >= params.min_reward)
+        .collect();
+    let (val, train): (Vec<Demonstration>, Vec<Demonstration>) =
+        eligible.into_iter().partition(|d| split_point(d) < params.val_fraction);
+    if train.is_empty() || val.is_empty() {
+        return Err(format!(
+            "need attested runs with reward at least {} in both slices; have {} to train on and {} to validate \
+             (record human outcomes with agent.optimizer.record_outcome first)",
+            params.min_reward,
+            train.len(),
+            val.len()
+        ));
+    }
+    let mut scope: Vec<String> = train.iter().flat_map(|d| d.tools.iter().cloned()).collect();
+    scope.sort();
+    scope.dedup();
+
+    let (baseline_score, _, _) = evaluate(evaluator, &train, &val, &scope, SelectionWeights::default(), 0);
+    let mut best: Option<(f64, f64, usize, SelectionWeights, Vec<Demonstration>)> = None;
+    let mut tried = 0;
+    for k in 1..=params.k_max {
+        for weights in weight_grid() {
+            tried += 1;
+            let (score, tokens, used) = evaluate(evaluator, &train, &val, &scope, weights, k);
+            if params.budget_tokens.is_some_and(|b| tokens > b as f64) {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((s, t, _, _, _)) => score > *s + 1e-12 || ((score - *s).abs() <= 1e-12 && tokens < *t - 1e-9),
+            };
+            if better {
+                best = Some((score, tokens, k, weights, used));
+            }
+        }
+    }
+    let Some((compiled_score, mean_tokens, k, weights, used)) = best else {
+        return Err(format!(
+            "no candidate fits budget_tokens {}; raise it or lower k_max",
+            params.budget_tokens.unwrap_or(0)
+        ));
+    };
+
+    // The examples the winner used, once each, in first-use order.
+    let mut demos: Vec<Demonstration> = Vec::new();
+    for d in used {
+        if !demos.iter().any(|x| x.question_id == d.question_id && x.trace_id == d.trace_id) {
+            demos.push(d);
+        }
+    }
+    let version_hash = {
+        use sha2::{Digest, Sha256};
+        let key = format!(
+            "{}|{}|{}|{:?}|{}",
+            params.signature_id,
+            params.instruction.as_deref().unwrap_or(""),
+            k,
+            weights,
+            demos.iter().map(|d| format!("{}/{}", d.question_id, d.trace_id)).collect::<Vec<_>>().join(",")
+        );
+        let h = Sha256::digest(key.as_bytes());
+        h.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let existing = store.get_nodes_by_label(&Label::new(PROMPT_VERSION)).into_iter().find(|n| {
+        matches!(store.node_property(n.id, "version_hash"), Some(PropertyValue::String(h)) if h == version_hash)
+            && matches!(store.node_property(n.id, "signature_id"), Some(PropertyValue::String(s)) if s == params.signature_id)
+    });
+    let compiled = |prompt_version, reused| Compiled {
+        prompt_version,
+        version_hash: version_hash.clone(),
+        reused,
+        baseline_score,
+        compiled_score,
+        mean_tokens,
+        k,
+        weights,
+        train_runs: train.len(),
+        val_runs: val.len(),
+        candidates_tried: tried,
+    };
+    if let Some(n) = existing {
+        return Ok(compiled(n.id, true));
+    }
+
+    let text = |s: &str| PropertyValue::String(s.to_string());
+    let mut props = crate::graph::PropertyMap::new();
+    props.insert("signature_id".into(), text(&params.signature_id));
+    props.insert("version_hash".into(), text(&version_hash));
+    if let Some(i) = &params.instruction {
+        props.insert("instruction".into(), text(i));
+    }
+    props.insert("val_score".into(), PropertyValue::Float(compiled_score));
+    props.insert("baseline_score".into(), PropertyValue::Float(baseline_score));
+    props.insert("mean_tokens".into(), PropertyValue::Float(mean_tokens));
+    props.insert("k".into(), PropertyValue::Integer(k as i64));
+    for (key, v) in [
+        ("w_similarity", weights.similarity),
+        ("w_reward", weights.reward),
+        ("w_token_cost", weights.token_cost),
+        ("w_coverage", weights.coverage),
+    ] {
+        props.insert(key.into(), PropertyValue::Float(v));
+    }
+    props.insert("train_runs".into(), PropertyValue::Integer(train.len() as i64));
+    props.insert("val_runs".into(), PropertyValue::Integer(val.len() as i64));
+    props.insert("created_at".into(), PropertyValue::Integer(now));
+    props.insert("demo_questions".into(), PropertyValue::Array(demos.iter().map(|d| text(&d.question)).collect()));
+    props.insert(
+        "demo_tools".into(),
+        PropertyValue::Array(demos.iter().map(|d| text(&d.tools.join(","))).collect()),
+    );
+    store.admit_node().map_err(|e| e.to_string())?;
+    let pv = store
+        .try_create_node_with_properties(tenant, vec![Label::new(PROMPT_VERSION)], props)
+        .map_err(|e| e.to_string())?;
+    for d in &demos {
+        let Some(q) = question_node(store, &d.question_id) else { continue };
+        let mut e = crate::graph::PropertyMap::new();
+        e.insert(TRACE_ID.into(), text(&d.trace_id));
+        store.create_edge_with_properties(pv, q, USES_DEMO, e).map_err(|e| e.to_string())?;
+    }
+    Ok(compiled(pv, false))
+}
+
+/// The examples a compiled version gives `question`, as the signature runner
+/// takes them (`SignatureSpec::demos`): its selection weights and k over the
+/// attested runs, each as `{"question"} -> {"tools"}`.
+pub fn demos_for(
+    store: &GraphStore,
+    prompt_version: NodeId,
+    question: &str,
+    min_reward: f64,
+) -> Result<Vec<crate::agent::signature::Demonstration>, String> {
+    let num = |k: &str| match store.node_property(prompt_version, k) {
+        Some(PropertyValue::Float(f)) => Ok(f),
+        Some(PropertyValue::Integer(i)) => Ok(i as f64),
+        _ => Err(format!("node {} is not a prompt version (no `{k}`)", prompt_version.as_u64())),
+    };
+    let weights = SelectionWeights {
+        similarity: num("w_similarity")?,
+        reward: num("w_reward")?,
+        token_cost: num("w_token_cost")?,
+        coverage: num("w_coverage")?,
+    };
+    let query = SelectQuery {
+        text: question.to_string(),
+        tools_in_scope: Vec::new(),
+        k: num("k")? as usize,
+        min_reward,
+        require_attested: true,
+        weights,
+    };
+    Ok(select_demos(store, &query)?
+        .into_iter()
+        .map(|d| crate::agent::signature::Demonstration {
+            input: serde_json::json!({ "question": d.question }),
+            output: serde_json::json!({ "tools": d.tools }),
+        })
+        .collect())
 }
