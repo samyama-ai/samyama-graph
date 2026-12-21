@@ -290,6 +290,10 @@ test = true
 name = "edge_iot_bridge"
 test = true
 
+[[example]]
+name = "edge_hub_sync"
+test = true
+
 # Instruction counts under Valgrind for the PR gate (#2207). Linux only, as
 # Valgrind is; the runner binary must be the same version (CI installs
 # gungraun-runner 0.20.0).

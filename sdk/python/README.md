@@ -227,6 +227,55 @@ query without leaving the process, for tests.
 A remote client asks the server (`POST /api/nlq`), which chooses its own
 provider, so passing any of these arguments to it raises `ValueError`.
 
+## LangChain and LlamaIndex
+
+`samyama_integrations` plugs the graph into both frameworks. Each module
+imports its framework only when imported, so install the extra you use:
+
+```bash
+pip install 'samyama[langchain]'     # langchain-core
+pip install 'samyama[llamaindex]'    # llama-index-core
+```
+
+**LangChain.** `SamyamaGraph` has the methods of LangChain's `GraphStore`
+(`query`, `get_schema`, `get_structured_schema`, `refresh_schema`,
+`add_graph_documents`), so it takes the place of `Neo4jGraph` in a Cypher QA
+chain or as the target of `LLMGraphTransformer`. `SamyamaCypherTool` gives
+an agent read-only Cypher, with the schema in its description; a query that
+writes is refused by the engine and the model sees the error.
+
+```python
+from samyama_integrations.langchain import SamyamaGraph, SamyamaCypherTool
+
+graph = SamyamaGraph()                                # embedded; or url="http://localhost:8080"
+graph.add_graph_documents(graph_docs, include_source=True)
+graph.query("MATCH (d:Drug {id: $id})-[:TREATS]->(x) RETURN x.id", {"id": "Aspirin"})
+tool = SamyamaCypherTool(graph=graph)
+```
+
+Extracted nodes are stored as `(:__Entity__:<type> {id, ...})`, merged on
+`id`; source documents as `(:Document {id, text, ...metadata})` with
+`-[:MENTIONS]->` to what was extracted from them.
+
+**LlamaIndex.** `SamyamaPropertyGraphStore` is a `PropertyGraphStore`:
+
+```python
+from llama_index.core import PropertyGraphIndex
+from samyama_integrations.llamaindex import SamyamaPropertyGraphStore
+
+store = SamyamaPropertyGraphStore()                   # embedded; or url=...
+index = PropertyGraphIndex.from_documents(docs, property_graph_store=store)
+```
+
+Nodes are `(:__Node__:<label> {id, ...})`; Cypher works through
+`structured_query`, and `get_schema_str` feeds text-to-Cypher retrievers.
+It does not answer vector queries: give the index a vector store beside it.
+
+The client sends query text without a parameter map, so both adapters write
+`$name` parameters into the query as escaped literals, and every label and
+property name as a backticked name. In embedded mode there is one graph,
+`default`; a server serves several, chosen with `graph=`.
+
 ## More
 
 - [`docs/SDK-API-CLI-ARCHITECTURE.md`](https://github.com/samyama-ai/samyama-graph/blob/main/docs/SDK-API-CLI-ARCHITECTURE.md)
