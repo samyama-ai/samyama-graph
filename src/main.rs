@@ -97,6 +97,7 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
+        Some("import") => std::process::exit(cmd_import(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
         _ => {}
     }
@@ -1066,6 +1067,89 @@ fn cmd_auth_token(argv: &[String]) -> i32 {
 /// run is refused before any query executes: a catalog from another build
 /// checks another graph's answers. A snapshot whose header names no catalog
 /// verifies exactly as before.
+/// `samyama import parquet --mapping <mapping.yaml> --out <graph.sgsnap>`:
+/// project a set of Parquet tables into a graph, offline, and write it as a
+/// snapshot (#2101). The mapping is `samyama::lakehouse`'s; relative file
+/// names are beside the mapping file. Prints what was projected as JSON.
+///
+/// Exit codes, as `convert`'s: 0 written; 2 usage; 65 the mapping or a file
+/// was refused (named in the message); 66 the mapping could not be read; 73
+/// the output could not be written.
+fn cmd_import(argv: &[String]) -> i32 {
+    let usage = "usage: samyama import parquet --mapping <mapping.yaml> --out <graph.sgsnap>";
+    let rest = &argv[2..];
+    if rest.first().map(String::as_str) != Some("parquet") {
+        eprintln!("{usage}\n(the one source format is parquet)");
+        return 2;
+    }
+    let (mut mapping_path, mut out) = (None, None);
+    let mut it = rest[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--mapping" => mapping_path = it.next().cloned(),
+            "--out" => out = it.next().cloned(),
+            "--help" | "-h" => {
+                println!("{usage}");
+                return 0;
+            }
+            other => {
+                eprintln!("unknown argument {other}\n{usage}");
+                return 2;
+            }
+        }
+    }
+    let (Some(mapping_path), Some(out)) = (mapping_path, out) else {
+        eprintln!("{usage}");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(&mapping_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("could not read {mapping_path}: {e}");
+            return 66;
+        }
+    };
+    let mapping = match samyama::lakehouse::Mapping::parse(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{mapping_path}: {e}");
+            return 65;
+        }
+    };
+    let base = std::path::Path::new(&mapping_path)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let mut store = samyama::GraphStore::new();
+    let open = samyama::lakehouse::beside(&base);
+    let done = match samyama::lakehouse::project(&mut store, "default", &mapping, &open) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return 65;
+        }
+    };
+    let written = std::fs::File::create(&out)
+        .map_err(|e| e.to_string())
+        .and_then(|f| samyama::snapshot::export_tenant(&store, f).map_err(|e| e.to_string()));
+    if let Err(e) = written {
+        eprintln!("could not write {out}: {e}");
+        return 73;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "nodes_projected": done.nodes_projected,
+            "edges_projected": done.edges_projected,
+            "edges_skipped": done.edges_skipped,
+            "files": done.files,
+            "elapsed_ms": done.elapsed_ms,
+            "out": out,
+        })
+    );
+    0
+}
+
 /// `samyama convert <input> <output>`: convert a graph file to another format,
 /// offline, with a loss report (#1909, #1905). A thin command over
 /// [`samyama::convert`].

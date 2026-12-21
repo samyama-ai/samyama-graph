@@ -930,6 +930,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.index.point.nearest",
     "db.index.vector.queryNodes",
     "db.labels",
+    "db.lakehouse.project",
     "db.propertyKeys",
     "db.relationshipTypes",
     "db.retention.drop",
@@ -4328,6 +4329,19 @@ impl QueryPlanner {
                 .collect();
             return Ok(Box::new(super::memory_ops::MemoryOperator::new(
                 procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        // Parquet tables projected as nodes and relationships (#2101).
+        if super::lakehouse_ops::is_procedure(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::lakehouse_ops::LakehouseOperator::new(
                 call_clause.arguments.clone(),
                 &yields,
             )?));

@@ -92,6 +92,63 @@ samyama convert --formats
 
 ---
 
+## Parquet tables into a graph
+
+`convert` moves one graph file to another. A **set of Parquet tables** --
+one file per kind of node, one per kind of relationship, the way a lakehouse
+keeps them -- becomes one graph with a mapping (#2101):
+
+```yaml
+nodes:
+  - file: people.parquet
+    label: Person
+    id: person_id                 # the key relationships refer to; unique per label
+    properties: [person_id, name, emb]   # optional; default every column
+    rename: {person_id: id}       # optional
+  - file: cities.parquet
+    label: City
+    id: code
+edges:
+  - file: lives_in.parquet
+    type: LIVES_IN
+    source: {label: Person, column: person}
+    target: {label: City, column: city}
+    properties: [since]           # optional; default every column but the two ends
+    on_missing: fail              # or skip: a row whose end no node has
+```
+
+```bash
+samyama import parquet --mapping graph.yaml --out graph.sgsnap
+```
+
+or, against a running server, with the files under its import directory
+(`LOAD CSV`'s rules):
+
+```cypher
+CALL db.lakehouse.project({nodes: [...], edges: [...]})
+YIELD nodes_projected, edges_projected, edges_skipped, files, elapsed_ms
+```
+
+- Columns keep their Arrow types as `LOAD PARQUET` reads them: integers,
+  floats, dates, timestamps (with their zone) -- and an embedding column
+  (`FixedSizeList<Float32>`) as a **vector**, ready for a vector index.
+- Every node table is loaded before any relationship table, so a
+  relationship may name a node from any file.
+- **All or nothing.** A missing column, a column with no property type, a
+  duplicate key, or a relationship end no node has (under `on_missing: fail`)
+  refuses the projection with the file and column named, and the nodes it had
+  already made are removed.
+- The CLI's exit codes are `convert`'s: 0 written, 2 usage, 65 the mapping or
+  a table refused, 66 the mapping unreadable, 73 the output unwritable.
+
+- It creates nodes and relationships directly rather than running a
+  statement per row: 100,000 nodes and 300,000 relationships in 0.91 s against
+  5.95 s for the equivalent `LOAD CSV` statements, 6.5x faster
+  (`benches/parquet_vs_csv_ingest.rs`, release, on a loaded host -- compare
+  ratios, not seconds).
+
+Local files only: `s3://`, `gs://`, Iceberg and Delta tables are not read.
+
 ## Pending converter extensions
 
 RDF mapping and presets (#1952), RDF input/output (#1954), and GraphML/CSV

@@ -170,6 +170,9 @@ pub mod embed;
 pub mod export;
 pub mod nlq;
 pub mod agent;
+/// Table-to-graph projection from Parquet: `db.lakehouse.project` and
+/// `samyama import parquet` (#2101).
+pub mod lakehouse;
 pub mod migrate;
 pub mod snapshot;
 pub mod convert;

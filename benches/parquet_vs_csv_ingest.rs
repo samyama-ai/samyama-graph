@@ -6,6 +6,8 @@
 //! convert it (`[x IN split(row.emb, ';') | toFloat(x)]`), and what arrives is
 //! an array of floats, not a vector. From Parquet it arrives as a `Vector`.
 //! Then edges: the same `KNOWS` file read both ways, matched by an indexed id.
+//! Last, the whole graph: one `db.lakehouse.project` mapping (part 2) against
+//! the equivalent `LOAD CSV` statements. Rows/s there counts nodes + edges.
 //!
 //! `cargo bench --bench parquet_vs_csv_ingest -- [--rows 100000]`
 //!
@@ -136,6 +138,35 @@ fn main() {
     }
     let (p, c) = (timed[0], timed[1]);
     println!("| {edges} edges by indexed id | {p:.2} | {c:.2} | {:.0} | {:.0} | {:.2}x faster |", edges as f64 / p, edges as f64 / c, c / p);
+
+    // The whole graph at once (#2101 part 2): one projection mapping
+    // against the equivalent LOAD CSV statements (nodes, an index, edges).
+    let mapping = samyama::lakehouse::Mapping::parse(
+        "nodes:\n  - {file: people.parquet, label: P, id: id, properties: [id, name, score]}\n\
+         edges:\n  - {file: knows.parquet, type: KNOWS, source: {label: P, column: src}, target: {label: P, column: dst}}\n",
+    )
+    .unwrap();
+    let mut store = GraphStore::new();
+    let t = Instant::now();
+    let done = samyama::lakehouse::project(&mut store, "default", &mapping, &samyama::lakehouse::beside(dir.path())).unwrap();
+    let p = t.elapsed().as_secs_f64();
+    assert_eq!((done.nodes_projected, done.edges_projected), (rows, edges));
+    let mut store = GraphStore::new();
+    let c = time(&engine, &mut store, "LOAD CSV WITH HEADERS FROM 'people.csv' AS row CREATE (:P {id: toInteger(row.id), name: row.name, score: toFloat(row.score)})")
+        + time(&engine, &mut store, "CREATE INDEX ON :P(id)")
+        + time(
+            &engine,
+            &mut store,
+            "LOAD CSV WITH HEADERS FROM 'knows.csv' AS row WITH row MATCH (a:P {id: toInteger(row.src)}), (b:P {id: toInteger(row.dst)}) CREATE (a)-[:KNOWS]->(b)",
+        );
+    assert_eq!(store.edge_count(), edges);
+    let total = rows + edges;
+    println!(
+        "| projection: {rows} nodes + {edges} edges, one mapping | {p:.2} | {c:.2} | {:.0} | {:.0} | {:.2}x faster |",
+        total as f64 / p,
+        total as f64 / c,
+        c / p
+    );
 
     set_import_root(None).unwrap();
     bench_setup::report_drift(calibration);
