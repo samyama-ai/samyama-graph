@@ -23,6 +23,10 @@ class ToolConfig:
     include_edge_tools: bool = True
     include_vector_tools: bool = True
     include_algorithm_tools: bool = True
+    #: Agent memory gateway tools (#2133). ``memory_http_url`` is the server's
+    #: HTTP address, needed only for ``memory_ingest_messages``.
+    include_memory_tools: bool = True
+    memory_http_url: str | None = None
     exclude_labels: list[str] = field(default_factory=list)
     custom_tools: list[CustomTool] = field(default_factory=list)
 
@@ -53,6 +57,8 @@ class ToolConfig:
             include_edge_tools=data.get("include_edge_tools", True),
             include_vector_tools=data.get("include_vector_tools", True),
             include_algorithm_tools=data.get("include_algorithm_tools", True),
+            include_memory_tools=data.get("include_memory_tools", True),
+            memory_http_url=data.get("memory_http_url"),
             exclude_labels=data.get("exclude_labels", []),
             custom_tools=custom,
         )
