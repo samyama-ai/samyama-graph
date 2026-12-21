@@ -52,6 +52,11 @@ fn every_probe_is_fired_from_the_engine() {
         ("persist_done", "src/persistence/mod.rs"),
         ("lock_wait_start", "src/store_lock.rs"),
         ("lock_acquired", "src/store_lock.rs"),
+        ("wal_fsync_start", "src/persistence/wal.rs"),
+        ("wal_fsync_done", "src/persistence/wal.rs"),
+        ("snapshot_io", "src/snapshot/mod.rs"),
+        ("vector_search", "src/vector/index.rs"),
+        ("operator_steps", "src/query/executor/mod.rs"),
     ];
     assert_eq!(callers.len(), PROBES.len(), "a probe was added without a caller here");
     for (f, file) in callers {
@@ -152,4 +157,45 @@ fn every_store_lock_goes_through_the_helper() {
         "these take the store's lock directly, so lock__wait_start/lock__acquired \
          never see them; use crate::store_lock::{{read, write, read_owned, write_owned}}: {offenders:?}"
     );
+}
+
+/// The runbook scripts the issue names are shipped, and every probe they
+/// attach to is one the binary carries (#2219). A renamed probe would
+/// otherwise leave a script that fails to attach only when someone runs it
+/// on a production host; the bpftrace CI job sees it too, but only on Linux
+/// and only for the probes its workload happens to reach.
+#[test]
+fn the_bpftrace_scripts_use_only_listed_probes() {
+    let listed: Vec<&str> = PROBES.iter().map(|(n, _)| *n).collect();
+    let attach = regex::Regex::new(r"usdt:[^:\s]*:samyama:(\w+)").unwrap();
+    for script in [
+        "samyama-tail-latency.bt",
+        "samyama-lock-convoy.bt",
+        "samyama-mmap-faults.bt",
+    ] {
+        let text = source(&format!("ops/bpftrace/{script}"));
+        let used: Vec<&str> = attach
+            .captures_iter(&text)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        assert!(!used.is_empty(), "{script} attaches to no samyama probe");
+        for probe in used {
+            assert!(
+                listed.contains(&probe),
+                "{script} attaches to samyama:{probe}, which src/usdt.rs does not list"
+            );
+        }
+    }
+    // lock__acquired reports only while lock__wait_start is attached too.
+    for script in ["samyama-tail-latency.bt", "samyama-lock-convoy.bt"] {
+        let text = source(&format!("ops/bpftrace/{script}"));
+        assert!(
+            text.contains("usdt::samyama:lock__acquired"),
+            "{script} does not read the lock wait"
+        );
+        assert!(
+            text.contains("usdt::samyama:lock__wait_start"),
+            "{script} attaches lock__acquired without lock__wait_start, so it never fires"
+        );
+    }
 }

@@ -61,9 +61,10 @@ fn plan_for_unchecked(store: &GraphStore, query: &str) -> String {
         .execute(&format!("EXPLAIN {query}"), store)
         .expect("explain");
     let text = format!("{:?}", batch.records[0].get("plan")).replace("\\n", "\n");
-    // The chosen plan only. With the graph-native planner on (the default since
-    // #1729) EXPLAIN also lists the plans it rejected, and a rejected plan that
-    // scans the target label is not a plan that runs.
+    // The chosen plan only. With the graph-native planner on (the default from
+    // #1729 until v1.18.0, opt-in since) EXPLAIN also lists the plans it
+    // rejected, and a rejected plan that scans the target label is not a plan
+    // that runs. Read this way, the test passes with the planner either way.
     match text.find("--- Planner Diagnostics ---") {
         Some(end) => text[..end].to_string(),
         None => text,

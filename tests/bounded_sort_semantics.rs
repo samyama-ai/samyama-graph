@@ -235,22 +235,50 @@ fn a_two_key_sort_agrees_with_sorting_everything() {
 fn a_bounded_sort_does_not_scale_with_the_rows_it_discards() {
     // The property the change is for. A top-20 over 400,000 rows should cost
     // about what a top-20 over 40,000 does plus the scan, not ten times.
-    let time = |n: usize| -> f64 {
-        let values: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
-        let store = store_of(&values);
-        let query =
-            parse_query("MATCH (n:N) RETURN n.v AS v ORDER BY n.v DESC LIMIT 20").unwrap();
-        let _ = QueryExecutor::new(&store).execute(&query).unwrap();
+    //
+    // Measured as the fastest of RUNS, not a single run. The ratio divides by
+    // the 40,000-row time, which is tens of milliseconds, so a scheduling blip
+    // there moves the ratio more than a real regression would: this test
+    // failed on macOS at 42x, 43x and 53x against the 40x bar while the engine
+    // was not at fault. The minimum is the right estimator for "how fast can
+    // this go" -- interference can only inflate a sample, never deflate one --
+    // so taking it tightens the property instead of loosening it. Ten slow
+    // runs still read slow, and a real scaling regression still fails.
+    //
+    // The two sizes are timed in turn, small then large, RUNS times, rather
+    // than all of one and then all of the other. A busy stretch on a shared
+    // runner then lands on both sides of the ratio instead of only one: the
+    // nightly failed at 51.8x (#2580) with the 400,000-row side slow on every
+    // one of its runs (0.38s, about 0.10s when the machine is quiet) and the
+    // 40,000-row side not, while the same build measures 8-11x locally.
+    const RUNS: usize = 5;
+    let query = parse_query("MATCH (n:N) RETURN n.v AS v ORDER BY n.v DESC LIMIT 20").unwrap();
+    let stores: Vec<GraphStore> = [40_000usize, 400_000]
+        .iter()
+        .map(|&n| {
+            let values: Vec<Option<i64>> = (0..n as i64).map(Some).collect();
+            let store = store_of(&values);
+            // Warm the store's caches once, outside every timed run.
+            let _ = QueryExecutor::new(&store).execute(&query).unwrap();
+            store
+        })
+        .collect();
+    let once = |store: &GraphStore| -> f64 {
         let started = std::time::Instant::now();
-        let out = QueryExecutor::new(&store).execute(&query).unwrap();
+        let out = QueryExecutor::new(store).execute(&query).unwrap();
         assert_eq!(out.records.len(), 20);
         started.elapsed().as_secs_f64()
     };
-    let small = time(40_000);
-    let large = time(400_000);
+    let (mut small, mut large) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..RUNS {
+        small = small.min(once(&stores[0]));
+        large = large.min(once(&stores[1]));
+    }
     assert!(
         large < small * 40.0,
-        "10x the rows cost {:.1}x the time ({small:.4}s -> {large:.4}s)",
+        "10x the rows cost {:.1}x the time (best of {RUNS}, timed in turn: {small:.4}s -> {large:.4}s). \
+         A ratio near the bar with a small first number is usually measurement \
+         noise; one far above it is the bounded sort scaling with discarded rows.",
         large / small
     );
 }

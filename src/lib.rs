@@ -2,7 +2,7 @@
 //!
 //! A high-performance graph database written in Rust with ~90% OpenCypher query support,
 //! RESP (Redis protocol) compatibility, multi-tenancy, HNSW vector search, natural language
-//! queries, and graph algorithms. Currently at v1.17.0.
+//! queries, and graph algorithms. Currently at v1.20.0.
 //!
 //! ## How a Graph Database Works
 //!
@@ -98,11 +98,10 @@
 //! let alice = store.create_node("Person");
 //! let bob = store.create_node("Person");
 //!
-//! // Set properties
-//! if let Some(node) = store.get_node_mut(alice) {
-//!     node.set_property("name", "Alice");
-//!     node.set_property("age", 30i64);
-//! }
+//! // Set properties: through the store, which holds them and indexes them
+//! store.set_node_property("default", alice, "name", "Alice").unwrap();
+//! store.set_node_property("default", alice, "age", 30i64).unwrap();
+//! assert_eq!(store.node_property(alice, "age"), Some(30i64.into()));
 //!
 //! // Create edge
 //! let knows_edge = store.create_edge(alice, bob, "KNOWS").unwrap();
@@ -158,6 +157,8 @@ pub mod compat;
 pub mod pii;
 pub mod schema_doc;
 pub mod provenance;
+pub mod crosswalk;
+pub mod idempotency;
 pub mod rdf;
 pub mod sparql;
 pub mod vector;
@@ -174,6 +175,7 @@ pub mod snapshot;
 pub mod convert;
 pub use auth::{Credential, Secret, Role, read_credentials};
 pub mod optimization;
+pub mod udf;
 
 // Re-export main types for convenience
 pub use graph::{

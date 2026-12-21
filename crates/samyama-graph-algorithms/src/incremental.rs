@@ -174,8 +174,8 @@ impl std::fmt::Debug for IncrementalWcc {
 }
 
 impl IncrementalWcc {
-    /// Unions in the batch version's order, so the first answer's component
-    /// ids are the batch version's ids.
+    /// The first answer's component ids are the batch version's ids: both
+    /// name a component by its smallest dense index, whatever the union order.
     pub fn from_view(view: &GraphView) -> Self {
         let mut sets = UnionFind::new(view.node_count);
         for u in 0..view.node_count {
@@ -215,7 +215,7 @@ impl IncrementalWcc {
     /// Every node and its component id, in index order.
     pub fn components(&mut self) -> Vec<(NodeId, usize)> {
         (0..self.nodes.len())
-            .map(|i| (self.nodes.ids[i], self.sets.find(i)))
+            .map(|i| (self.nodes.ids[i], self.sets.min_of(i)))
             .collect()
     }
 }
