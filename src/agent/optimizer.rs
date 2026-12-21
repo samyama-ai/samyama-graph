@@ -249,3 +249,236 @@ pub fn tool_stats(store: &GraphStore) -> Vec<ToolStats> {
 pub fn learned_hit_rate(store: &GraphStore, tool: &str) -> Option<f64> {
     tool_stats(store).into_iter().find(|t| t.tool == tool)?.learned_hit_rate
 }
+
+// ------------------------------------------------- demonstration selection --
+//
+// Part 2 of #2131: given a new question, pick the past runs worth showing
+// the model as examples. A candidate is one run (a question and a trace),
+// eligible when a person attested it (spec §8) and its reward is at least
+// `min_reward`. The set is chosen greedily by
+//
+//   gain(e | D) = α·sim(q, e) + β·reward(e) − γ·tokens(e)/max_tokens
+//               + λ·|tools(e) ∩ scope(q) \ covered(D)|
+//
+// The coverage term is submodular -- a second example covering the same
+// tools adds less -- so the set favours examples that together show more of
+// what the question can use, not k copies of the closest one.
+
+/// One past run offered as an example.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Demonstration {
+    pub question_id: String,
+    pub trace_id: String,
+    /// The question's text.
+    pub question: String,
+    /// The tools it called, in plan order.
+    pub tools: Vec<String>,
+    pub reward: f64,
+    pub token_cost: u64,
+    pub attested: bool,
+    /// Word cosine similarity to the query, 0 to 1.
+    pub similarity: f64,
+    /// What it added to the set when it was chosen.
+    pub gain: f64,
+}
+
+/// The weights of the selection objective; the defaults weigh relevance and
+/// reward equally, cost and coverage less.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionWeights {
+    pub similarity: f64,
+    pub reward: f64,
+    pub token_cost: f64,
+    pub coverage: f64,
+}
+
+impl Default for SelectionWeights {
+    fn default() -> Self {
+        Self { similarity: 1.0, reward: 1.0, token_cost: 0.25, coverage: 0.5 }
+    }
+}
+
+/// What to select for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectQuery {
+    pub text: String,
+    /// The tools the new question can use; coverage counts these.
+    pub tools_in_scope: Vec<String>,
+    pub k: usize,
+    pub min_reward: f64,
+    /// Only runs a person attested (spec §8). On by default; off only to
+    /// inspect what would be chosen before anyone has attested.
+    pub require_attested: bool,
+    pub weights: SelectionWeights,
+}
+
+impl Default for SelectQuery {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            tools_in_scope: Vec::new(),
+            k: 3,
+            min_reward: 0.7,
+            require_attested: true,
+            weights: SelectionWeights::default(),
+        }
+    }
+}
+
+/// The most examples one selection returns.
+pub const MAX_DEMOS: usize = 50;
+
+fn words(text: &str) -> BTreeMap<String, f64> {
+    let mut counts = BTreeMap::new();
+    for w in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+    {
+        *counts.entry(w).or_insert(0.0) += 1.0;
+    }
+    counts
+}
+
+fn cosine(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f64 {
+    let dot: f64 = a.iter().filter_map(|(w, x)| b.get(w).map(|y| x * y)).sum();
+    let norm = |v: &BTreeMap<String, f64>| v.values().map(|x| x * x).sum::<f64>().sqrt();
+    let (na, nb) = (norm(a), norm(b));
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+/// One call of a run, as `judged_runs` gathers it.
+struct RunCall {
+    slot: i64,
+    tool: String,
+    /// The verified reward when the answer used the call.
+    reward: Option<f64>,
+    tokens: i64,
+    attested: bool,
+}
+
+/// Every judged run: its question, tools, reward (the best of its used
+/// calls' rewards, as the outcome gave every used call the same one), token
+/// cost and attestation. Runs with no outcome are not candidates.
+pub fn judged_runs(store: &GraphStore) -> Vec<Demonstration> {
+    let mut out = Vec::new();
+    for q in store.get_nodes_by_label(&Label::new(AGENT_QUESTION)) {
+        let text = |k: &str| match store.node_property(q.id, k) {
+            Some(PropertyValue::String(s)) => s,
+            _ => String::new(),
+        };
+        let (qid, question) = (text("qid"), text("text"));
+        let mut runs: BTreeMap<String, Vec<RunCall>> = BTreeMap::new();
+        for e in store.get_outgoing_edges(q.id) {
+            if e.edge_type.as_str() != USED_TOOL {
+                continue;
+            }
+            let Some(PropertyValue::String(trace)) = e.properties.get(TRACE_ID) else {
+                continue;
+            };
+            let tool = match store.node_property(e.target, "tid") {
+                Some(PropertyValue::String(t)) => t,
+                _ => continue,
+            };
+            let int = |k: &str| match e.properties.get(k) {
+                Some(PropertyValue::Integer(i)) => *i,
+                _ => 0,
+            };
+            let reward = match (e.properties.get("reward"), e.properties.get("used")) {
+                (Some(PropertyValue::Float(r)), Some(PropertyValue::Boolean(true))) => Some(*r),
+                _ => None,
+            };
+            let attested = e.properties.get("attested") == Some(&PropertyValue::Boolean(true));
+            runs.entry(trace.clone()).or_default().push(RunCall {
+                slot: int("slot"),
+                tool,
+                reward,
+                tokens: int("token_cost"),
+                attested,
+            });
+        }
+        for (trace_id, mut calls) in runs {
+            calls.sort_by_key(|c| c.slot);
+            let judged = calls.iter().any(|c| c.reward.is_some());
+            if !judged {
+                continue;
+            }
+            out.push(Demonstration {
+                question_id: qid.clone(),
+                trace_id,
+                question: question.clone(),
+                tools: calls.iter().map(|c| c.tool.clone()).collect(),
+                reward: calls.iter().filter_map(|c| c.reward).fold(0.0, f64::max),
+                token_cost: calls.iter().map(|c| c.tokens.max(0) as u64).sum(),
+                attested: calls.iter().any(|c| c.attested),
+                similarity: 0.0,
+                gain: 0.0,
+            });
+        }
+    }
+    out
+}
+
+/// The `k` past runs that best serve as examples for `query`, in the order
+/// chosen (best first). See the section comment for the objective.
+pub fn select_demos(store: &GraphStore, query: &SelectQuery) -> Result<Vec<Demonstration>, String> {
+    if query.text.trim().is_empty() {
+        return Err("the query text is empty".into());
+    }
+    if query.k == 0 || query.k > MAX_DEMOS {
+        return Err(format!("k must be 1 to {MAX_DEMOS}, got {}", query.k));
+    }
+    if !(0.0..=1.0).contains(&query.min_reward) {
+        return Err(format!("min_reward must be between 0 and 1, got {}", query.min_reward));
+    }
+    let w = query.weights;
+    if [w.similarity, w.reward, w.token_cost, w.coverage].iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err("weights must be finite and not negative".into());
+    }
+    let q = words(&query.text);
+    let mut pool: Vec<Demonstration> = judged_runs(store)
+        .into_iter()
+        .filter(|d| d.reward >= query.min_reward && (d.attested || !query.require_attested))
+        .map(|mut d| {
+            d.similarity = cosine(&q, &words(&d.question));
+            d
+        })
+        .collect();
+    let max_tokens = pool.iter().map(|d| d.token_cost).max().unwrap_or(0).max(1) as f64;
+    let scope: std::collections::BTreeSet<&str> = query.tools_in_scope.iter().map(String::as_str).collect();
+    let mut covered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut chosen = Vec::new();
+    while chosen.len() < query.k && !pool.is_empty() {
+        let gain = |d: &Demonstration| {
+            let new_coverage = d
+                .tools
+                .iter()
+                .filter(|t| scope.contains(t.as_str()) && !covered.contains(*t))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len() as f64;
+            w.similarity * d.similarity + w.reward * d.reward - w.token_cost * d.token_cost as f64 / max_tokens
+                + w.coverage * new_coverage
+        };
+        // Highest gain; ties to the more similar, then the stable ids.
+        let (best, g) = pool
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (i, gain(d)))
+            .max_by(|(i, a), (j, b)| {
+                a.total_cmp(b)
+                    .then(pool[*i].similarity.total_cmp(&pool[*j].similarity))
+                    .then(pool[*j].question_id.cmp(&pool[*i].question_id))
+                    .then(pool[*j].trace_id.cmp(&pool[*i].trace_id))
+            })
+            .expect("pool is not empty");
+        let mut d = pool.swap_remove(best);
+        d.gain = g;
+        covered.extend(d.tools.iter().filter(|t| scope.contains(t.as_str())).cloned());
+        chosen.push(d);
+    }
+    Ok(chosen)
+}
