@@ -30,6 +30,13 @@ use samyama::query::parser::parse_query;
 const FUZZ_TIMEOUT_INPUT: &str = "UNWIND [VVV[V^VVV[D1. VVIN [VVV[V[VVV[V^VVVV^V[D1. \
                                   VVVVVVV^VVV[VVVVVVVVVVVVVVV^V[D1. VVVVVVVV[V^VVV[D1VVV///VVV[VV";
 
+/// The two original #2626 reproductions. Keep the exact bytes in
+/// `fuzz/regressions/cypher/` as well so the fuzz target retains both cases.
+const ISSUE_TIMEOUT_INPUTS: &[&str] = &[
+    "UNWIND IND [WINDNNWIND [WINDND [WND [D [WND[WINDNNWIND [WINDND [WND [D [WND [N",
+    "UnWIND [WIND  [WIND [MA[ND [WIND  [WIND [MA[M[MATCH (1[MA[M[MATCH (1,UNWInM[MATCH (1[MA[M[MATCH (1,UNWIn:ND",
+];
+
 /// A balanced query of about the same length, parsed in the same process as
 /// the yardstick. The repository asserts ratios, not wall-clock bounds
 /// (CLAUDE.md): an absolute budget encodes the machine and the build profile.
@@ -80,6 +87,28 @@ fn the_fuzz_timeout_input_is_refused_before_the_grammar_runs() {
         "refusing the fuzz input took {refused:?}, over {MAX_RATIO}x the {baseline:?} \
          a balanced query of the same length takes -- the backtracking is back"
     );
+}
+
+#[test]
+fn both_issue_inputs_are_refused_faster_than_a_balanced_query() {
+    parse_query(BALANCED_BASELINE).expect("the baseline is a valid query");
+    let baseline = fastest(|| {
+        parse_query(BALANCED_BASELINE).unwrap();
+    });
+    for input in ISSUE_TIMEOUT_INPUTS {
+        let err = parse_query(input).expect_err("the issue's fuzz input is unbalanced");
+        assert!(
+            err.to_string().contains("bracket") && err.to_string().contains("open"),
+            "the input must be refused by the pre-scan: {err}"
+        );
+        let refused = fastest(|| {
+            parse_query(input).unwrap_err();
+        });
+        assert!(
+            refused <= baseline * MAX_RATIO,
+            "refusing a #2626 input took {refused:?}, over {MAX_RATIO}x the {baseline:?} baseline"
+        );
+    }
 }
 
 #[test]

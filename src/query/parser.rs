@@ -838,44 +838,56 @@ pub(crate) struct BracketScan {
 /// goes for comments -- `// TODO: handle [x` is a comment, not a bracket -- and
 /// the grammar has both forms (`COMMENT` in `cypher.pest`).
 fn scan_brackets(input: &str) -> BracketScan {
-    // Open brackets and their byte offsets. A closer pops one whatever its
-    // kind: a mismatch is the grammar's to report, this only counts.
-    let mut open: Vec<(char, usize)> = Vec::new();
+    // Keep the common nesting depths on the stack. Queries above this depth
+    // already fail the guard below, but spill so the scan can still identify
+    // an unclosed bracket accurately before returning that error.
+    const INLINE_DEPTH: usize = MAX_NESTING_DEPTH;
+    let mut inline_bracket = [0u8; INLINE_DEPTH];
+    let mut inline_offset = [0usize; INLINE_DEPTH];
+    let mut overflow: Vec<(u8, usize)> = Vec::new();
+    let mut depth = 0usize;
     let mut max = 0usize;
-    let mut in_string: Option<char> = None;
+    let mut in_string = 0u8;
     let mut escaped = false;
-    let mut chars = input.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
-        if let Some(quote) = in_string {
+    let bytes = input.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if in_string != 0 {
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == b'\\' {
                 escaped = true;
-            } else if c == quote {
-                in_string = None;
+            } else if c == in_string {
+                in_string = 0;
             }
+            at += 1;
             continue;
         }
-        if c == '/' {
-            match chars.peek().map(|&(_, n)| n) {
+        if c == b'/' && at + 1 < bytes.len() {
+            match bytes[at + 1] {
                 // `// ...` to end of line.
-                Some('/') => {
-                    for (_, n) in chars.by_ref() {
-                        if n == '\n' {
-                            break;
-                        }
+                b'/' => {
+                    at += 2;
+                    while at < bytes.len() && bytes[at] != b'\n' {
+                        at += 1;
                     }
                     continue;
                 }
                 // `/* ... */`, which does not nest in this grammar.
-                Some('*') => {
-                    chars.next();
-                    let mut star = false;
-                    for (_, n) in chars.by_ref() {
-                        if star && n == '/' {
+                b'*' => {
+                    at += 2;
+                    let mut closed = false;
+                    while at + 1 < bytes.len() {
+                        if bytes[at] == b'*' && bytes[at + 1] == b'/' {
+                            at += 2;
+                            closed = true;
                             break;
                         }
-                        star = n == '*';
+                        at += 1;
+                    }
+                    if !closed {
+                        at = bytes.len();
                     }
                     continue;
                 }
@@ -883,21 +895,37 @@ fn scan_brackets(input: &str) -> BracketScan {
             }
         }
         match c {
-            '\'' | '"' | '`' => in_string = Some(c),
-            '(' | '[' | '{' => {
-                open.push((c, at));
-                max = max.max(open.len());
+            b'\'' | b'"' | b'`' => in_string = c,
+            b'(' | b'[' | b'{' => {
+                if depth < INLINE_DEPTH {
+                    inline_bracket[depth] = c;
+                    inline_offset[depth] = at;
+                } else {
+                    overflow.push((c, at));
+                }
+                depth += 1;
+                max = max.max(depth);
             }
-            ')' | ']' | '}' => {
-                open.pop();
+            b')' | b']' | b'}' => {
+                if depth > INLINE_DEPTH {
+                    overflow.pop();
+                }
+                depth = depth.saturating_sub(1);
             }
             _ => {}
         }
+        at += 1;
     }
+    let innermost_open = match depth {
+        0 => None,
+        d if d > INLINE_DEPTH => overflow.last().copied(),
+        d => Some((inline_bracket[d - 1], inline_offset[d - 1])),
+    }
+    .map(|(bracket, at)| (bracket as char, at));
     BracketScan {
         max_depth: max,
-        unclosed: open.len(),
-        innermost_open: open.last().copied(),
+        unclosed: depth,
+        innermost_open,
     }
 }
 
