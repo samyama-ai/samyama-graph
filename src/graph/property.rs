@@ -840,6 +840,88 @@ pub(crate) fn fmt_duration(months: i64, days: i64, seconds: i64, nanos: i32) -> 
 }
 
 impl PropertyValue {
+    /// Cypher equality with three-valued logic, for values that may contain null.
+    ///
+    /// `None` means *unknown*. The rule is not "any null makes it null": a
+    /// definitive difference wins over an unknown one, because two lists that
+    /// differ in length or in a known element are unequal whatever the nulls say.
+    ///
+    /// Not `PartialEq`, which is derived and compares variants: `Integer(1)` and
+    /// `Float(1.0)` differ there and are equal here, as `1 = 1.0` is in Cypher.
+    /// Moved from the executor's `cypher_equals` so that code outside the
+    /// executor -- the store's unique-key lookups -- answers the same (#1664).
+    pub fn cypher_eq(&self, other: &PropertyValue) -> Option<bool> {
+        use PropertyValue::*;
+        let (a, b) = (self, other);
+        match (a, b) {
+            (Null, _) | (_, Null) => None,
+            (Array(x), Array(y)) => {
+                // A length difference is definitive -- no element comparison can
+                // rescue it, so this is `false` and not `null`.
+                if x.len() != y.len() {
+                    return Some(false);
+                }
+                let mut unknown = false;
+                for (xi, yi) in x.iter().zip(y.iter()) {
+                    match xi.cypher_eq(yi) {
+                        Some(false) => return Some(false),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                if unknown { None } else { Some(true) }
+            }
+            (Map(x), Map(y)) => {
+                // Differing key sets are definitive, for the same reason.
+                if x.len() != y.len() || !x.keys().all(|k| y.contains_key(k)) {
+                    return Some(false);
+                }
+                let mut unknown = false;
+                for (k, xv) in x {
+                    match xv.cypher_eq(&y[k]) {
+                        Some(false) => return Some(false),
+                        None => unknown = true,
+                        Some(true) => {}
+                    }
+                }
+                if unknown { None } else { Some(true) }
+            }
+            // **A number equals a number across the two representations.**
+            // `1 = 1.0` is true in Cypher, and `PropertyValue`'s derived `PartialEq`
+            // compares variants, so it was answering false -- a wrong answer in the
+            // most ordinary comparison there is, and one that reads as a legitimate
+            // "these differ" (#860).
+            //
+            // Compared as integers rather than through `as f64`, so no bit is lost
+            // above 2^53: a float with a fractional part cannot equal an integer,
+            // and one without is exact.
+            (Integer(x), Float(y)) | (Float(y), Integer(x)) => Some(
+                y.is_finite()
+                    && y.fract() == 0.0
+                    && *y >= i64::MIN as f64
+                    && *y <= i64::MAX as f64
+                    && (*y as i64) == *x,
+            ),
+            _ => Some(a == b),
+        }
+    }
+
+    /// Does a stored property match `want` under Cypher's `=`?
+    ///
+    /// For pattern and pushed-down equalities read straight from the store:
+    /// `(d {k: 5})`, `[:R {w: 5}]`, an expand's pushed `d.k = 5`. A missing
+    /// property never matches, which is what `WHERE` concludes for a null; an
+    /// unknown answer (a list holding null) does not match either.
+    ///
+    /// The derived `==` these sites used made `{k: 5}` miss a stored `5.0`
+    /// while the same predicate in a `WHERE` over a plain scan found it -- a
+    /// silent wrong answer depending on the plan (#1664).
+    pub fn matches_stored(stored: Option<&PropertyValue>, want: &PropertyValue) -> bool {
+        stored.is_some_and(|s| s.cypher_eq(want) == Some(true))
+    }
+}
+
+impl PropertyValue {
     /// How openCypher writes this value — the string `toString()` returns and
     /// the TCK compares against.
     ///

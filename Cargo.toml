@@ -301,6 +301,10 @@ name = "edge_iot_bridge"
 test = true
 
 [[example]]
+name = "edge_hub_sync"
+test = true
+
+[[example]]
 name = "ldbc_loader"
 test = true
 
