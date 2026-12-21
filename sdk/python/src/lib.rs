@@ -1105,8 +1105,18 @@ impl SamyamaClient {
     /// -- what the format does not carry, one `{what, count, detail}` per
     /// kind, empty when nothing was lost. An existing file at `path` is
     /// replaced.
-    #[pyo3(signature = (path, graph="default"))]
-    fn export_snapshot(&self, py: Python<'_>, path: &str, graph: &str) -> PyResult<Py<PyAny>> {
+    ///
+    /// Agent memory -- Smriti's nodes, LangGraph checkpoints -- is left out
+    /// unless `include_agent_memory=True` (#2242, #2134), and counted in
+    /// `dropped` when it is.
+    #[pyo3(signature = (path, graph="default", include_agent_memory=false))]
+    fn export_snapshot(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        graph: &str,
+        include_agent_memory: bool,
+    ) -> PyResult<Py<PyAny>> {
         require_default_graph("export_snapshot", graph)?;
         let client = self.embedded_for_snapshot("export_snapshot")?;
         let path = std::path::PathBuf::from(path);
@@ -1114,7 +1124,7 @@ impl SamyamaClient {
         let stats = py
             .detach(|| {
                 get_runtime()
-                    .block_on(client.export_snapshot("default", &path))
+                    .block_on(client.export_snapshot_with_memory("default", &path, include_agent_memory))
                     .map_err(|e| e.to_string())
             })
             .map_err(|e| {

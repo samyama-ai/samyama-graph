@@ -211,6 +211,24 @@ impl EmbeddedClient {
         Ok(stats)
     }
 
+    /// [`Self::export_snapshot`], writing agent memory too when
+    /// `include_agent_memory` (#2134): a full backup of an agent's state,
+    /// such as the LangGraph checkpoints a saver keeps. Memory is left out
+    /// by default because it can hold user conversations (#2242).
+    pub async fn export_snapshot_with_memory(
+        &self,
+        _tenant: &str,
+        path: &std::path::Path,
+        include_agent_memory: bool,
+    ) -> Result<samyama::snapshot::format::ExportStats, Box<dyn std::error::Error>> {
+        let store_guard = self.store.read().await;
+        let file = std::fs::File::create(path)?;
+        let writer = std::io::BufWriter::new(file);
+        let opts = samyama::snapshot::WriteOptions { include_agent_memory, ..Default::default() };
+        let stats = samyama::snapshot::export_tenant_with_options(&store_guard, writer, &opts)?;
+        Ok(stats)
+    }
+
     /// Import a snapshot into the current graph store from a file.
     pub async fn import_snapshot(
         &self,

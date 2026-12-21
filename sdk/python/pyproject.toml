@@ -29,6 +29,8 @@ mcp-legacy = [
 # retired upstream.
 langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.12"]
+# samyama_integrations.langgraph: the checkpoint saver (#2134).
+langgraph = ["langgraph-checkpoint>=2"]
 
 [project.scripts]
 samyama = "samyama_cli:main"

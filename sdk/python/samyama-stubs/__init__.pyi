@@ -232,7 +232,9 @@ class SamyamaClient:
         `RuntimeError` and leaves the graph as it was.
         """
         ...
-    def export_snapshot(self, path: str, graph: str = "default") -> dict[str, Any]:
+    def export_snapshot(
+        self, path: str, graph: str = "default", include_agent_memory: bool = False
+    ) -> dict[str, Any]:
         """Write this graph to a `.sgsnap` at `path`, replacing any file there.
 
         Returns `nodes_exported`, `edges_exported`, `bytes_written`, `labels`,
