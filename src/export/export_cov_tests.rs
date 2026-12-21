@@ -480,16 +480,19 @@ fn parquet_of(batch: ArrowBatch) -> Vec<u8> {
 
 #[test]
 fn parquet_import_names_skipped_columns_and_reads_large_utf8() {
-    use arrow::array::{Date32Array, LargeStringArray, ListArray};
-    use arrow::datatypes::Int32Type;
+    // Date32 and List<Int32> convert since #2101; UInt64 and a list of them
+    // still have no `PropertyValue` (a value above i64::MAX has no Integer),
+    // and are named, not dropped.
+    use arrow::array::{LargeStringArray, ListArray, UInt64Array};
+    use arrow::datatypes::UInt64Type;
 
     let large = LargeStringArray::from(vec![Some("big"), None]);
-    let date = Date32Array::from(vec![Some(1), None]);
+    let date = UInt64Array::from(vec![Some(1), None]);
     let int32_list =
-        ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)]), None]);
+        ListArray::from_iter_primitive::<UInt64Type, _, _>(vec![Some(vec![Some(1)]), None]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("large", DataType::LargeUtf8, true),
-        Field::new("date", DataType::Date32, true),
+        Field::new("date", DataType::UInt64, true),
         Field::new("ints32", int32_list.data_type().clone(), true),
     ]));
     let rb = ArrowBatch::try_new(
