@@ -125,9 +125,17 @@ or, against a running server, with the files under its import directory
 (`LOAD CSV`'s rules):
 
 ```cypher
-CALL db.lakehouse.project({nodes: [...], edges: [...]})
+CALL db.lakehouse.project({
+  nodes: [{file: 'people.parquet', label: 'Person', id: 'person_id', rename: {person_id: 'id'}},
+          {file: 'cities.parquet', label: 'City', id: 'code'}],
+  edges: [{file: 'lives_in.parquet', type: 'LIVES_IN',
+           source: {label: 'Person', column: 'person'},
+           target: {label: 'City', column: 'city'}}]
+})
 YIELD nodes_projected, edges_projected, edges_skipped, files, elapsed_ms
 ```
+
+The map is the YAML mapping above, written as a Cypher map.
 
 - Columns keep their Arrow types as `LOAD PARQUET` reads them: integers,
   floats, dates, timestamps (with their zone) -- and an embedding column
