@@ -461,11 +461,11 @@ fn convert(value: &Json, report: &mut ImportReport) -> Option<PropertyValue> {
             if map.contains_key("crs") {
                 report.values_that_look_spatial += 1;
             }
-            PropertyValue::Map(
+            PropertyValue::Map(Box::new(
                 map.iter()
                     .map(|(k, v)| (k.clone(), convert(v, report).unwrap_or(PropertyValue::Null)))
                     .collect(),
-            )
+            ))
         }
     })
 }

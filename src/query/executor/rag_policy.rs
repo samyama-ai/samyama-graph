@@ -248,16 +248,16 @@ impl Withheld {
             PropertyValue::Integer(self.properties as i64),
         );
         m.insert("rules".to_string(), self.rules_map());
-        PropertyValue::Map(m)
+        PropertyValue::Map(Box::new(m))
     }
 
     pub fn rules_map(&self) -> PropertyValue {
-        PropertyValue::Map(
+        PropertyValue::Map(Box::new(
             self.rules
                 .iter()
                 .map(|(k, v)| (k.clone(), PropertyValue::Integer(*v as i64)))
                 .collect(),
-        )
+        ))
     }
 }
 

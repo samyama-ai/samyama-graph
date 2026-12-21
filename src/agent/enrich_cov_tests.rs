@@ -55,7 +55,7 @@ fn enrichment_entry(
     property: &str,
 ) -> HashMap<String, PropertyValue> {
     match read_enrichment_map(store, id).get(property) {
-        Some(PropertyValue::Map(m)) => m.clone(),
+        Some(PropertyValue::Map(m)) => (**m).clone(),
         other => panic!("no enrichment entry for {property}: {other:?}"),
     }
 }
@@ -513,20 +513,20 @@ fn verify_skips_nodes_without_enrichment_and_malformed_entries() {
     root.insert("not_a_map".to_string(), s("x"));
     let mut no_status = HashMap::new();
     no_status.insert("value".to_string(), s("v"));
-    root.insert("no_status".to_string(), PropertyValue::Map(no_status));
+    root.insert("no_status".to_string(), PropertyValue::Map(Box::new(no_status)));
     let mut no_conf = HashMap::new();
     no_conf.insert("status".to_string(), s("pending_verification"));
     no_conf.insert("value".to_string(), s("fallback"));
-    root.insert("no_conf".to_string(), PropertyValue::Map(no_conf));
+    root.insert("no_conf".to_string(), PropertyValue::Map(Box::new(no_conf)));
     let mut rel_missing_fields = HashMap::new();
     rel_missing_fields.insert("status".to_string(), s("pending_verification"));
     rel_missing_fields.insert("kind".to_string(), s("relationship"));
     root.insert(
         "broken_rel".to_string(),
-        PropertyValue::Map(rel_missing_fields),
+        PropertyValue::Map(Box::new(rel_missing_fields)),
     );
     store
-        .set_node_property(TENANT, odd, ENRICHMENT_PROPERTY, PropertyValue::Map(root))
+        .set_node_property(TENANT, odd, ENRICHMENT_PROPERTY, PropertyValue::Map(Box::new(root)))
         .unwrap();
 
     let c = config_with("Sensor", "no_conf", spec(0.0, None));

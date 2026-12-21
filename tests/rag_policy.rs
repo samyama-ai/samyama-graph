@@ -95,7 +95,7 @@ fn string(v: &Value) -> String {
 
 fn map(v: &Value) -> HashMap<String, PropertyValue> {
     match v {
-        Value::Property(PropertyValue::Map(m)) => m.clone(),
+        Value::Property(PropertyValue::Map(m)) => (**m).clone(),
         other => panic!("not a map: {other:?}"),
     }
 }

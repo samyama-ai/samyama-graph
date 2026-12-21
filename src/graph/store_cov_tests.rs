@@ -690,7 +690,7 @@ fn compact_adjacency_parallel_clear_for_large_stores() {
 fn set_node_property_rejects_a_map_inside_a_list() {
     let mut store = GraphStore::new();
     let n = store.create_node("N");
-    let bad = PropertyValue::Array(vec![PropertyValue::Map(HashMap::new())]);
+    let bad = PropertyValue::Array(vec![PropertyValue::Map(Box::default())]);
     match store.set_node_property("default", n, "m", bad) {
         Err(GraphError::ConstraintViolation(msg)) => assert!(msg.contains("InvalidPropertyType")),
         other => panic!("expected constraint violation, got {other:?}"),
@@ -767,7 +767,7 @@ fn set_edge_property_errors_and_null_removal() {
     let mut store = GraphStore::new();
     let a = store.create_node("N");
     let e = store.create_edge(a, a, "R").unwrap();
-    let bad = PropertyValue::Array(vec![PropertyValue::Map(HashMap::new())]);
+    let bad = PropertyValue::Array(vec![PropertyValue::Map(Box::default())]);
     assert!(matches!(
         store.set_edge_property(e, "m", bad),
         Err(GraphError::ConstraintViolation(_))
@@ -1924,7 +1924,7 @@ fn rollback_removes_a_relationship_created_inside_it() {
 fn txn_set_node_property_validates_value_node_and_state() {
     let mut store = GraphStore::new();
     let n = store.create_node("P");
-    let bad = PropertyValue::Array(vec![PropertyValue::Map(HashMap::new())]);
+    let bad = PropertyValue::Array(vec![PropertyValue::Map(Box::default())]);
     let t = store.begin_transaction(IsolationLevel::SnapshotIsolation);
     assert!(matches!(
         store.txn_set_node_property(t, n, "m", bad),

@@ -3260,7 +3260,7 @@ mod tests {
         store
             .get_node_mut(n)
             .unwrap()
-            .set_property("coords", PropertyValue::Map(map));
+            .set_property("coords", PropertyValue::Map(Box::new(map)));
 
         let mut buf = Vec::new();
         export_tenant(&store, &mut buf).unwrap();
@@ -3990,7 +3990,7 @@ mod temporal_snapshot_tests {
                 secs: 1_437_514_832,
                 nanos: 999_999_999,
                 offset_seconds: 3600,
-                zone: Some("Europe/London".to_string()),
+                zone: Some("Europe/London".into()),
             },
             P::ZonedDateTime { secs: 0, nanos: 0, offset_seconds: 0, zone: None },
             // Nested, because properties can be arrays and maps of temporals
@@ -4027,10 +4027,10 @@ mod temporal_snapshot_tests {
         // visible as corrupt -- not a `Date`, not `Null`, not dropped. The same
         // holds for every tag whose required field is missing.
         let as_map = |tag: &str| {
-            P::Map(std::collections::HashMap::from([(
+            P::Map(Box::new(std::collections::HashMap::from([(
                 "__type".to_string(),
                 P::String(tag.to_string()),
-            )]))
+            )])))
         };
         let tags = [
             "Date",

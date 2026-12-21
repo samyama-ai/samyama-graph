@@ -200,7 +200,7 @@ fn ids_and_the_whole_config_can_be_parameters() {
     let mut params = BoundParams::new();
     params.insert("source".into(), PropertyValue::Integer(m.s as i64));
     params.insert("target".into(), PropertyValue::Integer(m.t as i64));
-    params.insert("config".into(), PropertyValue::Map(config));
+    params.insert("config".into(), PropertyValue::Map(Box::new(config)));
     params.insert("limit".into(), PropertyValue::Float(19.5));
     let engine = QueryEngine::new();
 

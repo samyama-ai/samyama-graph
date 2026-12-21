@@ -168,7 +168,9 @@ impl AlgorithmOperator {
         Value::Property(PropertyValue::Array(
             rows.into_iter()
                 .map(|r| {
-                    PropertyValue::Map(r.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+                    PropertyValue::Map(Box::new(
+                        r.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+                    ))
                 })
                 .collect(),
         ))

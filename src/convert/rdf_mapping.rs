@@ -1388,7 +1388,7 @@ impl<'a> Applier<'a> {
                 let v = self.collapse(vs, || subject_of(graph, node), &format!("{key}@{lang}"))?;
                 map.insert(lang, v);
             }
-            set_node(graph, node, &key, PropertyValue::Map(map))?;
+            set_node(graph, node, &key, PropertyValue::Map(Box::new(map)))?;
             self.report.properties_set += 1;
         }
         self.report.language_tags_mixed = self
@@ -1700,9 +1700,9 @@ impl<'a> Applier<'a> {
                 let v = self.collapse(vs, subject, &format!("{key}@{lang}"))?;
                 lm.insert(lang, v);
             }
-            map.insert(key, PropertyValue::Map(lm));
+            map.insert(key, PropertyValue::Map(Box::new(lm)));
         }
-        Ok(PropertyValue::Map(map))
+        Ok(PropertyValue::Map(Box::new(map)))
     }
 
     /// A literal as the property value its datatype names.

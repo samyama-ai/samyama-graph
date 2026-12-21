@@ -464,7 +464,7 @@ fn read_enrichment_map(store: &GraphStore, node_id: NodeId) -> HashMap<String, P
         .node_properties_merged(node_id)
         .get(ENRICHMENT_PROPERTY)
     {
-        Some(PropertyValue::Map(m)) => m.clone(),
+        Some(PropertyValue::Map(m)) => (**m).clone(),
         _ => HashMap::new(),
     }
 }
@@ -506,13 +506,13 @@ pub fn quarantine(store: &mut GraphStore, out: &Outcome) -> Result<(), String> {
             PropertyValue::String(mat.target_key.clone()),
         );
     }
-    root.insert(out.property.clone(), PropertyValue::Map(entry));
+    root.insert(out.property.clone(), PropertyValue::Map(Box::new(entry)));
     store
         .set_node_property(
             TENANT,
             node_id,
             ENRICHMENT_PROPERTY,
-            PropertyValue::Map(root),
+            PropertyValue::Map(Box::new(root)),
         )
         .map_err(|e| format!("{:?}", e))
 }
@@ -579,7 +579,7 @@ fn read_generated_map(store: &GraphStore, node_id: NodeId) -> HashMap<String, Pr
         .node_properties_merged(node_id)
         .get(GENERATED_PROPERTY)
     {
-        Some(PropertyValue::Map(m)) => m.clone(),
+        Some(PropertyValue::Map(m)) => (**m).clone(),
         _ => HashMap::new(),
     }
 }
@@ -591,7 +591,7 @@ fn generated_map(created: bool, properties: Vec<String>) -> PropertyValue {
         "properties".into(),
         PropertyValue::Array(properties.into_iter().map(PropertyValue::String).collect()),
     );
-    PropertyValue::Map(m)
+    PropertyValue::Map(Box::new(m))
 }
 
 /// Add `property` to a node's generated list, creating the marker if absent.
@@ -725,8 +725,12 @@ pub fn retract(store: &mut GraphStore, node_ids: &[NodeId]) -> RetractReport {
             }
         }
         if !root.is_empty() {
-            let _ =
-                store.set_node_property(TENANT, id, ENRICHMENT_PROPERTY, PropertyValue::Map(root));
+            let _ = store.set_node_property(
+                TENANT,
+                id,
+                ENRICHMENT_PROPERTY,
+                PropertyValue::Map(Box::new(root)),
+            );
         }
         store.remove_node_property(id, GENERATED_PROPERTY);
     }
@@ -845,7 +849,12 @@ pub fn verify(config: &EnrichConfig, store: &mut GraphStore, node_ids: &[NodeId]
             }
             rep.promoted += 1;
         }
-        let _ = store.set_node_property(TENANT, id, ENRICHMENT_PROPERTY, PropertyValue::Map(root));
+        let _ = store.set_node_property(
+            TENANT,
+            id,
+            ENRICHMENT_PROPERTY,
+            PropertyValue::Map(Box::new(root)),
+        );
     }
     rep
 }

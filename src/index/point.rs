@@ -497,7 +497,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("x".to_string(), PropertyValue::Float(x));
         m.insert("y".to_string(), PropertyValue::Float(y));
-        PropertyValue::Map(m)
+        PropertyValue::Map(Box::new(m))
     }
 
     fn grid() -> (PointIndex, Vec<(NodeId, f64, f64)>) {
@@ -617,7 +617,7 @@ mod tests {
             let mut m = HashMap::new();
             m.insert("longitude".to_string(), PropertyValue::Float(lon));
             m.insert("latitude".to_string(), PropertyValue::Float(lat));
-            idx.set(NodeId::new(i), &PropertyValue::Map(m));
+            idx.set(NodeId::new(i), &PropertyValue::Map(Box::new(m)));
             all.push((NodeId::new(i), lon, lat));
         }
         for (qlon, qlat, k) in [(10.0, 80.0, 1), (10.0, 80.0, 40), (0.5, 81.5, 25), (-170.0, 79.0, 10), (10.0, 80.0, 3000)] {
