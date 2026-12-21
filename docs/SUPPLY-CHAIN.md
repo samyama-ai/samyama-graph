@@ -10,8 +10,8 @@ A signature proves *who* built a file. Whether you accept it is a policy: the fo
 
 | Artifact | Where | Signer workflow | Attestations |
 |---|---|---|---|
-| Server tarballs (`samyama-vX.Y.Z-<target>.tar.gz`) | GitHub Release | `tag-release.yml` | build provenance |
-| `.deb` and `.rpm` packages | GitHub Release | `tag-release.yml` | build provenance |
+| Server tarballs (`samyama-vX.Y.Z-<target>.tar.gz`) | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
+| `.deb` and `.rpm` packages | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
 | Source SBOM (`sbom-source.spdx.json`) | GitHub Release | `tag-release.yml` | SPDX SBOM |
 | Docker image `ghcr.io/samyama-ai/samyama-graph` | GHCR | `publish-docker.yml` | build provenance, SPDX SBOM |
 | Rust crates (`samyama`, `samyama-sdk`, …) | crates.io | `publish-crate.yml` | build provenance |
@@ -25,7 +25,7 @@ The ECR Public mirror of the image carries no attestations: they are stripped wh
 You need the [GitHub CLI](https://cli.github.com/) (`gh`), recent enough to have `gh attestation verify --source-digest`. Resolve the commit the release tag names once:
 
 ```bash
-V=1.19.0
+V=1.20.0
 COMMIT=$(gh api repos/samyama-ai/samyama-graph/commits/v$V --jq .sha)
 ```
 
@@ -61,6 +61,27 @@ gh attestation verify ~/.cargo/registry/cache/index.crates.io-*/samyama-$V.crate
 
 Add `--predicate-type https://spdx.dev/Document/v2.3` to check an SBOM attestation instead of the build provenance.
 
+### What the release passed
+
+Build provenance says which workflow built a file from which commit, not that the commit passed anything. Before `tag-release.yml` cuts a tag it requires two things, and it signs a record of both over the tarballs, `.deb` and `.rpm`, under its own predicate type, `https://samyama.ai/attestations/release-gate/v1` (#2513):
+
+- **`regression`:** the CH-REGRESS verdict (`RELEASE-GATE.json`) that `scripts/check_release_gate.py --commit <sha>` accepted, and the `release-gate` branch commit it was read from. That branch moves on with every nightly; the attestation keeps the verdict that let this release out.
+- **`ci`:** the pull request whose merge produced the release commit, and the `ci-ok` check run on its head: the check branch protection on `main` requires.
+
+If either is missing or not passing, the tag is not cut, so a release that has this attestation passed both. Releases cut before #2513, v1.20.0 included, do not carry it. To check it and read it:
+
+```bash
+gh attestation verify samyama-v$V-x86_64-unknown-linux-gnu.tar.gz \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/tag-release.yml \
+  --source-digest "$COMMIT" \
+  --deny-self-hosted-runners \
+  --predicate-type https://samyama.ai/attestations/release-gate/v1 \
+  --format json --jq '.[].verificationResult.statement.predicate'
+```
+
+The signature proves `tag-release.yml` wrote the record; what the record says is a separate check. `scripts/verify_release.py` does both: the predicate must name this commit, a `pass` verdict and a `success` `ci-ok`.
+
 ### The policy, and why it pins the commit and not the tag
 
 | Check | Flag | What it rules out |
@@ -79,11 +100,11 @@ These registries store their own provenance, and their own tools check it: PyPI 
 ## Verifying a whole release
 
 ```bash
-python3 scripts/verify_release.py --version 1.19.0             # everything
-python3 scripts/verify_release.py --version 1.19.0 --only image # release | image | crates
+python3 scripts/verify_release.py --version 1.20.0             # everything
+python3 scripts/verify_release.py --version 1.20.0 --only image # release | image | crates
 ```
 
-It reports each artifact as verified, failed (with the reason) or not published (a crate crates.io does not have at that version), and exits 1 if anything failed. `verify-release.yml` runs it as the last job of `tag-release.yml`, `publish-docker.yml` and `publish-crate.yml`, every Monday against the latest release, and on demand. After `tag-release.yml` it also reports what changed in the dependencies since the previous release (`scripts/sbom_diff.py`).
+For the tarballs, `.deb` and `.rpm` it checks the build provenance and the [release gate](#what-the-release-passed). It reports each artifact as verified, failed (with the reason) or not published (a crate crates.io does not have at that version), and exits 1 if anything failed. A release cut before #2513, such as v1.20.0, fails the release-gate checks: it carries no such attestation, and the script does not exempt it. `verify-release.yml` runs it as the last job of `tag-release.yml`, `publish-docker.yml` and `publish-crate.yml`, every Monday against the latest release, and on demand. After `tag-release.yml` it also reports what changed in the dependencies since the previous release (`scripts/sbom_diff.py`).
 
 ## The dependency list inside the binary
 
@@ -105,8 +126,9 @@ Provenance says a file came from this source through this process. It does not s
 
 | Release | Attested |
 |---|---|
-| The first release that includes #2198, and later | everything in [What is attested](#what-is-attested) |
+| The first release that includes #2513, and later | everything in [What is attested](#what-is-attested) |
+| v1.20.0, the first release that includes #2198 | everything except the release gate. `samyama-gpu`, `samyama-graph-algorithms` and `samyama-optimization` are on crates.io with provenance; `samyama`, `samyama-convert`, `samyama-sdk` and `samyama-cli` are not published at 1.20.0 |
 | v1.9.0 – v1.18.0 | the Docker image (provenance and SBOM) and the source SBOM. Tarballs, packages and crates: none. PyPI and npm: whatever the registry shows for that version |
 | v1.8.0 and earlier | nothing |
 
-Measured 2026-12-04 with `gh attestation verify` against every release from v1.7.1 to v1.18.0.
+Measured 2026-12-04 with `gh attestation verify` against every release from v1.7.1 to v1.18.0, and 2026-12-15 against v1.20.0 with `scripts/verify_release.py`.

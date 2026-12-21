@@ -5,7 +5,7 @@
     <strong>99.9% of the openCypher TCK's evaluated scenarios pass · LDBC SNB Interactive 21/21 and BI 20/20, no timeouts · 1B edges on one machine</strong>
   </p>
   <p align="center">
-    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.17.0-blue" alt="Version"></a>
+    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.20.0-blue" alt="Version"></a>
     <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
@@ -32,7 +32,7 @@ below are the short version of why.
 ### Docker
 
 The image is public on GitHub Container Registry and needs no registry account.
-`latest` is the newest release; pin a version such as `:1.17.0` for a
+`latest` is the newest release; pin a version such as `:1.20.0` for a
 reproducible setup.
 
 **1 — Write `docker-compose.yml`** in an empty folder:
@@ -139,7 +139,7 @@ GRAPH.QUERY mydb "MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name"
 |----------|---------|---------|
 | Python | `pip install samyama` | `SamyamaClient.connect("http://localhost:8080")`, or `SamyamaClient.embedded()` to run the engine in-process |
 | TypeScript | `npm install samyama-sdk` | `SamyamaClient.connectHttp("http://localhost:8080")` (ESM, Node 18+) |
-| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.17.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
+| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.20.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
 
 Any Redis client also works over RESP on port 6379. Details:
 [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
@@ -150,6 +150,33 @@ Any Redis client also works over RESP on port 6379. Details:
 [data scientist](docs/getting-started/data-scientist.md) ·
 [AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
 [DBA](docs/getting-started/dba.md).
+
+### Verify what you downloaded
+
+From v1.20.0, every release tarball, `.deb`, `.rpm` and Docker image carries a
+signed build provenance: which workflow in this repository built it, from which
+commit. Check it with the [GitHub CLI](https://cli.github.com/) before you run it:
+
+```bash
+V=1.20.0
+COMMIT=$(gh api repos/samyama-ai/samyama-graph/commits/v$V --jq .sha)
+
+# a tarball, .deb or .rpm from the GitHub Release
+gh attestation verify samyama-v$V-x86_64-unknown-linux-gnu.tar.gz \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/tag-release.yml \
+  --source-digest "$COMMIT" --deny-self-hosted-runners
+
+# the Docker image
+gh attestation verify oci://ghcr.io/samyama-ai/samyama-graph:$V \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/publish-docker.yml \
+  --source-digest "$COMMIT" --deny-self-hosted-runners
+```
+
+No output and exit code 0 means it verified. The crates, SBOMs, the record of
+the checks a release passed, and what provenance does not prove are in
+[docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
 
 ## Two demos
 
@@ -381,6 +408,7 @@ and disaster recovery, ADMIN commands, and Ed25519 signed license tokens.
 | Quality card — tests, coverage, CI gates, QA results | [docs/QUALITY.md](docs/QUALITY.md) |
 | Knowledge graph catalog | [docs/KG-CATALOG.md](docs/KG-CATALOG.md) |
 | Security, auth, TLS and data handling | [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md) |
+| Verifying a release — signed provenance, SBOMs, release gate | [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md) |
 | Migrating from Neo4j | [docs/MIGRATING-FROM-NEO4J.md](docs/MIGRATING-FROM-NEO4J.md) |
 | Migrating from FalkorDB or RedisGraph | [docs/MIGRATING-FROM-FALKORDB.md](docs/MIGRATING-FROM-FALKORDB.md) |
 | Failure modes | [docs/FAILURE-MODES.md](docs/FAILURE-MODES.md) |

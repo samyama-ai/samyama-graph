@@ -91,6 +91,7 @@ pub mod point_ops;
 pub mod shacl_call;
 pub mod rag_ops;
 pub mod claim_ops;
+pub mod udf_ops;
 pub mod consistency_ops;
 pub mod rag_policy;
 pub mod rag_verify;
@@ -105,6 +106,7 @@ pub mod temporal;
 pub mod operator;
 pub mod budget;
 pub mod profile;
+pub mod operator_trace;
 mod plan_json;
 pub mod physical_planner;
 pub mod plan_enumerator;
@@ -651,6 +653,7 @@ impl<'a> QueryExecutor<'a> {
         let columns = self.execute_plan_into(plan, chunk_rows, sink);
         if let Some((hash, steps)) = steps {
             crate::usdt::operator_steps(hash, &steps);
+            operator_trace::emit(&steps);
         }
         Ok((columns?, plan_hash))
     }
@@ -1017,6 +1020,7 @@ impl<'a> MutQueryExecutor<'a> {
         let batch = self.execute_plan_mut(plan, index_build);
         if let Some((hash, steps)) = steps {
             crate::usdt::operator_steps(hash, &steps);
+            operator_trace::emit(&steps);
         }
         let mut batch = batch?;
         batch.plan_hash = plan_hash;
