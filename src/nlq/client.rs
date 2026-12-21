@@ -281,6 +281,8 @@ fn mock_structured_response(name: &str) -> String {
         "smriti_nlq_cypher_v1" => r#"{"cypher":"MATCH (n) RETURN n LIMIT 10"}"#.into(),
         "smriti_gak_enrich_scalar_v1" => r#"{"value":"UNKNOWN"}"#.into(),
         "smriti_gak_enrich_relationship_v1" => r#"{"targets":[]}"#.into(),
+        // A fixed extraction, so `/api/memory/messages` (#2133) runs without a model.
+        "smriti_memory_extract_v1" => r#"{"entities":[{"name":"Orion","kind":"project"}],"relations":[{"subject":"user","relation":"works_on","object":"Orion"}]}"#.into(),
         _ => "MATCH (n) RETURN n LIMIT 10".into(),
     }
 }

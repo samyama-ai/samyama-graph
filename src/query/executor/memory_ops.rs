@@ -5,11 +5,13 @@
 //! | Call | Yields | Writes |
 //! |---|---|---|
 //! | `agent.memory.remember(session_id, episode, entities, relations, embedding)` | `episode_id, superseded_edges` | yes |
-//! | `agent.memory.recall(query_text, query_embedding, session_filter, temporal_as_of, k, max_hops)` | `node, score, memory_tier, provenance_episode` | no |
+//! | `agent.memory.recall(query_text, query_embedding, session_filter, temporal_as_of, k, max_hops, scope)` | `node, score, memory_tier, provenance_episode` | no |
 //! | `agent.memory.record_decision(session_id, parent_step_id, action, rationale, evidence_node_ids, outcome)` | `decision_node_id, trace_id` | yes |
 //! | `agent.memory.inspect_trace(trace_id)` | `step_order, decision_node, retrieved_context_nodes, tool_calls, causal_edges` | no |
 //! | `agent.memory.consolidate(session_filter, min_support, min_reward, dry_run, options)` | `run_id, dry_run, consolidated_episodes, new_semantic_facts, updated_semantic_facts, new_procedural_rules, updated_procedural_rules, remaining_episodes` | yes |
 //! | `agent.memory.undo_consolidation(run_id)` | `run_id, deleted_rules, deleted_edges, restored_properties` | yes |
+//! | `agent.memory.compile_context(scope, query_text, token_budget)` | `context_markdown, facts_used, procedural_rules_used, episodes_used, provenance_envelope, token_count` | no |
+//! | `agent.memory.ingest_trace(scope, trace)` | `question_id, episode_id, tool_calls` | yes |
 //!
 //! Arguments after the first may be left out or passed as `null`.
 //!
@@ -19,7 +21,8 @@
 //! `agent_memory/archive/` and put on the returned node.
 //!
 //! - `episode` is the content as a string, or a map with `content` and any of
-//!   `agent_id`, `user_id`, `namespace`, `observed_at`, and for
+//!   `agent_id`, `user_id`, `namespace`, `visibility` (`private`, `session`,
+//!   `user` or `shared`, #2133), `observed_at`, and for
 //!   consolidation (#2132) `task`, `tools` (the tool names called, in order),
 //!   `reward` (0 to 1) and `latency_ms`.
 //! - `entities` is a list of names, or of maps with `name` and any of `kind`
@@ -45,11 +48,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::agent::context;
 use crate::agent::lifetime::{self, ArchiveReader};
 use crate::agent::memory::{self, DecisionInput};
 use crate::agent::smriti::{
     self, EntityInput, EpisodeInput, RecallQuery, RelationInput, RememberInput,
 };
+use crate::agent::trace;
 use crate::graph::{GraphStore, NodeId, PropertyValue};
 use crate::query::ast::Expression;
 use crate::query::executor::operator::{eval_expression, OperatorDescription, PhysicalOperator};
@@ -64,6 +69,8 @@ pub enum MemoryProcedure {
     InspectTrace,
     Consolidate,
     UndoConsolidation,
+    CompileContext,
+    IngestTrace,
 }
 
 impl MemoryProcedure {
@@ -80,6 +87,10 @@ impl MemoryProcedure {
             "agent.memory.undo_consolidation" | "agent.memory.undoconsolidation" => {
                 Some(Self::UndoConsolidation)
             }
+            "agent.memory.compile_context" | "agent.memory.compilecontext" => {
+                Some(Self::CompileContext)
+            }
+            "agent.memory.ingest_trace" | "agent.memory.ingesttrace" => Some(Self::IngestTrace),
             _ => None,
         }
     }
@@ -92,6 +103,8 @@ impl MemoryProcedure {
         "agent.memory.inspect_trace",
         "agent.memory.consolidate",
         "agent.memory.undo_consolidation",
+        "agent.memory.compile_context",
+        "agent.memory.ingest_trace",
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,6 +115,8 @@ impl MemoryProcedure {
             Self::InspectTrace => "agent.memory.inspect_trace",
             Self::Consolidate => "agent.memory.consolidate",
             Self::UndoConsolidation => "agent.memory.undo_consolidation",
+            Self::CompileContext => "agent.memory.compile_context",
+            Self::IngestTrace => "agent.memory.ingest_trace",
         }
     }
 
@@ -109,7 +124,11 @@ impl MemoryProcedure {
     pub fn writes(self) -> bool {
         matches!(
             self,
-            Self::Remember | Self::RecordDecision | Self::Consolidate | Self::UndoConsolidation
+            Self::Remember
+                | Self::RecordDecision
+                | Self::Consolidate
+                | Self::UndoConsolidation
+                | Self::IngestTrace
         )
     }
 
@@ -117,6 +136,15 @@ impl MemoryProcedure {
         match self {
             Self::Remember => &["episode_id", "superseded_edges"],
             Self::Recall => &["node", "score", "memory_tier", "provenance_episode"],
+            Self::IngestTrace => &["question_id", "episode_id", "tool_calls"],
+            Self::CompileContext => &[
+                "context_markdown",
+                "facts_used",
+                "procedural_rules_used",
+                "episodes_used",
+                "provenance_envelope",
+                "token_count",
+            ],
             Self::RecordDecision => &["decision_node_id", "trace_id"],
             Self::InspectTrace => &[
                 "step_order",
@@ -148,11 +176,13 @@ impl MemoryProcedure {
     fn max_args(self) -> usize {
         match self {
             Self::Remember => 5,
-            Self::Recall => 6,
+            Self::Recall => 7,
             Self::RecordDecision => 7,
             Self::InspectTrace => 1,
             Self::Consolidate => 5,
             Self::UndoConsolidation => 1,
+            Self::CompileContext => 3,
+            Self::IngestTrace => 2,
         }
     }
 }
@@ -348,12 +378,25 @@ const EPISODE_KEYS: &[&str] = &[
     "agent_id",
     "user_id",
     "namespace",
+    "visibility",
     "observed_at",
     "task",
     "tools",
     "reward",
     "latency_ms",
 ];
+/// A trace `ingest_trace` takes (#2133), and each of its calls.
+const TRACE_KEYS: &[&str] = &[
+    "question",
+    "calls",
+    "reward",
+    "outcome",
+    "observed_at",
+    "visibility",
+];
+const TRACE_CALL_KEYS: &[&str] = &["tool", "latency_ms", "token_cost", "error"];
+/// The reader's keys a scoped `recall` takes (#2133).
+const SCOPE_KEYS: &[&str] = &["agent_id", "session_id", "user_id", "namespace"];
 const CONSOLIDATE_OPTION_KEYS: &[&str] = &[
     "namespace",
     "min_sources",
@@ -474,6 +517,14 @@ impl MemoryOperator {
                 episode.agent_id = field("agent_id").string()?;
                 episode.user_id = field("user_id").string()?;
                 episode.namespace = field("namespace").string()?;
+                let visibility = field("visibility");
+                episode.visibility = visibility
+                    .string()?
+                    .map(|v| {
+                        smriti::Visibility::parse(&v)
+                            .map_err(|_| visibility.bad("private, session, user or shared"))
+                    })
+                    .transpose()?;
                 episode.observed_at = field("observed_at").millis()?;
                 episode.task = field("task").string()?;
                 let tools = field("tools");
@@ -556,8 +607,25 @@ impl MemoryOperator {
                 "temporal_as_of",
                 "k",
                 "max_hops",
+                "scope",
             ],
         )?;
+        let scope = if a[6].value.is_null() {
+            None
+        } else {
+            let entries = a[6].map(SCOPE_KEYS)?;
+            let field = |key: &'static str| Arg {
+                call: self.procedure.name(),
+                what: key,
+                value: entries.get(key).cloned().unwrap_or(Value::Null),
+            };
+            Some(smriti::MemoryScope {
+                agent_id: field("agent_id").string()?,
+                session_id: field("session_id").string()?,
+                user_id: field("user_id").string()?,
+                namespace: field("namespace").string()?,
+            })
+        };
         let sessions = match &a[2].value {
             v if v.is_null() => None,
             Value::Property(PropertyValue::String(s)) => Some(vec![s.clone()]),
@@ -580,6 +648,98 @@ impl MemoryOperator {
             k: a[4].non_negative()?.unwrap_or(defaults.k),
             max_hops: a[5].non_negative()?.unwrap_or(defaults.max_hops),
             include_consolidated: defaults.include_consolidated,
+            scope,
+        })
+    }
+
+    fn trace_input(&self, store: &GraphStore) -> ExecutionResult<trace::TraceInput> {
+        let call = self.procedure.name();
+        let a = self.arguments(store, &["scope", "trace"])?;
+        if a[0].value.is_null() {
+            return Err(a[0].bad(
+                "a map with the caller's session_id and any of agent_id, user_id, namespace",
+            ));
+        }
+        let keys = a[0].map(SCOPE_KEYS)?;
+        let key = |k: &'static str| Arg {
+            call,
+            what: k,
+            value: keys.get(k).cloned().unwrap_or(Value::Null),
+        };
+        let entries = a[1].map(TRACE_KEYS)?;
+        let field = |k: &'static str| Arg {
+            call,
+            what: k,
+            value: entries.get(k).cloned().unwrap_or(Value::Null),
+        };
+        let visibility = field("visibility");
+        let calls_arg = field("calls");
+        let mut calls = Vec::new();
+        for item in calls_arg.list()? {
+            let one = Arg {
+                call,
+                what: "calls",
+                value: item,
+            };
+            let c = one.map(TRACE_CALL_KEYS)?;
+            let get = |k: &'static str| Arg {
+                call,
+                what: k,
+                value: c.get(k).cloned().unwrap_or(Value::Null),
+            };
+            calls.push(trace::TraceCall {
+                tool: get("tool").required_string()?,
+                latency_ms: get("latency_ms").non_negative()?.unwrap_or(0) as u64,
+                token_cost: get("token_cost").non_negative()?.unwrap_or(0) as u64,
+                error: get("error").string()?,
+            });
+        }
+        Ok(trace::TraceInput {
+            scope: smriti::MemoryScope {
+                agent_id: key("agent_id").string()?,
+                session_id: key("session_id").string()?,
+                user_id: key("user_id").string()?,
+                namespace: key("namespace").string()?,
+            },
+            visibility: visibility
+                .string()?
+                .map(|v| {
+                    smriti::Visibility::parse(&v)
+                        .map_err(|_| visibility.bad("private, session, user or shared"))
+                })
+                .transpose()?,
+            question: field("question").required_string()?,
+            calls,
+            reward: field("reward").float()?,
+            outcome: field("outcome").string()?,
+            observed_at: field("observed_at").millis()?,
+        })
+    }
+
+    fn context_query(&self, store: &GraphStore) -> ExecutionResult<context::ContextQuery> {
+        let a = self.arguments(store, &["scope", "query_text", "token_budget"])?;
+        if a[0].value.is_null() {
+            return Err(
+                a[0].bad("a map with the caller's agent_id, session_id, user_id or namespace")
+            );
+        }
+        let entries = a[0].map(SCOPE_KEYS)?;
+        let field = |key: &'static str| Arg {
+            call: self.procedure.name(),
+            what: key,
+            value: entries.get(key).cloned().unwrap_or(Value::Null),
+        };
+        Ok(context::ContextQuery {
+            scope: smriti::MemoryScope {
+                agent_id: field("agent_id").string()?,
+                session_id: field("session_id").string()?,
+                user_id: field("user_id").string()?,
+                namespace: field("namespace").string()?,
+            },
+            text: a[1].string()?.unwrap_or_default(),
+            token_budget: a[2]
+                .non_negative()?
+                .ok_or_else(|| a[2].bad("a positive number of tokens"))?,
         })
     }
 
@@ -678,6 +838,30 @@ impl MemoryOperator {
                     })
                     .collect())
             }
+            MemoryProcedure::CompileContext => {
+                let query = self.context_query(store)?;
+                let done = context::compile_context(store, &query).map_err(refused)?;
+                let ids = |v: &[NodeId]| Value::List(v.iter().copied().map(id_value).collect());
+                let envelope: BTreeMap<String, Value> = [
+                    ("facts".to_string(), ids(&done.facts_used)),
+                    ("procedural_rules".to_string(), ids(&done.rules_used)),
+                    ("episodes".to_string(), ids(&done.episodes_used)),
+                    ("left_out".to_string(), int(done.left_out as i64)),
+                    (
+                        "token_estimate".to_string(),
+                        string(format!("{} characters per token", context::CHARS_PER_TOKEN)),
+                    ),
+                ]
+                .into();
+                Ok(vec![self.row(vec![
+                    ("context_markdown", string(done.markdown)),
+                    ("facts_used", ids(&done.facts_used)),
+                    ("procedural_rules_used", ids(&done.rules_used)),
+                    ("episodes_used", ids(&done.episodes_used)),
+                    ("provenance_envelope", Value::Map(envelope)),
+                    ("token_count", int(done.token_count as i64)),
+                ])])
+            }
             MemoryProcedure::InspectTrace => {
                 let a = self.arguments(store, &["trace_id"])?;
                 let trace = memory::inspect_trace(store, &a[0].required_string()?);
@@ -728,7 +912,8 @@ impl MemoryOperator {
             MemoryProcedure::Remember
             | MemoryProcedure::RecordDecision
             | MemoryProcedure::Consolidate
-            | MemoryProcedure::UndoConsolidation => Err(ExecutionError::write_in_read(format!(
+            | MemoryProcedure::UndoConsolidation
+            | MemoryProcedure::IngestTrace => Err(ExecutionError::write_in_read(format!(
                 "{call} writes agent memory, so it needs the write path"
             ))),
         }
@@ -738,6 +923,16 @@ impl MemoryOperator {
         let call = self.procedure.name();
         let refused = |e: String| ExecutionError::bad_argument(format!("{call}: {e}"));
         match self.procedure {
+            MemoryProcedure::IngestTrace => {
+                let input = self.trace_input(store)?;
+                let done = trace::ingest_trace_in(store, tenant, &input, smriti::now_millis())
+                    .map_err(refused)?;
+                Ok(vec![self.row(vec![
+                    ("question_id", string(done.question_id)),
+                    ("episode_id", id_value(done.episode_id)),
+                    ("tool_calls", int(done.tool_calls as i64)),
+                ])])
+            }
             MemoryProcedure::Remember => {
                 let input = self.remember_input(store)?;
                 let done = smriti::remember_in(store, tenant, &input, smriti::now_millis())
@@ -870,7 +1065,9 @@ impl MemoryOperator {
                     ("restored_properties", count(done.restored_properties)),
                 ])])
             }
-            MemoryProcedure::Recall | MemoryProcedure::InspectTrace => self.compute(store),
+            MemoryProcedure::Recall
+            | MemoryProcedure::InspectTrace
+            | MemoryProcedure::CompileContext => self.compute(store),
         }
     }
 }

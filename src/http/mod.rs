@@ -14,6 +14,7 @@ pub mod structure;
 pub mod subgraphs;
 pub mod sparql;
 pub mod icons;
+pub mod memory_gateway;
 
 pub use server::HttpServer;
 
