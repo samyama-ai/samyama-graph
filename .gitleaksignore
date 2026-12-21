@@ -1,0 +1,11 @@
+# Findings SEC-GITLEAKS accepts, one fingerprint per line (commit:file:rule:line),
+# each with the reason it is not a secret (#2209). A new entry is a decision made
+# in the commit that adds it.
+
+# The example change token in the GET /api/changes response schema: a made-up
+# hash-and-counter, not a credential.
+3761302bc57bd4121294caf449842ab55d8b99ce:openapi/openapi.yaml:generic-api-key:809
+
+# A fake GitHub token the adoption-report test feeds in to check that tokens are
+# never quoted in error messages.
+eda266fe7f1c05c4cc268c2d87d91ebde4b86830:scripts/test_adoption_report.py:generic-api-key:642
