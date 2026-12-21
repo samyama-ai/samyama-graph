@@ -10,6 +10,7 @@
 //! | `agent.memory.inspect_trace(trace_id)` | `step_order, decision_node, retrieved_context_nodes, tool_calls, causal_edges` | no |
 //! | `agent.memory.consolidate(session_filter, min_support, min_reward, dry_run, options)` | `run_id, dry_run, consolidated_episodes, new_semantic_facts, updated_semantic_facts, new_procedural_rules, updated_procedural_rules, remaining_episodes` | yes |
 //! | `agent.memory.undo_consolidation(run_id)` | `run_id, deleted_rules, deleted_edges, restored_properties` | yes |
+//! | `agent.memory.ingest_trace(scope, trace)` | `question_id, episode_id, tool_calls` | yes |
 //!
 //! Arguments after the first may be left out or passed as `null`.
 //!
@@ -51,6 +52,7 @@ use crate::agent::memory::{self, DecisionInput};
 use crate::agent::smriti::{
     self, EntityInput, EpisodeInput, RecallQuery, RelationInput, RememberInput,
 };
+use crate::agent::trace;
 use crate::graph::{GraphStore, NodeId, PropertyValue};
 use crate::query::ast::Expression;
 use crate::query::executor::operator::{eval_expression, OperatorDescription, PhysicalOperator};
@@ -65,6 +67,7 @@ pub enum MemoryProcedure {
     InspectTrace,
     Consolidate,
     UndoConsolidation,
+    IngestTrace,
 }
 
 impl MemoryProcedure {
@@ -81,6 +84,7 @@ impl MemoryProcedure {
             "agent.memory.undo_consolidation" | "agent.memory.undoconsolidation" => {
                 Some(Self::UndoConsolidation)
             }
+            "agent.memory.ingest_trace" | "agent.memory.ingesttrace" => Some(Self::IngestTrace),
             _ => None,
         }
     }
@@ -93,6 +97,7 @@ impl MemoryProcedure {
         "agent.memory.inspect_trace",
         "agent.memory.consolidate",
         "agent.memory.undo_consolidation",
+        "agent.memory.ingest_trace",
     ];
 
     pub fn name(self) -> &'static str {
@@ -103,6 +108,7 @@ impl MemoryProcedure {
             Self::InspectTrace => "agent.memory.inspect_trace",
             Self::Consolidate => "agent.memory.consolidate",
             Self::UndoConsolidation => "agent.memory.undo_consolidation",
+            Self::IngestTrace => "agent.memory.ingest_trace",
         }
     }
 
@@ -110,7 +116,11 @@ impl MemoryProcedure {
     pub fn writes(self) -> bool {
         matches!(
             self,
-            Self::Remember | Self::RecordDecision | Self::Consolidate | Self::UndoConsolidation
+            Self::Remember
+                | Self::RecordDecision
+                | Self::Consolidate
+                | Self::UndoConsolidation
+                | Self::IngestTrace
         )
     }
 
@@ -118,6 +128,7 @@ impl MemoryProcedure {
         match self {
             Self::Remember => &["episode_id", "superseded_edges"],
             Self::Recall => &["node", "score", "memory_tier", "provenance_episode"],
+            Self::IngestTrace => &["question_id", "episode_id", "tool_calls"],
             Self::RecordDecision => &["decision_node_id", "trace_id"],
             Self::InspectTrace => &[
                 "step_order",
@@ -154,6 +165,7 @@ impl MemoryProcedure {
             Self::InspectTrace => 1,
             Self::Consolidate => 5,
             Self::UndoConsolidation => 1,
+            Self::IngestTrace => 2,
         }
     }
 }
@@ -356,6 +368,16 @@ const EPISODE_KEYS: &[&str] = &[
     "reward",
     "latency_ms",
 ];
+/// A trace `ingest_trace` takes (#2133), and each of its calls.
+const TRACE_KEYS: &[&str] = &[
+    "question",
+    "calls",
+    "reward",
+    "outcome",
+    "observed_at",
+    "visibility",
+];
+const TRACE_CALL_KEYS: &[&str] = &["tool", "latency_ms", "token_cost", "error"];
 /// The reader's keys a scoped `recall` takes (#2133).
 const SCOPE_KEYS: &[&str] = &["agent_id", "session_id", "user_id", "namespace"];
 const CONSOLIDATE_OPTION_KEYS: &[&str] = &[
@@ -613,6 +635,70 @@ impl MemoryOperator {
         })
     }
 
+    fn trace_input(&self, store: &GraphStore) -> ExecutionResult<trace::TraceInput> {
+        let call = self.procedure.name();
+        let a = self.arguments(store, &["scope", "trace"])?;
+        if a[0].value.is_null() {
+            return Err(a[0].bad(
+                "a map with the caller's session_id and any of agent_id, user_id, namespace",
+            ));
+        }
+        let keys = a[0].map(SCOPE_KEYS)?;
+        let key = |k: &'static str| Arg {
+            call,
+            what: k,
+            value: keys.get(k).cloned().unwrap_or(Value::Null),
+        };
+        let entries = a[1].map(TRACE_KEYS)?;
+        let field = |k: &'static str| Arg {
+            call,
+            what: k,
+            value: entries.get(k).cloned().unwrap_or(Value::Null),
+        };
+        let visibility = field("visibility");
+        let calls_arg = field("calls");
+        let mut calls = Vec::new();
+        for item in calls_arg.list()? {
+            let one = Arg {
+                call,
+                what: "calls",
+                value: item,
+            };
+            let c = one.map(TRACE_CALL_KEYS)?;
+            let get = |k: &'static str| Arg {
+                call,
+                what: k,
+                value: c.get(k).cloned().unwrap_or(Value::Null),
+            };
+            calls.push(trace::TraceCall {
+                tool: get("tool").required_string()?,
+                latency_ms: get("latency_ms").non_negative()?.unwrap_or(0) as u64,
+                token_cost: get("token_cost").non_negative()?.unwrap_or(0) as u64,
+                error: get("error").string()?,
+            });
+        }
+        Ok(trace::TraceInput {
+            scope: smriti::MemoryScope {
+                agent_id: key("agent_id").string()?,
+                session_id: key("session_id").string()?,
+                user_id: key("user_id").string()?,
+                namespace: key("namespace").string()?,
+            },
+            visibility: visibility
+                .string()?
+                .map(|v| {
+                    smriti::Visibility::parse(&v)
+                        .map_err(|_| visibility.bad("private, session, user or shared"))
+                })
+                .transpose()?,
+            question: field("question").required_string()?,
+            calls,
+            reward: field("reward").float()?,
+            outcome: field("outcome").string()?,
+            observed_at: field("observed_at").millis()?,
+        })
+    }
+
     fn consolidate_params(
         &self,
         store: &GraphStore,
@@ -758,7 +844,8 @@ impl MemoryOperator {
             MemoryProcedure::Remember
             | MemoryProcedure::RecordDecision
             | MemoryProcedure::Consolidate
-            | MemoryProcedure::UndoConsolidation => Err(ExecutionError::write_in_read(format!(
+            | MemoryProcedure::UndoConsolidation
+            | MemoryProcedure::IngestTrace => Err(ExecutionError::write_in_read(format!(
                 "{call} writes agent memory, so it needs the write path"
             ))),
         }
@@ -768,6 +855,16 @@ impl MemoryOperator {
         let call = self.procedure.name();
         let refused = |e: String| ExecutionError::bad_argument(format!("{call}: {e}"));
         match self.procedure {
+            MemoryProcedure::IngestTrace => {
+                let input = self.trace_input(store)?;
+                let done = trace::ingest_trace_in(store, tenant, &input, smriti::now_millis())
+                    .map_err(refused)?;
+                Ok(vec![self.row(vec![
+                    ("question_id", string(done.question_id)),
+                    ("episode_id", id_value(done.episode_id)),
+                    ("tool_calls", int(done.tool_calls as i64)),
+                ])])
+            }
             MemoryProcedure::Remember => {
                 let input = self.remember_input(store)?;
                 let done = smriti::remember_in(store, tenant, &input, smriti::now_millis())

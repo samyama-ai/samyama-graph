@@ -161,8 +161,10 @@ fn estimate_tokens(args: &serde_json::Value, result: Option<&serde_json::Value>)
 }
 
 /// The rows one run adds. Runs inside [`PersistedWriter::write`], so it uses
-/// only journalled writes and admits each node before creating it.
-fn write_telemetry(
+/// only journalled writes and admits each node before creating it. Also how
+/// an external agent's trace is recorded (`agent.memory.ingest_trace`,
+/// #2133), so its telemetry has the shape the engine's own runs have.
+pub(crate) fn write_telemetry(
     store: &mut GraphStore,
     tenant: &str,
     qid: &str,
