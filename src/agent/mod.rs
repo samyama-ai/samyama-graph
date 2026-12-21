@@ -12,6 +12,7 @@ pub mod memory_labels;
 pub mod planner;
 pub mod signature;
 pub mod smriti;
+pub mod context;
 pub mod tools;
 
 use crate::graph::GraphStore;
