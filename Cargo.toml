@@ -211,7 +211,12 @@ cuda = ["gpu", "samyama-gpu/cuda"]
 # Named fault-injection points at WAL append and sync, the RocksDB batch write,
 # and `.sgsnap` export and import (#2208). For the fault suites only; see
 # docs/FAULT-INJECTION.md. Never in a release build.
-failpoints = ["dep:fail", "fail/failpoints"]
+failpoints = [
+    "dep:fail",
+    "fail/failpoints",
+    "samyama-graph-algorithms/failpoints",
+    "samyama-gpu?/failpoints",
+]
 
 [dependencies.mimalloc]
 version = "0.1"

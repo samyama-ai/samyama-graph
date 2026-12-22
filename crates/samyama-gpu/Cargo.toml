@@ -21,7 +21,12 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 tracing = "0.1"
 cudarc = { version = "0.12", optional = true, features = ["std", "driver", "nvrtc", "cuda-version-from-build-system"] }
+# Fault injection at kernel read-back (HW-10, #2260). Optional and off by default.
+fail = { version = "0.5", optional = true }
 
 [features]
 default = []
 cuda = ["cudarc"]
+# A lost or busy device on demand at every kernel's read-back (`fault::READBACK`).
+# For tests and the fault suite only; never in a release build.
+failpoints = ["dep:fail", "fail/failpoints"]
