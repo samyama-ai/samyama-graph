@@ -1,6 +1,7 @@
 [package]
 name = "samyama-cli"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "CLI for Samyama Graph Database"
