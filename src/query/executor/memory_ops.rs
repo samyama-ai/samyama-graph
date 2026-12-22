@@ -10,6 +10,8 @@
 //! | `agent.memory.inspect_trace(trace_id)` | `step_order, decision_node, retrieved_context_nodes, tool_calls, causal_edges` | no |
 //! | `agent.memory.consolidate(session_filter, min_support, min_reward, dry_run, options)` | `run_id, dry_run, consolidated_episodes, new_semantic_facts, updated_semantic_facts, new_procedural_rules, updated_procedural_rules, remaining_episodes` | yes |
 //! | `agent.memory.undo_consolidation(run_id)` | `run_id, deleted_rules, deleted_edges, restored_properties` | yes |
+//! | `agent.extraction.record(attempt)` | `attempt_id, created` | yes |
+//! | `agent.extraction.source(uri, version)` | `source_id, current_version` | yes |
 //!
 //! Arguments after the first may be left out or passed as `null`.
 //!
@@ -30,6 +32,12 @@
 //! - `record_decision` takes an optional seventh argument, `trace_id`, for a
 //!   first step in a named trace; a step with a parent joins the parent's.
 //! - Times are epoch milliseconds or a temporal value.
+//! - `agent.extraction.*` (#2130, [`crate::agent::extraction`]) records what
+//!   an extraction tried. `attempt` is a map of the attempt's fields, and an
+//!   unknown key is refused rather than dropped, so a misspelt field cannot
+//!   become telemetry nobody reads. `record` yields the node and whether it
+//!   was new: recording one `attempt_id` twice updates that attempt. `source`
+//!   declares the current version of a source, which `record` never moves.
 //! - `consolidate` (#2132, [`crate::agent::consolidate`]) distils the
 //!   statement tenant's episodes into promoted facts and procedural rules.
 //!   `session_filter` is a session id or a list of them; `min_support` and
@@ -45,6 +53,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::agent::extraction;
 use crate::agent::lifetime::{self, ArchiveReader};
 use crate::agent::memory::{self, DecisionInput};
 use crate::agent::smriti::{
@@ -64,6 +73,8 @@ pub enum MemoryProcedure {
     InspectTrace,
     Consolidate,
     UndoConsolidation,
+    RecordExtraction,
+    RecordExtractionSource,
 }
 
 impl MemoryProcedure {
@@ -77,6 +88,8 @@ impl MemoryProcedure {
             }
             "agent.memory.inspect_trace" | "agent.memory.inspecttrace" => Some(Self::InspectTrace),
             "agent.memory.consolidate" => Some(Self::Consolidate),
+            "agent.extraction.record" => Some(Self::RecordExtraction),
+            "agent.extraction.source" => Some(Self::RecordExtractionSource),
             "agent.memory.undo_consolidation" | "agent.memory.undoconsolidation" => {
                 Some(Self::UndoConsolidation)
             }
@@ -92,6 +105,8 @@ impl MemoryProcedure {
         "agent.memory.inspect_trace",
         "agent.memory.consolidate",
         "agent.memory.undo_consolidation",
+        "agent.extraction.record",
+        "agent.extraction.source",
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,6 +117,8 @@ impl MemoryProcedure {
             Self::InspectTrace => "agent.memory.inspect_trace",
             Self::Consolidate => "agent.memory.consolidate",
             Self::UndoConsolidation => "agent.memory.undo_consolidation",
+            Self::RecordExtraction => "agent.extraction.record",
+            Self::RecordExtractionSource => "agent.extraction.source",
         }
     }
 
@@ -109,7 +126,12 @@ impl MemoryProcedure {
     pub fn writes(self) -> bool {
         matches!(
             self,
-            Self::Remember | Self::RecordDecision | Self::Consolidate | Self::UndoConsolidation
+            Self::Remember
+                | Self::RecordDecision
+                | Self::Consolidate
+                | Self::UndoConsolidation
+                | Self::RecordExtraction
+                | Self::RecordExtractionSource
         )
     }
 
@@ -141,6 +163,8 @@ impl MemoryProcedure {
                 "deleted_edges",
                 "restored_properties",
             ],
+            Self::RecordExtraction => &["attempt_id", "created"],
+            Self::RecordExtractionSource => &["source_id", "current_version"],
         }
     }
 
@@ -153,6 +177,8 @@ impl MemoryProcedure {
             Self::InspectTrace => 1,
             Self::Consolidate => 5,
             Self::UndoConsolidation => 1,
+            Self::RecordExtraction => 1,
+            Self::RecordExtractionSource => 2,
         }
     }
 }
@@ -254,6 +280,14 @@ impl Arg<'_> {
         }
     }
 
+    fn integer(&self) -> ExecutionResult<Option<i64>> {
+        match &self.value {
+            v if v.is_null() => Ok(None),
+            Value::Property(PropertyValue::Integer(i)) => Ok(Some(*i)),
+            _ => Err(self.bad("an integer")),
+        }
+    }
+
     fn non_negative(&self) -> ExecutionResult<Option<usize>> {
         match &self.value {
             v if v.is_null() => Ok(None),
@@ -342,6 +376,38 @@ impl Arg<'_> {
         Ok(entries)
     }
 }
+
+/// Every key `agent.extraction.record` reads, which is every field of
+/// [`crate::agent::extraction::Attempt`]. A key not listed is refused.
+const ATTEMPT_KEYS: &[&str] = &[
+    "attempt_id",
+    "run_id",
+    "signature_id",
+    "contract_hash",
+    "prompt_hash",
+    "request_hash",
+    "signature_backend",
+    "started_at",
+    "source_uri",
+    "source_version",
+    "chunk_id",
+    "page_start",
+    "page_end",
+    "attempt",
+    "status",
+    "http_status",
+    "terminal",
+    "elapsed_ms",
+    "provider",
+    "requested_model",
+    "model",
+    "input_tokens",
+    "output_tokens",
+    "generation_mode",
+    "input_hash",
+    "output_hash",
+    "feedback",
+];
 
 const EPISODE_KEYS: &[&str] = &[
     "content",
@@ -442,6 +508,57 @@ impl MemoryOperator {
             }
         }
         record
+    }
+
+    /// The attempt one `agent.extraction.record(attempt)` describes.
+    fn extraction_attempt(&self, store: &GraphStore) -> ExecutionResult<extraction::Attempt> {
+        let call = self.procedure.name();
+        let a = self.arguments(store, &["attempt"])?;
+        let entries = a[0].map(ATTEMPT_KEYS)?;
+        let field = |key: &'static str| Arg {
+            call,
+            what: key,
+            value: entries.get(key).cloned().unwrap_or(Value::Null),
+        };
+        // `feedback` is structured diagnostics, carried as a JSON string --
+        // the form the extractor already sends. Invalid JSON is refused
+        // rather than stored, because telemetry nothing can parse is not
+        // telemetry.
+        let feedback = match field("feedback").string()? {
+            None => serde_json::Value::Null,
+            Some(json) => {
+                serde_json::from_str(&json).map_err(|_| field("feedback").bad("a JSON string"))?
+            }
+        };
+        Ok(extraction::Attempt {
+            attempt_id: field("attempt_id").required_string()?,
+            run_id: field("run_id").string()?.unwrap_or_default(),
+            signature_id: field("signature_id").required_string()?,
+            contract_hash: field("contract_hash").string()?.unwrap_or_default(),
+            prompt_hash: field("prompt_hash").string()?.unwrap_or_default(),
+            request_hash: field("request_hash").string()?.unwrap_or_default(),
+            signature_backend: field("signature_backend").string()?.unwrap_or_default(),
+            started_at: field("started_at").string()?.unwrap_or_default(),
+            source_uri: field("source_uri").required_string()?,
+            source_version: field("source_version").required_string()?,
+            chunk_id: field("chunk_id").string()?.unwrap_or_default(),
+            page_start: field("page_start").integer()?,
+            page_end: field("page_end").integer()?,
+            attempt: field("attempt").integer()?.unwrap_or(1),
+            status: field("status").required_string()?,
+            http_status: field("http_status").integer()?,
+            terminal: field("terminal").bool()?.unwrap_or(false),
+            elapsed_ms: field("elapsed_ms").integer()?.unwrap_or(0),
+            provider: field("provider").string()?.unwrap_or_default(),
+            requested_model: field("requested_model").string()?,
+            model: field("model").string()?,
+            input_tokens: field("input_tokens").integer()?,
+            output_tokens: field("output_tokens").integer()?,
+            generation_mode: field("generation_mode").string()?.unwrap_or_default(),
+            input_hash: field("input_hash").string()?.unwrap_or_default(),
+            output_hash: field("output_hash").string()?,
+            feedback,
+        })
     }
 
     fn remember_input(&self, store: &GraphStore) -> ExecutionResult<RememberInput> {
@@ -728,9 +845,11 @@ impl MemoryOperator {
             MemoryProcedure::Remember
             | MemoryProcedure::RecordDecision
             | MemoryProcedure::Consolidate
-            | MemoryProcedure::UndoConsolidation => Err(ExecutionError::write_in_read(format!(
-                "{call} writes agent memory, so it needs the write path"
-            ))),
+            | MemoryProcedure::UndoConsolidation
+            | MemoryProcedure::RecordExtraction
+            | MemoryProcedure::RecordExtractionSource => Err(ExecutionError::write_in_read(
+                format!("{call} writes agent memory, so it needs the write path"),
+            )),
         }
     }
 
@@ -738,6 +857,35 @@ impl MemoryOperator {
         let call = self.procedure.name();
         let refused = |e: String| ExecutionError::bad_argument(format!("{call}: {e}"));
         match self.procedure {
+            MemoryProcedure::RecordExtraction => {
+                let attempt = self.extraction_attempt(store)?;
+                let done = extraction::record_in(store, tenant, &attempt, smriti::now_millis())
+                    .map_err(refused)?;
+                Ok(vec![self.row(vec![
+                    ("attempt_id", id_value(done.attempt_id)),
+                    (
+                        "created",
+                        Value::Property(PropertyValue::Boolean(done.created)),
+                    ),
+                ])])
+            }
+            MemoryProcedure::RecordExtractionSource => {
+                let a = self.arguments(store, &["uri", "version"])?;
+                let uri = a[0].required_string()?;
+                let version = a[1].required_string()?;
+                let id = extraction::record_source_in(
+                    store,
+                    tenant,
+                    &uri,
+                    &version,
+                    smriti::now_millis(),
+                )
+                .map_err(refused)?;
+                Ok(vec![self.row(vec![
+                    ("source_id", id_value(id)),
+                    ("current_version", string(version)),
+                ])])
+            }
             MemoryProcedure::Remember => {
                 let input = self.remember_input(store)?;
                 let done = smriti::remember_in(store, tenant, &input, smriti::now_millis())
