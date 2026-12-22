@@ -175,6 +175,125 @@ mod tests {
         assert_eq!(estimate_tokens("éééé"), 1);
     }
 
+    use crate::agent::smriti::{remember_in, EpisodeInput, RelationInput, RememberInput};
+
+    fn note(store: &mut GraphStore, session: &str, agent: &str, at: i64, text: &str) -> NodeId {
+        let input = RememberInput {
+            episode: EpisodeInput {
+                session_id: session.into(),
+                content: format!("episode {text}"),
+                agent_id: Some(agent.into()),
+                observed_at: Some(at),
+                ..EpisodeInput::default()
+            },
+            relations: vec![RelationInput {
+                subject: "Orion".into(),
+                relation: "note".into(),
+                object: text.into(),
+                ..RelationInput::default()
+            }],
+            ..RememberInput::default()
+        };
+        remember_in(store, "t", &input, at).unwrap().episode_id
+    }
+
+    fn ask(agent: &str, session: &str, text: &str, budget: usize) -> ContextQuery {
+        ContextQuery {
+            scope: MemoryScope {
+                agent_id: Some(agent.into()),
+                session_id: Some(session.into()),
+                ..MemoryScope::default()
+            },
+            text: text.into(),
+            token_budget: budget,
+        }
+    }
+
+    #[test]
+    fn the_session_is_read_newest_first_through_the_readers_scope() {
+        let mut store = GraphStore::new();
+        let old = note(&mut store, "s1", "a", 1_000, "first");
+        let new = note(&mut store, "s1", "a", 2_000, "second");
+        note(&mut store, "s2", "a", 3_000, "elsewhere");
+        note(&mut store, "s1", "b", 4_000, "private to b");
+        let scope = ask("a", "s1", "", 1).scope;
+        let got: Vec<NodeId> = session_episodes(&store, &scope, "s1")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(got, vec![new, old]);
+        assert_eq!(memory_text(&store, new), "episode second");
+    }
+
+    #[test]
+    fn facts_come_first_and_the_conversation_last() {
+        let mut store = GraphStore::new();
+        let ep = note(&mut store, "s1", "a", 1_000, "launch friday");
+        note(&mut store, "s9", "b", 2_000, "launch secret");
+        let out = compile_context(&store, &ask("a", "s1", "launch", 1_000)).unwrap();
+        assert_eq!(out.facts_used.len(), 1, "{}", out.markdown);
+        assert!(out.rules_used.is_empty());
+        assert_eq!(out.episodes_used, vec![ep]);
+        assert_eq!(out.left_out, 0);
+        assert!(!out.markdown.contains("secret"), "{}", out.markdown);
+        let facts = out.markdown.find("## Facts").unwrap();
+        let recent = out.markdown.find("## Recent conversation").unwrap();
+        assert!(facts < recent);
+        assert!(out.markdown.contains("launch friday"));
+        assert_eq!(out.token_count, estimate_tokens(&out.markdown));
+    }
+
+    #[test]
+    fn a_blank_question_gives_only_the_conversation() {
+        let mut store = GraphStore::new();
+        let ep = note(&mut store, "s1", "a", 1_000, "launch friday");
+        let out = compile_context(&store, &ask("a", "s1", "  ", 1_000)).unwrap();
+        assert!(out.facts_used.is_empty());
+        assert_eq!(out.episodes_used, vec![ep]);
+    }
+
+    #[test]
+    fn more_than_ten_matches_all_reach_the_context() {
+        let mut store = GraphStore::new();
+        for i in 0..12 {
+            note(
+                &mut store,
+                "s1",
+                "a",
+                1_000 + i,
+                &format!("launch item {i}"),
+            );
+        }
+        let out = compile_context(&store, &ask("a", "s9", "launch", 100_000)).unwrap();
+        assert_eq!(out.facts_used.len(), 12);
+    }
+
+    #[test]
+    fn what_does_not_fit_the_budget_is_counted_not_written() {
+        let mut store = GraphStore::new();
+        for i in 0..3 {
+            note(
+                &mut store,
+                "s1",
+                "a",
+                1_000 + i,
+                &format!("launch item {i}"),
+            );
+        }
+        let all = compile_context(&store, &ask("a", "s1", "launch", 100_000)).unwrap();
+        assert_eq!(all.left_out, 0);
+        // Room for the facts (and the blank line after them), not one turn more.
+        let facts = compile_context(&store, &ask("a", "s9", "launch", 100_000)).unwrap();
+        let budget = facts.token_count + 1;
+        let cut = compile_context(&store, &ask("a", "s1", "launch", budget)).unwrap();
+        assert!(cut.left_out > 0);
+        assert!(cut.token_count <= budget, "{} > {budget}", cut.token_count);
+        let used = cut.facts_used.len() + cut.episodes_used.len();
+        assert_eq!(used + cut.left_out, 6);
+        // Facts outrank the conversation: the cut falls on the conversation.
+        assert_eq!(cut.facts_used.len(), 3, "{}", cut.markdown);
+    }
+
     #[test]
     fn an_unscoped_context_is_refused() {
         let store = GraphStore::new();
