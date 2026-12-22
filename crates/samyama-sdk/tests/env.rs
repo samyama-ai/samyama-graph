@@ -717,8 +717,11 @@ fn a_failed_statement_carries_its_code_a_caret_and_a_suggestion() {
     let mut e = env(vec![knows()], 1);
     e.reset(None).unwrap();
     for (statement, want, hint) in [
+        // A misspelt keyword, not an unclosed bracket: since #2626 an unclosed
+        // bracket is refused before the grammar runs, with a line and column
+        // but no caret diagram.
         (
-            "MATCH (p:Person RETURN p",
+            "MATCH (p:Person) RETRN p",
             "Samyama.ClientError.Statement.SyntaxError",
             "^",
         ),
