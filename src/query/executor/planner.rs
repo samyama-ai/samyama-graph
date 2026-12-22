@@ -953,6 +953,7 @@ pub fn unknown_procedure_message(name: &str) -> String {
         .chain(KNOWN_OTHER_PROCEDURES)
         .chain(super::feature_ops::FeatureProcedure::NAMES)
         .chain(super::memory_ops::MemoryProcedure::NAMES)
+        .chain(super::optimizer_ops::OptimizerProcedure::NAMES)
         .copied();
     match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),
@@ -1154,17 +1155,84 @@ impl QueryPlanner {
                 negated,
                 output,
             } => {
-                // Scan the tested side once and filter it with an O(1) interval check,
-                // instead of evaluating `subsumes()` as a generic expression per row.
-                let scan: OperatorBox = Box::new(NodeScanOperator::new(var.clone(), labels));
-                let filtered: OperatorBox =
+                // Positive subsumption is exactly a subtree scan, avoiding a full label
+                // scan (H1-08). The complement still needs a label scan plus an O(1) test.
+                let filtered: OperatorBox = if negated {
+                    let scan: OperatorBox = Box::new(NodeScanOperator::new(var.clone(), labels));
                     Box::new(super::hierarchy_ops::HierarchyOrderTestOperator::new(
                         scan,
                         index_name,
                         var.clone(),
                         root,
-                        negated,
-                    ));
+                        true,
+                    ))
+                } else {
+                    Box::new(
+                        super::hierarchy_ops::HierarchyDescendantScanOperator::new(
+                            index_name,
+                            root,
+                            var.clone(),
+                        )
+                        .with_labels(labels),
+                    )
+                };
+                match output {
+                    OrderTestOutput::Count(alias) => ExecutionPlan {
+                        root: Box::new(AggregateOperator::new(
+                            filtered,
+                            Vec::new(),
+                            vec![AggregateFunction {
+                                func: AggregateType::Count,
+                                expr: Expression::Variable(var),
+                                alias: alias.clone(),
+                                distinct: false,
+                                percentile: None,
+                            }],
+                        )),
+                        output_columns: vec![alias],
+                        is_write: false,
+                        candidates_evaluated: 1,
+                        chosen_plan_cost: super::cost_model::HIERARCHY_DESCENDANT_SCAN_COST,
+                        candidate_costs: Vec::new(),
+                    },
+                    OrderTestOutput::Nodes => ExecutionPlan {
+                        root: filtered,
+                        output_columns: vec![var],
+                        is_write: false,
+                        candidates_evaluated: 1,
+                        chosen_plan_cost: super::cost_model::HIERARCHY_DESCENDANT_SCAN_COST,
+                        candidate_costs: Vec::new(),
+                    },
+                }
+            }
+            HierarchyRewrite::SubtreeDifference {
+                index_name,
+                root,
+                excluded_root,
+                var,
+                labels,
+                output,
+            } => {
+                // H6 asks for one hierarchy subtree minus a nested subtree. Enumerate only
+                // the included subtree, then reject the excluded interval in O(1).
+                let scan: OperatorBox = Box::new(
+                    super::hierarchy_ops::HierarchyDescendantScanOperator::new(
+                        index_name.clone(),
+                        root,
+                        var.clone(),
+                    )
+                    .with_labels(labels),
+                );
+                let filtered: OperatorBox =
+                    Box::new(
+                    super::hierarchy_ops::HierarchyOrderTestOperator::new(
+                        scan,
+                        index_name,
+                        var.clone(),
+                        excluded_root,
+                        true,
+                    ),
+                );
                 match output {
                     OrderTestOutput::Count(alias) => ExecutionPlan {
                         root: Box::new(AggregateOperator::new(
@@ -4266,6 +4334,20 @@ impl QueryPlanner {
             )?));
         }
 
+        // The teleprompter's outcomes and tool statistics (#2131).
+        if let Some(procedure) = super::optimizer_ops::OptimizerProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::optimizer_ops::OptimizerOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
         // BM25 + vector + local expansion, fused and reranked (#1279).
         if super::hybrid_ops::is_procedure(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -4768,6 +4850,20 @@ impl QueryPlanner {
                 // Without this the aliases were parsed and dropped (#1318).
                 .with_aliases(&call_clause.yield_items),
             ))
+        } else if let Some(procedure) = crate::udf::procedure(&call_clause.procedure_name) {
+            // A procedure registered from Rust (LANG-10, #1674). After every
+            // built-in, and registering a built-in's name is refused.
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            Ok(Box::new(super::udf_ops::UserProcedureOperator::new(
+                procedure,
+                &call_clause.arguments,
+                &yields,
+                store,
+            )?))
         } else {
             // Its own code: the procedure surface is fine and this name is not
             // on it, which is a different recovery from "the planner could not
@@ -6305,7 +6401,7 @@ impl QueryPlanner {
         Some(
             nodes
                 .iter()
-                .filter(|n| store.node_property(n.id, key).as_ref() == Some(value))
+                .filter(|n| PropertyValue::matches_stored(store.node_property(n.id, key).as_ref(), value))
                 .map(|n| n.id)
                 .collect(),
         )

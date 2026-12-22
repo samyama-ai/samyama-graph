@@ -15,9 +15,14 @@
  * waited 600 ms on a slow disk reports ~0 ms in query__done. This script
  * reports both spans. For each one slower than threshold_ms (default 100):
  *
- *   SLOW query   412 ms  oncpu=35 futex=361 syscall=6 sched=10  write=1  MATCH ...
+ *   SLOW query   412 ms  lock=0 oncpu=35 futex=361 syscall=6 sched=10  write=1  MATCH ...
+ *   SLOW query  1502 ms  lock=1500 oncpu=2 futex=0 syscall=0 sched=0  write=0  MATCH ...
  *   SLOW persist 603 ms  fsync=601 oncpu=1 other=1  mutations=1  fsync_calls=2
  *
+ *   lock     waiting for the store's lock before the statement started: a
+ *            tokio RwLock, so the wait parks the task, not the thread, and
+ *            only samyama:lock__acquired sees it. It is counted in the
+ *            query's total, since the client waited for it too
  *   oncpu    the thread was running
  *   futex    blocked in futex(): a contended std/parking_lot lock or condvar
  *   syscall  blocked in any other syscall (reads, page-ins, epoll)
@@ -25,8 +30,17 @@
  *   fsync    inside libc fsync()/fdatasync(), timed at the libc boundary so
  *            the whole wait counts, whoever caused it
  *
- * Not seen here: waiting for the store's lock. It is a tokio RwLock, taken
- * before query__start, and an async wait parks the task, not the thread.
+ * The lock wait is taken from the lock__acquired that precedes query__start
+ * on the same thread: the lock is taken and the statement run in one poll,
+ * with no await between them. lock__acquired fires only while
+ * lock__wait_start is attached too, so both are. Who held the lock is
+ * samyama-lock-convoy.bt's question.
+ *
+ * Ctrl-C also prints @disk_us, the block device's own latency per request
+ * (block_rq_issue to block_rq_complete, every process on the host). Beside
+ * @fsync_us it separates a slow device from a slow filesystem: a slow fsync
+ * over fast requests is waiting on the journal or on writeback, not on the
+ * disk.
  *
  * A span starts and ends on one thread (measured: 20 of 20 queries and 10 of
  * 10 persists under concurrent reads and writes), so time is kept per thread.
@@ -38,7 +52,15 @@ BEGIN
 	@threshold_ns = ($1 > 0 ? $1 : 100) * 1000000;
 }
 
-usdt::samyama:query__start   { @span[tid] = 1; @t0[tid] = nsecs; }
+usdt::samyama:lock__wait_start { @lock_waits = count(); }
+usdt::samyama:lock__acquired   { @lock_ns[tid] = arg1; }
+
+usdt::samyama:query__start
+{
+	@span[tid] = 1; @t0[tid] = nsecs;
+	@lock[tid] = @lock_ns[tid];
+	delete(@lock_ns[tid]);
+}
 usdt::samyama:persist__start { @span[tid] = 2; @t0[tid] = nsecs; }
 
 tracepoint:sched:sched_switch
@@ -68,6 +90,14 @@ tracepoint:syscalls:sys_exit_futex  /@futex_ts[tid]/
 	delete(@futex_ts[tid]);
 }
 
+tracepoint:block:block_rq_issue { @rq[args.dev, args.sector] = nsecs; }
+tracepoint:block:block_rq_complete
+/@rq[args.dev, args.sector]/
+{
+	@disk_us = hist((nsecs - @rq[args.dev, args.sector]) / 1000);
+	delete(@rq[args.dev, args.sector]);
+}
+
 uprobe:libc:fsync, uprobe:libc:fdatasync { @fsync_ts[tid] = nsecs; }
 uretprobe:libc:fsync, uretprobe:libc:fdatasync
 /@fsync_ts[tid]/
@@ -84,18 +114,20 @@ uretprobe:libc:fsync, uretprobe:libc:fdatasync
 usdt::samyama:query__done
 /@span[tid] == 1/
 {
-	$total = nsecs - @t0[tid];
+	$span = nsecs - @t0[tid];
+	$lock = @lock[tid];
+	$total = $span + $lock;
 	$off = @off[tid];
 	$futex = @futex[tid] < $off ? @futex[tid] : $off;
-	$oncpu = $total > $off + @sched[tid] ? $total - $off - @sched[tid] : 0;
+	$oncpu = $span > $off + @sched[tid] ? $span - $off - @sched[tid] : 0;
 	if (arg5) { @write_query_ms = hist($total / 1000000); } else { @read_query_ms = hist($total / 1000000); }
 	if ((int64)$total >= @threshold_ns) {
-		printf("SLOW query   %d ms  oncpu=%d futex=%d syscall=%d sched=%d  write=%d  %s\n",
-		       $total / 1000000, $oncpu / 1000000, $futex / 1000000, ($off - $futex) / 1000000,
+		printf("SLOW query   %d ms  lock=%d oncpu=%d futex=%d syscall=%d sched=%d  write=%d  %s\n",
+		       $total / 1000000, $lock / 1000000, $oncpu / 1000000, $futex / 1000000, ($off - $futex) / 1000000,
 		       @sched[tid] / 1000000, arg5, str(arg0, arg1 < 120 ? arg1 : 120));
 	}
 	delete(@span[tid]); delete(@t0[tid]); delete(@off[tid]); delete(@sched[tid]);
-	delete(@futex[tid]); delete(@fsync[tid]); delete(@fsync_n[tid]);
+	delete(@futex[tid]); delete(@fsync[tid]); delete(@fsync_n[tid]); delete(@lock[tid]);
 }
 
 usdt::samyama:persist__done
@@ -121,4 +153,5 @@ END
 	clear(@threshold_ns); clear(@span); clear(@t0); clear(@off); clear(@sched);
 	clear(@runnable); clear(@off_ts); clear(@futex); clear(@futex_ts);
 	clear(@fsync); clear(@fsync_n); clear(@fsync_ts);
+	clear(@lock_waits); clear(@lock_ns); clear(@lock); clear(@rq);
 }
