@@ -9,6 +9,15 @@ fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// Two different free ports. Both listeners are held until both ports are
+/// known: asking `free_port` twice can return the same port, because the first
+/// is released before the second is chosen.
+fn two_free_ports() -> (u16, u16) {
+    let a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").unwrap();
+    (a.local_addr().unwrap().port(), b.local_addr().unwrap().port())
+}
+
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_samyama"));
     c.env_remove("SAMYAMA_HEALTHCHECK_TOKEN")
@@ -31,22 +40,51 @@ impl Drop for Server {
 }
 
 fn serve(extra: &[&str]) -> Server {
-    let (http, resp) = (free_port(), free_port());
-    let child = bin()
-        .args(["--ephemeral", "--port", &resp.to_string(), "--http-port", &http.to_string()])
-        .args(extra)
-        .current_dir(tempfile::tempdir().unwrap().keep())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn samyama");
-    let s = Server { child, http };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while std::net::TcpStream::connect(("127.0.0.1", http)).is_err() {
-        assert!(Instant::now() < deadline, "the server did not open its HTTP port");
-        std::thread::sleep(Duration::from_millis(100));
+    // A port is free when it is chosen and may not be when the server binds
+    // it: under `nextest --stress-duration` other tests bind ports in that
+    // window. A server that loses the race is retried on fresh ports rather
+    // than waited on for the whole deadline -- which is how this failed, 60 s
+    // later and with stderr discarded, saying only that the port never opened.
+    let mut last_err = String::new();
+    for _ in 0..5 {
+        let (http, resp) = two_free_ports();
+        let dir = tempfile::tempdir().unwrap().keep();
+        let err_path = dir.join("stderr.log");
+        let child = bin()
+            .args(["--ephemeral", "--port", &resp.to_string(), "--http-port", &http.to_string()])
+            .args(extra)
+            .current_dir(&dir)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&err_path).unwrap())
+            .spawn()
+            .expect("spawn samyama");
+        let mut s = Server { child, http };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            // Losing the HTTP port does not stop the server: it logs
+            // `HTTP server error: Address already in use` and keeps serving
+            // RESP. Losing the RESP port ends it. Both are retried.
+            let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+            if stderr.contains("HTTP server error") {
+                last_err = stderr;
+                break; // dropping `s` kills the server
+            }
+            if let Some(status) = s.child.try_wait().unwrap() {
+                last_err = format!("{status}: {stderr}");
+                break;
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", http)).is_ok() {
+                return s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server did not open its HTTP port: {}",
+                std::fs::read_to_string(&err_path).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
-    s
+    panic!("the server exited before opening its HTTP port, five times; last: {last_err}");
 }
 
 fn healthcheck(args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {

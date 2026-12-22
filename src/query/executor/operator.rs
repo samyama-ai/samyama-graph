@@ -6718,7 +6718,7 @@ impl MultiObjectiveProblem for GraphOptimizationProblem {
 /// duplication that produced most of this cycle's defects. It also matches
 /// Cypher, where a write is eager anyway; and `next_mut` is only reached when
 /// the query writes, so a read-only plan still streams (#870).
-fn drain_input_for_write(
+pub(crate) fn drain_input_for_write(
     input: &mut OperatorBox,
     store: &mut GraphStore,
     tenant_id: &str,
@@ -6741,7 +6741,7 @@ fn drain_input_for_write(
 /// the whole property map, and four sites called it to read these three
 /// fields -- so a query that binds relationships and reads none of their
 /// properties paid for all of them (#1190).
-fn edge_ref(store: &GraphStore, id: crate::graph::EdgeId) -> Option<Value> {
+pub(crate) fn edge_ref(store: &GraphStore, id: crate::graph::EdgeId) -> Option<Value> {
     let (source, target) = store.get_edge_endpoints(id)?;
     let edge_type = store.get_edge_type(id)?;
     Some(Value::EdgeRef(id, source, target, edge_type))
@@ -6774,6 +6774,11 @@ pub trait PhysicalOperator: Send {
     }
 
     fn try_push_limit(&mut self, _n: usize) -> bool {
+        false
+    }
+
+    /// Enable factorized bag-multiplicity tuple emission (#2596).
+    fn enable_factorized_multiplicity(&mut self) -> bool {
         false
     }
 
@@ -7384,7 +7389,7 @@ pub fn restrict_plan_to_subgraph(slot: &mut OperatorBox, scope: &SubgraphScopeRe
 /// empty is left as it was: an empty list means "any type" to the operators,
 /// and the per-edge check already rejects every edge of a type outside the
 /// view.
-fn scoped_edge_types(requested: &mut Vec<String>, scope: &SubgraphScopeRef) {
+pub(crate) fn scoped_edge_types(requested: &mut Vec<String>, scope: &SubgraphScopeRef) {
     let scoped = &scope.definition().edge_types;
     if scoped.is_empty() {
         return;
@@ -8544,6 +8549,10 @@ impl FilterOperator {
 
 impl PhysicalOperator for FilterOperator {
     row_operator_in_subgraph!();
+
+    fn enable_factorized_multiplicity(&mut self) -> bool {
+        self.input.enable_factorized_multiplicity()
+    }
 
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         vec![&mut self.input]
@@ -10247,6 +10256,10 @@ pub struct VarLengthExpandOperator {
     type_walks: std::cell::Cell<usize>,
     /// The named subgraph this walk is confined to (#337).
     subgraph: Option<SubgraphScopeRef>,
+    /// Emit one factorized `Record` per endpoint carrying `multiplicity` (#2596).
+    factorized_multiplicity: bool,
+    /// True when the last `expand_from_inner` call already applied `self.selector`.
+    gpml_preselected: bool,
 }
 
 impl VarLengthExpandOperator {
@@ -10293,6 +10306,8 @@ impl VarLengthExpandOperator {
             in_index: std::cell::RefCell::new(None),
             type_walks: std::cell::Cell::new(0),
             subgraph: None,
+            factorized_multiplicity: false,
+            gpml_preselected: false,
         }
     }
 
@@ -10952,9 +10967,13 @@ impl VarLengthExpandOperator {
 
         // Not a closure over `self`: `buffer` below needs `&mut self`, and a
         // captured `&self` would still be alive.
-        // `WALK` may reuse an edge; every other restrictor may not. Decided once
-        // here rather than inside the loop, so the common case pays nothing.
-        let reuse_edges = self.restrictor == crate::query::ast::PathRestrictor::Walk;
+        // `WALK` and `SIMPLE` may reuse an undirected edge; `SIMPLE` constrains
+        // only vertices (ISO/IEC 39075 Sec. 16.9), whereas `TRAIL` forbids
+        // repeated edges (#2596).
+        let reuse_edges = matches!(
+            self.restrictor,
+            crate::query::ast::PathRestrictor::Walk | crate::query::ast::PathRestrictor::Simple
+        );
         // #1149. An implicit `Trail` is the only case where the user did not say
         // which path mode they meant, so it is the only case where being told the
         // mode mattered is news. Computed once; the check inside the loop is a
@@ -11104,8 +11123,9 @@ impl VarLengthExpandOperator {
     /// input rows are two different partitions.
     fn expand_from(&mut self, record: &Record, store: &GraphStore) -> ExecutionResult<()> {
         let first_new = self.pending.len();
+        self.gpml_preselected = false;
         let result = self.expand_from_inner(record, store);
-        if self.selector != crate::query::ast::PathSelector::All {
+        if self.selector != crate::query::ast::PathSelector::All && !self.gpml_preselected {
             self.apply_selector(first_new);
         }
         result
@@ -11186,36 +11206,9 @@ impl VarLengthExpandOperator {
         // repeat nodes and not relationships.
         let closes_on_source = self.bound_end == Some(source_id);
 
-        // `ANY` / `ANY SHORTEST` over an unbounded WALK (#1648). Every route below
-        // either enumerates walks, which never ends on a cycle, or reaches each node
-        // once, which loses the source as an end node. See `expand_shortest_walks`.
-        if self.restrictor == crate::query::ast::PathRestrictor::Walk
-            && self.selector.bounds_an_unbounded_search()
-            && self.max_hops == usize::MAX
-        {
-            return self.expand_shortest_walks(record, source_id, store);
-        }
-
         // Edges an earlier segment of this clause already walked. This segment
         // may not retake them (#710). Empty for the first segment of a clause
         // and for any single-segment pattern.
-        //
-        // **Filtered by this segment's own type filter**, which is not a
-        // refinement but the difference between IC6 taking 226 ms and taking
-        // over forty minutes. The planner reverses IC6 to anchor on its
-        // selective `:Tag`, so the var-length segment runs *last*:
-        //
-        //   VarLengthExpand ((friend)-[:KNOWS*1..2]-(p) [target pinned])
-        //
-        // The edges it inherits are `HAS_TAG` and `HAS_CREATOR`; the segment
-        // walks `:KNOWS`. They can never collide, so isolation has nothing to
-        // do here — but a non-empty `inherited` disabled the pinned-target
-        // shortcut below and turned one membership test per row into a whole
-        // BFS per row (#734).
-        //
-        // An edge of a type this segment cannot traverse is not a candidate for
-        // re-traversal, so dropping it changes no answer. An untyped segment
-        // filters nothing, which is correct: it can walk anything.
         let inherited: Vec<crate::graph::EdgeId> = if self.track_edges && !self.starts_clause {
             self.ensure_type_ids(store);
             let types = self.type_ids.clone();
@@ -11228,6 +11221,22 @@ impl VarLengthExpandOperator {
         } else {
             Vec::new()
         };
+
+        // Tropical-Counting Semiring & Stratified Shortest GPML fast paths (#2596):
+        // 1. All `WALK` queries (bounded or unbounded, across `ALL`, `ANY`,
+        //    `ALL SHORTEST`, `ANY SHORTEST`).
+        // 2. All single-segment `SHORTEST` queries (`ALL SHORTEST`, `ANY SHORTEST`),
+        //    exploiting Regime-A Class-I Semiring Collapse (`min_hops <= 1`) or
+        //    length-stratified bitmask BFS (`min_hops >= 2`).
+        let legacy_dfs = std::env::var("SAMYAMA_LEGACY_GPML_DFS").as_deref() == Ok("1")
+            && !(self.restrictor == crate::query::ast::PathRestrictor::Walk
+                && self.max_hops == usize::MAX);
+        if !legacy_dfs
+            && (self.restrictor == crate::query::ast::PathRestrictor::Walk
+                || self.selector.is_shortest())
+        {
+            return self.expand_gpml_fast(record, source_id, &inherited, store);
+        }
 
         // Pinned target: one membership test instead of a BFS per row. The
         // planner only sets this when the destination resolves to a single
@@ -11407,53 +11416,121 @@ impl VarLengthExpandOperator {
     /// at least five edges from `a` to `c` on that triangle goes round once. Edges
     /// an earlier segment walked are not banned, as in `expand_trails`, whose
     /// WALK branch reuses edges too.
-    fn expand_shortest_walks(
+    /// Unified Tropical-Counting Semiring & Stratified Shortest fast path (#2596).
+    fn expand_gpml_fast(
         &mut self,
         record: &Record,
         source_id: NodeId,
+        inherited: &[crate::graph::EdgeId],
         store: &GraphStore,
     ) -> ExecutionResult<()> {
-        type State = (NodeId, usize);
+        use crate::query::ast::{PathRestrictor, PathSelector};
+        use crate::query::executor::gpml_automaton::eval_stratified_automaton;
+        use crate::query::executor::gpml_dag_witness::eval_walk_shortest_paths;
+        use crate::query::executor::gpml_semiring::{eval_walk_counts_only, GpmlSegmentSpec};
+
         if self.min_hops > self.max_hops {
             return Ok(());
         }
+        self.gpml_preselected = true;
         self.ensure_type_ids(store);
-        let type_ids: Option<Vec<u16>> = self.type_ids.clone();
-        let type_filter = type_ids.as_deref();
-        let min = self.min_hops;
+        let seg = GpmlSegmentSpec {
+            edge_types: self.edge_types.clone(),
+            type_ids: self.type_ids.clone(),
+            direction: self.direction.clone(),
+            min_hops: self.min_hops,
+            max_hops: self.max_hops,
+            edge_properties: self.edge_properties.clone(),
+            rel_variable: self.rel_variable.clone(),
+            rel_is_list: true,
+            target_var: self.target_var.clone(),
+            target_var_named: true,
+            target_labels: self.target_labels.clone(),
+            target_props: self.target_props.clone(),
+            target_ids: self.target_ids.clone(),
+        };
+        let req_nodes = [self.bound_end];
+        let needs_witness =
+            self.path_variable.is_some() || self.rel_variable.is_some() || self.track_edges;
 
-        let start: State = (source_id, 0);
-        let mut parent: std::collections::HashMap<State, (State, crate::graph::EdgeId)> =
-            std::collections::HashMap::new();
-        let mut seen: std::collections::HashSet<State> = std::collections::HashSet::new();
-        seen.insert(start);
-        // The zero-length walk. With `min_hops == 0` every state has `k == 0`, so
-        // `start` is the source's only state and it is never emitted twice.
-        if min == 0 && self.emit_ok(source_id, store) {
-            self.buffer_walk(record, source_id, vec![source_id], Vec::new(), store);
+        // Class-I Semiring eligibility:
+        // - Always valid for `WALK`.
+        // - By Regime-A Bellman Collapse (Proposition 1 / Theorem 1), for a single
+        //   segment with `min_hops <= 1` and no inherited forbidden edges under
+        //   `ALL SHORTEST` / `ANY SHORTEST`:
+        //     * `SIMPLE` (directed or undirected) has identical shortest-path sets to `WALK`;
+        //     * `ACYCLIC` is identical to `WALK` except positive-length `(s, s)` cycles are absent;
+        //     * `TRAIL` on directed segments is identical to `WALK`.
+        let regime_a_semiring = self.selector.is_shortest()
+            && self.min_hops <= 1
+            && inherited.is_empty()
+            && (matches!(self.restrictor, PathRestrictor::Simple | PathRestrictor::Acyclic)
+                || (self.restrictor == PathRestrictor::Trail
+                    && self.direction != Direction::Both));
+
+        if self.restrictor == PathRestrictor::Walk || regime_a_semiring {
+            let suppress_self =
+                self.restrictor == PathRestrictor::Acyclic && self.min_hops >= 1;
+            if !needs_witness {
+                let base_mult = record.multiplicity();
+                for (end_node, len, cnt) in eval_walk_counts_only(
+                    source_id,
+                    std::slice::from_ref(&seg),
+                    self.selector,
+                    &req_nodes,
+                    suppress_self,
+                    self.factorized_multiplicity,
+                    self.subgraph.as_ref(),
+                    store,
+                )? {
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let mut template = record.clone();
+                    template.bind(self.target_var.clone(), Value::NodeRef(end_node));
+                    if self.factorized_multiplicity {
+                        template.set_multiplicity(base_mult.saturating_mul(cnt));
+                        self.pending_ends.push_back((end_node, len));
+                        self.pending.push_back(template);
+                    } else {
+                        for _ in 1..cnt {
+                            self.pending_ends.push_back((end_node, len));
+                            self.pending.push_back(template.clone());
+                        }
+                        self.pending_ends.push_back((end_node, len));
+                        self.pending.push_back(template);
+                    }
+                }
+                return Ok(());
+            }
+            if self.selector != PathSelector::All {
+                for w in eval_walk_shortest_paths(
+                    source_id,
+                    std::slice::from_ref(&seg),
+                    self.selector,
+                    &req_nodes,
+                    suppress_self,
+                    self.subgraph.as_ref(),
+                    store,
+                )? {
+                    self.buffer_walk(record, w.end_node, w.all_nodes, w.all_edges, store);
+                }
+                return Ok(());
+            }
         }
 
-        let mut frontier = vec![start];
-        let mut depth = 0usize;
-        while !frontier.is_empty() && depth < self.max_hops {
-            depth += 1;
-            let mut next: Vec<State> = Vec::new();
-            for &(cur, k) in &frontier {
-                let reached = (k + 1).min(min);
-                self.for_each_neighbor(cur, type_filter, store, |nb, eid| {
-                    if seen.insert((nb, reached)) {
-                        parent.insert((nb, reached), ((cur, k), eid));
-                        next.push((nb, reached));
-                    }
-                });
-            }
-            for &(nb, k) in &next {
-                if k == min && self.emit_ok(nb, store) {
-                    let (nodes, edges) = walk_to(&parent, start, (nb, k));
-                    self.buffer_walk(record, nb, nodes, edges, store);
-                }
-            }
-            frontier = next;
+        for w in eval_stratified_automaton(
+            source_id,
+            std::slice::from_ref(&seg),
+            &[None],
+            self.restrictor,
+            self.selector,
+            &req_nodes,
+            inherited,
+            self.subgraph.as_ref(),
+            store,
+        )? {
+            self.buffer_walk(record, w.end_node, w.all_nodes, w.all_edges, store);
         }
         Ok(())
     }
@@ -11607,29 +11684,6 @@ impl VarLengthExpandOperator {
     }
 }
 
-/// The walk `start` → `end` recorded by `expand_shortest_walks`, as nodes and edges
-/// in the order walked. Keyed on states, so a node the walk passes twice is two
-/// different entries.
-fn walk_to(
-    parent: &std::collections::HashMap<(NodeId, usize), ((NodeId, usize), crate::graph::EdgeId)>,
-    start: (NodeId, usize),
-    end: (NodeId, usize),
-) -> (Vec<NodeId>, Vec<crate::graph::EdgeId>) {
-    let mut nodes = vec![end.0];
-    let mut edges = Vec::new();
-    let mut cur = end;
-    while cur != start {
-        let Some(&(prev, eid)) = parent.get(&cur) else {
-            break;
-        };
-        edges.push(eid);
-        nodes.push(prev.0);
-        cur = prev;
-    }
-    nodes.reverse();
-    edges.reverse();
-    (nodes, edges)
-}
 
 /// Frontier size from which a variable-length BFS level reads its
 /// neighbours across the rayon pool (#479, PERF-06).
@@ -11783,6 +11837,11 @@ fn reconstruct_path(
 }
 
 impl PhysicalOperator for VarLengthExpandOperator {
+    fn enable_factorized_multiplicity(&mut self) -> bool {
+        self.factorized_multiplicity = true;
+        true
+    }
+
     fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
         scoped_edge_types(&mut self.edge_types, scope);
         self.type_ids = None;
@@ -12451,6 +12510,61 @@ impl AggregatorState {
         Ok(())
     }
 
+    fn update_weighted(&mut self, value: &Value, weight: i64) {
+        if weight <= 1 {
+            if weight == 1 {
+                self.update(value);
+            }
+            return;
+        }
+        match self {
+            AggregatorState::Count(c) => {
+                if !value.is_null() {
+                    *c += weight;
+                }
+            }
+            AggregatorState::CountDistinct(_)
+            | AggregatorState::Min(_)
+            | AggregatorState::Max(_)
+            | AggregatorState::CollectDistinct(_) => {
+                self.update(value);
+            }
+            AggregatorState::Sum { int_acc, float_acc, int_only } => {
+                if let Some(prop) = value.as_property() {
+                    if let PropertyValue::Integer(i) = prop {
+                        if *int_only {
+                            *int_acc += (*i).saturating_mul(weight);
+                        } else {
+                            *float_acc += (*i as f64) * (weight as f64);
+                        }
+                    } else if let Some(f) = prop.as_float() {
+                        if *int_only {
+                            *int_only = false;
+                            *float_acc = *int_acc as f64;
+                        }
+                        *float_acc += f * (weight as f64);
+                    }
+                }
+            }
+            AggregatorState::Avg { sum, count } => {
+                if let Some(prop) = value.as_property() {
+                    if let Some(f) = prop.as_float() {
+                        *sum += f * (weight as f64);
+                        *count += weight;
+                    } else if let Some(i) = prop.as_integer() {
+                        *sum += (i as f64) * (weight as f64);
+                        *count += weight;
+                    }
+                }
+            }
+            _ => {
+                for _ in 0..weight {
+                    self.update(value);
+                }
+            }
+        }
+    }
+
     fn update(&mut self, value: &Value) {
         match self {
             AggregatorState::Count(c) => {
@@ -12820,10 +12934,22 @@ pub struct AggregateOperator {
 
 impl AggregateOperator {
     pub fn new(
-        input: OperatorBox,
+        mut input: OperatorBox,
         group_by: Vec<(Expression, String)>,
         aggregates: Vec<AggregateFunction>
     ) -> Self {
+        if aggregates.iter().all(|a| {
+            matches!(
+                a.func,
+                AggregateType::Count
+                    | AggregateType::Sum
+                    | AggregateType::Avg
+                    | AggregateType::Min
+                    | AggregateType::Max
+            )
+        }) {
+            let _ = input.enable_factorized_multiplicity();
+        }
         let group_names = group_by.iter().map(|(_, a)| std::sync::Arc::from(a.as_str())).collect();
         let agg_names = aggregates.iter().map(|a| std::sync::Arc::from(a.alias.as_str())).collect();
         Self {
@@ -13213,16 +13339,17 @@ impl AggregateOperator {
                         .collect()
                 });
 
+                let w = record.multiplicity() as i64;
                 if all_simple_count {
                     for state in states.iter_mut() {
                         if let AggregatorState::Count(c) = state {
-                            *c += 1;
+                            *c += w;
                         }
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        states[i].update_weighted(&val, w);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -13320,16 +13447,17 @@ impl AggregateOperator {
                     }),
                 };
 
+                let w = record.multiplicity() as i64;
                 if all_simple_count {
                     for state in states.iter_mut() {
                         if let AggregatorState::Count(c) = state {
-                            *c += 1;
+                            *c += w;
                         }
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        states[i].update_weighted(&val, w);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -13374,17 +13502,18 @@ impl AggregateOperator {
                     self.aggregates.iter().map(|agg| AggregatorState::new(&agg.func, agg.distinct)).collect()
                 });
 
+                let w = record.multiplicity() as i64;
                 if all_simple_count {
                     // Fast path: just increment all counters without evaluating aggregate expressions
                     for state in states.iter_mut() {
                         if let AggregatorState::Count(c) = state {
-                            *c += 1;
+                            *c += w;
                         }
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        states[i].update_weighted(&val, w);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -13423,8 +13552,7 @@ impl AggregateOperator {
             check_deadline()?;
 
             if all_simple_count {
-                // Ultra-fast: just count rows
-                let row_count = batch.records.len() as i64;
+                let row_count: i64 = batch.records.iter().map(|r| r.multiplicity() as i64).sum();
                 for state in states.iter_mut() {
                     if let AggregatorState::Count(c) = state {
                         *c += row_count;
@@ -13432,9 +13560,10 @@ impl AggregateOperator {
                 }
             } else {
                 for record in batch.records {
+                    let w = record.multiplicity() as i64;
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        states[i].update_weighted(&val, w);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -14323,6 +14452,11 @@ impl PhysicalOperator for EagerOperator {
     /// **Refuses a pushed-down limit.** Accepting one would let the limit reach
     /// the write again, which is the defect this operator exists to prevent.
     fn try_push_limit(&mut self, _n: usize) -> bool {
+        false
+    }
+
+    /// Enable factorized bag-multiplicity tuple emission (#2596).
+    fn enable_factorized_multiplicity(&mut self) -> bool {
         false
     }
 
