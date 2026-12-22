@@ -139,3 +139,17 @@ class TestIsReadonlyCypher:
         assert is_readonly_cypher(
             "MATCH (n) WITH n.name AS name RETURN name"
         ) is True
+
+
+@pytest.mark.parametrize("cypher", [
+    "MATCH (n)SET n.x = 1",
+    "CREATE(n:Person)",
+    "MATCH (n) DETACH DELETE(n)",
+    "MERGE(n:Tag {name: 'x'})",
+])
+def test_a_write_keyword_without_spaces_around_it_is_still_a_write(cypher):
+    assert is_readonly_cypher(cypher) is False
+
+
+def test_a_keyword_inside_a_longer_name_is_not_a_write():
+    assert is_readonly_cypher("MATCH (n:CREATED_BY) RETURN n.settings") is True
