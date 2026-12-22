@@ -328,33 +328,10 @@ impl Default for SelectQuery {
 /// The most examples one selection returns.
 pub const MAX_DEMOS: usize = 50;
 
-fn words(text: &str) -> BTreeMap<String, f64> {
-    let mut counts = BTreeMap::new();
-    for w in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-    {
-        *counts.entry(w).or_insert(0.0) += 1.0;
-    }
-    counts
-}
-
-fn cosine(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f64 {
-    let dot: f64 = a.iter().filter_map(|(w, x)| b.get(w).map(|y| x * y)).sum();
-    let norm = |v: &BTreeMap<String, f64>| v.values().map(|x| x * x).sum::<f64>().sqrt();
-    let (na, nb) = (norm(a), norm(b));
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na * nb)
-    }
-}
-
 /// One call of a run, as `judged_runs` gathers it.
 struct RunCall {
     slot: i64,
-    tool: String,
+    tool: NodeId,
     /// The verified reward when the answer used the call.
     reward: Option<f64>,
     tokens: i64,
@@ -363,68 +340,324 @@ struct RunCall {
 
 /// Every judged run: its question, tools, reward (the best of its used
 /// calls' rewards, as the outcome gave every used call the same one), token
-/// cost and attestation. Runs with no outcome are not candidates.
+/// cost and attestation. Runs with no outcome are not candidates. In
+/// ascending question id, then trace id.
+///
+/// This is what a selection pays for after every write (`select_demos` keeps
+/// the result until then), so it walks the `USED_TOOL` edges by type rather
+/// than every question's adjacency, reads the six values a call needs from
+/// their columns rather than materialising each edge, and reads a tool's and
+/// a question's names once each.
 pub fn judged_runs(store: &GraphStore) -> Vec<Demonstration> {
-    let mut out = Vec::new();
-    for q in store.get_nodes_by_label(&Label::new(AGENT_QUESTION)) {
-        let text = |k: &str| match store.node_property(q.id, k) {
-            Some(PropertyValue::String(s)) => s,
-            _ => String::new(),
+    let questions: std::collections::HashSet<NodeId> =
+        store.get_nodes_by_label(&Label::new(AGENT_QUESTION)).into_iter().map(|n| n.id).collect();
+    if questions.is_empty() {
+        return Vec::new();
+    }
+    let columns = &store.edge_columns;
+    let [trace_col, slot_col, tokens_col, reward_col, used_col, attested_col] =
+        [TRACE_ID, "slot", "token_cost", "reward", "used", "attested"].map(|k| (k, columns.get_column(k)));
+    // A column's value, or the row map's on an edge whose value is not in a
+    // column; `edge_property` is the reference for that order.
+    let prop = |eid: EdgeId, (key, col): (&str, Option<&crate::graph::storage::Column>)| {
+        match col.map(|c| c.get(eid.as_u64() as usize)) {
+            Some(v) if !v.is_null() => Some(v),
+            _ => store.edge_property(eid, key),
+        }
+    };
+    let mut runs: BTreeMap<(NodeId, String), Vec<RunCall>> = BTreeMap::new();
+    for eid in store.edge_ids_by_type(&crate::graph::EdgeType::new(USED_TOOL)) {
+        let Some((question, tool)) = store.get_edge_endpoints(eid) else { continue };
+        if !questions.contains(&question) {
+            continue;
+        }
+        let Some(PropertyValue::String(trace)) = prop(eid, trace_col) else {
+            continue;
         };
-        let (qid, question) = (text("qid"), text("text"));
-        let mut runs: BTreeMap<String, Vec<RunCall>> = BTreeMap::new();
-        for e in store.get_outgoing_edges(q.id) {
-            if e.edge_type.as_str() != USED_TOOL {
-                continue;
-            }
-            let Some(PropertyValue::String(trace)) = e.properties.get(TRACE_ID) else {
-                continue;
-            };
-            let tool = match store.node_property(e.target, "tid") {
-                Some(PropertyValue::String(t)) => t,
-                _ => continue,
-            };
-            let int = |k: &str| match e.properties.get(k) {
-                Some(PropertyValue::Integer(i)) => *i,
-                _ => 0,
-            };
-            let reward = match (e.properties.get("reward"), e.properties.get("used")) {
-                (Some(PropertyValue::Float(r)), Some(PropertyValue::Boolean(true))) => Some(*r),
+        let int = |c| match prop(eid, c) {
+            Some(PropertyValue::Integer(i)) => i,
+            _ => 0,
+        };
+        let reward = match (prop(eid, reward_col), prop(eid, used_col)) {
+            (Some(PropertyValue::Float(r)), Some(PropertyValue::Boolean(true))) => Some(r),
+            _ => None,
+        };
+        let attested = prop(eid, attested_col) == Some(PropertyValue::Boolean(true));
+        runs.entry((question, trace)).or_default().push(RunCall {
+            slot: int(slot_col),
+            tool,
+            reward,
+            tokens: int(tokens_col),
+            attested,
+        });
+    }
+    let mut tool_names: std::collections::HashMap<NodeId, Option<String>> = std::collections::HashMap::new();
+    let mut texts: Option<(NodeId, String, String)> = None;
+    let mut out = Vec::new();
+    for ((question, trace_id), mut calls) in runs {
+        if !calls.iter().any(|c| c.reward.is_some()) {
+            continue;
+        }
+        calls.sort_by_key(|c| c.slot);
+        let mut tools = Vec::with_capacity(calls.len());
+        for c in &calls {
+            let name = tool_names.entry(c.tool).or_insert_with(|| match store.node_property(c.tool, "tid") {
+                Some(PropertyValue::String(t)) => Some(t),
                 _ => None,
-            };
-            let attested = e.properties.get("attested") == Some(&PropertyValue::Boolean(true));
-            runs.entry(trace.clone()).or_default().push(RunCall {
-                slot: int("slot"),
-                tool,
-                reward,
-                tokens: int("token_cost"),
-                attested,
             });
-        }
-        for (trace_id, mut calls) in runs {
-            calls.sort_by_key(|c| c.slot);
-            let judged = calls.iter().any(|c| c.reward.is_some());
-            if !judged {
-                continue;
+            // A call to a node with no tool name is not a call.
+            if let Some(name) = name {
+                tools.push(name.clone());
             }
-            out.push(Demonstration {
-                question_id: qid.clone(),
-                trace_id,
-                question: question.clone(),
-                tools: calls.iter().map(|c| c.tool.clone()).collect(),
-                reward: calls.iter().filter_map(|c| c.reward).fold(0.0, f64::max),
-                token_cost: calls.iter().map(|c| c.tokens.max(0) as u64).sum(),
-                attested: calls.iter().any(|c| c.attested),
-                similarity: 0.0,
-                gain: 0.0,
-            });
         }
+        if !texts.as_ref().is_some_and(|(q, _, _)| *q == question) {
+            let text = |k: &str| match store.node_property(question, k) {
+                Some(PropertyValue::String(s)) => s,
+                _ => String::new(),
+            };
+            texts = Some((question, text("qid"), text("text")));
+        }
+        let (_, qid, text) = texts.as_ref().expect("set above");
+        let named: Vec<&RunCall> = calls.iter().filter(|c| tool_names[&c.tool].is_some()).collect();
+        if !named.iter().any(|c| c.reward.is_some()) {
+            continue;
+        }
+        out.push(Demonstration {
+            question_id: qid.clone(),
+            trace_id,
+            question: text.clone(),
+            tools,
+            reward: named.iter().filter_map(|c| c.reward).fold(0.0, f64::max),
+            token_cost: named.iter().map(|c| c.tokens.max(0) as u64).sum(),
+            attested: named.iter().any(|c| c.attested),
+            similarity: 0.0,
+            gain: 0.0,
+        });
     }
     out
 }
 
+/// A text's words -- split at every character that is not a letter or
+/// digit, lower-cased -- counted: the
+/// counts of the words `id_of` numbers, by number, and the norm of all of
+/// them, numbered or not.
+fn word_counts(text: &str, id_of: &mut dyn FnMut(&str) -> Option<u32>) -> (Vec<(u32, f64)>, f64) {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut lower = String::new();
+    for w in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        lower.clear();
+        if w.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            lower.push_str(w);
+        } else {
+            lower.push_str(&w.to_lowercase());
+        }
+        match id_of(&lower) {
+            Some(id) => ids.push(id),
+            None => unknown.push(lower.clone()),
+        }
+    }
+    let count = |sorted: &mut dyn Iterator<Item = u32>| {
+        let mut counts: Vec<(u32, f64)> = Vec::new();
+        for id in sorted {
+            match counts.last_mut() {
+                Some((last, c)) if *last == id => *c += 1.0,
+                _ => counts.push((id, 1.0)),
+            }
+        }
+        counts
+    };
+    ids.sort_unstable();
+    let counts = count(&mut ids.into_iter());
+    // Words with no number still count towards the norm.
+    unknown.sort_unstable();
+    let mut extra = 0.0;
+    let mut i = 0;
+    while i < unknown.len() {
+        let n = unknown[i..].iter().take_while(|w| **w == unknown[i]).count();
+        extra += (n * n) as f64;
+        i += n;
+    }
+    // Counts are whole numbers, so these sums are exact in any order.
+    let norm = (counts.iter().map(|(_, c)| c * c).sum::<f64>() + extra).sqrt();
+    (counts, norm)
+}
+
+/// Judged runs prepared to be selected from many times: each question split
+/// into words once, a word-to-run index for similarity, and each run's tools
+/// as small numbers.
+///
+/// Selecting returns exactly what scoring every run against the query word by
+/// word would. Word counts are whole numbers, so every dot product and norm
+/// is an exact sum, whatever order it is added in; the one difference is that
+/// a run sharing no word with the query has similarity 0 where the word-by-word
+/// sum gave -0.0, which ranked it below a run with an empty question.
+#[derive(Debug, Default)]
+pub struct DemoPool {
+    runs: Vec<Demonstration>,
+    /// Each run's word-count norm.
+    norms: Vec<f64>,
+    /// Word -> number.
+    vocab: std::collections::HashMap<String, u32>,
+    /// By word number: (run, count), runs ascending.
+    postings: Vec<Vec<(u32, f64)>>,
+    /// Tool name -> number.
+    tool_ids: std::collections::HashMap<String, u32>,
+    /// Each run's distinct tools, as numbers.
+    run_tools: Vec<Vec<u32>>,
+}
+
+impl DemoPool {
+    pub fn new(runs: Vec<Demonstration>) -> Self {
+        let mut pool = DemoPool { norms: Vec::with_capacity(runs.len()), ..DemoPool::default() };
+        for (i, d) in runs.iter().enumerate() {
+            let vocab = &mut pool.vocab;
+            let (counts, norm) = word_counts(&d.question, &mut |w| {
+                Some(match vocab.get(w) {
+                    Some(&id) => id,
+                    None => {
+                        let id = vocab.len() as u32;
+                        vocab.insert(w.to_string(), id);
+                        id
+                    }
+                })
+            });
+            pool.norms.push(norm);
+            if pool.postings.len() < pool.vocab.len() {
+                pool.postings.resize_with(pool.vocab.len(), Vec::new);
+            }
+            for (w, c) in counts {
+                pool.postings[w as usize].push((i as u32, c));
+            }
+            let mut tools: Vec<u32> = d
+                .tools
+                .iter()
+                .map(|t| match pool.tool_ids.get(t) {
+                    Some(&id) => id,
+                    None => {
+                        let id = pool.tool_ids.len() as u32;
+                        pool.tool_ids.insert(t.clone(), id);
+                        id
+                    }
+                })
+                .collect();
+            tools.sort_unstable();
+            tools.dedup();
+            pool.run_tools.push(tools);
+        }
+        pool.runs = runs;
+        pool
+    }
+
+    /// The judged runs of `store`, prepared once per change of its data.
+    pub fn of(store: &GraphStore) -> std::sync::Arc<DemoPool> {
+        store.derived(|s| DemoPool::new(judged_runs(s)))
+    }
+
+    pub fn runs(&self) -> &[Demonstration] {
+        &self.runs
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// The word cosine similarity of every run to `text`.
+    fn similarities(&self, text: &str) -> Vec<f64> {
+        let (q, nq) = word_counts(text, &mut |w| self.vocab.get(w).copied());
+        let mut dot = vec![0.0f64; self.runs.len()];
+        for (w, x) in q {
+            for &(i, c) in &self.postings[w as usize] {
+                dot[i as usize] += x * c;
+            }
+        }
+        dot.iter()
+            .zip(&self.norms)
+            .map(|(d, nd)| if nq == 0.0 || *nd == 0.0 { 0.0 } else { d / (nq * nd) })
+            .collect()
+    }
+
+    /// The `query.k` runs `eligible` admits that best serve as examples, in
+    /// the order chosen. See the section comment for the objective; ties go
+    /// to the more similar run, then to the smaller ids.
+    pub fn select(&self, query: &SelectQuery, eligible: impl Fn(&Demonstration) -> bool) -> Vec<Demonstration> {
+        let w = query.weights;
+        let candidates: Vec<usize> = (0..self.runs.len()).filter(|&i| eligible(&self.runs[i])).collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let sim = self.similarities(&query.text);
+        let max_tokens = candidates.iter().map(|&i| self.runs[i].token_cost).max().unwrap_or(0).max(1) as f64;
+        let mut in_scope = vec![false; self.tool_ids.len()];
+        for t in &query.tools_in_scope {
+            if let Some(&id) = self.tool_ids.get(t) {
+                in_scope[id as usize] = true;
+            }
+        }
+        let fixed: Vec<f64> = candidates
+            .iter()
+            .map(|&i| {
+                let d = &self.runs[i];
+                w.similarity * sim[i] + w.reward * d.reward - w.token_cost * d.token_cost as f64 / max_tokens
+            })
+            .collect();
+        let mut covered = vec![false; self.tool_ids.len()];
+        let mut taken = vec![false; candidates.len()];
+        let mut chosen = Vec::new();
+        while chosen.len() < query.k.min(candidates.len()) {
+            let mut best: Option<(usize, f64)> = None;
+            for (slot, &i) in candidates.iter().enumerate() {
+                if taken[slot] {
+                    continue;
+                }
+                let new_coverage = self.run_tools[i]
+                    .iter()
+                    .filter(|&&t| in_scope[t as usize] && !covered[t as usize])
+                    .count() as f64;
+                let g = fixed[slot] + w.coverage * new_coverage;
+                let better = match best {
+                    None => true,
+                    Some((b, bg)) => {
+                        let (x, y) = (&self.runs[i], &self.runs[candidates[b]]);
+                        // Lazily: the ids are compared only on a tie.
+                        g.total_cmp(&bg)
+                            .then_with(|| sim[i].total_cmp(&sim[candidates[b]]))
+                            .then_with(|| y.question_id.cmp(&x.question_id))
+                            .then_with(|| y.trace_id.cmp(&x.trace_id))
+                            .is_gt()
+                    }
+                };
+                if better {
+                    best = Some((slot, g));
+                }
+            }
+            let (slot, g) = best.expect("a candidate is left");
+            taken[slot] = true;
+            let i = candidates[slot];
+            for &t in &self.run_tools[i] {
+                if in_scope[t as usize] {
+                    covered[t as usize] = true;
+                }
+            }
+            let mut d = self.runs[i].clone();
+            d.similarity = sim[i];
+            d.gain = g;
+            chosen.push(d);
+        }
+        chosen
+    }
+}
+
 /// The `k` past runs that best serve as examples for `query`, in the order
 /// chosen (best first). See the section comment for the objective.
+///
+/// The runs are prepared once and kept until the graph's data changes
+/// ([`DemoPool::of`]): a selection after a write pays one scan of the agent
+/// memory, and one with no write between pays only the scoring.
 pub fn select_demos(store: &GraphStore, query: &SelectQuery) -> Result<Vec<Demonstration>, String> {
     if query.text.trim().is_empty() {
         return Err("the query text is empty".into());
@@ -439,57 +672,7 @@ pub fn select_demos(store: &GraphStore, query: &SelectQuery) -> Result<Vec<Demon
     if [w.similarity, w.reward, w.token_cost, w.coverage].iter().any(|x| !x.is_finite() || *x < 0.0) {
         return Err("weights must be finite and not negative".into());
     }
-    let pool: Vec<Demonstration> = judged_runs(store)
-        .into_iter()
-        .filter(|d| d.reward >= query.min_reward && (d.attested || !query.require_attested))
-        .collect();
-    Ok(select_from(pool, query))
-}
-
-/// [`select_demos`] over `pool`, which the caller has already filtered.
-fn select_from(pool: Vec<Demonstration>, query: &SelectQuery) -> Vec<Demonstration> {
-    let w = query.weights;
-    let q = words(&query.text);
-    let mut pool: Vec<Demonstration> = pool
-        .into_iter()
-        .map(|mut d| {
-            d.similarity = cosine(&q, &words(&d.question));
-            d
-        })
-        .collect();
-    let max_tokens = pool.iter().map(|d| d.token_cost).max().unwrap_or(0).max(1) as f64;
-    let scope: std::collections::BTreeSet<&str> = query.tools_in_scope.iter().map(String::as_str).collect();
-    let mut covered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut chosen = Vec::new();
-    while chosen.len() < query.k && !pool.is_empty() {
-        let gain = |d: &Demonstration| {
-            let new_coverage = d
-                .tools
-                .iter()
-                .filter(|t| scope.contains(t.as_str()) && !covered.contains(*t))
-                .collect::<std::collections::BTreeSet<_>>()
-                .len() as f64;
-            w.similarity * d.similarity + w.reward * d.reward - w.token_cost * d.token_cost as f64 / max_tokens
-                + w.coverage * new_coverage
-        };
-        // Highest gain; ties to the more similar, then the stable ids.
-        let (best, g) = pool
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (i, gain(d)))
-            .max_by(|(i, a), (j, b)| {
-                a.total_cmp(b)
-                    .then(pool[*i].similarity.total_cmp(&pool[*j].similarity))
-                    .then(pool[*j].question_id.cmp(&pool[*i].question_id))
-                    .then(pool[*j].trace_id.cmp(&pool[*i].trace_id))
-            })
-            .expect("pool is not empty");
-        let mut d = pool.swap_remove(best);
-        d.gain = g;
-        covered.extend(d.tools.iter().filter(|t| scope.contains(t.as_str())).cloned());
-        chosen.push(d);
-    }
-    chosen
+    Ok(DemoPool::of(store).select(query, |d| d.reward >= query.min_reward && (d.attested || !query.require_attested)))
 }
 
 // ---------------------------------------------------------------- compile --
@@ -638,7 +821,7 @@ fn weight_grid() -> Vec<SelectionWeights> {
 /// slice, and the examples it used.
 fn evaluate(
     evaluator: &dyn Evaluator,
-    train: &[Demonstration],
+    train: &DemoPool,
     val: &[Demonstration],
     scope: &[String],
     weights: SelectionWeights,
@@ -657,9 +840,9 @@ fn evaluate(
                 require_attested: false,
                 weights,
             };
-            select_from(train.to_vec(), &q)
+            train.select(&q, |_| true)
         };
-        score += evaluator.score(v, &demos, train);
+        score += evaluator.score(v, &demos, train.runs());
         tokens += demos.iter().map(|d| d.token_cost as f64).sum::<f64>();
         used.extend(demos);
     }
@@ -667,16 +850,29 @@ fn evaluate(
     (score / n, tokens / n, used)
 }
 
-/// Compile and keep a `:PromptVersion` for `params.signature_id`, inside a
-/// transaction the caller holds (`CALL agent.optimizer.compile`, or a
-/// `PersistedWriter::write` body). `now` is the write's time.
-pub fn compile_in(
-    store: &mut GraphStore,
-    tenant: &str,
-    params: &CompileParams,
-    evaluator: &dyn Evaluator,
-    now: i64,
-) -> Result<Compiled, String> {
+/// What compiling found, worked out without writing anything: the winning
+/// configuration, its examples, and the scores that chose it.
+/// [`compile_in`] keeps it as a `:PromptVersion`; the MCP server's
+/// `agent_optimizer_compile` tool returns it as a preview, since its tools
+/// do not write (#2131).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompilePlan {
+    pub version_hash: String,
+    pub baseline_score: f64,
+    pub compiled_score: f64,
+    /// Mean example tokens per validation question: 0 for the baseline.
+    pub mean_tokens: f64,
+    pub k: usize,
+    pub weights: SelectionWeights,
+    pub train_runs: usize,
+    pub val_runs: usize,
+    pub candidates_tried: usize,
+    /// The examples the winner used, once each, in first-use order.
+    pub demos: Vec<Demonstration>,
+}
+
+/// Work out what [`compile_in`] would keep, reading the graph only.
+pub fn compile_plan(store: &GraphStore, params: &CompileParams, evaluator: &dyn Evaluator) -> Result<CompilePlan, String> {
     if params.signature_id.trim().is_empty() {
         return Err("signature_id is empty".into());
     }
@@ -707,6 +903,8 @@ pub fn compile_in(
     let mut scope: Vec<String> = train.iter().flat_map(|d| d.tools.iter().cloned()).collect();
     scope.sort();
     scope.dedup();
+    let (train_runs, val_runs) = (train.len(), val.len());
+    let train = DemoPool::new(train);
 
     let (baseline_score, _, _) = evaluate(evaluator, &train, &val, &scope, SelectionWeights::default(), 0);
     let mut best: Option<(f64, f64, usize, SelectionWeights, Vec<Demonstration>)> = None;
@@ -754,6 +952,42 @@ pub fn compile_in(
         let h = Sha256::digest(key.as_bytes());
         h.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
     };
+    Ok(CompilePlan {
+        version_hash,
+        baseline_score,
+        compiled_score,
+        mean_tokens,
+        k,
+        weights,
+        train_runs,
+        val_runs,
+        candidates_tried: tried,
+        demos,
+    })
+}
+
+/// Compile and keep a `:PromptVersion` for `params.signature_id`, inside a
+/// transaction the caller holds (`CALL agent.optimizer.compile`, or a
+/// `PersistedWriter::write` body). `now` is the write's time.
+pub fn compile_in(
+    store: &mut GraphStore,
+    tenant: &str,
+    params: &CompileParams,
+    evaluator: &dyn Evaluator,
+    now: i64,
+) -> Result<Compiled, String> {
+    let CompilePlan {
+        version_hash,
+        baseline_score,
+        compiled_score,
+        mean_tokens,
+        k,
+        weights,
+        train_runs,
+        val_runs,
+        candidates_tried: tried,
+        demos,
+    } = compile_plan(store, params, evaluator)?;
     let existing = store.get_nodes_by_label(&Label::new(PROMPT_VERSION)).into_iter().find(|n| {
         matches!(store.node_property(n.id, "version_hash"), Some(PropertyValue::String(h)) if h == version_hash)
             && matches!(store.node_property(n.id, "signature_id"), Some(PropertyValue::String(s)) if s == params.signature_id)
@@ -767,8 +1001,8 @@ pub fn compile_in(
         mean_tokens,
         k,
         weights,
-        train_runs: train.len(),
-        val_runs: val.len(),
+        train_runs,
+        val_runs,
         candidates_tried: tried,
     };
     if let Some(n) = existing {
@@ -794,8 +1028,8 @@ pub fn compile_in(
     ] {
         props.insert(key.into(), PropertyValue::Float(v));
     }
-    props.insert("train_runs".into(), PropertyValue::Integer(train.len() as i64));
-    props.insert("val_runs".into(), PropertyValue::Integer(val.len() as i64));
+    props.insert("train_runs".into(), PropertyValue::Integer(train_runs as i64));
+    props.insert("val_runs".into(), PropertyValue::Integer(val_runs as i64));
     props.insert("created_at".into(), PropertyValue::Integer(now));
     props.insert("demo_questions".into(), PropertyValue::Array(demos.iter().map(|d| text(&d.question)).collect()));
     props.insert(
