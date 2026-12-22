@@ -3186,9 +3186,17 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                 match inner.as_rule() {
                     Rule::unary_op => prefix_ops.push(inner),
                     Rule::primary => primary_pair = Some(inner),
-                    Rule::label_check => label_check = Some(inner),
-                    Rule::is_not_null => null_op = Some(UnaryOp::IsNotNull),
-                    Rule::is_null => null_op = Some(UnaryOp::IsNull),
+                    Rule::postfix_op => {
+                        label_check = inner.clone().into_inner().next();
+                        if label_check.is_none() {
+                            let op = if CypherParser::parse(Rule::is_not_null, inner.as_str()).is_ok() {
+                                UnaryOp::IsNotNull
+                            } else {
+                                UnaryOp::IsNull
+                            };
+                            null_op = Some(op);
+                        }
+                    }
                     // Both suffixes go into one list so `f(x).a[0].b` applies
                     // them in source order; splitting them would apply every
                     // subscript before every member (#673).

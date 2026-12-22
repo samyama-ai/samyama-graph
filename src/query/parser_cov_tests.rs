@@ -753,10 +753,23 @@ fn unary_minus_binds_before_null_predicates() {
     use crate::graph::GraphStore;
     use crate::query::executor::{QueryExecutor, Value};
 
+    assert_eq!(
+        ret_expr("RETURN -2 IS NULL AS x"),
+        Expression::Unary {
+            op: UnaryOp::IsNull,
+            expr: Box::new(Expression::Literal(PropertyValue::Integer(-2))),
+        }
+    );
+
     let store = GraphStore::new();
     let executor = QueryExecutor::new(&store);
     for operand in ["-2", "-1.5", "-9223372036854775808"] {
-        for (predicate, expected) in [("IS NULL", false), ("IS NOT NULL", true)] {
+        for (predicate, expected) in [
+            ("IS NULL", false),
+            ("IS NOT NULL", true),
+            ("IS /* NOT */ NULL", false),
+            ("IS /* comment */ nOt NULL", true),
+        ] {
             let cypher = format!("RETURN {operand} {predicate} AS result");
             let batch = executor
                 .execute(&ok(&cypher))
