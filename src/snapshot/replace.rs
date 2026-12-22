@@ -81,7 +81,7 @@ fn index_by_key(
     let mut ids: HashSet<NodeId> = HashSet::new();
     for label in labels {
         if let Some(set) = store.nodes_with_label(label) {
-            ids.extend(set.iter().copied());
+            ids.extend(set.iter());
         }
     }
     let mut ids: Vec<NodeId> = ids.into_iter().collect();
@@ -234,4 +234,84 @@ fn replace_unlocked(
         s.set_reference_labels(labels.clone());
         Ok(stats)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(s: &mut GraphStore, id: impl Into<PropertyValue>) -> NodeId {
+        let n = s.create_node("Asset");
+        s.set_node_property("default", n, "id", id.into()).unwrap();
+        n
+    }
+
+    #[test]
+    fn integer_keys_match_and_a_string_of_the_same_digits_is_another_key() {
+        let mut store = GraphStore::new();
+        let kept = asset(&mut store, 1i64);
+        let mut incoming = GraphStore::new();
+        asset(&mut incoming, 1i64);
+        asset(&mut incoming, "1");
+        let stats = replace_reference(&mut store, &incoming, "id").unwrap();
+        assert_eq!(
+            (stats.nodes_updated, stats.nodes_added, stats.nodes_removed),
+            (1, 1, 0)
+        );
+        assert!(
+            store.get_node(kept).is_some(),
+            "the integer key kept its node"
+        );
+    }
+
+    #[test]
+    fn a_shared_key_is_refused_naming_the_value() {
+        for (a, b, shown) in [
+            (PropertyValue::Integer(7), PropertyValue::Integer(7), "= 7"),
+            (
+                PropertyValue::String("A".into()),
+                PropertyValue::String("A".into()),
+                "= \"A\"",
+            ),
+        ] {
+            let mut incoming = GraphStore::new();
+            asset(&mut incoming, a);
+            asset(&mut incoming, b);
+            let e = replace_reference(&mut GraphStore::new(), &incoming, "id").unwrap_err();
+            assert!(e.contains(&format!("share `id` {shown}")), "{e}");
+        }
+    }
+
+    #[test]
+    fn every_count_is_reported() {
+        // Stored: A -> B between reference nodes, B with one local link out
+        // and two in. Incoming: A and C, C -> A.
+        let mut store = GraphStore::new();
+        let a = asset(&mut store, "A");
+        let b = asset(&mut store, "B");
+        store.create_edge(a, b, "FEEDS").unwrap();
+        let note = store.create_node("Note");
+        store.create_edge(b, note, "HAS").unwrap();
+        for _ in 0..2 {
+            let i = store.create_node("Incident");
+            store.create_edge(i, b, "ON").unwrap();
+        }
+        let mut incoming = GraphStore::new();
+        let a2 = asset(&mut incoming, "A");
+        let c = asset(&mut incoming, "C");
+        incoming.create_edge(c, a2, "FEEDS").unwrap();
+
+        let stats = replace_reference(&mut store, &incoming, "id").unwrap();
+        assert_eq!(
+            stats,
+            ReplaceStats {
+                nodes_updated: 1,
+                nodes_added: 1,
+                nodes_removed: 1,
+                edges_removed: 1,
+                edges_added: 1,
+                local_edges_cut: 3,
+            }
+        );
+    }
 }

@@ -132,11 +132,18 @@ pub enum IndexDefinition {
     Structure {
         convention: crate::index::structure::StructuralConvention,
     },
+    /// The unique constraint on `label.property` was declared with
+    /// `OPTIONS {onDuplicate: 'update'}`: a `CREATE` that repeats a key the
+    /// constraint already holds updates the holder instead of being refused
+    /// (#2176). A record of its own beside `UniqueConstraint`, not a field on
+    /// it, for the bincode reason `VectorParams` gives; last for the same one.
+    UniqueConstraintUpsert { label: String, property: String },
     /// A label whose nodes are reference data a hub sent down (#2217): read-only
     /// to local writes, changed only by the next replace import. Not an index,
     /// but a rule that must survive a restart, as a unique constraint does: one
     /// that did not would let local writes change the hub's data after a
-    /// reboot. Last, for the reasons `VectorParams` is.
+    /// reboot. Last, for the reasons `VectorParams` is: after
+    /// `UniqueConstraintUpsert`, which `dev` added first.
     ReferenceLabel { label: String },
 }
 
