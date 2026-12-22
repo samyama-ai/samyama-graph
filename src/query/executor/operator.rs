@@ -235,58 +235,7 @@ fn node_id_of(v: &Value) -> Option<NodeId> {
 /// is only reached for values that are not themselves null, which is why a
 /// bare `Null` here can only appear *inside* a list or map.
 fn cypher_equals(a: &PropertyValue, b: &PropertyValue) -> Option<bool> {
-    use PropertyValue::*;
-    match (a, b) {
-        (Null, _) | (_, Null) => None,
-        (Array(x), Array(y)) => {
-            // A length difference is definitive -- no element comparison can
-            // rescue it, so this is `false` and not `null`.
-            if x.len() != y.len() {
-                return Some(false);
-            }
-            let mut unknown = false;
-            for (xi, yi) in x.iter().zip(y.iter()) {
-                match cypher_equals(xi, yi) {
-                    Some(false) => return Some(false),
-                    None => unknown = true,
-                    Some(true) => {}
-                }
-            }
-            if unknown { None } else { Some(true) }
-        }
-        (Map(x), Map(y)) => {
-            // Differing key sets are definitive, for the same reason.
-            if x.len() != y.len() || !x.keys().all(|k| y.contains_key(k)) {
-                return Some(false);
-            }
-            let mut unknown = false;
-            for (k, xv) in x {
-                match cypher_equals(xv, &y[k]) {
-                    Some(false) => return Some(false),
-                    None => unknown = true,
-                    Some(true) => {}
-                }
-            }
-            if unknown { None } else { Some(true) }
-        }
-        // **A number equals a number across the two representations.**
-        // `1 = 1.0` is true in Cypher, and `PropertyValue`'s derived `PartialEq`
-        // compares variants, so it was answering false -- a wrong answer in the
-        // most ordinary comparison there is, and one that reads as a legitimate
-        // "these differ" (#860).
-        //
-        // Compared as integers rather than through `as f64`, so no bit is lost
-        // above 2^53: a float with a fractional part cannot equal an integer,
-        // and one without is exact.
-        (Integer(x), Float(y)) | (Float(y), Integer(x)) => Some(
-            y.is_finite()
-                && y.fract() == 0.0
-                && *y >= i64::MIN as f64
-                && *y <= i64::MAX as f64
-                && (*y as i64) == *x,
-        ),
-        _ => Some(a == b),
-    }
+    a.cypher_eq(b)
 }
 
 /// A hash-join key that pairs exactly when `cypher_equals` answers `Some(true)`.
@@ -2039,7 +1988,7 @@ fn exists_for_each_neighbor(
         }
         if let Some(props) = edge_props {
             if !store.has_edge(eid)
-                || !props.iter().all(|(k, v)| store.edge_property(eid, k).as_ref() == Some(v))
+                || !props.iter().all(|(k, v)| PropertyValue::matches_stored(store.edge_property(eid, k).as_ref(), v))
             {
                 return;
             }
@@ -3227,7 +3176,7 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
 /// purpose: over-rejecting a valid query is the worse failure.
 pub fn is_known_function(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.contains('.') || KNOWN_FUNCTIONS.contains(&lower.as_str())
+    lower.contains('.') || KNOWN_FUNCTIONS.contains(&lower.as_str()) || crate::udf::function(&lower).is_some()
 }
 
 
@@ -5289,6 +5238,11 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                 Value::Property(PropertyValue::Boolean(b)) => Ok(Value::Property(PropertyValue::String(b.to_string()))),
                 _ => Ok(Value::Null),
             }
+        }
+        // Last, so a built-in always wins; registering a built-in's name is
+        // refused anyway (LANG-10, #1674).
+        _ if crate::udf::function(name).is_some() => {
+            crate::udf::function(name).expect("checked").call(args)
         }
         _ => Err(ExecutionError::RuntimeError(format!(
             "Unknown function: `{name}`.{}",
@@ -9681,7 +9635,7 @@ impl ExpandOperator {
                 let props_ok = match store.get_node(target) {
                     Some(node) => target_props
                         .iter()
-                        .all(|(k, v)| store.node_property(node.id, k).as_ref() == Some(v)),
+                        .all(|(k, v)| PropertyValue::matches_stored(store.node_property(node.id, k).as_ref(), v)),
                     None => false,
                 };
                 if !props_ok {
@@ -10393,7 +10347,7 @@ impl VarLengthExpandOperator {
         }
         self.edge_properties
             .iter()
-            .all(|(k, v)| store.edge_property(eid, k).as_ref() == Some(v))
+            .all(|(k, v)| PropertyValue::matches_stored(store.edge_property(eid, k).as_ref(), v))
     }
 
     /// Is this segment's relationship variable already bound to a list?
@@ -10600,7 +10554,7 @@ impl VarLengthExpandOperator {
             if edge_properties.is_empty()
                 || edge_properties
                     .iter()
-                    .all(|(k, v)| store.edge_property(e, k).as_ref() == Some(v))
+                    .all(|(k, v)| PropertyValue::matches_stored(store.edge_property(e, k).as_ref(), v))
             {
                 visit(nb, e)
             }
@@ -11531,7 +11485,7 @@ impl VarLengthExpandOperator {
                     && self
                         .target_props
                         .iter()
-                        .all(|(k, v)| store.node_property(n.id, k).as_ref() == Some(v))
+                        .all(|(k, v)| PropertyValue::matches_stored(store.node_property(n.id, k).as_ref(), v))
             }
             None => false,
         }
@@ -19079,7 +19033,7 @@ impl PhysicalOperator for MatchMergeEdgeOperator {
                         existing_all.retain(|eid| {
                             properties
                                 .iter()
-                                .all(|(k, v)| store.edge_property(*eid, k).as_ref() == Some(v))
+                                .all(|(k, v)| PropertyValue::matches_stored(store.edge_property(*eid, k).as_ref(), v))
                         });
                     }
 
@@ -27065,7 +27019,7 @@ impl MergeOperator {
             props.is_empty()
                 || props
                     .iter()
-                    .all(|(k, v)| store.edge_property(eid, k).as_ref() == Some(v))
+                    .all(|(k, v)| PropertyValue::matches_stored(store.edge_property(eid, k).as_ref(), v))
         };
         let forward = store
             .get_outgoing_edge_targets(src)

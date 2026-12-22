@@ -245,6 +245,9 @@ struct ResultKey {
     /// `GraphStore::features`' generation: a `feature.get` answered before
     /// the latest materialization is not served after it (ML-07).
     features: u64,
+    /// The user-function registry's generation (LANG-10, #1674): an answer
+    /// computed before a function was replaced or removed is not served after.
+    udf: u64,
     /// The GraphRAG retrieval rules the answer was computed under (#2233), so
     /// one principal's retrieval is never served to another with fewer rules.
     rag_policy: Option<String>,
@@ -600,7 +603,9 @@ impl QueryEngine {
         dialect: crate::query::ast::Dialect,
         subgraph: Option<&executor::operator::SubgraphScopeRef>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, false);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, false)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let parse_started = std::time::Instant::now();
         let mut query = self.parse_to_run(query_str)?;
@@ -697,7 +702,9 @@ impl QueryEngine {
         sink: &mut dyn FnMut(&[String], Vec<executor::Record>) -> Result<(), String>,
         time_limit: Option<std::time::Duration>,
     ) -> Result<StreamedResult, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, false);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, false)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
 
@@ -797,6 +804,7 @@ impl QueryEngine {
             epoch: store.epoch(),
             projections: store.graph_projections.generation(),
             features: store.features.generation(),
+            udf: crate::udf::generation(),
             rag_policy: executor::rag_policy::active_fingerprint(),
         };
 
@@ -826,6 +834,7 @@ impl QueryEngine {
         if store.epoch() == key.epoch
             && store.graph_projections.generation() == key.projections
             && store.features.generation() == key.features
+            && crate::udf::generation() == key.udf
         {
             self.insert_with_budget(key, batch.clone());
         }
@@ -962,7 +971,9 @@ impl QueryEngine {
         params: &BoundParams,
         time_limit: Option<std::time::Duration>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, true);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, true)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
         let deadline = self.deadline(time_limit);
