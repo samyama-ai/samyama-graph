@@ -1134,3 +1134,127 @@ fn the_byte_budget_counts_a_separator_for_every_row() {
     assert_eq!(out["truncated_by"], "inline_budget_bytes");
 }
 
+
+// ---- agent_optimizer_compile (#2131) ---------------------------------------
+
+/// A graph with agent memory: 40 judged, attested runs over two kinds of
+/// question, each with its own tool plan, written as the executor and
+/// `record_outcome` would.
+fn agent_graph() -> (GraphStore, QueryEngine) {
+    use crate::agent::memory_labels::{AGENT_QUESTION, AGENT_TOOL};
+    use crate::graph::{Label, PropertyMap};
+    let mut s = GraphStore::new();
+    let tool = |s: &mut GraphStore, name: &str| {
+        let mut p = PropertyMap::new();
+        p.insert("tid".into(), PropertyValue::String(name.into()));
+        s.create_node_with_properties("default", vec![Label::new(AGENT_TOOL)], p)
+    };
+    let (graph_query, lookup, vector) = (tool(&mut s, "graph_query"), tool(&mut s, "lookup"), tool(&mut s, "vector_search"));
+    for i in 0..40 {
+        let (text, plan) = if i % 2 == 0 {
+            (format!("which doctors treat patient {i}"), vec![graph_query, lookup])
+        } else {
+            (format!("papers similar to abstract {i}"), vec![vector])
+        };
+        let mut p = PropertyMap::new();
+        p.insert("qid".into(), PropertyValue::String(format!("q{i}")));
+        p.insert("text".into(), PropertyValue::String(text));
+        let q = s.create_node_with_properties("default", vec![Label::new(AGENT_QUESTION)], p);
+        for (slot, t) in plan.into_iter().enumerate() {
+            let mut e = PropertyMap::new();
+            e.insert("slot".into(), PropertyValue::Integer(slot as i64));
+            e.insert("trace_id".into(), PropertyValue::String(format!("t{i}")));
+            e.insert("token_cost".into(), PropertyValue::Integer(20));
+            e.insert("reward".into(), PropertyValue::Float(1.0));
+            e.insert("used".into(), PropertyValue::Boolean(true));
+            e.insert("attested".into(), PropertyValue::Boolean(true));
+            s.create_edge_with_properties(q, t, "USED_TOOL", e).unwrap();
+        }
+    }
+    (s, QueryEngine::new())
+}
+
+fn tool_names(s: &McpServer, store: &GraphStore, engine: &QueryEngine) -> Vec<String> {
+    rpc(s, store, engine, "tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn the_compile_preview_is_only_on_a_graph_with_agent_memory() {
+    let (store, engine) = graph();
+    for mode in [ToolMode::Progressive, ToolMode::Eager] {
+        assert!(!tool_names(&with_mode(mode), &store, &engine).iter().any(|n| n == AGENT_COMPILE), "{mode:?}");
+    }
+    let r = rpc(&progressive(), &store, &engine, "tools/call", json!({"name": AGENT_COMPILE, "arguments": {"signature_id": "s"}}));
+    assert_eq!(r["error"]["code"], INVALID_PARAMS, "not a tool on this graph: {r}");
+
+    let (agent, engine) = agent_graph();
+    for mode in [ToolMode::Progressive, ToolMode::Eager] {
+        assert!(tool_names(&with_mode(mode), &agent, &engine).iter().any(|n| n == AGENT_COMPILE), "{mode:?}");
+    }
+    let def = rpc(&progressive(), &agent, &engine, "tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == AGENT_COMPILE)
+        .cloned()
+        .unwrap();
+    assert_eq!(def["annotations"]["readOnlyHint"], true);
+    assert_eq!(def["annotations"]["destructiveHint"], false);
+
+    // Lazy: not listed up front, found by a search, then callable.
+    let lazy = with_mode(ToolMode::Lazy);
+    assert!(!tool_names(&lazy, &agent, &engine).iter().any(|n| n == AGENT_COMPILE));
+    let (_, found) = call(&lazy, &agent, &engine, LAZY_SEARCH, json!({"intent_query": "compile agent examples"}));
+    assert!(found["matches"].as_array().unwrap().iter().any(|m| m["name"] == AGENT_COMPILE), "{found}");
+}
+
+#[test]
+fn the_compile_preview_is_what_compile_keeps_and_writes_nothing() {
+    let (mut store, engine) = agent_graph();
+    let before = (store.node_count(), store.edge_count(), store.epoch());
+    let (err, preview) = call(&progressive(), &store, &engine, AGENT_COMPILE, json!({"signature_id": "plan_tools", "k_max": 3}));
+    assert!(!err, "{preview}");
+    assert_eq!((store.node_count(), store.edge_count(), store.epoch()), before, "a preview writes nothing");
+    assert_eq!(preview["persisted"], false);
+    assert!(preview["compiled_score"].as_f64().unwrap() > preview["baseline_score"].as_f64().unwrap(), "{preview}");
+    assert!(preview["lift"].as_f64().unwrap() > 0.0);
+    assert!(!preview["demos"].as_array().unwrap().is_empty());
+    assert_eq!(preview["to_keep"]["params"]["signature_id"], "plan_tools");
+
+    // Running the statement it hands back keeps exactly what it previewed.
+    let kept = engine
+        .execute_mut(
+            "CALL agent.optimizer.compile('plan_tools', {k_max: 3}) YIELD version_hash, compiled_score, k RETURN version_hash, compiled_score, k",
+            &mut store,
+            "default",
+        )
+        .unwrap();
+    let row = &crate::snapshot::results::rows_json(&kept)[0];
+    assert_eq!(row["version_hash"], preview["version_hash"]);
+    assert_eq!(row["compiled_score"], preview["compiled_score"]);
+    assert_eq!(row["k"], preview["k"]);
+}
+
+#[test]
+fn the_compile_preview_refuses_bad_arguments_by_name() {
+    let (store, engine) = agent_graph();
+    let s = progressive();
+    for (args, says) in [
+        (json!({}), "signature_id is required"),
+        (json!({"signature_id": 3}), "signature_id must be a string"),
+        (json!({"signature_id": "s", "val_fraction": 2}), "val_fraction must be between 0 and 1"),
+        (json!({"signature_id": "s", "k_max": 0}), "k_max must be 1 to"),
+        (json!({"signature_id": "s", "k_max": -1}), "k_max must be at least 1"),
+        (json!({"signature_id": "s", "budget_tokens": 0}), "budget_tokens must be at least 1"),
+        (json!({"signature_id": "s", "min_reward": "high"}), "min_reward must be a number"),
+    ] {
+        let (err, text) = call(&s, &store, &engine, AGENT_COMPILE, args.clone());
+        assert!(err, "{args} was accepted");
+        assert!(text.as_str().unwrap().contains(says), "{args}: {text}");
+    }
+}

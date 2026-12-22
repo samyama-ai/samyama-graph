@@ -106,6 +106,7 @@ The meta-tools, which every mode reaches (`lazy` once they are found):
 | `graph_run_algorithm(algorithm, config \| args)` | a read-only algorithm from the engine's catalogue (`GET /api/algorithms/catalog`), e.g. `algo.pageRank` with `{iterations: 20}`; `config` or `args`, not both | the catalogue's defaults |
 | `samyama_read_resource(uri)` | reads a `samyama://` [resource](#resources): the next page of a cut answer, a node, its provenance, one label's schema. For clients that do not read MCP resources themselves. | a page is at most `max_rows` rows (100 with `limit`) and the byte budget |
 | `graph_invoke_catalog_query(entry_id, params)` | a catalogued question by id; only listed when `--catalog` is given | |
+| `agent_optimizer_compile(signature_id, instruction, val_fraction, budget_tokens, min_reward, k_max)` | a **preview** of `CALL agent.optimizer.compile` (#2131): the example set and selection weights that best predict the attested tool plans of held-out agent runs, the score before and after (`baseline_score`, `compiled_score`, `lift`), the examples, and `to_keep` -- the statement and parameters that would keep it as a `:PromptVersion`. Writes nothing: keeping it is a write, which no tool here does. Only listed on a graph with agent memory (`:AgentQuestion` nodes), so an ordinary graph's tool list does not grow. | the procedure's: `val_fraction` 0.25, `min_reward` 0.7, `k_max` 5 (at most 50); at most 20 examples listed, with `demos_total` |
 
 Every tool declares MCP's annotations as read-only, not destructive,
 idempotent and closed-world.

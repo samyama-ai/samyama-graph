@@ -212,6 +212,13 @@ pub const LAZY_SEARCH: &str = "samyama_search_tools";
 /// MCP resources themselves; how a cut answer's further pages are reached.
 pub const READ_RESOURCE: &str = "samyama_read_resource";
 
+/// The teleprompter's compile, as a preview (#2131): listed only on a graph
+/// with agent memory, and like every tool here it writes nothing.
+pub const AGENT_COMPILE: &str = "agent_optimizer_compile";
+
+/// The most examples an `agent_optimizer_compile` answer lists.
+pub const MAX_COMPILE_DEMOS_SHOWN: usize = 20;
+
 /// What one client has been shown. Over stdio there is one per process; over
 /// HTTP one per `Mcp-Session-Id`. The mode is fixed at the first message, so
 /// the list a client was given does not change shape under it, and in `lazy`
@@ -624,12 +631,38 @@ impl McpServer {
             .collect()
     }
 
+    /// The tools that exist only on a graph with agent memory: the
+    /// teleprompter's compile preview (#2131). An ordinary graph does not pay
+    /// for its schema in every turn's tool list.
+    fn agent_definitions(store: &GraphStore) -> Vec<J> {
+        if store.label_node_count(&crate::graph::Label::new(crate::agent::memory_labels::AGENT_QUESTION)) == 0 {
+            return Vec::new();
+        }
+        vec![json!({"name": AGENT_COMPILE, "title": "Compile agent examples (preview)",
+            "description": "Preview what CALL agent.optimizer.compile would keep for a signature: the example set and selection weights that best predict the attested tool plans of held-out agent runs, with the score before and after. Reads the agent memory; writes nothing.",
+            "inputSchema": {"type": "object", "required": ["signature_id"], "properties": {
+                "signature_id": {"type": "string", "description": "the signature the prompt is for"},
+                "instruction": {"type": "string", "description": "the instruction kept with the version"},
+                "val_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "description": "share of runs held out for validation; default 0.25"},
+                "budget_tokens": {"type": "integer", "minimum": 1, "description": "most example tokens per question, on average"},
+                "min_reward": {"type": "number", "minimum": 0, "maximum": 1, "description": "least reward a run needs; default 0.7"},
+                "k_max": {"type": "integer", "minimum": 1, "maximum": crate::agent::optimizer::MAX_DEMOS, "description": "largest number of examples tried; default 5"}}},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}})]
+    }
+
+    /// The meta-tools and the agent tools this graph has.
+    fn all_definitions(&self, store: &GraphStore) -> Vec<J> {
+        let mut tools = self.tool_definitions();
+        tools.extend(Self::agent_definitions(store));
+        tools
+    }
+
     /// What `tools/list` shows a session in `mode`.
     pub fn listed_tools(&self, mode: ToolMode, session: &Session, store: &GraphStore) -> Vec<J> {
         match mode {
-            ToolMode::Progressive => self.tool_definitions(),
+            ToolMode::Progressive => self.all_definitions(store),
             ToolMode::Eager => {
-                let mut tools = self.tool_definitions();
+                let mut tools = self.all_definitions(store);
                 tools.extend(Self::generated_definitions(store));
                 tools
             }
@@ -637,7 +670,7 @@ impl McpServer {
                 // The entry points, always: search, and reading a resource,
                 // which is how a cut answer's further pages are reached.
                 let mut tools = vec![Self::lazy_search_definition()];
-                tools.extend(self.tool_definitions().into_iter().filter(|t| {
+                tools.extend(self.all_definitions(store).into_iter().filter(|t| {
                     t["name"].as_str().is_some_and(|n| n == READ_RESOURCE || session.active.contains(n))
                 }));
                 tools
@@ -662,7 +695,7 @@ impl McpServer {
             return Err((INVALID_PARAMS, "arguments must be an object".into()));
         }
         let mode = self.session_mode(session, store);
-        let meta = self.tool_definitions().iter().any(|t| t["name"] == name);
+        let meta = self.all_definitions(store).iter().any(|t| t["name"] == name);
         let unknown = || Err((INVALID_PARAMS, format!("unknown tool: {name}")));
         let mut changed = false;
         // Which names this session may call: what its mode lists, and in lazy
@@ -729,6 +762,7 @@ impl McpServer {
             "graph_hybrid_search" => self.hybrid_search(args, store, engine),
             "graph_run_algorithm" => self.run_algorithm(args, store, engine),
             READ_RESOURCE => self.read_resource_tool(args, session, store, engine),
+            AGENT_COMPILE => compile_preview(args, store),
             "graph_invoke_catalog_query" if self.config.catalog.is_some() => {
                 self.invoke_catalog_query(args, store)
             }
@@ -758,7 +792,7 @@ impl McpServer {
             return Err(format!("intent_query is {chars} characters; at most {MAX_INTENT_CHARS}").into());
         }
         let k = int_arg(args, "k")?.unwrap_or(DEFAULT_SEARCH_K).clamp(1, MAX_SEARCH_K) as usize;
-        let mut tools = self.tool_definitions();
+        let mut tools = self.all_definitions(store);
         if mode == ToolMode::Eager {
             tools.extend(Self::generated_definitions(store));
         }
@@ -1296,6 +1330,81 @@ fn props_json<'a>(
         .map(|(k, v)| (k, prop_value_json(v, is_indexed_vec(k), opts)))
         .collect();
     sorted.into_iter().map(|(k, v)| (k.clone(), v)).collect()
+}
+
+/// `agent_optimizer_compile`: [`crate::agent::optimizer::compile_plan`],
+/// which reads only, with the arguments `CALL agent.optimizer.compile` takes,
+/// and the call that would keep the result.
+fn compile_preview(args: &J, store: &GraphStore) -> ToolResult {
+    use crate::agent::optimizer::{compile_plan, CompileParams, PlanMatch};
+    let signature_id = str_arg(args, "signature_id")?.ok_or("signature_id is required")?;
+    let mut p = CompileParams { signature_id, ..CompileParams::default() };
+    p.instruction = str_arg(args, "instruction")?;
+    if let Some(v) = num_arg(args, "val_fraction")? {
+        p.val_fraction = v;
+    }
+    if let Some(v) = num_arg(args, "min_reward")? {
+        p.min_reward = v;
+    }
+    if let Some(v) = int_arg(args, "budget_tokens")? {
+        p.budget_tokens = Some(u64::try_from(v).ok().filter(|v| *v >= 1).ok_or("budget_tokens must be at least 1")?);
+    }
+    if let Some(v) = int_arg(args, "k_max")? {
+        p.k_max = usize::try_from(v).map_err(|_| "k_max must be at least 1")?;
+    }
+    let plan = compile_plan(store, &p, &PlanMatch).map_err(ToolError)?;
+    let demos: Vec<J> = plan
+        .demos
+        .iter()
+        .take(MAX_COMPILE_DEMOS_SHOWN)
+        .map(|d| json!({"question_id": d.question_id, "trace_id": d.trace_id, "question": d.question,
+                        "tools": d.tools, "reward": d.reward}))
+        .collect();
+    let mut options = Map::new();
+    for (key, value) in [
+        ("val_fraction", json!(p.val_fraction)),
+        ("min_reward", json!(p.min_reward)),
+        ("k_max", json!(p.k_max)),
+    ] {
+        options.insert(key.into(), value);
+    }
+    if let Some(b) = p.budget_tokens {
+        options.insert("budget_tokens".into(), json!(b));
+    }
+    if let Some(i) = &p.instruction {
+        options.insert("instruction".into(), json!(i));
+    }
+    Ok(json!({
+        "persisted": false,
+        "version_hash": plan.version_hash,
+        "baseline_score": plan.baseline_score,
+        "compiled_score": plan.compiled_score,
+        "lift": plan.compiled_score - plan.baseline_score,
+        "mean_tokens": plan.mean_tokens,
+        "k": plan.k,
+        "weights": {"similarity": plan.weights.similarity, "reward": plan.weights.reward,
+                    "token_cost": plan.weights.token_cost, "coverage": plan.weights.coverage},
+        "train_runs": plan.train_runs,
+        "val_runs": plan.val_runs,
+        "candidates_tried": plan.candidates_tried,
+        "demos": demos,
+        "demos_total": plan.demos.len(),
+        // Keeping it is a write, which no tool here does: the statement to
+        // run on a write path, with the same arguments.
+        "to_keep": {"cypher": "CALL agent.optimizer.compile($signature_id, $options)",
+                    "params": {"signature_id": p.signature_id, "options": options}},
+    }))
+}
+
+fn num_arg(args: &J, name: &str) -> Result<Option<f64>, ToolError> {
+    match args.get(name) {
+        None | Some(J::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(Some)
+            .ok_or_else(|| ToolError(format!("{name} must be a number"))),
+    }
 }
 
 fn str_arg(args: &J, name: &str) -> Result<Option<String>, ToolError> {
