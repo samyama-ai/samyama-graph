@@ -714,11 +714,12 @@ impl PathSelector {
     /// depth zero and can never reach it again, so the `(v, v)` pair a cycle
     /// produces was lost. `(source, 0)` and `(source, min_hops)` are different states.
     ///
-    /// `ALL SHORTEST` is excluded. It wants *every* minimum-length walk and this
-    /// search keeps one, so answering from it would be a wrong answer rather than a
-    /// different legal choice.
+    /// `ALL SHORTEST` is also answered (#2596): Bellman-Optimal Tropical-Counting
+    /// Semiring BFS over product states `(node, q)` expands each state once at its
+    /// minimum depth, finding all shortest walks without enumerating non-shortest
+    /// candidates. Only `ALL` remains unbounded under `WALK`.
     pub fn bounds_an_unbounded_search(self) -> bool {
-        self.is_single()
+        !matches!(self, PathSelector::All)
     }
 }
 
