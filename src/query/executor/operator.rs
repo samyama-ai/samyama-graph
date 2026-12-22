@@ -16873,6 +16873,7 @@ impl PhysicalOperator for CreateNodeOperator {
                 // created with `Label("")` (#625).
                 // Refused before the node exists, not after it fails to persist: a
                 // quota breach is a rejected write, not a durability failure (#1483).
+                store.check_reference_labels(labels.iter()).map_err(write_error)?;
                 store.admit_node().map_err(write_error)?;
                 let node_id = store.create_node_with_labels(labels.iter().cloned());
 
@@ -18713,6 +18714,7 @@ impl PhysicalOperator for MatchCreateEdgeOperator {
                     }
                     // Refused before the node exists, not after it fails to persist: a
                     // quota breach is a rejected write, not a durability failure (#1483).
+                    store.check_reference_labels(labels.iter()).map_err(write_error)?;
                     store.admit_node().map_err(write_error)?;
                     let node_id = store.create_node_with_labels(labels.iter().cloned());
                     for (key, value) in properties.iter().chain(evaluated.iter()) {
@@ -18953,6 +18955,7 @@ impl MatchMergeEdgeOperator {
                     // Setting null removes the property (#874).
                     match val {
                         Value::Property(PropertyValue::Null) | Value::Null => {
+                            store.check_reference_edge(*edge_id).map_err(write_error)?;
                             store.remove_edge_property(*edge_id, prop);
                         }
                         Value::Property(pv) => {
@@ -25439,6 +25442,16 @@ impl PhysicalOperator for DeleteOperator {
                 let value = eval_expression(target, &record, store)?;
                 Self::collect_entities(&value, &mut nodes, &mut edges);
             }
+            // Reference data (#2217) is refused before anything is deleted:
+            // the deletes below ignore their errors, so a refusal found half
+            // way would leave a DETACH DELETE that cut the local links and
+            // kept the node.
+            for &edge_id in &edges {
+                store.check_reference_edge(edge_id).map_err(write_error)?;
+            }
+            for &node_id in &nodes {
+                store.check_reference_node(node_id).map_err(write_error)?;
+            }
             // Edges first: deleting a node may take its edges with it, and an
             // edge id that has already gone is not an error worth reporting.
             for edge_id in edges {
@@ -25566,6 +25579,7 @@ fn apply_entity_assignment(
             if !merge {
                 for key in store.node_properties_full(id).keys().cloned().collect::<Vec<_>>() {
                     if !incoming.contains_key(&key) {
+                        store.check_reference_node(id).map_err(write_error)?;
                         store.remove_node_property(id, &key);
                     }
                 }
@@ -25585,6 +25599,7 @@ fn apply_entity_assignment(
                     .unwrap_or_default();
                 for key in existing {
                     if !incoming.contains_key(&key) {
+                        store.check_reference_edge(id).map_err(write_error)?;
                         store.remove_edge_property(id, &key);
                     }
                 }
@@ -25821,6 +25836,7 @@ impl PhysicalOperator for SetPropertyOperator {
                     match node_val {
                         Value::NodeRef(id) | Value::Node(id, _) => {
                             if remove {
+                                store.check_reference_node(*id).map_err(write_error)?;
                                 store.remove_node_property(*id, prop);
                             } else {
                                 store.set_node_property(tenant_id, *id, prop.clone(), val.clone())
@@ -25829,6 +25845,7 @@ impl PhysicalOperator for SetPropertyOperator {
                         }
                         Value::EdgeRef(id, ..) | Value::Edge(id, _) => {
                             if remove {
+                                store.check_reference_edge(*id).map_err(write_error)?;
                                 store.remove_edge_property(*id, prop);
                             } else {
                                 store
@@ -25984,10 +26001,12 @@ impl PhysicalOperator for RemovePropertyOperator {
                     match node_val {
                         Value::NodeRef(id) | Value::Node(id, _) => {
                             let id = *id;
+                            store.check_reference_node(id).map_err(write_error)?;
                             store.remove_node_property(id, prop);
                         }
                         Value::EdgeRef(id, ..) | Value::Edge(id, _) => {
                             let id = *id;
+                            store.check_reference_edge(id).map_err(write_error)?;
                             store.remove_edge_property(id, prop);
                         }
                         _ => {}
@@ -26901,6 +26920,7 @@ impl MergeOperator {
             // node a label the query never wrote (#625).
             // Refused before the node exists, not after it fails to persist: a
             // quota breach is a rejected write, not a durability failure (#1483).
+            store.check_reference_labels(np.labels.iter()).map_err(write_error)?;
             store.admit_node().map_err(write_error)?;
             let node_id = store.create_node_with_labels(np.labels.iter().cloned());
             if let Some(required) = node_props[i].as_ref() {
@@ -27054,6 +27074,7 @@ impl MergeOperator {
                     // rule the plain `SET` clause follows.
                     match val {
                         Value::Property(PropertyValue::Null) | Value::Null => {
+                            store.check_reference_node(node_id).map_err(write_error)?;
                             store.remove_node_property(node_id, prop);
                         }
                         Value::Property(pv) => {
@@ -27205,6 +27226,7 @@ impl PhysicalOperator for MergeOperator {
         } else {
             // Refused before the node exists, not after it fails to persist: a
             // quota breach is a rejected write, not a durability failure (#1483).
+            store.check_reference_labels(labels.iter()).map_err(write_error)?;
             store.admit_node().map_err(write_error)?;
             node_id = store.create_node_with_labels(labels.iter().cloned());
 

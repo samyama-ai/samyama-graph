@@ -21,6 +21,11 @@
 //! The snapshot is read and checked whole before this runs (the caller imports
 //! it into a scratch store), and the change runs in `GraphStore::atomically`:
 //! a reader sees the old reference data or the new, never a mix.
+//!
+//! Afterwards the snapshot's labels are the graph's reference labels: their
+//! nodes, and the relationships between them, are read-only to local writes
+//! (`GraphStore::check_reference_node`) until the next replace. A label the
+//! next snapshot no longer uses is local data again.
 
 use std::collections::{HashMap, HashSet};
 
@@ -103,7 +108,18 @@ fn index_by_key(
 
 /// Replace the reference data in `store` with `incoming`'s, matching nodes on
 /// `key`. Nothing changes when this returns `Err`.
+///
+/// The one local writer allowed to change reference data, and the one that
+/// says which labels are reference data from now on: the snapshot's.
 pub fn replace_reference(
+    store: &mut GraphStore,
+    incoming: &GraphStore,
+    key: &str,
+) -> Result<ReplaceStats, String> {
+    store.with_reference_unlocked(|store| replace_unlocked(store, incoming, key))
+}
+
+fn replace_unlocked(
     store: &mut GraphStore,
     incoming: &GraphStore,
     key: &str,
@@ -215,6 +231,7 @@ pub fn replace_reference(
                 .map_err(|e| e.to_string())?;
             stats.edges_added += 1;
         }
+        s.set_reference_labels(labels.clone());
         Ok(stats)
     })
 }

@@ -138,6 +138,13 @@ pub enum IndexDefinition {
     /// (#2176). A record of its own beside `UniqueConstraint`, not a field on
     /// it, for the bincode reason `VectorParams` gives; last for the same one.
     UniqueConstraintUpsert { label: String, property: String },
+    /// A label whose nodes are reference data a hub sent down (#2217): read-only
+    /// to local writes, changed only by the next replace import. Not an index,
+    /// but a rule that must survive a restart, as a unique constraint does: one
+    /// that did not would let local writes change the hub's data after a
+    /// reboot. Last, for the reasons `VectorParams` is: after
+    /// `UniqueConstraintUpsert`, which `dev` added first.
+    ReferenceLabel { label: String },
 }
 
 /// Every index declaration a tenant has, as one record.
