@@ -194,6 +194,292 @@ impl ParseError {
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
+/// Refuse a keyword run into the word after it: `RETURNtoFloat(a)`, `n ASx`,
+/// `LIMIT10` (#2359).
+///
+/// The grammar matches each keyword as a literal and then skips whitespace, so
+/// it read `RETURNtoFloat(a)` as `RETURN toFloat(a)`. A whole-word check on
+/// every keyword in the grammar fixed that but cost a fifth of the parse
+/// (PERF-18, `parse/match_where_return` +20%): the parser tries many clauses
+/// at each position, and each try ran the check. This asks once, after the
+/// parse: does any token start in the middle of a word? A real identifier is
+/// one token from end to end, so only a keyword glued to what follows starts a
+/// token between two word characters.
+///
+/// Two keywords glued together -- `ORDERBY`, `DETACHDELETE`, `UNIONALL` --
+/// start no token between them, so the rules that open with fixed keywords
+/// also have those opening words checked as whole words (`opening_keywords`).
+/// That runs only when such a rule matched, not on every attempt.
+///
+/// Walking every token is itself a few percent of a parse, so the walk runs
+/// only when `may_glue_keyword` finds a word that could hide a glued keyword.
+fn reject_glued_keyword(
+    input: &str,
+    pairs: &pest::iterators::Pairs<Rule>,
+) -> Result<(), pest::error::Error<Rule>> {
+    if !may_glue_keyword(input) {
+        return Ok(());
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = input.as_bytes();
+    for pair in pairs.clone().flatten() {
+        if let Some(openings) = opening_keywords(pair.as_rule()) {
+            let text = pair.as_str();
+            if text.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !openings.iter().any(|words| opens_with_words(text, words))
+            {
+                let end = text.bytes().position(|b| !word(b)).unwrap_or(text.len());
+                let message = format!(
+                    "`{}` runs keywords together; expected `{}`",
+                    &text[..end],
+                    openings[0].join(" "),
+                );
+                return Err(pest::error::Error::new_from_pos(
+                    pest::error::ErrorVariant::CustomError { message },
+                    pair.as_span().start_pos(),
+                ));
+            }
+        }
+        let at = pair.as_span().start();
+        if at == 0 || at >= bytes.len() || !word(bytes[at - 1]) || !word(bytes[at]) {
+            continue;
+        }
+        let from = bytes[..at]
+            .iter()
+            .rposition(|&b| !word(b))
+            .map_or(0, |i| i + 1);
+        let to = bytes[at..]
+            .iter()
+            .position(|&b| !word(b))
+            .map_or(bytes.len(), |i| at + i);
+        let message = format!(
+            "`{}` runs the keyword `{}` into the word after it; put a space after `{}`",
+            &input[from..to],
+            &input[from..at],
+            &input[from..at],
+        );
+        return Err(pest::error::Error::new_from_pos(
+            pest::error::ErrorVariant::CustomError { message },
+            pair.as_span().start_pos(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `input` has a word a keyword could be glued into (#2359): one that
+/// opens with a grammar keyword and goes on (`RETURNtoFloat`, `ORDERBY`), or a
+/// number with letters after it (`10RETURN`). Only a keyword or a number can
+/// end a token inside a word, since every other token that starts with a word
+/// character takes the whole word, so a query with neither cannot have one.
+///
+/// It may say yes to a plain identifier (`asOf` opens with `AS`); the full
+/// check then decides.
+fn may_glue_keyword(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let class = WORD_CLASS[usize::from(bytes[i])];
+        i += 1;
+        if class == NOT_WORD {
+            continue;
+        }
+        if class == DIGIT {
+            while i < bytes.len() {
+                match WORD_CLASS[usize::from(bytes[i])] {
+                    NOT_WORD => break,
+                    DIGIT => i += 1,
+                    _ => return true,
+                }
+            }
+            continue;
+        }
+        // Walk the keyword trie along the word. A keyword that ends with
+        // more of the word still to come is a keyword glued to the rest; one
+        // that is the whole word is not.
+        let mut node = usize::from(KEYWORD_TRIE.next[0][usize::from(class - LETTER)]);
+        while i < bytes.len() {
+            let class = WORD_CLASS[usize::from(bytes[i])];
+            if class == NOT_WORD {
+                break;
+            }
+            if node != 0 {
+                if KEYWORD_TRIE.ends[node] {
+                    return true;
+                }
+                node = if class == DIGIT {
+                    0
+                } else {
+                    usize::from(KEYWORD_TRIE.next[node][usize::from(class - LETTER)])
+                };
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+const NOT_WORD: u8 = 0;
+const DIGIT: u8 = 1;
+/// `LETTER + slot` for a letter (slot 0..=25) or `_` (slot 26), as in the trie.
+const LETTER: u8 = 2;
+
+/// Each byte's class for `may_glue_keyword`: one table load per byte, which
+/// is what keeps the scan inside the PERF-18 budget.
+static WORD_CLASS: [u8; 256] = {
+    let mut table = [NOT_WORD; 256];
+    let mut b = 0;
+    while b < 256 {
+        table[b] = match b as u8 {
+            b'0'..=b'9' => DIGIT,
+            b'A'..=b'Z' => LETTER + (b as u8 - b'A'),
+            b'a'..=b'z' => LETTER + (b as u8 - b'a'),
+            b'_' => LETTER + 26,
+            _ => NOT_WORD,
+        };
+        b += 1;
+    }
+    table
+};
+
+/// The grammar's keywords as a trie over upper-case letters and `_`, built at
+/// compile time from `cypher.pest`, so a keyword added to the grammar is
+/// covered without a list to keep in step.
+///
+/// A keyword written as `^"OR" ~ !(ASCII_ALPHANUMERIC | "_")` already refuses
+/// to end inside a word, so it is in the trie but not marked as an end: that
+/// keeps `ORDER` and `INDEX` from looking glued. One-letter literals (`"e"` in
+/// a float, `"x"` in a hex integer, `"_"`) only follow digits, which the
+/// number rule above covers.
+struct KeywordTrie<const N: usize> {
+    next: [[u16; 27]; N],
+    ends: [bool; N],
+    len: usize,
+}
+
+const CYPHER_GRAMMAR: &[u8] = include_bytes!("cypher.pest");
+const KEYWORD_TRIE_LEN: usize = keyword_trie::<4096>(CYPHER_GRAMMAR).len;
+static KEYWORD_TRIE: KeywordTrie<KEYWORD_TRIE_LEN> = keyword_trie(CYPHER_GRAMMAR);
+
+const fn bytes_at(g: &[u8], i: usize, pat: &[u8]) -> bool {
+    if i + pat.len() > g.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < pat.len() {
+        if g[i + k] != pat[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+const fn keyword_trie<const N: usize>(g: &[u8]) -> KeywordTrie<N> {
+    const GUARD: &[u8] = b" ~ !(ASCII_ALPHANUMERIC | \"_\")";
+    let mut next = [[0u16; 27]; N];
+    let mut ends = [false; N];
+    let mut len = 1;
+    let mut i = 0;
+    while i < g.len() {
+        if bytes_at(g, i, b"//") {
+            while i < g.len() && g[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if g[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        let mut letters = true;
+        while g[j] != b'"' {
+            if g[j] == b'\\' {
+                letters = false;
+                j += 1;
+            } else if !(g[j].is_ascii_alphabetic() || g[j] == b'_') {
+                letters = false;
+            }
+            j += 1;
+        }
+        if letters && j - start >= 2 {
+            let mut node = 0;
+            let mut k = start;
+            while k < j {
+                let slot = if g[k] == b'_' {
+                    26
+                } else {
+                    (g[k].to_ascii_uppercase() - b'A') as usize
+                };
+                if next[node][slot] == 0 {
+                    next[node][slot] = len as u16;
+                    len += 1;
+                }
+                node = next[node][slot] as usize;
+                k += 1;
+            }
+            if !bytes_at(g, j + 1, GUARD) {
+                ends[node] = true;
+            }
+        }
+        i = j + 1;
+    }
+    KeywordTrie { next, ends, len }
+}
+
+/// The keyword sequences a rule can open with, longest first, for the rules
+/// whose opening keywords are followed by another keyword rather than by a
+/// token of their own (#2359).
+fn opening_keywords(rule: Rule) -> Option<&'static [&'static [&'static str]]> {
+    Some(match rule {
+        Rule::order_by_clause => &[&["ORDER", "BY"]],
+        Rule::optional_match_clause => &[&["OPTIONAL", "MATCH"]],
+        Rule::delete_clause => &[&["DETACH", "DELETE"], &["DELETE"]],
+        Rule::union_clause => &[&["UNION", "ALL"], &["UNION"]],
+        Rule::on_create_set => &[&["ON", "CREATE", "SET"]],
+        Rule::on_match_set => &[&["ON", "MATCH", "SET"]],
+        Rule::sgi_group_by => &[&["GROUP", "BY"]],
+        Rule::as_of_clause => &[&["AS", "OF"]],
+        Rule::comparison_op => &[&["STARTS", "WITH"], &["ENDS", "WITH"], &["CONTAINS"]],
+        Rule::load_csv_clause => &[&["LOAD", "CSV"]],
+        Rule::load_parquet_clause => &[&["LOAD", "PARQUET"]],
+        Rule::create_vector_index_stmt
+        | Rule::create_index_stmt
+        | Rule::create_point_index_stmt
+        | Rule::create_hierarchy_index_stmt
+        | Rule::create_structure_index_stmt
+        | Rule::create_graph_projection_stmt
+        | Rule::create_fulltext_index_stmt
+        | Rule::create_constraint_stmt => &[&["CREATE"]],
+        _ => return None,
+    })
+}
+
+/// Whether `text` opens with `words`, each a whole word, separated only by
+/// whitespace.
+fn opens_with_words(text: &str, words: &[&str]) -> bool {
+    let mut rest = text;
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            let trimmed = rest.trim_start();
+            if trimmed.len() == rest.len() {
+                return false;
+            }
+            rest = trimmed;
+        }
+        let end = rest
+            .bytes()
+            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+            .unwrap_or(rest.len());
+        if !rest[..end].eq_ignore_ascii_case(w) {
+            return false;
+        }
+        rest = &rest[end..];
+    }
+    true
+}
+
 /// Parse a Cypher query string into an AST
 /// Parse a query as a flat, ordered clause sequence.
 ///
@@ -206,6 +492,7 @@ fn parse_clause_pipeline(input: &str) -> ParseResult<Query> {
     use crate::query::ast::Clause;
 
     let pairs = CypherParser::parse(Rule::pipeline_query, input)?;
+    reject_glued_keyword(input, &pairs)?;
     let mut query = Query::new();
     query.needs_clause_pipeline = true;
 
@@ -528,43 +815,126 @@ pub fn nesting_limit() -> usize {
         .unwrap_or(MAX_NESTING_DEPTH)
 }
 
-/// The nesting depth of `(`, `[` and `{` in `input`, ignoring bracket
-/// characters inside string literals.
+/// What a scan of `input`'s brackets found: how deep they nest, and how many
+/// were opened and never closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BracketScan {
+    /// Deepest simultaneous nesting of `(`, `[` and `{`.
+    pub(crate) max_depth: usize,
+    /// Brackets still open at the end of the input.
+    pub(crate) unclosed: usize,
+    /// The innermost bracket left open, and its byte offset: the one a closer
+    /// was expected for next.
+    pub(crate) innermost_open: Option<(char, usize)>,
+}
+
+/// Scan `input`'s brackets, ignoring those inside string literals and comments.
 ///
 /// Iterative on purpose. A recursive depth check would be the defect it exists
 /// to prevent.
 ///
 /// String awareness is not decoration: `RETURN '((((...'` is a perfectly good
-/// query whose brackets are data, and counting them would refuse it.
-fn max_nesting_depth(input: &str) -> usize {
+/// query whose brackets are data, and counting them would refuse it. The same
+/// goes for comments -- `// TODO: handle [x` is a comment, not a bracket -- and
+/// the grammar has both forms (`COMMENT` in `cypher.pest`).
+fn scan_brackets(input: &str) -> BracketScan {
+    // Keep the common nesting depths on the stack. Queries above this depth
+    // already fail the guard below, but spill so the scan can still identify
+    // an unclosed bracket accurately before returning that error.
+    const INLINE_DEPTH: usize = MAX_NESTING_DEPTH;
+    let mut inline_bracket = [0u8; INLINE_DEPTH];
+    let mut inline_offset = [0usize; INLINE_DEPTH];
+    let mut overflow: Vec<(u8, usize)> = Vec::new();
     let mut depth = 0usize;
     let mut max = 0usize;
-    let mut in_string: Option<char> = None;
+    let mut in_string = 0u8;
     let mut escaped = false;
-    for c in input.chars() {
-        if let Some(quote) = in_string {
+    let bytes = input.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if in_string != 0 {
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == b'\\' {
                 escaped = true;
-            } else if c == quote {
-                in_string = None;
+            } else if c == in_string {
+                in_string = 0;
             }
+            at += 1;
             continue;
         }
-        match c {
-            '\'' | '"' | '`' => in_string = Some(c),
-            '(' | '[' | '{' => {
-                depth += 1;
-                if depth > max {
-                    max = depth;
+        if c == b'/' && at + 1 < bytes.len() {
+            match bytes[at + 1] {
+                // `// ...` to end of line.
+                b'/' => {
+                    at += 2;
+                    while at < bytes.len() && bytes[at] != b'\n' {
+                        at += 1;
+                    }
+                    continue;
                 }
+                // `/* ... */`, which does not nest in this grammar.
+                b'*' => {
+                    at += 2;
+                    let mut closed = false;
+                    while at + 1 < bytes.len() {
+                        if bytes[at] == b'*' && bytes[at + 1] == b'/' {
+                            at += 2;
+                            closed = true;
+                            break;
+                        }
+                        at += 1;
+                    }
+                    if !closed {
+                        at = bytes.len();
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+        }
+        match c {
+            b'\'' | b'"' | b'`' => in_string = c,
+            b'(' | b'[' | b'{' => {
+                if depth < INLINE_DEPTH {
+                    inline_bracket[depth] = c;
+                    inline_offset[depth] = at;
+                } else {
+                    overflow.push((c, at));
+                }
+                depth += 1;
+                max = max.max(depth);
+            }
+            b')' | b']' | b'}' => {
+                if depth > INLINE_DEPTH {
+                    overflow.pop();
+                }
+                depth = depth.saturating_sub(1);
+            }
             _ => {}
         }
+        at += 1;
     }
-    max
+    let innermost_open = match depth {
+        0 => None,
+        d if d > INLINE_DEPTH => overflow.last().copied(),
+        d => Some((inline_bracket[d - 1], inline_offset[d - 1])),
+    }
+    .map(|(bracket, at)| (bracket as char, at));
+    BracketScan {
+        max_depth: max,
+        unclosed: depth,
+        innermost_open,
+    }
+}
+
+/// 1-based line and column (in characters) of byte offset `at` in `input`.
+fn line_col(input: &str, at: usize) -> (usize, usize) {
+    let before = &input[..at];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, col)
 }
 
 pub fn parse_query(input: &str) -> ParseResult<Query> {
@@ -581,8 +951,36 @@ pub(crate) fn parse_query_unvalidated(input: &str) -> ParseResult<Query> {
 
 fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
     // Before any recursion, including pest's own. See `MAX_NESTING_DEPTH`.
-    let depth = max_nesting_depth(input);
+    let scan = scan_brackets(input);
+    let depth = scan.max_depth;
     let limit = nesting_limit();
+
+    // A bracket opened and never closed cannot parse, whatever follows it, and
+    // finding that out through the grammar is the expensive way: pest
+    // backtracks over every way the unterminated list or subscript might have
+    // continued, and the cost grows with the number of open brackets. Twelve
+    // of them took the `cypher` fuzz target past its 10 s timeout on a 114-byte
+    // input (#2626), which the depth limit above does not catch because 12 is
+    // well inside it. Outside strings and comments the imbalance is decidable
+    // in one pass, so it is decided here.
+    if let Some((bracket, at)) = scan.innermost_open {
+        let closer = match bracket {
+            '(' => ')',
+            '[' => ']',
+            _ => '}',
+        };
+        let (line, col) = line_col(input, at);
+        return Err(ParseError::Coded {
+            code: crate::query::error_code::SYNTAX,
+            message: format!(
+                "query leaves {} bracket{} open: expected '{closer}' to close the \
+                 '{bracket}' at line {line}, column {col}",
+                scan.unclosed,
+                if scan.unclosed == 1 { "" } else { "s" }
+            ),
+        });
+    }
+
     if depth > limit {
         return Err(ParseError::Coded {
             code: crate::query::error_code::SYNTAX,
@@ -596,7 +994,10 @@ fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
     }
 
     let pairs = match CypherParser::parse(Rule::query, input) {
-        Ok(pairs) => pairs,
+        Ok(pairs) => {
+            reject_glued_keyword(input, &pairs)?;
+            pairs
+        }
         // The established rules each encode one permitted clause order. A
         // query they all reject may still be valid Cypher — a write before a
         // `WITH`, two writes either side of a projection — so it gets one more
@@ -3940,6 +4341,27 @@ fn parse_function_call(pair: pest::iterators::Pair<Rule>) -> ParseResult<Express
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn may_glue_keyword_flags_glued_words_and_passes_plain_queries() {
+        // The PERF-18 query must stay on the fast path (#2359).
+        let plain = "MATCH (a:Person {name: $name})-[:KNOWS]->(b:Person) \
+                     WHERE b.age > 30 AND b.city IN ['Pune', 'Hyderabad'] \
+                     RETURN b.name, count(*) AS c ORDER BY c DESC, b.name LIMIT 10";
+        assert!(!super::may_glue_keyword(plain));
+        for glued in [
+            "RETURNtoFloat(a)",
+            "RETURN n ASx",
+            "RETURN n LIMIT10",
+            "WHERE n.x = 1RETURN n",
+            "RETURN n ORDERBY n.x",
+            "MATCH (n) DETACHDELETE n",
+            "WHERE n.s STARTS WITHx",
+        ] {
+            assert!(super::may_glue_keyword(glued), "{glued}");
+        }
+        assert!(super::KEYWORD_TRIE.len > 100, "keywords were read from the grammar");
+    }
+
     use super::*;
 
     #[test]
