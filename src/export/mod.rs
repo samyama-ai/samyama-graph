@@ -548,7 +548,7 @@ pub mod import {
     use std::collections::HashMap;
 
     use arrow::array::{Array, AsArray};
-    use arrow::datatypes::{DataType, Float64Type, Int64Type};
+    use arrow::datatypes::{DataType, TimeUnit};
 
     use crate::graph::{GraphStore, PropertyValue};
 
@@ -568,69 +568,155 @@ pub mod import {
     /// Whether a column of this Arrow type has a `PropertyValue` — the types
     /// [`cell`] converts. Checked against a file's schema up front by
     /// `LOAD PARQUET`, which has no response to name a skipped column in.
+    ///
+    /// | Arrow | `PropertyValue` |
+    /// |---|---|
+    /// | `Boolean` | `Boolean` |
+    /// | `Int8`-`Int64`, `UInt8`-`UInt32` | `Integer` |
+    /// | `Float32`, `Float64` | `Float` |
+    /// | `Utf8`, `LargeUtf8` | `String` |
+    /// | `Date32`, `Date64` | `Date` |
+    /// | `Timestamp` without a zone | `LocalDateTime` |
+    /// | `Timestamp` with a zone (an offset or an IANA name) | `ZonedDateTime` |
+    /// | `List`/`LargeList`/`FixedSizeList` of `Float32` | `Vector` (an embedding, #2101) |
+    /// | `List`/`LargeList`/`FixedSizeList` of another scalar above | `Array` |
+    ///
+    /// `UInt64` is not converted: a value above `i64::MAX` has no `Integer`,
+    /// and a column that sometimes fails is worse than one refused up front.
     pub(crate) fn converts(data_type: &DataType) -> bool {
         match data_type {
+            DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+                scalar(field.data_type())
+            }
+            other => scalar(other),
+        }
+    }
+
+    fn scalar(data_type: &DataType) -> bool {
+        match data_type {
             DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
             | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::Float32
             | DataType::Float64
             | DataType::Utf8
-            | DataType::LargeUtf8 => true,
-            DataType::List(field) => matches!(
-                field.data_type(),
-                DataType::Int64 | DataType::Float64 | DataType::Utf8
-            ),
+            | DataType::LargeUtf8
+            | DataType::Date32
+            | DataType::Date64 => true,
+            DataType::Timestamp(_, None) => true,
+            DataType::Timestamp(_, Some(tz)) => {
+                crate::query::executor::temporal::parse_timezone_spec(tz).is_ok()
+            }
             _ => false,
         }
+    }
+
+    /// Seconds and nanoseconds of a timestamp in `unit`.
+    fn split_timestamp(value: i64, unit: &TimeUnit) -> (i64, u32) {
+        let per_sec: i64 = match unit {
+            TimeUnit::Second => 1,
+            TimeUnit::Millisecond => 1_000,
+            TimeUnit::Microsecond => 1_000_000,
+            TimeUnit::Nanosecond => 1_000_000_000,
+        };
+        let secs = value.div_euclid(per_sec);
+        let nanos = (value.rem_euclid(per_sec) * (1_000_000_000 / per_sec)) as u32;
+        (secs, nanos)
+    }
+
+    /// One scalar cell, already known not to be null.
+    fn scalar_cell(col: &dyn Array, row: usize) -> Option<PropertyValue> {
+        use arrow::datatypes::*;
+        Some(match col.data_type() {
+            DataType::Boolean => PropertyValue::Boolean(col.as_boolean().value(row)),
+            DataType::Int8 => PropertyValue::Integer(col.as_primitive::<Int8Type>().value(row).into()),
+            DataType::Int16 => PropertyValue::Integer(col.as_primitive::<Int16Type>().value(row).into()),
+            DataType::Int32 => PropertyValue::Integer(col.as_primitive::<Int32Type>().value(row).into()),
+            DataType::Int64 => PropertyValue::Integer(col.as_primitive::<Int64Type>().value(row)),
+            DataType::UInt8 => PropertyValue::Integer(col.as_primitive::<UInt8Type>().value(row).into()),
+            DataType::UInt16 => PropertyValue::Integer(col.as_primitive::<UInt16Type>().value(row).into()),
+            DataType::UInt32 => PropertyValue::Integer(col.as_primitive::<UInt32Type>().value(row).into()),
+            DataType::Float32 => PropertyValue::Float(col.as_primitive::<Float32Type>().value(row).into()),
+            DataType::Float64 => PropertyValue::Float(col.as_primitive::<Float64Type>().value(row)),
+            DataType::Utf8 => PropertyValue::String(col.as_string::<i32>().value(row).to_string()),
+            DataType::LargeUtf8 => PropertyValue::String(col.as_string::<i64>().value(row).to_string()),
+            DataType::Date32 => PropertyValue::Date(col.as_primitive::<Date32Type>().value(row).into()),
+            DataType::Date64 => {
+                PropertyValue::Date(col.as_primitive::<Date64Type>().value(row).div_euclid(86_400_000))
+            }
+            DataType::Timestamp(unit, tz) => {
+                let raw = match unit {
+                    TimeUnit::Second => col.as_primitive::<TimestampSecondType>().value(row),
+                    TimeUnit::Millisecond => col.as_primitive::<TimestampMillisecondType>().value(row),
+                    TimeUnit::Microsecond => col.as_primitive::<TimestampMicrosecondType>().value(row),
+                    TimeUnit::Nanosecond => col.as_primitive::<TimestampNanosecondType>().value(row),
+                };
+                let (secs, nanos) = split_timestamp(raw, unit);
+                match tz {
+                    // A wall clock with no zone.
+                    None => PropertyValue::LocalDateTime { secs, nanos },
+                    // An instant in UTC, shown in the column's zone: the
+                    // zone's offset at that instant.
+                    Some(tz) => {
+                        use crate::query::executor::temporal::{parse_timezone_spec, zone_name, TzSpec};
+                        let spec = parse_timezone_spec(tz).ok()?;
+                        let offset_seconds = match &spec {
+                            TzSpec::Offset(o) => *o,
+                            TzSpec::Named(zone) => {
+                                use chrono::{Offset as _, TimeZone as _};
+                                let utc = chrono::DateTime::from_timestamp(secs, nanos)?.naive_utc();
+                                zone.offset_from_utc_datetime(&utc).fix().local_minus_utc()
+                            }
+                        };
+                        PropertyValue::ZonedDateTime { secs, nanos, offset_seconds, zone: zone_name(&spec) }
+                    }
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// One cell as a `PropertyValue`: `None` for a null, and for a type
     /// [`converts`] rejects. Shared with `LOAD PARQUET` (#1098), so a file reads
     /// the same through the clause as through `/api/import/parquet`.
+    ///
+    /// A list of `Float32` with no null element becomes a `Vector`, so an
+    /// embedding column arrives ready for a vector index, never as text
+    /// (#2101). Any other list becomes an `Array`, a null element as `Null`.
     pub(crate) fn cell(col: &dyn Array, row: usize) -> Option<PropertyValue> {
         if col.is_null(row) {
             return None;
         }
-        Some(match col.data_type() {
-            DataType::Boolean => PropertyValue::Boolean(col.as_boolean().value(row)),
-            DataType::Int64 => PropertyValue::Integer(col.as_primitive::<Int64Type>().value(row)),
-            DataType::Float64 => PropertyValue::Float(col.as_primitive::<Float64Type>().value(row)),
-            DataType::Utf8 => PropertyValue::String(col.as_string::<i32>().value(row).to_string()),
-            DataType::LargeUtf8 => {
-                PropertyValue::String(col.as_string::<i64>().value(row).to_string())
-            }
-            DataType::List(field) => {
-                let items = col.as_list::<i32>().value(row);
-                match field.data_type() {
-                    DataType::Int64 => PropertyValue::Array(
-                        items
-                            .as_primitive::<Int64Type>()
-                            .iter()
-                            .map(|v| v.map_or(PropertyValue::Null, PropertyValue::Integer))
-                            .collect(),
-                    ),
-                    DataType::Float64 => PropertyValue::Array(
-                        items
-                            .as_primitive::<Float64Type>()
-                            .iter()
-                            .map(|v| v.map_or(PropertyValue::Null, PropertyValue::Float))
-                            .collect(),
-                    ),
-                    DataType::Utf8 => PropertyValue::Array(
-                        items
-                            .as_string::<i32>()
-                            .iter()
-                            .map(|v| {
-                                v.map_or(PropertyValue::Null, |s| {
-                                    PropertyValue::String(s.to_string())
-                                })
-                            })
-                            .collect(),
-                    ),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        })
+        let items = match col.data_type() {
+            DataType::List(_) => col.as_list::<i32>().value(row),
+            DataType::LargeList(_) => col.as_list::<i64>().value(row),
+            DataType::FixedSizeList(_, _) => col.as_fixed_size_list().value(row),
+            _ => return scalar_cell(col, row),
+        };
+        if *items.data_type() == DataType::Float32 && items.null_count() == 0 {
+            return Some(PropertyValue::Vector(
+                items.as_primitive::<arrow::datatypes::Float32Type>().values().to_vec(),
+            ));
+        }
+        if !scalar(items.data_type()) {
+            return None;
+        }
+        Some(PropertyValue::Array(
+            (0..items.len())
+                .map(|i| {
+                    if items.is_null(i) {
+                        PropertyValue::Null
+                    } else {
+                        scalar_cell(items.as_ref(), i).unwrap_or(PropertyValue::Null)
+                    }
+                })
+                .collect(),
+        ))
     }
 
     /// Create one node per row, with the file's columns as its properties.

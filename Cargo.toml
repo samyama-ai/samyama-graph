@@ -440,6 +440,10 @@ name = "restore_curve"
 harness = false
 
 [[bench]]
+name = "parquet_vs_csv_ingest"
+harness = false
+
+[[bench]]
 name = "persist_row_cost"
 harness = false
 
