@@ -2036,10 +2036,12 @@ jobs:
             -p samyama-sdk -p samyama-graph-algorithms -p samyama-optimization -p samyama-gpu
           status=$?
           set -e
-          # 1 is "a semver violation was found". Anything else non-zero (101:
-          # a crate's rustdoc did not build) is not a verdict on the API, and
-          # the label must not be able to wave it through.
-          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+          # 100 is "a semver violation was found" (LINT_FAILURE_EXIT_CODE in
+          # cargo-semver-checks' src/main.rs, at the pinned 0.51.0). Anything
+          # else non-zero (101, ERROR_EXIT_CODE: a crate's rustdoc did not
+          # build) is not a verdict on the API, and the label must not be able
+          # to wave it through.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then
             echo "::error::cargo-semver-checks exited $status without comparing the APIs"
             echo "verdict=error" >> "$GITHUB_OUTPUT"
             exit "$status"
