@@ -8,6 +8,7 @@ use crate::query::parse_query;
 
 struct Fixture {
     store: GraphStore,
+    root: NodeId,
     c0: NodeId,
 }
 
@@ -46,7 +47,7 @@ fn fixture() -> Fixture {
         ),
     )
     .unwrap();
-    Fixture { store, c0 }
+    Fixture { store, root, c0 }
 }
 
 fn detect_str(q: &str, store: &GraphStore) -> Option<HierarchyRewrite> {
@@ -122,6 +123,43 @@ fn order_test_count_of_a_literal_counts_the_scan() {
             output: OrderTestOutput::Count(_),
             ..
         })
+    ));
+}
+
+#[test]
+fn nested_subtree_difference_is_detected() {
+    let f = fixture();
+    match detect_str(
+        "MATCH (d:Drug), (r:Class {code: 'ROOT'}), (s:Class {code: 'C0'}) WHERE subsumes(d, r) AND NOT subsumes(d, s) RETURN count(d)",
+        &f.store,
+    ) {
+        Some(HierarchyRewrite::SubtreeDifference {
+            root,
+            excluded_root,
+            var,
+            labels,
+            output,
+            ..
+        }) => {
+            assert_eq!(root, f.root);
+            assert_eq!(excluded_root, f.c0);
+            assert_eq!(var, "d");
+            assert_eq!(labels, vec![Label::new("Drug")]);
+            assert_eq!(output, OrderTestOutput::Count("count(d)".into()));
+        }
+        other => panic!("expected a subtree difference, got {other:?}"),
+    }
+}
+
+#[test]
+fn nested_subtree_difference_accepts_reversed_predicate_order() {
+    let f = fixture();
+    assert!(matches!(
+        detect_str(
+            "MATCH (d:Drug), (r:Class {code: 'ROOT'}), (s:Class {code: 'C0'}) WHERE NOT subsumes(d, s) AND subsumes(d, r) RETURN count(d)",
+            &f.store,
+        ),
+        Some(HierarchyRewrite::SubtreeDifference { .. })
     ));
 }
 
