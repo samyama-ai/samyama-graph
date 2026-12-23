@@ -3,7 +3,8 @@
 This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
-`.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`, and `.github/workflows/triage-sla.yml`.
+`.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`, `.github/workflows/triage-sla.yml`, and
+`.github/workflows/close-promoted-issues.yml`.
 
 ## Automated checks
 
@@ -28,6 +29,8 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `test_release_gate_predicate.py` | Tests the predicate builder offline, with `gh` replaced by a fake. | `python3 scripts/test_release_gate_predicate.py` |
 | `triage_sla.py` | Reports the first-response time of every issue opened from outside the maintainer team, and fails if one opened since `SUPPORT.md` was published waited more than 2 business days. `triage-sla.yml` runs it on weekdays; it needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/triage_sla.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
+| `close_promoted_issues.py` | Given a promotion PR merged into `main`, finds the dev PRs it carried and closes the open issues their bodies name with a closing keyword (`fixes #N`, not `For #N`), commenting which PR closed each and in which promotion it shipped (#2669). `close-promoted-issues.yml` runs it on every merged promotion; idempotent; `--dry-run` only reports. Needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/close_promoted_issues.py --pr 2644 --dry-run` |
+| `test_close_promoted_issues.py` | Tests the closing-keyword parser and the close plan offline: mentions, code spans, other repositories, already-closed issues, pull requests, reruns. | `python3 scripts/test_close_promoted_issues.py` |
 | `verify-sweep.sh` | Runs tests, examples, benchmarks, and case studies, recording a result for each. The nightly workflow runs it. | `scripts/verify-sweep.sh --only tests` |
 
 The full sweep accepts `--provision`, `--out DIR`, `--jobs N`, and repeatable
