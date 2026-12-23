@@ -203,6 +203,8 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
+        // Started without --shard-* flags: the answer is `mode: standalone`.
+        ("GET", "/api/cluster") => vec![bare("standalone", "/api/cluster")],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),

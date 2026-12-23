@@ -937,6 +937,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.retention.set",
     "db.schema.forLLM",
     "db.schema.visualization",
+    "db.shards",
 ];
 
 /// Named procedures outside `db.*`, offered as "did you mean" beside
@@ -4307,6 +4308,23 @@ impl QueryPlanner {
             return Ok(Box::new(super::feature_ops::FeatureOperator::new(
                 procedure,
                 call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        // Tenant placement under sharding (PERF-13, #1661).
+        if super::shard_ops::is_shards(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            let shards = crate::sharding::topology::installed()
+                .map(|t| t.rows())
+                .unwrap_or_default();
+            return Ok(Box::new(super::shard_ops::ShardsOperator::new(
+                shards,
+                call_clause.arguments.len(),
                 &yields,
             )?));
         }
