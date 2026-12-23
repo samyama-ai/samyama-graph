@@ -264,6 +264,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.retention.set",
     "db.schema.forLLM",
     "db.schema.visualization",
+    "db.shards",
 ];
 
 /// Named procedures outside `db.*`, offered as "did you mean" beside

@@ -87,6 +87,7 @@ pub mod hierarchy_ops;
 pub mod feature_ops;
 pub mod cross_paradigm;
 pub mod retention_ops;
+pub mod shard_ops;
 pub mod memory_ops;
 pub mod optimizer_ops;
 pub mod projection_ops;
