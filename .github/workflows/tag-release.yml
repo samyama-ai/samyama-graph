@@ -236,7 +236,9 @@ jobs:
     name: Build and attach the release binaries
     needs: tag
     if: needs.tag.outputs.new == 'true'
-    timeout-minutes: 45
+    # macOS compiles RocksDB from source on the runner, as ci.yml's platforms
+    # job does, and that job needs 90 minutes cold.
+    timeout-minutes: ${{ matrix.timeout }}
     permissions:
       contents: write
       # Sigstore keyless signing of the build provenance below (#2198). The same
@@ -250,8 +252,19 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            timeout: 45
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            timeout: 45
+          # Apple Silicon and Intel Macs (#2200): before this, a Mac had no
+          # prebuilt server to download. macos-15 is arm64 and macos-15-intel
+          # is x86_64, the labels publish-pypi.yml builds its wheels on.
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            timeout: 90
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            timeout: 90
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -263,7 +276,37 @@ jobs:
       # tarball and packages ran on Ubuntu 24.04 and on nothing older. The
       # script fails if the binary needs a newer glibc than that.
       - name: Build
+        if: runner.os == 'Linux'
         run: ops/packaging/build-portable.sh
+
+      # The same reason ci.yml's platforms job frees it: the macOS runners have
+      # far less free disk than the Linux ones, and a release build with LTO
+      # links the whole engine. Nothing here uses the Android SDK or the Xcode
+      # versions other than the selected one.
+      - name: Free disk space
+        if: runner.os == 'macOS'
+        run: |
+          df -h /
+          keep=$(xcode-select -p | sed 's#/Contents/Developer$##')
+          sudo rm -rf "${ANDROID_HOME:-$HOME/Library/Android/sdk}" "$HOME/Library/Android"
+          for x in /Applications/Xcode*.app; do
+            [ "$(cd "$x" && pwd -P)" = "$(cd "$keep" && pwd -P)" ] && continue
+            [ -L "$x" ] && continue
+            sudo rm -rf "$x"
+          done
+          df -h /
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: runner.os == 'macOS'
+        with:
+          toolchain: stable
+
+      # On the runner, for macOS 13 and newer. The script fails if the binary
+      # needs a newer macOS, links a library a fresh Mac lacks, or carries no
+      # crate list -- the macOS form of build-portable.sh's checks.
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: ops/packaging/build-macos.sh
 
       # The binary has to start on the architecture it was built for, or the
       # asset is a file rather than a release. This is the check #1327 asks for
@@ -297,12 +340,18 @@ jobs:
           cp target/release/samyama "$NAME/"
           cp README.md LICENSE "$NAME/" 2>/dev/null || true
           tar -czf "$NAME.tar.gz" "$NAME"
-          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+          # macOS has no sha256sum; shasum -a 256 writes the same line.
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$NAME.tar.gz"
+          else
+            shasum -a 256 "$NAME.tar.gz"
+          fi > "$NAME.tar.gz.sha256"
 
       # .deb and .rpm of the binary the step above started (#2203), each
       # installed and run as a service in a fresh container before it is
       # attached: Debian and Ubuntu for the .deb, AlmaLinux for the .rpm.
       - name: Build the .deb and .rpm
+        if: runner.os == 'Linux'
         env:
           VERSION: ${{ needs.tag.outputs.version }}
           NFPM_VERSION: v2.41.1
@@ -322,6 +371,7 @@ jobs:
           ls -l dist
 
       - name: The packages install and run as a service
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           for image in debian:12 ubuntu:24.04; do
@@ -341,13 +391,26 @@ jobs:
       # names refs/heads/main and tag-release.yml as its source and signer, not
       # refs/tags/vX.Y.Z as the image's does (publish-docker.yml runs on the
       # tag). The commit is the same: the tag points at the commit that ran.
+      # What this leg attaches: the tarball, and on Linux the packages. One
+      # list for the attestations and the upload, so no file is attached that
+      # was not attested, and a macOS leg never names packages it did not build.
+      - name: The files this leg attaches
+        id: files
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "paths<<EOF"
+            echo "samyama-v${VERSION}-${{ matrix.target }}.tar.gz"
+            if [ "$RUNNER_OS" = Linux ]; then ls dist/*.deb dist/*.rpm; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Attest the tarball and the packages
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: |
-            samyama-v${{ needs.tag.outputs.version }}-${{ matrix.target }}.tar.gz
-            dist/*.deb
-            dist/*.rpm
+          subject-path: ${{ steps.files.outputs.paths }}
 
       # The same files, with what the release passed before it was tagged: the
       # CH-REGRESS verdict and the release PR's ci-ok, built by the tag job
@@ -366,10 +429,7 @@ jobs:
       - name: Attest what the release passed
         uses: actions/attest@ce27ba3b4a9a139d9a20a4a07d69fabb52f1e5bc # v2.4.0
         with:
-          subject-path: |
-            samyama-v${{ needs.tag.outputs.version }}-${{ matrix.target }}.tar.gz
-            dist/*.deb
-            dist/*.rpm
+          subject-path: ${{ steps.files.outputs.paths }}
           predicate-type: https://samyama.ai/attestations/release-gate/v1
           predicate-path: release-gate.predicate.json
 
@@ -378,8 +438,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.tag.outputs.version }}
         run: |
+          set -euo pipefail
           NAME="samyama-v${VERSION}-${{ matrix.target }}"
-          gh release upload "v$VERSION" "$NAME.tar.gz" "$NAME.tar.gz.sha256" dist/* --clobber
+          files=("$NAME.tar.gz" "$NAME.tar.gz.sha256")
+          # The packages and their .sha256 files; there is no dist/ on macOS.
+          if [ "$RUNNER_OS" = Linux ]; then files+=(dist/*); fi
+          gh release upload "v$VERSION" "${files[@]}" --clobber
 
   # The tarballs, .deb, .rpm and source SBOM this run attached carry
   # attestations that satisfy the release policy, and what changed in the
