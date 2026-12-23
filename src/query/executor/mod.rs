@@ -88,6 +88,7 @@ pub mod feature_ops;
 pub mod cross_paradigm;
 pub mod retention_ops;
 pub mod routing_call;
+pub mod shard_ops;
 pub mod memory_ops;
 pub mod gsp_call;
 pub mod optimizer_ops;
