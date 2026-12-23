@@ -71,6 +71,12 @@ scripts/coverage.sh --lcov       # coverage/lcov.info
 |---|---|---|
 | `falkordb_corpus_run.py` | Runs `tests/fixtures/compat/falkordb-idioms.cypher` on a FalkorDB and a Samyama server and reports how many idioms run on each, with every failure's error. Produces the "actually runs" figure in `docs/MIGRATING-FROM-FALKORDB.md`. Needs Docker and a fresh dedicated `--ephemeral` Samyama server for each run; existing data or schema is refused before setup. The docstring has the server commands. | `python3 scripts/falkordb_corpus_run.py --falkordb 6391 --samyama 6392 --import-dir /tmp/fk-import` |
 
+### Query catalogs
+
+| Script | What it does | Typical invocation |
+|---|---|---|
+| `generate_questions.py` | Drafts a `questions.json` for a knowledge graph's `.sgqueries` catalog from its snapshot, without an LLM. It loads the snapshot into a temporary `--ephemeral` server, reads labels, relationship patterns and properties, fills fixed question templates (counts, lookups, rankings, neighbours, two-hop paths, and a few unanswerable questions for KG-08), runs every query, and keeps those that return rows, are not flat or duplicate answers, and finish within 20 s. The output is a draft for a person to review; build the catalog from it with `samyama catalog-build`. Standard library only; needs samyama 1.20+ and `curl`. | `python3 scripts/generate_questions.py pathways.sgsnap --samyama target/release/samyama --style pathways.sgicons --count 40` |
+
 ## Dataset helpers
 
 | Script | Data |
