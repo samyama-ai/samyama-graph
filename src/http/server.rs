@@ -215,6 +215,8 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         || path.starts_with("/api/agent/changes")
         || path == "/api/slowlog"
         || path.starts_with("/api/algorithms/running")
+        // Peer addresses are an operator's view of the deployment (#1661).
+        || path == "/api/cluster"
     {
         return Role::Admin;
     }
@@ -1462,6 +1464,7 @@ impl HttpServer {
             .route("/api/cdc/events", get(super::cdc::events_handler))
             .route("/api/memory", get(memory_handler))
             .route("/api/memory/estimate", get(memory_estimate_handler))
+            .route("/api/cluster", get(super::cluster::cluster_handler))
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
@@ -1856,6 +1859,7 @@ mod role_tests {
             (Method::PUT, "/api/enrich/policy"),
             (Method::POST, "/api/retract"),
             (Method::GET, "/api/slowlog"),
+            (Method::GET, "/api/cluster"),
             (Method::GET, "/api/algorithms/running"),
             (Method::POST, "/api/algorithms/running/7/cancel"),
             (Method::POST, "/api/auth/grants"),

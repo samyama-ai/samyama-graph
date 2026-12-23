@@ -214,6 +214,8 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             bare("parametric estimate", "/api/memory/estimate?nodes=1000&edges=5000"),
             bare("invalid snapshot path", "/api/memory/estimate?snapshot=/nonexistent/missing.sgsnap"),
         ],
+        // Started without --shard-* flags: the answer is `mode: standalone`.
+        ("GET", "/api/cluster") => vec![bare("standalone", "/api/cluster")],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
