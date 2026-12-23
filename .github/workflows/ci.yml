@@ -427,6 +427,42 @@ jobs:
           # the step would be green and the artifact useless.
           [ "$packages" -ge 50 ]
 
+      # #2459 (REL-14 / TRUST-08, PQC readiness). cargo-deny above judges
+      # advisories and licences; it has no view of *which cryptography* ships.
+      # This fails a pull request that brings MD5, SHA-1 or software RSA into
+      # the shipped graph without a waiver in crypto-policy.toml, moves rustls
+      # or its certificate verifier off aws-lc-rs (the provider with
+      # X25519MLKEM768), or adds a cryptographic crate the CBOM would not list.
+      # Dev-dependencies are reported, not failed: they never reach a user.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cryptographic policy (no MD5 / SHA-1 / software RSA; rustls on aws-lc-rs)
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/metadata.json"
+          python3 scripts/cbom.py check --metadata "$RUNNER_TEMP/metadata.json"
+
+      # The release attaches a CBOM; generating and validating one here means a
+      # broken generator or an invalid document is found on a pull request,
+      # not on a tag. Pinned for the same reason zizmor is: a new validator
+      # release can re-judge the same document.
+      - name: CBOM generates and is valid CycloneDX 1.6
+        run: |
+          set -euo pipefail
+          python3 scripts/cbom.py generate --metadata "$RUNNER_TEMP/metadata.json" --out cbom.cyclonedx.json
+          python3 -m venv "$RUNNER_TEMP/cyclonedx"
+          "$RUNNER_TEMP/cyclonedx/bin/pip" install --quiet 'cyclonedx-python-lib[json-validation]==11.14.0'
+          "$RUNNER_TEMP/cyclonedx/bin/python" scripts/cbom.py validate cbom.cyclonedx.json
+
+      - name: Keep the CBOM for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cbom
+          path: cbom.cyclonedx.json
+          retention-days: 14
+
   workflow-audit:
     # #2198. Every action is pinned to a full commit SHA, so a moved or
     # hijacked tag cannot change what a workflow runs -- including the ones that
@@ -861,6 +897,12 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
           python3 scripts/test_release_gate_predicate.py
+
+      - name: The cryptography gate fails for every way the policy can be broken
+        if: matrix.os == 'ubuntu-24.04'
+        # supply-chain runs scripts/cbom.py against today's graph, where every
+        # rule passes; that proves nothing about a rule that should fail (#2459).
+        run: python3 scripts/test_cbom.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'

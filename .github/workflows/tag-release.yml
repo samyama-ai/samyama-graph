@@ -30,7 +30,8 @@ jobs:
   tag:
     name: Tag and release if the version changed
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # 15, not 10: the CBOM step resolves the crate graph (#2459).
+    timeout-minutes: 15
     outputs:
       new: ${{ steps.check.outputs.new }}
       version: ${{ steps.check.outputs.version }}
@@ -39,7 +40,7 @@ jobs:
     permissions:
       contents: write
       actions: write   # gh workflow run, for the four publish workflows
-      id-token: write       # Sigstore, for the release SBOM attestation
+      id-token: write       # Sigstore, for the release SBOM and CBOM attestations
       attestations: write
       checks: read          # the release PR's ci-ok, for the release-gate predicate
       pull-requests: read   # which PR produced this commit
@@ -188,6 +189,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.check.outputs.version }}
         run: gh release upload "v$VERSION" sbom-source.spdx.json --clobber
+
+      # The cryptography in this release as a CycloneDX 1.6 CBOM (#2459): the
+      # crates that implement it at their locked versions, the algorithms each
+      # provides with OIDs and NIST quantum security levels (X25519MLKEM768
+      # among them), and the TLS versions and suites rustls is built with.
+      # crypto-policy.toml says what each crate provides; Cargo.lock says what
+      # ships. The policy check runs first: a release does not publish a CBOM
+      # that lists something the merge gate would have refused.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: steps.check.outputs.new == 'true'
+        with:
+          toolchain: stable
+
+      - name: CBOM for the tagged source
+        if: steps.check.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/metadata.json"
+          python3 scripts/cbom.py check --metadata "$RUNNER_TEMP/metadata.json"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) \
+            python3 scripts/cbom.py generate --metadata "$RUNNER_TEMP/metadata.json" \
+              --version "$VERSION" --out cbom.cyclonedx.json
+          python3 -m venv "$RUNNER_TEMP/cyclonedx"
+          "$RUNNER_TEMP/cyclonedx/bin/pip" install --quiet 'cyclonedx-python-lib[json-validation]==11.14.0'
+          "$RUNNER_TEMP/cyclonedx/bin/python" scripts/cbom.py validate cbom.cyclonedx.json
+
+      # attest-sbom reads bomFormat and signs it with the CycloneDX predicate
+      # type, https://cyclonedx.org/bom, which verify_release.py asks for.
+      - name: Attest the CBOM
+        if: steps.check.outputs.new == 'true'
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          subject-path: cbom.cyclonedx.json
+          sbom-path: cbom.cyclonedx.json
+
+      - name: Attach the CBOM to the release
+        if: steps.check.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: gh release upload "v$VERSION" cbom.cyclonedx.json --clobber
 
       # GitHub starts no workflow from an event GITHUB_TOKEN raised, so the
       # Release above reaches none of the publish workflows. A dispatch is the

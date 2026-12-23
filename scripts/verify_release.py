@@ -9,7 +9,7 @@ the tag names, on a GitHub-hosted runner? It runs `gh attestation verify` over
             (signer tag-release.yml): their build provenance and the
             release-gate predicate (#2513), whose content must say the
             CH-REGRESS verdict passed and ci-ok succeeded for this commit;
-            and the attested source SBOM
+            the attested source SBOM; and the attested CBOM (#2459)
   image     the GHCR image: build provenance and its SBOM
             (signer publish-docker.yml)
   crates    every workspace crate that crates.io has at this version
@@ -54,11 +54,14 @@ REPO = "samyama-ai/samyama-graph"
 IMAGE = "ghcr.io/samyama-ai/samyama-graph"
 PROVENANCE = "https://slsa.dev/provenance/v1"
 SPDX = "https://spdx.dev/Document/v2.3"
+CYCLONEDX = "https://cyclonedx.org/bom"
+CBOM = "cbom.cyclonedx.json"
 RELEASE_GATE = "https://samyama.ai/attestations/release-gate/v1"
 KINDS = ("release", "image", "crates")
 
 # A release asset is a subject if a user installs it. The .sha256 files are
-# digests of those same files, and the source SBOM is checked as an SBOM.
+# digests of those same files, and the source SBOM and the CBOM are checked as
+# SBOMs (SPDX and CycloneDX respectively).
 INSTALLABLE = re.compile(r"\.(tar\.gz|deb|rpm)$")
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 
@@ -168,7 +171,9 @@ def release_checks(version: str, workdir: Path, runner: Runner, repo: str = REPO
     names = out.split()
     wanted = installable_assets(names)
     has_sbom = "sbom-source.spdx.json" in names
-    patterns = wanted + (["sbom-source.spdx.json"] if has_sbom else [])
+    # Releases before #2459 have no CBOM; one that has it must verify.
+    has_cbom = CBOM in names
+    patterns = wanted + (["sbom-source.spdx.json"] if has_sbom else []) + ([CBOM] if has_cbom else [])
     if patterns:
         cmd = ["gh", "release", "download", f"v{version}", "-R", repo, "-D", str(workdir), "--clobber"]
         for p in patterns:
@@ -182,6 +187,8 @@ def release_checks(version: str, workdir: Path, runner: Runner, repo: str = REPO
     if has_sbom:
         checks.append(Check("release", str(workdir / "sbom-source.spdx.json"),
                             "sbom-source.spdx.json (SBOM)", "tag-release.yml", SPDX))
+    if has_cbom:
+        checks.append(Check("release", str(workdir / CBOM), f"{CBOM} (CBOM)", "tag-release.yml", CYCLONEDX))
     return checks
 
 
@@ -231,7 +238,7 @@ def summarize(version: str, commit: str, results: list[Result]) -> str:
              "GitHub-hosted runner.", "",
              "| | artifact | signer | predicate | detail |", "|---|---|---|---|---|"]
     for r in results:
-        pred = {SPDX: "SBOM", RELEASE_GATE: "release gate"}.get(r.check.predicate, "provenance")
+        pred = {SPDX: "SBOM", CYCLONEDX: "CBOM", RELEASE_GATE: "release gate"}.get(r.check.predicate, "provenance")
         lines.append(f"| {icon[r.status]} | `{r.check.label}` | `{r.check.workflow}` | {pred} | {r.detail} |")
     n = {s: sum(r.status == s for r in results) for s in icon}
     lines += ["", f"{n['verified']} verified, {n['failed']} failed, {n['not published']} not published"]
