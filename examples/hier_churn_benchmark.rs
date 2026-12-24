@@ -64,6 +64,8 @@ struct Window {
     fallback_reads_by_event: [u64; 5],
     rebuild_ns_by_event: [u128; 5],
     active_event: usize,
+    read_mismatches: u64,
+    read_mismatches_by_event: [u64; 5],
 }
 
 #[derive(Default)]
@@ -80,6 +82,8 @@ struct Totals {
     fallback_reads_by_event: [u64; 5],
     rebuild_ns_by_event: [u128; 5],
     active_event: usize,
+    read_mismatches: u64,
+    read_mismatches_by_event: [u64; 5],
 }
 
 fn percentile(values: &[u128], q: f64) -> u128 {
@@ -182,10 +186,12 @@ fn read_and_check(
         };
         let elapsed = start.elapsed().as_nanos();
         let expected = traversal_subsumes(store, child, ancestor, &edge);
-        assert_eq!(
-            observed, expected,
-            "hierarchy read disagreed with traversal"
-        );
+        if observed != expected {
+            window.read_mismatches += 1;
+            totals.read_mismatches += 1;
+            window.read_mismatches_by_event[window.active_event] += 1;
+            totals.read_mismatches_by_event[totals.active_event] += 1;
+        }
         window.read_latencies_ns.push(elapsed);
         window.reads += 1;
         totals.reads += 1;
@@ -214,10 +220,12 @@ fn read_and_check(
         };
         window.read_latencies_ns.push(start.elapsed().as_nanos());
         let expected = traversal_subsumes(store, child, ancestor, &edge);
-        assert_eq!(
-            observed, expected,
-            "dynamic hierarchy read disagreed with traversal"
-        );
+        if observed != expected {
+            window.read_mismatches += 1;
+            totals.read_mismatches += 1;
+            window.read_mismatches_by_event[window.active_event] += 1;
+            totals.read_mismatches_by_event[totals.active_event] += 1;
+        }
         window.reads += 1;
         totals.reads += 1;
         window.reads_by_event[window.active_event] += 1;
@@ -404,6 +412,8 @@ fn run(strategy: Strategy, seconds: u64) -> serde_json::Value {
         "rebuilds": totals.rebuilds,
         "failed_rebuilds": totals.failed_rebuilds,
         "correctness_checks": totals.correctness_checks,
+        "read_mismatches": totals.read_mismatches,
+        "read_mismatches_by_event": totals.read_mismatches_by_event,
         "event_counts": totals.event_counts,
         "reads_by_event": totals.reads_by_event,
         "fallback_reads_by_event": totals.fallback_reads_by_event,
@@ -417,6 +427,8 @@ fn run(strategy: Strategy, seconds: u64) -> serde_json::Value {
             "rebuilds": w.rebuilds,
             "failed_rebuilds": w.failed_rebuilds,
             "event_counts": w.event_counts,
+            "read_mismatches": w.read_mismatches,
+            "read_mismatches_by_event": w.read_mismatches_by_event,
             "reads_by_event": w.reads_by_event,
             "fallback_reads_by_event": w.fallback_reads_by_event,
             "rebuild_ns_by_event": w.rebuild_ns_by_event,
