@@ -12,6 +12,8 @@
 //! | `agent.memory.undo_consolidation(run_id)` | `run_id, deleted_rules, deleted_edges, restored_properties` | yes |
 //! | `agent.extraction.record(attempt)` | `attempt_id, created` | yes |
 //! | `agent.extraction.source(uri, version)` | `source_id, current_version` | yes |
+//! | `agent.extraction.verify(attempt_id, input_json, output_json, verified_by)` | `demo_id, created` | yes |
+//! | `agent.extraction.demos(signature_id, contract_hash)` | `demo_id, input_json, output_json, source_uri, source_version, verified_by` | no |
 //!
 //! Arguments after the first may be left out or passed as `null`.
 //!
@@ -38,6 +40,13 @@
 //!   become telemetry nobody reads. `record` yields the node and whether it
 //!   was new: recording one `attempt_id` twice updates that attempt. `source`
 //!   declares the current version of a source, which `record` never moves.
+//!   `verify` attests one attempt's result: it refuses unless the attempt
+//!   succeeded, is a clean complete-document extraction, matches the recorded
+//!   hashes of the exact JSON given, and read the source version that is
+//!   current -- and it will not revive a revoked demonstration. `demos`
+//!   yields the attested demonstrations a signature may be shown under a
+//!   contract, eligibility only: ranking and budget are the teleprompter's
+//!   (#2131).
 //! - `consolidate` (#2132, [`crate::agent::consolidate`]) distils the
 //!   statement tenant's episodes into promoted facts and procedural rules.
 //!   `session_filter` is a session id or a list of them; `min_support` and
@@ -75,6 +84,8 @@ pub enum MemoryProcedure {
     UndoConsolidation,
     RecordExtraction,
     RecordExtractionSource,
+    VerifyExtraction,
+    ExtractionDemos,
 }
 
 impl MemoryProcedure {
@@ -90,6 +101,8 @@ impl MemoryProcedure {
             "agent.memory.consolidate" => Some(Self::Consolidate),
             "agent.extraction.record" => Some(Self::RecordExtraction),
             "agent.extraction.source" => Some(Self::RecordExtractionSource),
+            "agent.extraction.verify" => Some(Self::VerifyExtraction),
+            "agent.extraction.demos" => Some(Self::ExtractionDemos),
             "agent.memory.undo_consolidation" | "agent.memory.undoconsolidation" => {
                 Some(Self::UndoConsolidation)
             }
@@ -107,6 +120,8 @@ impl MemoryProcedure {
         "agent.memory.undo_consolidation",
         "agent.extraction.record",
         "agent.extraction.source",
+        "agent.extraction.verify",
+        "agent.extraction.demos",
     ];
 
     pub fn name(self) -> &'static str {
@@ -119,6 +134,8 @@ impl MemoryProcedure {
             Self::UndoConsolidation => "agent.memory.undo_consolidation",
             Self::RecordExtraction => "agent.extraction.record",
             Self::RecordExtractionSource => "agent.extraction.source",
+            Self::VerifyExtraction => "agent.extraction.verify",
+            Self::ExtractionDemos => "agent.extraction.demos",
         }
     }
 
@@ -132,6 +149,7 @@ impl MemoryProcedure {
                 | Self::UndoConsolidation
                 | Self::RecordExtraction
                 | Self::RecordExtractionSource
+                | Self::VerifyExtraction
         )
     }
 
@@ -165,6 +183,15 @@ impl MemoryProcedure {
             ],
             Self::RecordExtraction => &["attempt_id", "created"],
             Self::RecordExtractionSource => &["source_id", "current_version"],
+            Self::VerifyExtraction => &["demo_id", "created"],
+            Self::ExtractionDemos => &[
+                "demo_id",
+                "input_json",
+                "output_json",
+                "source_uri",
+                "source_version",
+                "verified_by",
+            ],
         }
     }
 
@@ -179,6 +206,8 @@ impl MemoryProcedure {
             Self::UndoConsolidation => 1,
             Self::RecordExtraction => 1,
             Self::RecordExtractionSource => 2,
+            Self::VerifyExtraction => 4,
+            Self::ExtractionDemos => 2,
         }
     }
 }
@@ -842,14 +871,35 @@ impl MemoryOperator {
                     })
                     .collect())
             }
+            MemoryProcedure::ExtractionDemos => {
+                let a = self.arguments(store, &["signature_id", "contract_hash"])?;
+                let signature_id = a[0].required_string()?;
+                let contract_hash = a[1].required_string()?;
+                Ok(
+                    extraction::verified_demos(store, &signature_id, &contract_hash)
+                        .into_iter()
+                        .map(|d| {
+                            self.row(vec![
+                                ("demo_id", string(d.demo_id)),
+                                ("input_json", string(d.input.to_string())),
+                                ("output_json", string(d.output.to_string())),
+                                ("source_uri", string(d.source_uri)),
+                                ("source_version", string(d.source_version)),
+                                ("verified_by", string(d.verified_by)),
+                            ])
+                        })
+                        .collect(),
+                )
+            }
             MemoryProcedure::Remember
             | MemoryProcedure::RecordDecision
             | MemoryProcedure::Consolidate
             | MemoryProcedure::UndoConsolidation
             | MemoryProcedure::RecordExtraction
-            | MemoryProcedure::RecordExtractionSource => Err(ExecutionError::write_in_read(
-                format!("{call} writes agent memory, so it needs the write path"),
-            )),
+            | MemoryProcedure::RecordExtractionSource
+            | MemoryProcedure::VerifyExtraction => Err(ExecutionError::write_in_read(format!(
+                "{call} writes agent memory, so it needs the write path"
+            ))),
         }
     }
 
@@ -863,6 +913,33 @@ impl MemoryOperator {
                     .map_err(refused)?;
                 Ok(vec![self.row(vec![
                     ("attempt_id", id_value(done.attempt_id)),
+                    (
+                        "created",
+                        Value::Property(PropertyValue::Boolean(done.created)),
+                    ),
+                ])])
+            }
+            MemoryProcedure::VerifyExtraction => {
+                let a = self.arguments(
+                    store,
+                    &["attempt_id", "input_json", "output_json", "verified_by"],
+                )?;
+                let attempt_id = a[0].required_string()?;
+                let input_json = a[1].required_string()?;
+                let output_json = a[2].required_string()?;
+                let verified_by = a[3].required_string()?;
+                let done = extraction::verify_in(
+                    store,
+                    tenant,
+                    &attempt_id,
+                    &input_json,
+                    &output_json,
+                    &verified_by,
+                    smriti::now_millis(),
+                )
+                .map_err(refused)?;
+                Ok(vec![self.row(vec![
+                    ("demo_id", string(done.demo_id)),
                     (
                         "created",
                         Value::Property(PropertyValue::Boolean(done.created)),
@@ -1018,7 +1095,9 @@ impl MemoryOperator {
                     ("restored_properties", count(done.restored_properties)),
                 ])])
             }
-            MemoryProcedure::Recall | MemoryProcedure::InspectTrace => self.compute(store),
+            MemoryProcedure::Recall
+            | MemoryProcedure::InspectTrace
+            | MemoryProcedure::ExtractionDemos => self.compute(store),
         }
     }
 }
