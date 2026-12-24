@@ -1889,7 +1889,7 @@ jobs:
   # compile it: a clock or a thread a browser lacks fails when used. No ordinary
   # build turns these features off, so nothing else here would notice.
   browser-engine:
-    name: browser engine (wasm32, compared with native)
+    name: browser engine (wasm32 in three browsers, compared with native)
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -1905,12 +1905,6 @@ jobs:
       - name: The engine without RocksDB, the server or HNSW
         run: cargo test -p samyama --no-default-features --test without_rocksdb
 
-      - name: The native engine's answers
-        run: cargo run -p samyama-wasm --example fixture -- target/wasm-fixture
-
-      - name: Build for wasm32
-        run: cargo build -p samyama-wasm --lib --target wasm32-unknown-unknown
-
       # Its output format is private to a version, so it must be the one linked.
       - name: Install the wasm-bindgen that Cargo.lock names
         run: |
@@ -1918,11 +1912,22 @@ jobs:
           v=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')
           cargo install wasm-bindgen-cli --version "$v" --locked
 
+      - name: Build the page, the engine and the native answers
+        run: crates/samyama-wasm/build.sh target/browser-page
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "24"}
+
       - name: The same answers from WebAssembly
+        run: node crates/samyama-wasm/tests/node.mjs target/browser-page
+
+      - name: The page, in three browsers
         run: |
           set -euo pipefail
-          wasm-bindgen target/wasm32-unknown-unknown/debug/samyama_wasm.wasm --target nodejs --out-dir target/wasm-node
-          node crates/samyama-wasm/tests/node.mjs target/wasm-node target/wasm-fixture
+          npm install --prefix target/playwright --no-audit --no-fund playwright@1.66.0
+          cd target/playwright
+          npx playwright install --with-deps chromium firefox webkit
+          node ../../crates/samyama-wasm/tests/browser.mjs ../browser-page chromium firefox webkit
 
   # The root workspace `exclude`s sdk/python, so nothing in the matrix above
   # builds it and nothing checked its separate Cargo.lock. That lock drifted for

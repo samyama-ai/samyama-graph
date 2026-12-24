@@ -51,18 +51,29 @@ cargo test -p samyama --no-default-features --test without_rocksdb
 ### In a browser
 
 `crates/samyama-wasm` is the engine with none of them, built for
-`wasm32-unknown-unknown`: load a `.sgsnap`, run read-only Cypher, get JSON. It
-runs on one thread. The check compares it, in Node, with what the native engine
-answers over a 10,000-edge graph. `wasm-bindgen` has to be the version in
+`wasm32-unknown-unknown`, and a page that uses it: it loads a `.sgsnap`, runs
+read-only Cypher in a Web Worker, and shows the rows. `build.sh` writes a
+directory any static web server can serve, with a 10,000-edge sample graph. It
+needs the `wasm32-unknown-unknown` target, and `wasm-bindgen` at the version in
 `Cargo.lock`.
 
 ```bash
-cargo run -p samyama-wasm --example fixture -- target/wasm-fixture
-cargo build -p samyama-wasm --lib --target wasm32-unknown-unknown
-wasm-bindgen target/wasm32-unknown-unknown/debug/samyama_wasm.wasm \
-  --target nodejs --out-dir target/wasm-node
-node crates/samyama-wasm/tests/node.mjs target/wasm-node target/wasm-fixture
+crates/samyama-wasm/build.sh target/browser-page
+python3 -m http.server --bind 127.0.0.1 -d target/browser-page
 ```
+
+The `browser` profile gives a 15.8 MB `.wasm`, 3.1 MB gzipped, so the server
+should compress it. Both checks compare the answers with the native engine's:
+
+```bash
+node crates/samyama-wasm/tests/node.mjs target/browser-page
+# where `npm install playwright` and `npx playwright install` were run
+node <repo>/crates/samyama-wasm/tests/browser.mjs <repo>/target/browser-page chromium firefox webkit
+```
+
+What it does not do: write, use a second thread, or keep the graph when the tab
+closes. Only the 10,000-edge graph has been tried, not the 1M edges the Browser
+tier allows.
 
 ## Measured
 

@@ -2,22 +2,23 @@
 // answered (HW-14, #1692). Compiling proves little: a clock or a thread that a
 // browser does not have fails only when it is used.
 //
-//   node node.mjs <wasm-bindgen --target nodejs output> <fixture directory>
+//   node node.mjs <directory build.sh wrote>
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-const [pkg, fixture] = process.argv.slice(2).map((p) => resolve(p));
-const { Graph } = createRequire(import.meta.url)(join(pkg, "samyama_wasm.js"));
+const dir = resolve(process.argv[2]);
+const { initSync, Graph } = await import(pathToFileURL(join(dir, "samyama_wasm.js")));
+initSync({ module: readFileSync(join(dir, "samyama_wasm_bg.wasm")) });
 
-const bytes = readFileSync(join(fixture, "graph.sgsnap"));
+const bytes = readFileSync(join(dir, "graph.sgsnap"));
 let t = performance.now();
 const graph = Graph.fromSnapshot(bytes);
 console.log(`loaded ${graph.nodeCount} nodes, ${graph.edgeCount} edges in ${(performance.now() - t).toFixed(0)} ms`);
 assert.equal(graph.edgeCount, 10_000);
 
-const cases = JSON.parse(readFileSync(join(fixture, "answers.json"), "utf8"));
+const cases = JSON.parse(readFileSync(join(dir, "answers.json"), "utf8"));
 assert.ok(cases.length > 0);
 let failed = 0;
 for (const [cypher, kind, expected] of cases) {

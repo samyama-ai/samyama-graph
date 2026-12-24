@@ -481,6 +481,13 @@ opt-level = 3
 lto = true
 codegen-units = 1
 
+# `crates/samyama-wasm`, which is downloaded before it runs: small over fast.
+[profile.browser]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 16
+
 [[bench]]
 name = "aggregate_grouping"
 harness = false
