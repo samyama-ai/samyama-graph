@@ -12,12 +12,12 @@ section says what getting there would take.
 
 | Profile | Build | Leaves out |
 |---|---|---|
-| server | `cargo build --release --bin samyama` | nothing; default features are `mimalloc`, `otel`, `arrow` |
+| server | `cargo build --release --bin samyama` | nothing; default features are `mimalloc`, `otel`, `arrow`, `rocksdb` |
 | edge | `cargo build --release --bin samyama --no-default-features --features edge` | `arrow` (Arrow IPC and Parquet export, `POST /api/import/parquet`, `LOAD PARQUET`) and `otel` (OpenTelemetry trace export) |
 
-`edge` is `["mimalloc"]`: the server's allocator, and nothing else beyond the
-always-on engine. What the Edge build leaves out is refused by name, never
-quietly missing:
+`edge` is `["mimalloc", "rocksdb"]`: the server's allocator and persistent
+storage, and nothing else beyond the always-on engine. What the Edge build
+leaves out is refused by name, never quietly missing:
 
 | In the Edge build | Answer |
 |---|---|
@@ -28,6 +28,20 @@ quietly missing:
 The Rust SDK (`samyama-sdk`) asks for `arrow` itself, because
 `EmbeddedClient::export` uses the engine's Arrow and Parquet encoders, so an
 embedded user keeps them whatever the server is built with.
+
+### Without RocksDB
+
+`rocksdb` is a feature too (#1692), in both profiles above. It is a C++ library
+a browser build cannot compile, and leaving it out is the first step to one; no
+profile does yet. Such a build is in-memory only: queries and `.sgsnap` import
+and export work, and a data directory is refused by name before anything is
+created, so the server needs `--ephemeral`. A crate that depends on `samyama`
+with `default-features = false` has to ask for `rocksdb` to persist;
+`samyama-sdk`, `samyama-cli` and `samyama-convert` do.
+
+```bash
+cargo test -p samyama --no-default-features --test without_rocksdb
+```
 
 ## Measured
 
