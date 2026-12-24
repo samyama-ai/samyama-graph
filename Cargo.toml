@@ -160,6 +160,16 @@ axum = { version = "0.7", features = ["multipart"] }  # HTTP framework
 # security requirement is the wrong trade, and `cargo deny` fails the build on
 # it -- which is what jammed every pull request earlier today.
 tokio-rustls = "0.26"
+# Named directly only to turn on `prefer-post-quantum` (#2457). rustls's own
+# default features include it, but every crate that pulls rustls in here
+# (reqwest, hyper-rustls, tokio-rustls) does so with default features off, so
+# the build had hybrid X25519MLKEM768 (FIPS 203) *after* classical X25519 in
+# the provider's default group order. A rustls server picks the first group the
+# client offers that it supports, and a rustls client offers its first group,
+# so both our outbound HTTPS and our listener talking to a rustls client
+# negotiated classical X25519. The feature only reorders groups that are
+# already compiled in: no new crate. `tests/tls_pqc.rs` fails if it is lost.
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 hyper-util = { version = "0.1", features = ["server", "tokio", "http1", "http2"] }
 hyper = "1"
 tower = { version = "0.5", features = ["util"] }  # Middleware
