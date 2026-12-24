@@ -861,6 +861,8 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
           python3 scripts/test_release_gate_predicate.py
+          # install.sh installs only a checked download that runs (#2200)
+          python3 scripts/test_install_sh.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
