@@ -52,7 +52,6 @@ use crate::query::ast::{
     Clause, DeleteClause, EdgePattern, Expression, ForeachBody, ForeachClause, MergeClause,
     NodePattern, OrderByClause, Pattern, Query, RemoveItem, SetOp, WithClause,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -184,16 +183,51 @@ pub struct MintedGrant {
 // Signing and the chain.
 // ----------------------------------------------------------------------------
 
-fn keypair(seed: &[u8; 32]) -> Result<Ed25519KeyPair, String> {
-    Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| "invalid Ed25519 seed".to_string())
+/// Ed25519. The network side's, like the grants themselves: a build without the
+/// `server` feature signs nothing and, more to the point, accepts nothing.
+#[cfg(feature = "server")]
+mod ed25519 {
+    use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+
+    fn keypair(seed: &[u8; 32]) -> Result<Ed25519KeyPair, String> {
+        Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| "invalid Ed25519 seed".to_string())
+    }
+
+    pub fn public_key(seed: &[u8; 32]) -> Result<[u8; 32], String> {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(keypair(seed)?.public_key().as_ref());
+        Ok(out)
+    }
+
+    pub fn sign(seed: &[u8; 32], message: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(keypair(seed)?.sign(message).as_ref().to_vec())
+    }
+
+    pub fn verifies(signer: &[u8], message: &[u8], sig: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ED25519, signer).verify(message, sig).is_ok()
+    }
+}
+
+#[cfg(not(feature = "server"))]
+mod ed25519 {
+    const ABSENT: &str = "capability grants are not in this build: it was compiled without the `server` feature";
+
+    pub fn public_key(_seed: &[u8; 32]) -> Result<[u8; 32], String> {
+        Err(ABSENT.to_string())
+    }
+
+    pub fn sign(_seed: &[u8; 32], _message: &[u8]) -> Result<Vec<u8>, String> {
+        Err(ABSENT.to_string())
+    }
+
+    pub fn verifies(_signer: &[u8], _message: &[u8], _sig: &[u8]) -> bool {
+        false
+    }
 }
 
 /// The public half of the key `seed` makes.
 pub fn public_key(seed: &[u8; 32]) -> Result<[u8; 32], String> {
-    let kp = keypair(seed)?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(kp.public_key().as_ref());
-    Ok(out)
+    ed25519::public_key(seed)
 }
 
 fn fresh_seed() -> Result<[u8; 32], String> {
@@ -229,7 +263,7 @@ fn sign_block(
     let text = serde_json::to_string(caveats).map_err(|e| e.to_string())?;
     let next_seed = fresh_seed()?;
     let next_pub = public_key(&next_seed)?;
-    let sig = keypair(signer)?.sign(&signed_message(index, prev_sig, text.as_bytes(), &next_pub));
+    let sig = ed25519::sign(signer, &signed_message(index, prev_sig, text.as_bytes(), &next_pub))?;
     let id = block_id(sig.as_ref());
     Ok((
         WireBlock {
@@ -281,12 +315,9 @@ pub fn verify(root: &[u8; 32], token: &str) -> Result<Vec<VerifiedBlock>, String
         let sig = unhex(&b.s)
             .filter(|s| s.len() == 64)
             .ok_or("bad signature in grant")?;
-        UnparsedPublicKey::new(&ED25519, &signer)
-            .verify(
-                &signed_message(i, &prev_sig, b.c.as_bytes(), &next_key),
-                &sig,
-            )
-            .map_err(|_| format!("grant block {i} does not verify"))?;
+        if !ed25519::verifies(&signer, &signed_message(i, &prev_sig, b.c.as_bytes(), &next_key), &sig) {
+            return Err(format!("grant block {i} does not verify"));
+        }
         let caveats: Caveats = serde_json::from_str(&b.c).map_err(|e| {
             format!("grant block {i} has caveats this server does not understand: {e}")
         })?;
@@ -1466,8 +1497,8 @@ pub fn authority() -> Option<&'static Arc<GrantAuthority>> {
 }
 
 pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    crate::clock::SystemTime::now()
+        .duration_since(crate::clock::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
@@ -1700,9 +1731,7 @@ mod tests {
         let text = r#"{"exp":4102444800,"tenants":["sec"],"ops":["read"],"max_llm_tokens":5}"#;
         let next_seed = [3u8; 32];
         let next_pub = public_key(&next_seed).unwrap();
-        let sig = keypair(&SEED)
-            .unwrap()
-            .sign(&signed_message(0, &[], text.as_bytes(), &next_pub));
+        let sig = ed25519::sign(&SEED, &signed_message(0, &[], text.as_bytes(), &next_pub)).unwrap();
         wire.b[0] = WireBlock {
             c: text.into(),
             k: hex(&next_pub),

@@ -4312,6 +4312,7 @@ dependencies = [
  "fail",
  "flate2",
  "futures",
+ "getrandom 0.2.17",
  "gungraun",
  "half",
  "hnsw_rs",
@@ -4374,6 +4375,7 @@ dependencies = [
  "tracing-subscriber",
  "turmoil",
  "uuid",
+ "web-time",
 ]
 
 [[package]]
@@ -4473,6 +4475,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "web-time",
 ]
 
 [[package]]
@@ -4495,6 +4498,14 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "samyama-wasm"
+version = "1.20.0"
+dependencies = [
+ "samyama",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -5641,6 +5652,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
+ "serde",
  "wasm-bindgen",
 ]
 

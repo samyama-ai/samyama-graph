@@ -66,6 +66,10 @@ fn code_lines(source: &str) -> impl Iterator<Item = &str> {
     body.lines().filter(|l| !l.trim_start().starts_with("//"))
 }
 
+/// How a file names the HTTP client. `crate::outbound` is `reqwest` under the
+/// name that also exists in a build without the network side (#1692).
+const CLIENTS: [&str; 2] = ["reqwest::Client", "outbound::Client"];
+
 #[test]
 fn only_the_documented_files_build_an_outbound_http_client() {
     let root = repo_root();
@@ -86,7 +90,7 @@ fn only_the_documented_files_build_an_outbound_http_client() {
         let hits = source
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
-            .any(|l| l.contains("reqwest::Client"));
+            .any(|l| CLIENTS.iter().any(|c| l.contains(c)));
         if hits {
             let rel = path
                 .strip_prefix(&root)

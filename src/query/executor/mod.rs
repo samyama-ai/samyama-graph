@@ -243,7 +243,7 @@ pub struct QueryExecutor<'a> {
     store: &'a GraphStore,
     planner: QueryPlanner,
     params: HashMap<String, crate::graph::PropertyValue>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
     row_budget: u64,
     /// Record the executed plan's structural hash on the result. See
     /// `with_plan_hash`.
@@ -285,7 +285,7 @@ impl<'a> QueryExecutor<'a> {
     }
 
     /// Set a query execution deadline
-    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+    pub fn with_deadline(mut self, deadline: crate::clock::Instant) -> Self {
         self.deadline = deadline.into();
         self
     }
@@ -610,12 +610,12 @@ impl<'a> QueryExecutor<'a> {
 
             let mut instrumented = plan;
             let nodes = profile::instrument_with_estimates(&mut instrumented.root, self.store);
-            let profiled_start = std::time::Instant::now();
+            let profiled_start = crate::clock::Instant::now();
             let _ = self.execute_plan(instrumented)?;
             let profiled_elapsed = profiled_start.elapsed();
 
             let plain_plan = self.planner.plan(query, self.store)?;
-            let plain_start = std::time::Instant::now();
+            let plain_start = crate::clock::Instant::now();
             let result = self.execute_plan(plain_plan)?;
             let plain_elapsed = plain_start.elapsed();
 
@@ -827,7 +827,7 @@ impl<'a> QueryExecutor<'a> {
                 // long a sink that waits on a consumer can keep the query --
                 // and whatever lock the caller holds for it -- alive.
                 if let Some(deadline) = self.deadline {
-                    if std::time::Instant::now() > deadline {
+                    if crate::clock::Instant::now() > deadline {
                         return Err(ExecutionError::RuntimeError(
                             format!("Query timed out after {} rows", produced)
                         ));
@@ -878,7 +878,7 @@ pub struct MutQueryExecutor<'a> {
     step_trace: bool,
     /// See `QueryExecutor::with_deadline`. Writes had none, so a runaway
     /// `MATCH … SET` ran unbounded (#1593).
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 }
 
 impl<'a> MutQueryExecutor<'a> {
@@ -900,7 +900,7 @@ impl<'a> MutQueryExecutor<'a> {
     /// checked where the read path checks it. The executor does not undo what
     /// the statement wrote before then; `GraphStore::atomically`, which
     /// `QueryEngine` runs every write in, does (#1593).
-    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+    pub fn with_deadline(mut self, deadline: crate::clock::Instant) -> Self {
         self.deadline = Some(deadline);
         self
     }
@@ -1067,7 +1067,7 @@ impl<'a> MutQueryExecutor<'a> {
         // depending on the clock having ticked.
         let deadline = if index_build {
             if let Some(deadline) = self.deadline {
-                if std::time::Instant::now() >= deadline {
+                if crate::clock::Instant::now() >= deadline {
                     return Err(ExecutionError::RuntimeError(
                         "Query timed out before the index build started".to_string(),
                     ));
@@ -1089,7 +1089,7 @@ impl<'a> MutQueryExecutor<'a> {
                 // `>=`, so a limit of zero stops the statement after its
                 // first batch without depending on the clock having ticked.
                 if let Some(deadline) = deadline {
-                    if std::time::Instant::now() >= deadline {
+                    if crate::clock::Instant::now() >= deadline {
                         return Err(ExecutionError::RuntimeError(format!(
                             "Query timed out after {} rows",
                             records.len()

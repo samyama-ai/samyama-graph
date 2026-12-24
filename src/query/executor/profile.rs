@@ -40,7 +40,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::clock::{Duration, Instant};
 
 use crate::graph::GraphStore;
 use crate::query::executor::operator::{

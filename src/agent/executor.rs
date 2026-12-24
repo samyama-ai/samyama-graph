@@ -16,7 +16,7 @@ use crate::persistence::PersistedWriter;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// Owns the registered tools + a writer for telemetry.
 pub struct PlanExecutor {

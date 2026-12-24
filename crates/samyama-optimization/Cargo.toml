@@ -19,6 +19,9 @@ serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1"
 rand_distr = "0.4"
 
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+web-time = "1.1"
+
 [dev-dependencies]
 criterion = "0.5"
 # The reference-parity runner's output (examples/opt_parity.rs) and the

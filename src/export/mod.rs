@@ -315,6 +315,17 @@ pub fn resolve_nodes(batch: &mut RecordBatch, store: &crate::graph::GraphStore) 
     }
 }
 
+/// A result as `{"columns": [...], "records": [[...], ...]}`, cells in column
+/// order. Call [`resolve_nodes`] first for nodes with their properties.
+pub fn to_json(batch: &RecordBatch) -> serde_json::Value {
+    let records: Vec<serde_json::Value> = batch
+        .records
+        .iter()
+        .map(|r| batch.columns.iter().map(|c| r.get(c).map_or(serde_json::Value::Null, json_of)).collect())
+        .collect();
+    serde_json::json!({ "columns": batch.columns, "records": records })
+}
+
 /// JSON for the fallback column, and for entities inside a list.
 /// A `Value` as JSON, for the exports that need one field of text where the
 /// result holds a structure. Shared so CSV and Arrow do not disagree about

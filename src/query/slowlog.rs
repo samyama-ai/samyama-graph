@@ -82,8 +82,8 @@ pub fn record(query: &str, elapsed_ms: u64, threshold_ms: u64, rows: usize, fail
     let mut entries = r.entries.lock().unwrap_or_else(|e| e.into_inner());
     let entry = SlowQuery {
         id: r.next_id.fetch_add(1, Ordering::Relaxed),
-        timestamp_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        timestamp_ms: crate::clock::SystemTime::now()
+            .duration_since(crate::clock::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64),
         query,
         elapsed_ms,
