@@ -25,7 +25,14 @@ fn a_bulk_loaded_numeric_column_is_dense_and_the_kernels_read_it_as_row_reads_do
     let score = store.node_columns.get_column("score").expect("score column");
     let rank = store.node_columns.get_column("rank").expect("rank column");
     let (fbase, fvals, fpresent) = score.dense_f64().expect("a 6/7-full float column is dense");
-    let (ibase, ivals, ipresent) = rank.dense_i64().expect("a 6/7-full integer column is dense");
+    // Integers are bit-packed, so they come a decoded block at a time.
+    let mut blocks: Vec<(usize, Vec<i64>, Vec<u64>)> = Vec::new();
+    assert!(
+        rank.for_each_dense_i64_block(|first, v, p| blocks.push((first, v.to_vec(), p.to_vec()))),
+        "a 6/7-full integer column is dense"
+    );
+    assert!(blocks.len() > 1, "5,000 rows are several blocks");
+    assert!(!score.for_each_dense_i64_block(|_, _, _| panic!("a float column has no integer blocks")));
 
     // Row reads, the reference.
     let rows: Vec<(usize, Option<f64>, Option<i64>)> = ids
@@ -62,9 +69,11 @@ fn a_bulk_loaded_numeric_column_is_dense_and_the_kernels_read_it_as_row_reads_do
             .collect();
         assert_eq!(got, want, "score {op:?} 3.0");
 
-        let mask = simd::filter_i64(ivals, ipresent, op, 0);
         let mut got = Vec::new();
-        simd::for_each_selected(ivals.len(), &mask, |s| got.push(ibase + s));
+        for (first, vals, present) in &blocks {
+            let mask = simd::filter_i64(vals, present, op, 0);
+            simd::for_each_selected(vals.len(), &mask, |s| got.push(first + s));
+        }
         let want: Vec<usize> = rows
             .iter()
             .filter(|(_, _, i)| i.is_some_and(|v| match op {
@@ -82,9 +91,15 @@ fn a_bulk_loaded_numeric_column_is_dense_and_the_kernels_read_it_as_row_reads_do
 
     // Aggregates over every present row.
     let ints: Vec<i64> = rows.iter().filter_map(|r| r.2).collect();
-    assert_eq!(simd::sum_i64(ivals, ipresent), ints.iter().map(|v| *v as i128).sum::<i128>());
-    assert_eq!(simd::min_max_i64(ivals, ipresent), Some((*ints.iter().min().unwrap(), *ints.iter().max().unwrap())));
-    assert_eq!(simd::count(ivals.len(), ipresent), ints.len());
+    let sum: i128 = blocks.iter().map(|(_, v, p)| simd::sum_i64(v, p)).sum();
+    assert_eq!(sum, ints.iter().map(|v| *v as i128).sum::<i128>());
+    let bounds = blocks
+        .iter()
+        .filter_map(|(_, v, p)| simd::min_max_i64(v, p))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+    assert_eq!(bounds, Some((*ints.iter().min().unwrap(), *ints.iter().max().unwrap())));
+    let count: usize = blocks.iter().map(|(_, v, p)| simd::count(v.len(), p)).sum();
+    assert_eq!(count, ints.len());
     let floats: Vec<f64> = rows.iter().filter_map(|r| r.1).collect();
     let want: f64 = floats.iter().sum();
     assert!((simd::sum_f64(fvals, fpresent) - want).abs() < 1e-6, "sum of score");
@@ -93,9 +108,12 @@ fn a_bulk_loaded_numeric_column_is_dense_and_the_kernels_read_it_as_row_reads_do
     assert_eq!(simd::min_max_f64(fvals, fpresent), Some((lo, hi)));
 
     // A filter composes with an aggregate: sum(rank) where rank > 0.
-    let positive = simd::filter_i64(ivals, ipresent, CmpOp::Gt, 0);
+    let positive: i128 = blocks
+        .iter()
+        .map(|(_, v, p)| simd::sum_i64(v, &simd::filter_i64(v, p, CmpOp::Gt, 0)))
+        .sum();
     assert_eq!(
-        simd::sum_i64(ivals, &positive),
+        positive,
         ints.iter().filter(|v| **v > 0).map(|v| *v as i128).sum::<i128>()
     );
 }

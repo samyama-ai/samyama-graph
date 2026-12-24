@@ -14,10 +14,11 @@ what was measured, and what is not done.
 | aggregation | same | `sum_f64`, `sum_i64` (exact, `i128`), `min_max_f64`, `min_max_i64`, `count` | AVX2 / NEON / scalar (see below for min/max) |
 | scan | same | `count`, `for_each_selected`: the selected slots of a mask | popcount and trailing-zero walks; no lanes to vectorize |
 
-The filter and aggregation kernels read a **dense column** directly: the
-`values` array and the presence bitmap of `ColumnData::Dense`
-(`src/graph/storage/columnar.rs`), reached through `Column::dense_f64` and
-`Column::dense_i64`. A filter's result is a bitmask in the same layout as the
+The filter and aggregation kernels read a **dense column** as an array of
+values and a presence bitmap. `Column::dense_f64` lends a float column's own
+array. An integer column is bit-packed in 1,024-row blocks (#2489) and has no
+array to lend, so `Column::for_each_dense_i64_block` decodes one block at a time
+into a reused buffer and passes that. A filter's result is a bitmask in the same layout as the
 presence bitmap, so it can be passed straight to an aggregate:
 `sum(rank) WHERE rank > 0` is `sum_i64(values, &filter_i64(values, present, Gt, 0))`.
 
@@ -72,6 +73,19 @@ Two runs on an Intel Core i9-9880H (x86_64, AVX2, no AVX-512). `--check` fails w
 filter or a sum is under 2x on a CPU with SIMD kernels. The NEON ratios have not
 been measured here: no ARM machine was available; the NEON kernels are tested
 for correctness in CI.
+
+**On a bit-packed integer column** the kernels pay for decoding first. Against
+the column's own row walk (`IntData::for_each`), on the same data and CPU, two
+runs on 2026-12-24 (bench profile without LTO, on a machine doing other work):
+
+| Over a packed column | Ratio (row walk / decode + AVX2) |
+|---|---:|
+| `sum(x)` | 1.5x, 1.4x |
+| `sum(x) WHERE x <= k` | 2.7x, 2.7x |
+
+So a filter keeps a gain over 2x on integers as they are stored, and a plain sum
+does not. In the first of those runs `sum f64` read 1.74x and failed `--check`;
+it read 3.3x in the second, so run the check on a quiet machine.
 
 **min/max of i64 stays scalar.** Neither AVX2 nor NEON has a 64-bit integer
 min or max. A compare-and-blend version measured 0.84x to 1.1x against the

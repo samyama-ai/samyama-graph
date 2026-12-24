@@ -1,7 +1,9 @@
 //! Vectorized filter, aggregation and scan kernels over a dense column (HW-12, #1688).
 //!
-//! A dense column ([`super::columnar::ColumnData::Dense`]) is a `Vec<T>` with
-//! one presence bit per slot. These kernels work on that layout directly:
+//! The kernels read values as a slice, with one presence bit per slot. A dense
+//! float column ([`super::columnar::ColumnData::Dense`]) is stored that way; a
+//! dense integer column is bit-packed ([`super::packed`]) and is decoded a
+//! block at a time ([`super::Column::for_each_dense_i64_block`]):
 //!
 //! - **filter**: compare every slot with a constant, giving a bitmask of the
 //!   slots that are present *and* match ([`filter_f64`], [`filter_i64`]);

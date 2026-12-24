@@ -15,7 +15,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use samyama::graph::storage::packed::IntData;
 use samyama::graph::storage::simd::{self, scalar, CmpOp};
+use samyama::graph::storage::Column;
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -92,6 +94,39 @@ fn main() {
     let s = time(reps, || { black_box(scalar::min_max_i64(black_box(&ivals), &present)); });
     let v = time(reps, || { black_box(simd::min_max_i64(black_box(&ivals), &present)); });
     report("min/max i64", s, v, false);
+
+    // Integers as a column stores them: bit-packed (#2489), so each block is
+    // decoded before a kernel reads it. "scalar" here is the packed column's
+    // own row walk, which is what a reader has without the kernels.
+    let mut packed = IntData::new();
+    for (i, &v) in ivals.iter().enumerate() {
+        if i % 8 != 3 {
+            packed.set(i, v);
+        }
+    }
+    let column = Column::Int(packed);
+    let Column::Int(rows_of) = &column else { unreachable!() };
+    assert!(column.is_dense(), "7/8 present is dense");
+    let by_row = |keep: fn(i64) -> bool| {
+        let mut sum = 0i128;
+        rows_of.for_each(|_, v| if keep(v) { sum += v as i128 });
+        sum
+    };
+    let by_block = |filter: bool| {
+        let mut sum = 0i128;
+        column.for_each_dense_i64_block(|_, v, p| {
+            sum += if filter { simd::sum_i64(v, &simd::filter_i64(v, p, CmpOp::Le, 0)) } else { simd::sum_i64(v, p) };
+        });
+        sum
+    };
+    assert_eq!(by_row(|_| true), by_block(false));
+    assert_eq!(by_row(|v| v <= 0), by_block(true));
+    let s = time(reps, || { black_box(by_row(|_| true)); });
+    let v = time(reps, || { black_box(by_block(false)); });
+    report("packed: sum i64", s, v, false);
+    let s = time(reps, || { black_box(by_row(|v| v <= 0)); });
+    let v = time(reps, || { black_box(by_block(true)); });
+    report("packed: sum where x <= k", s, v, false);
 
     if check && simd::active_kernels() != "scalar" {
         let short: Vec<_> = rows.iter().filter(|(_, r, gated)| *gated && *r < 2.0).collect();

@@ -1,0 +1,14 @@
+# Sample config for examples/edge_hub_sync.rs (#2217): the edge-to-hub outbox.
+#
+#   samyama --data-dir ./edge-data --cdc-retention 1000000
+#   cargo run --example edge_hub_sync -- examples/edge_hub_sync.yaml
+#
+# Size --cdc-retention for the longest WAN outage expected: changes the feed
+# trims before they are shipped stop the outbox.
+edge: http://127.0.0.1:8080
+hub: http://hub.example:8080
+origin: plant-7
+state: ./edge-data/outbox.json
+labels: [Incident, Anomaly, AgentAction]
+reference_keys:
+  Asset: id
