@@ -511,7 +511,7 @@ mod tests {
         use crate::vector::index::MetricDistance;
         use crate::vector::DistanceMetric;
         use half::f16;
-        use hnsw_rs::prelude::Distance;
+        use crate::vector::hnsw::Distance;
         for metric in [
             DistanceMetric::Cosine,
             DistanceMetric::L2,

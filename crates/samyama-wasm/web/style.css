@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light dark;
+  --text: light-dark(#1c2126, #e6e9ec);
+  --quiet: light-dark(#57616b, #a3adb7);
+  --page: light-dark(#ffffff, #15191d);
+  --field: light-dark(#f5f7f8, #1d2328);
+  --line: light-dark(#cbd2d8, #3b454e);
+  --accent: light-dark(#0b5f73, #6cc5d9);
+  --on-accent: light-dark(#ffffff, #10181b);
+  --error: light-dark(#a3201d, #ff9c94);
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 60rem; padding: 1.5rem 1rem 4rem; background: var(--page); color: var(--text); font: 1rem/1.5 system-ui, sans-serif; }
+h1 { font-size: 1.5rem; margin: 0; }
+h2 { font-size: 1.05rem; margin: 2rem 0 .5rem; }
+p { margin: .25rem 0 .75rem; }
+header p, .hint { color: var(--quiet); }
+code, textarea, pre, td { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9rem; }
+label { display: block; margin: .75rem 0 .25rem; }
+select, textarea { width: 100%; padding: .5rem; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 4px; }
+select { font: inherit; }
+textarea { resize: vertical; }
+/* As wide as its button and text otherwise, which on some systems is past a phone's edge. */
+#file { max-width: 100%; }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .75rem; }
+button { font: inherit; padding: .4rem 1.1rem; border: 1px solid var(--line); border-radius: 4px; background: var(--field); color: inherit; cursor: pointer; }
+#run { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#error { color: var(--error); white-space: pre-wrap; overflow-wrap: anywhere; }
+#scroll { overflow: auto; max-height: 32rem; border: 1px solid var(--line); border-radius: 4px; }
+[hidden] { display: none !important; }
+table { border-collapse: collapse; min-width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: .35rem .75rem; border-bottom: 1px solid var(--line); }
+th { position: sticky; top: 0; background: var(--field); }
+td { max-width: 30rem; overflow-wrap: anywhere; }
+td.number { text-align: right; font-variant-numeric: tabular-nums; }

@@ -47,6 +47,13 @@
 //! `score` is Neo4j's similarity, higher is better; `YIELD distance` gives the
 //! raw distance, lower is better (#1980). See `DistanceMetric::score`.
 
+/// The HNSW library, or what answers in its place.
+#[cfg(feature = "hnsw")]
+pub(crate) use hnsw_rs::prelude as hnsw;
+#[cfg(not(feature = "hnsw"))]
+#[path = "hnsw_absent.rs"]
+pub(crate) mod hnsw;
+
 pub mod distance;
 pub mod exact;
 pub mod index;

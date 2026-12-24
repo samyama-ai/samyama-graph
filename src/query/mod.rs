@@ -456,7 +456,7 @@ impl QueryEngine {
     /// a clean failure rate. `statement_is_write` keeps the uncounted form: it
     /// classifies, and the run that follows it is the one that counts.
     fn parse_to_run(&self, query_str: &str) -> Result<Arc<Query>, Box<dyn std::error::Error>> {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         self.cached_parse(query_str).inspect_err(|_| {
             self.log_if_slow(query_str, started.elapsed(), 0, false, false);
         })
@@ -597,7 +597,7 @@ impl QueryEngine {
         let traced = crate::usdt::query_start(query_str, false)
             | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
-        let parse_started = std::time::Instant::now();
+        let parse_started = crate::clock::Instant::now();
         let mut query = self.parse_to_run(query_str)?;
         // Only a non-Cypher dialect rewrites the AST, so only that pays for a
         // private copy; the shared one is never modified.
@@ -635,7 +635,7 @@ impl QueryEngine {
         // Both sides of this: the span on the error (#1358) and the timing
         // for the slow-query log. Taking either alone would silently revert
         // the other -- two correct fixes at one call site.
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let outcome = tracing::debug_span!("samyama.query.execute").in_scope(|| {
             executor
                 .with_row_budget(self.row_budget)
@@ -714,7 +714,7 @@ impl QueryEngine {
             .with_step_trace(traced)
             .with_params(params.clone());
 
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let mut rows = 0usize;
         let outcome = tracing::debug_span!("samyama.query.execute").in_scope(|| {
             executor.execute_each(&query, chunk_rows, &mut |columns, records| {
@@ -784,7 +784,7 @@ impl QueryEngine {
         params: &BoundParams,
         time_limit: Option<std::time::Duration>,
     ) -> Result<(RecordBatch, bool), Box<dyn std::error::Error>> {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let query = self.parse_to_run(query_str)?;
         let mut effective = query.params.clone();
         effective.extend(params.clone());
@@ -901,14 +901,14 @@ impl QueryEngine {
     /// set it. That default is now no limit, so the server's timeout governs
     /// until a tenant is given one, and the default tenant's can be set with
     /// `--max-query-time-ms` (#2046).
-    fn deadline(&self, time_limit: Option<std::time::Duration>) -> Option<std::time::Instant> {
+    fn deadline(&self, time_limit: Option<std::time::Duration>) -> Option<crate::clock::Instant> {
         let server = (self.query_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.query_timeout_secs));
         let limit = match (server, time_limit) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }?;
-        Some(std::time::Instant::now() + limit)
+        Some(crate::clock::Instant::now() + limit)
     }
 
     /// Drop every cached result. For tests and for an operator who wants the
@@ -971,7 +971,7 @@ impl QueryEngine {
         // Both sides of this: the span on the error (#1358) and the timing
         // for the slow-query log. Taking either alone would silently revert
         // the other -- two correct fixes at one call site.
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let execute = tracing::debug_span!("samyama.query.execute");
         let outcome = execute.in_scope(|| store.atomically(|store| {
             let mut executor =

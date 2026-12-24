@@ -2,7 +2,7 @@ use crate::agent::{AgentError, AgentResult, Tool};
 use crate::graph::GraphStore;
 use crate::query::QueryEngine;
 use async_trait::async_trait;
-use reqwest::Client;
+use crate::outbound::Client;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::RwLock;

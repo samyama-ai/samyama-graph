@@ -32,7 +32,7 @@ the targets. This page owns what the engine does about them.
 | Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured; no Pi reachable, no query set yet | HW-03, #1678 |
 | Edge tier | feature-minimal build ≤15 MB | no such build exists | HW-05, #1623 |
 | Micro tier | 100K edges read-only in 512 MB on one core, no swap | not measured; deferred to H2 by the spec | HW-04, #1679 |
-| Browser tier | a `.sgsnap` queried in a tab | no WASM build exists; deferred to H2 by the spec | HW-14, #1692 |
+| Browser tier | a `.sgsnap` queried in a tab | works for a 10K-edge graph in Chromium, Firefox and WebKit; 1M edges not tried | HW-14, #1692 |
 
 Nothing in this table is measured yet. When one is, the row gains the number,
 the commit and the hardware, and drops "not".
@@ -47,7 +47,7 @@ Every tier runs the same binary today, built from the same features:
 | Workstation tier | `default`, plus `gpu` (wgpu) or `cuda` when a GPU is present | `cuda` needs a CUDA toolkit at build time |
 | Edge tier | `default` | the feature-minimal edge build HW-05 asks for does not exist (#1623) |
 | Micro tier | `default` | the same binary; nothing is cut down for 512 MB yet |
-| Browser tier | none | there is no `wasm32` target (#1692) |
+| Browser tier | none | `crates/samyama-wasm` (#1692), without `rocksdb`, `server` and `hnsw`; see [BINARY-SIZE.md](./BINARY-SIZE.md) |
 
 ## Feature manifest
 
@@ -69,7 +69,7 @@ A test is either an integration test in `tests/` (`name`, run as `cargo test --t
 <!-- tier-manifest:start -->
 | Capability | Tests | Server tier | Workstation tier | Edge tier | Micro tier | Browser tier | Note |
 |---|---|---|---|---|---|---|---|
-| Cypher reads | `advanced_cypher` `traversal_from_cypher` `cypher_projection_semantics` | required | required | required | required | gap | Browser: no WASM build, #1692 |
+| Cypher reads | `advanced_cypher` `traversal_from_cypher` `cypher_projection_semantics` | required | required | required | required | gap | Browser: 12 queries are checked in a tab against the native engine, but not these suites, #1692 |
 | Cypher writes and transactions | `mvcc_isolation_anomalies` `eager_before_delete` `create_edge_allocations` | required | required | required | unsupported | unsupported | Micro and Browser serve reads only |
 | Read-only queries (`GRAPH.RO_QUERY`, `read_only: true`) | `resp_audits_writes` `materialized_results` | required | required | required | required | gap | Browser: #1692 |
 | Server-wide read-only serving | | — | — | — | gap | gap | no mode refuses every write; read-only is per request today. Micro: HW-04, #1679. Browser: #1692 |
@@ -110,7 +110,7 @@ passed", never "the tier is complete".
 | Workstation tier | `platforms (macos-15)`, an Apple Silicon runner, and `platforms (windows-2022)` | the suite passes on macOS ARM64 and Windows. That job runs on every push and on pull requests into `main`, not on pull requests into `dev`. No GPU runner |
 | Edge tier | nowhere on edge hardware. `test (ubuntu-24.04-arm)` runs the suite on ARM64 Linux, the Pi's architecture | ARM64 correctness only. It is a server-class runner: no thermal throttling, no SD-card I/O, no 4 GB limit. The spec requires a self-hosted Pi runner, not emulation |
 | Micro tier | nowhere | — |
-| Browser tier | nowhere; nothing to build | — |
+| Browser tier | `browser-engine` in `ci.yml`: Chromium, Firefox and WebKit on Linux | a 10K-edge snapshot loads in a tab and 12 queries answer as the native engine does. Not 1M edges, and not the suites above |
 
 **HW-01 asks for "CI per tier", and that does not exist yet.** No CI job runs
 `tier_suite.py` for a tier, and the Edge and Micro tiers have no hardware to run
@@ -121,6 +121,6 @@ Closing HW-01 needs:
 1. a CI job per tier that runs `python3 scripts/tier_suite.py --tier <tier>`;
 2. a self-hosted Raspberry Pi 5 runner for the Edge tier (CH-HW-TIER, spec §5);
 3. a 512 MB single-core runner, or a device, for the Micro tier (deferred to H2);
-4. a WASM build before the Browser tier has anything to run (deferred to H2).
+4. the required suites run against the WASM build before the Browser tier can claim them; today a page answers 12 queries (#1692).
 
-The first is a workflow change. The other three need hardware.
+The first and the last are software. The other two need hardware.

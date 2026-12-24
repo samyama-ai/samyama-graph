@@ -182,6 +182,12 @@ pub struct PersistentStorage {
     budget: StorageBudgetConfig,
 }
 
+/// Whether this build has persistent storage. Always, here; the stand-in in
+/// `storage_absent.rs` refuses (#1692).
+pub(super) fn available() -> StorageResult<()> {
+    Ok(())
+}
+
 /// Is an acknowledged write forced to the platter?
 ///
 /// Off by default, which is what the engine has always done. This is a change

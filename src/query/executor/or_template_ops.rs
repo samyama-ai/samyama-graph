@@ -275,7 +275,7 @@ impl AlgorithmOperator {
             ExecutionError::RuntimeError(format!("{call}: could not build the graph view"))
         })?;
         let stop = || check_deadline().is_err();
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let mut distance = Vec::with_capacity(facilities.len());
         for f in &facilities {
             let from = view
@@ -403,7 +403,7 @@ impl AlgorithmOperator {
             "{setLabel: 'Patch', elementLabel: 'Vulnerability', costProperty: 'hours'}",
         )?;
         let (sets, elements, problem) = Self::cover_problem(store, call, &s)?;
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let stop = || check_deadline().is_err();
         let solved = t::set_cover(&problem, t::COVER_MAX_EXPANSIONS, &stop)
             .map_err(|e| Self::template_error(call, e))?;
@@ -465,7 +465,7 @@ impl AlgorithmOperator {
             .iter()
             .map(|&e| Self::node_number(store, call, e, weight_property.as_deref(), 1.0))
             .collect::<ExecutionResult<Vec<f64>>>()?;
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let stop = || check_deadline().is_err();
         let solved = t::max_coverage(&problem, &weight, budget, t::COVER_MAX_EXPANSIONS, &stop)
             .map_err(|e| Self::template_error(call, e))?;
@@ -538,7 +538,7 @@ impl AlgorithmOperator {
                 *slot = Some(slot.map_or(c, |old| old.min(c)));
             }
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let stop = || check_deadline().is_err();
         let solved = t::assignment(workers.len(), tasks.len(), &cost, &stop)
             .map_err(|e| Self::template_error(call, e))?;
@@ -643,7 +643,7 @@ impl AlgorithmOperator {
                 ends.push((n, nodes[j]));
             }
         }
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let stop = || check_deadline().is_err();
         let solved = t::min_cost_flow(nodes.len(), &arcs, &balance, &stop)
             .map_err(|e| Self::template_error(call, e))?;

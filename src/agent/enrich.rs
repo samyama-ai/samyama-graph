@@ -365,7 +365,7 @@ impl EnrichmentWorker {
     }
 
     /// Records one call: its usage when it answered, unknown when it failed.
-    fn record<T>(&self, call: &Result<crate::agent::signature::SignatureOutcome<T>, impl std::fmt::Debug>, started: std::time::Instant) {
+    fn record<T>(&self, call: &Result<crate::agent::signature::SignatureOutcome<T>, impl std::fmt::Debug>, started: crate::clock::Instant) {
         let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
         match call {
             Ok(g) => spent.add(Some(&g.usage), g.latency),
@@ -388,7 +388,7 @@ impl EnrichmentWorker {
                 demos: vec![],
                 invariants: vec![],
             };
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let call = SignatureRunner::default()
                 .invoke_without_store::<_, RelationshipEnrichmentOutput>(
                     &self.client,
@@ -430,7 +430,7 @@ impl EnrichmentWorker {
             demos: vec![],
             invariants: vec![],
         };
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let call = SignatureRunner::default()
             .invoke_without_store::<_, ScalarEnrichmentOutput>(
                 &self.client,

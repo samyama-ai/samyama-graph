@@ -1884,6 +1884,51 @@ jobs:
           python3 scripts/check_triage_role_lookup.py --repo "$GITHUB_REPOSITORY"
           --maintainer "$ROLE_MAINTAINER" --outside-user "$ROLE_OUTSIDE_USER"
 
+  # The engine as a library, without RocksDB, the network side or HNSW, and that
+  # same engine as WebAssembly (HW-14, #1692). It runs the build and does not only
+  # compile it: a clock or a thread a browser lacks fails when used. No ordinary
+  # build turns these features off, so nothing else here would notice.
+  browser-engine:
+    name: browser engine (wasm32 in three browsers, compared with native)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: The engine without RocksDB, the server or HNSW
+        run: cargo test -p samyama --no-default-features --test without_rocksdb
+
+      # Its output format is private to a version, so it must be the one linked.
+      - name: Install the wasm-bindgen that Cargo.lock names
+        run: |
+          set -euo pipefail
+          v=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')
+          cargo install wasm-bindgen-cli --version "$v" --locked
+
+      - name: Build the page, the engine and the native answers
+        run: crates/samyama-wasm/build.sh target/browser-page
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "24"}
+
+      - name: The same answers from WebAssembly
+        run: node crates/samyama-wasm/tests/node.mjs target/browser-page
+
+      - name: The page, in three browsers
+        run: |
+          set -euo pipefail
+          npm install --prefix target/playwright --no-audit --no-fund playwright@1.66.0
+          cd target/playwright
+          npx playwright install --with-deps chromium firefox webkit
+          node ../../crates/samyama-wasm/tests/browser.mjs ../browser-page chromium firefox webkit
+
   # The root workspace `exclude`s sdk/python, so nothing in the matrix above
   # builds it and nothing checked its separate Cargo.lock. That lock drifted for
   # an entire release cycle -- it still described Arrow 53 after #1965 moved the
@@ -2516,6 +2561,7 @@ jobs:
       - sdk-compat
       - api-fuzz
       - excluded-lockfiles
+      - browser-engine
       - platforms
       - tls-scan
       - semver

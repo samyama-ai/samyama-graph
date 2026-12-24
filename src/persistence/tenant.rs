@@ -84,7 +84,7 @@ impl Default for ResourceQuotas {
             max_nodes: Some(1_000_000),        // 1M nodes
             max_edges: Some(10_000_000),       // 10M edges
             max_memory_bytes: Some(1_073_741_824), // 1 GB
-            max_storage_bytes: Some(10_737_418_240), // 10 GB
+            max_storage_bytes: Some(usize::try_from(10_737_418_240u64).unwrap_or(usize::MAX)), // 10 GB, or all a 32-bit build can address
             max_connections: Some(100),
             // No limit of its own: the server's `SAMYAMA_QUERY_TIMEOUT`
             // governs. It was 60 s, and since the engine takes the shorter of

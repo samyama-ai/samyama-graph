@@ -1,0 +1,20 @@
+[package]
+name = "samyama-wasm"
+version.workspace = true
+rust-version.workspace = true
+edition = "2021"
+authors = ["Samyama Graph Database Team"]
+description = "The Samyama query engine in a browser tab: load a .sgsnap, run read-only Cypher"
+license = "Apache-2.0"
+repository = "https://github.com/samyama-ai/samyama-graph"
+# Not on crates.io: what a page uses is the JavaScript package built from it.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# No features: RocksDB, the network side and the HNSW library have no browser
+# build (HW-14, #1692).
+samyama = { path = "../..", version = "1.20.0", default-features = false }
+wasm-bindgen = "0.2"

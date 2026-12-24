@@ -1,6 +1,6 @@
 # The crates
 
-The workspace is eight crates. Each can be built and used on its own, the
+The workspace is ten crates. Each can be built and used on its own, the
 dependency graph between them has no cycles -- dev-dependencies included -- and
 all of them state the same minimum supported Rust version (API-11, #1757).
 
@@ -15,6 +15,8 @@ all of them state the same minimum supported Rust version (API-11, #1757).
 | `samyama-sdk` | `crates/samyama-sdk` | Rust client: `EmbeddedClient` in-process, `RemoteClient` over HTTP | crates.io |
 | `samyama-convert` | `crates/samyama-convert` | Graph format conversion to and from `.sgsnap` | crates.io |
 | `samyama-cli` | `crates/samyama-cli` | Command-line client | crates.io |
+| `samyama-observability` | `crates/samyama-observability` | Traces, metrics, Kubernetes objects and alerts as a graph, with no engine dependency | crates.io |
+| `samyama-wasm` | `crates/samyama-wasm` | The read-only engine for a browser tab, through `wasm-bindgen` | never (`publish = false`) |
 | `samyama-examples` | `crates/samyama-examples` | Examples, dataset loaders, benches and tests that drive the engine through the SDK | never (`publish = false`) |
 
 `sdk/python` is a separate Cargo workspace (excluded from this one) that wraps
@@ -34,6 +36,7 @@ graph TD
     sdk --> algo
     sdk --> opt
     convert[samyama-convert] --> engine
+    wasm[samyama-wasm] --> engine
     cli[samyama-cli] --> engine
     cli --> sdk
     examples[samyama-examples] -. dev .-> engine

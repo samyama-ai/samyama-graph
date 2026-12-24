@@ -515,7 +515,7 @@ fn a_deadline_already_past_times_the_query_out() {
     let s = store();
     let q = crate::query::parse_query("UNWIND range(1, 100) AS x RETURN x").unwrap();
     let err = QueryExecutor::new(&s)
-        .with_deadline(std::time::Instant::now())
+        .with_deadline(crate::clock::Instant::now())
         .execute(&q)
         .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err}");

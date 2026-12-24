@@ -2,10 +2,10 @@
 
 use crate::nlq::{NLQError, NLQResult};
 use crate::persistence::tenant::{LLMProvider, NLQConfig};
-use reqwest::Client;
+use crate::outbound::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::time::{Duration, Instant};
+use crate::clock::{Duration, Instant};
 
 /// Tokens a model reports for one call (COST-07, #1790).
 ///
@@ -654,6 +654,14 @@ impl NLQClient {
         Ok((result.response, usage))
     }
 
+    #[cfg(not(feature = "server"))]
+    async fn claude_code_generate(&self, _prompt: &str) -> NLQResult<(String, TokenUsage)> {
+        Err(NLQError::ConfigError(
+            "Claude Code runs as a process, which needs a build with the `server` feature".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "server")]
     async fn claude_code_generate(&self, prompt: &str) -> NLQResult<(String, TokenUsage)> {
         let output = tokio::process::Command::new("claude")
             .arg("-p")

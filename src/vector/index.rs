@@ -54,10 +54,14 @@ use crate::vector::exact::{self, ExactBackend};
 use half::f16;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use hnsw_rs::prelude::*;
+use crate::vector::hnsw::*;
 use thiserror::Error;
 
 /// Graph dump and reload for checkpoints (#1973).
+#[cfg(feature = "hnsw")]
+pub(crate) mod graph_io;
+#[cfg(not(feature = "hnsw"))]
+#[path = "index/graph_io_absent.rs"]
 pub(crate) mod graph_io;
 /// The inverted-file index kind (#1975).
 pub mod ivf;
@@ -1239,7 +1243,7 @@ impl VectorIndex {
         ef: Option<usize>,
         keep: Option<&dyn Fn(NodeId) -> bool>,
     ) -> VectorResult<Vec<(NodeId, f32)>> {
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let mut walked = (0usize, None);
         let out = self.search_graph_walked(query, k, ef, keep, &mut walked);
         crate::usdt::vector_search(k, walked.0, walked.1, started);
