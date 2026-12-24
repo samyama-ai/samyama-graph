@@ -77,9 +77,14 @@ def all_published(name: str, version: str) -> bool:
     return True
 
 
-def main_rc(argv: list[str], fake: Fake, published=all_published, summary: Path | None = None) -> int:
+def docs_all_built(name: str, version: str) -> bool:
+    return True
+
+
+def main_rc(argv: list[str], fake: Fake, published=all_published, summary: Path | None = None,
+            docs=docs_all_built) -> int:
     extra = ["--summary", str(summary)] if summary else []
-    return v.main(["--version", "1.19.0", *argv, *extra], runner=fake, published=published)
+    return v.main(["--version", "1.19.0", *argv, *extra], runner=fake, published=published, docs=docs)
 
 
 def test_only_installable_assets_are_subjects():
@@ -149,6 +154,38 @@ def test_unpublished_crate_does_not_hide_a_failed_one():
     rc = main_rc(["--only", "crates"], Fake(failing={"samyama-gpu"}),
                  published=lambda n, ver: n != "samyama-cli")
     assert rc == 1, rc
+
+
+def test_docs_rs_failing_to_build_a_crate_fails_the_run():
+    # #1757: samyama, samyama-cli and samyama-sdk published, attested, and with
+    # no docs page, because docs.rs could not compile RocksDB. That is a release
+    # a user cannot read the API of, so it is a red row, not a note.
+    with tempfile.TemporaryDirectory() as td:
+        summary = Path(td) / "s.md"
+        rc = main_rc(["--only", "crates"], Fake(), summary=summary,
+                     docs=lambda n, ver: n not in {"samyama", "samyama-sdk"})
+        text = summary.read_text()
+    assert rc == 1, rc
+    assert "docs.rs samyama 1.19.0" in text and "could not build the docs" in text, text
+    assert "2 failed" in text, text
+
+
+def test_docs_not_built_yet_is_reported_not_failed():
+    # Right after a publish docs.rs has usually not built yet; that is a wait,
+    # not a failure, and the weekly run sees the outcome.
+    with tempfile.TemporaryDirectory() as td:
+        summary = Path(td) / "s.md"
+        rc = main_rc(["--only", "crates"], Fake(), summary=summary, docs=lambda n, ver: None)
+        text = summary.read_text()
+    assert rc == 0, rc
+    assert "has not built the docs yet" in text, text
+
+
+def test_docs_rs_is_not_asked_about_an_unpublished_crate():
+    asked = []
+    main_rc(["--only", "crates"], Fake(), published=lambda n, ver: n != "samyama-cli",
+            docs=lambda n, ver: asked.append(n) or True)
+    assert "samyama-cli" not in asked and "samyama" in asked, asked
 
 
 def test_only_image_touches_nothing_else():
