@@ -64,6 +64,26 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+deny = [
+    # #2457. No RSA implementation in the tree: the `rsa` crate's private-key
+    # operations are not constant-time (RUSTSEC-2023-0071, the Marvin attack)
+    # with no fixed release, and nothing here needs RSA of our own -- TLS
+    # signatures go through aws-lc-rs, and agent grants are Ed25519.
+    { crate = "rsa", reason = "RUSTSEC-2023-0071 (Marvin), no fix; RSA comes from aws-lc-rs where needed" },
+]
+
+# #2457. rustls must stay on aws-lc-rs. `ring` does not implement ML-KEM, so a
+# rustls built on it offers classical X25519 only and our TLS 1.3 loses the
+# hybrid X25519MLKEM768 group without any error. With both providers compiled
+# in, rustls no longer picks a process default and `ClientConfig::builder()`
+# panics -- reqwest calls it. `ring` the crate stays allowed: it signs and
+# verifies agent grants (Ed25519); only rustls's `ring` feature is refused.
+# cargo-deny can refuse a feature but not require one, so the other half --
+# `prefer-post-quantum`, which puts the hybrid group first -- is checked at run
+# time by tests/tls_pqc.rs.
+[[bans.features]]
+crate = "rustls"
+deny = ["ring"]
 
 [sources]
 unknown-registry = "deny"
