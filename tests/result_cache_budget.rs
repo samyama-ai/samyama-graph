@@ -1,7 +1,7 @@
 //! The result cache is bounded in bytes, not entries (#1153).
 //!
 //! An entry count cannot bound it. Measured on LDBC SF1
-//! (`benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
+//! (`crates/samyama-examples/benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
 //! 100,000-row entry 32.1 MB — a 3,867x spread — so the same 1024-entry setting
 //! holds 8 MB of one workload or 32.8 GB of another. PERF-10 is a bytes/edge
 //! budget at 521 B/edge against a 256 B target; a cache capped in entries cannot

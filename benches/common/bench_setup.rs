@@ -280,6 +280,10 @@ pub fn report_drift(before: Duration) {
 
 #[cfg(test)]
 mod tests {
+    // Used by the tests below, which run where this file is included by a
+    // target with a test harness (`ic11_probe`). A bench target has
+    // `harness = false`, drops the `#[test]` functions, and would call it unused.
+    #[allow(unused_imports)]
     use super::*;
 
     /// A host running only the benchmark is quiet, whatever the average says.

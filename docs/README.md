@@ -37,6 +37,7 @@ eight of eighteen documents (#1450).
 - **[KG-CATALOG.md](./KG-CATALOG.md)** — every public knowledge graph built for Samyama: what it holds, its scale, schema and data licence, where to download it, and a query to start with.
 - **[EVALUATION-SETS.md](./EVALUATION-SETS.md)** — `samyama eval-gen`: a question set with gold answers, difficulty labels and unanswerable items generated from any knowledge graph snapshot, re-checkable with `samyama verify` (ML-14).
 - **[MOVING-DATA.md](./MOVING-DATA.md)** — `samyama convert`: which formats convert to and from `.sgsnap`, the RDF mapping file and presets, loss reports and exit codes.
+- **[CRATES.md](./CRATES.md)** — the eight workspace crates, what each is, the dependency graph between them (no cycles, dev-dependencies included), where SDK-driven examples live, and the measured minimum Rust version.
 - **[OBSERVABILITY-INGEST.md](./OBSERVABILITY-INGEST.md)** — OpenTelemetry traces, Prometheus/OpenMetrics samples, Kubernetes objects and alerts loaded as one graph, how entities are named across them, and what is counted when something cannot be placed (INT-13).
 
 ### The query language
@@ -83,6 +84,7 @@ eight of eighteen documents (#1450).
 - **[CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md)** — which CI jobs block a merge and which only report: the nextest runner and its no-retry policy, the semver and OpenAPI breaking-change gates, diff coverage, mutation testing, SonarQube on the organisation's own server, and why a Community Build cannot gate a pull request.
 - **[deprecations.json](./deprecations.json)** — every deprecation: when it was announced, what replaces it, and when it was removed; checked by `tests/deprecations_follow_the_policy.rs`.
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
+- **[BINARY-SIZE.md](./BINARY-SIZE.md)** — the server and Edge build profiles, their measured sizes against HW-05's budgets (the Edge build misses its 15 MB), what the Edge build leaves out and refuses by name, and the size and growth check in `scripts/binary_size.py`.
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
