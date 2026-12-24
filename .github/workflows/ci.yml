@@ -1460,6 +1460,26 @@ jobs:
           set -euo pipefail
           cargo run --release --example snapshot_portability -- \
             --verify snap.sgsnap --against wrote.json
+      # KG-11 / AI-18 (#1621): the step above writes and reads with one build,
+      # which says nothing about versions. This loads the snapshot each earlier
+      # release wrote (v1.10.0 onward, one per tag, in
+      # tests/fixtures/snapshots-by-release/) and compares it with what that
+      # release recorded. `cargo test` runs the same files; this step names
+      # them, so a release whose file stops loading is its own red line.
+      - name: Load the snapshot every earlier release wrote
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fixtures=(tests/fixtures/snapshots-by-release/v*.sgsnap)
+          if [ ${#fixtures[@]} -eq 0 ]; then
+            echo "no earlier-release snapshots found" >&2
+            exit 1
+          fi
+          for snap in "${fixtures[@]}"; do
+            echo "== ${snap}"
+            cargo run --release --example snapshot_portability -- \
+              --verify "$snap" --against "${snap%.sgsnap}.json"
+          done
 
   # What this job asserts, and what it does not.
   #

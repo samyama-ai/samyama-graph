@@ -156,6 +156,10 @@ enum Commands {
         /// The trace file: one recorded episode per line
         #[arg(long)]
         trace: std::path::PathBuf,
+        /// The seed the run was drawn with. When given, each episode must have
+        /// run the task `reset()` draws under this seed, in order (AI-18)
+        #[arg(long)]
+        seed: Option<u64>,
     },
     /// Inspect snapshot files, or export the server's graph as one
     Snapshot {
@@ -288,11 +292,12 @@ async fn main() {
             snapshot,
             tasks,
             trace,
+            seed,
         } => {
             // Like `doctor`, it reports per episode and exits on its own code:
             // a reward that differs is a finding, not a CLI error.
             let json = matches!(&cli.format, OutputFormat::Json);
-            let code = eval_replay::run_eval_replay(&snapshot, &tasks, &trace, json);
+            let code = eval_replay::run_eval_replay(&snapshot, &tasks, &trace, seed, json);
             std::process::exit(code);
         }
         Commands::Snapshot { command } => match command {
