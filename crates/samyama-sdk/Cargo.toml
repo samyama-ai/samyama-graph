@@ -34,7 +34,7 @@ uuid = { version = "1.8", features = ["v4"] }
 # No default features: a library must not bring the server's allocator (ADR-038).
 # `arrow`: `EmbeddedClient::export` encodes Arrow IPC and Parquet with the
 # engine's own encoders, which the engine compiles only with that feature (#1623).
-samyama = { path = "../..", version = "1.20.0", default-features = false, features = ["arrow", "rocksdb"] }
+samyama = { path = "../..", version = "1.20.0", default-features = false, features = ["arrow", "rocksdb", "server"] }
 
 # Graph algorithms (for AlgorithmClient)
 samyama-graph-algorithms = { path = "../samyama-graph-algorithms", version = "1.20.0" }

@@ -12,11 +12,11 @@ section says what getting there would take.
 
 | Profile | Build | Leaves out |
 |---|---|---|
-| server | `cargo build --release --bin samyama` | nothing; default features are `mimalloc`, `otel`, `arrow`, `rocksdb` |
+| server | `cargo build --release --bin samyama` | nothing; default features are `mimalloc`, `otel`, `arrow`, `rocksdb`, `server` |
 | edge | `cargo build --release --bin samyama --no-default-features --features edge` | `arrow` (Arrow IPC and Parquet export, `POST /api/import/parquet`, `LOAD PARQUET`) and `otel` (OpenTelemetry trace export) |
 
-`edge` is `["mimalloc", "rocksdb"]`: the server's allocator and persistent
-storage, and nothing else beyond the always-on engine. What the Edge build
+`edge` is `["mimalloc", "rocksdb", "server"]`: the server, its allocator and
+persistent storage, and nothing else beyond the always-on engine. What the Edge build
 leaves out is refused by name, never quietly missing:
 
 | In the Edge build | Answer |
@@ -29,15 +29,25 @@ The Rust SDK (`samyama-sdk`) asks for `arrow` itself, because
 `EmbeddedClient::export` uses the engine's Arrow and Parquet encoders, so an
 embedded user keeps them whatever the server is built with.
 
-### Without RocksDB
+### Without RocksDB or the server
 
-`rocksdb` is a feature too (#1692), in both profiles above. It is a C++ library
-a browser build cannot compile, and leaving it out is the first step to one; no
-profile does yet. Such a build is in-memory only: queries and `.sgsnap` import
-and export work, and a data directory is refused by name before anything is
-created, so the server needs `--ephemeral`. A crate that depends on `samyama`
-with `default-features = false` has to ask for `rocksdb` to persist;
-`samyama-sdk`, `samyama-cli` and `samyama-convert` do.
+`rocksdb` and `server` are features too (#1692), and both profiles above have
+them. A browser build can compile neither, so leaving them out is the way to
+one; no profile does yet.
+
+| Left out | What is left |
+|---|---|
+| `rocksdb` | In-memory only. Queries and `.sgsnap` import and export work; a data directory is refused by name before anything is created, so the server needs `--ephemeral` |
+| `server` | The engine as a library: no HTTP or RESP server, no Raft or sharding, and no `samyama` binary. `otel` turns it on |
+
+A crate that depends on `samyama` with `default-features = false` has to ask for
+what it uses. `samyama-sdk`, `samyama-cli` and `samyama-convert` ask for
+`rocksdb`; the first two ask for `server` as well, which their tests start.
+
+With neither, `cargo tree` lists 261 crates against the default build's 354.
+Three dependencies still stand between that and `wasm32`: `reqwest` (LLM and
+embedding calls), `ring` (signed access grants) and `hnsw_rs`, whose
+`mmap-rs` has no browser version.
 
 ```bash
 cargo test -p samyama --no-default-features --test without_rocksdb

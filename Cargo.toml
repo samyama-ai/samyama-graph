@@ -77,7 +77,9 @@ pest = "2.7"
 pest_derive = "2.7"
 
 # Async runtime
-tokio = { version = "1.35", features = ["full"] }
+# `server` adds "full". These are what the engine itself uses: locks, channels
+# and background tasks, and a child process for the CLI-backed LLM providers.
+tokio = { version = "1.35", features = ["macros", "process", "rt", "sync", "time"] }
 bytes = "1.5"
 
 # Logging
@@ -136,7 +138,7 @@ csv-core = "0.1"
 tempfile = "3.8"
 
 # High Availability (Phase 4)
-openraft = { version = "0.9", features = ["serde"] }
+openraft = { version = "0.9", features = ["serde"], optional = true }
 async-trait = "0.1"
 serde_yaml = "0.9"
 
@@ -149,7 +151,7 @@ rio_xml = "0.8"            # RDF/XML parser/serializer
 spargebra = "0.3"          # SPARQL 1.1 parser
 sparesults = "0.2"         # SPARQL results formats
 # HTTP server (for SPARQL endpoint and Visualizer)
-axum = { version = "0.7", features = ["multipart"] }  # HTTP framework
+axum = { version = "0.7", features = ["multipart"], optional = true }  # HTTP framework
 # TLS on our own listener (REL-09). `rustls` and `tokio-rustls` were already in
 # the tree through `reqwest`, but that is us calling out to somebody else's
 # API -- a client speaking HTTPS is not an acceptor on our socket.
@@ -159,13 +161,13 @@ axum = { version = "0.7", features = ["multipart"] }  # HTTP framework
 # (RUSTSEC-2025-0134) with no safe upgrade. Adding an advisory to fix a
 # security requirement is the wrong trade, and `cargo deny` fails the build on
 # it -- which is what jammed every pull request earlier today.
-tokio-rustls = "0.26"
-hyper-util = { version = "0.1", features = ["server", "tokio", "http1", "http2"] }
-hyper = "1"
-tower = { version = "0.5", features = ["util"] }  # Middleware
-tower-http = { version = "0.5", features = ["fs", "cors"] }
-http-body-util = "0.1"     # Body utilities for HTTP testing
-rust-embed = "8.0"         # Embed static assets in binary
+tokio-rustls = { version = "0.26", optional = true }
+hyper-util = { version = "0.1", features = ["server", "tokio", "http1", "http2"], optional = true }
+hyper = { version = "1", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }  # Middleware
+tower-http = { version = "0.5", features = ["fs", "cors"], optional = true }
+http-body-util = { version = "0.1", optional = true }     # Body utilities for HTTP testing
+rust-embed = { version = "8.0", optional = true }         # Embed static assets in binary
 percent-encoding = "2.3"   # URL encoding
 mime = "0.3"               # MIME types
 
@@ -194,7 +196,7 @@ rayon = "1.10"
 # Optimization Engine (Phase 7)
 samyama-optimization = { path = "crates/samyama-optimization", version = "1.20.0" }
 uuid = { version = "1.8", features = ["v4"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", optional = true }
 futures = "0.3"
 samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.20.0" }
 ndarray = "0.15"
@@ -213,11 +215,11 @@ roaring = "0.12"
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
 # library never installs one: samyama-sdk depends on this crate without default
 # features, so embedded users keep their host's allocator.
-default = ["mimalloc", "otel", "arrow", "rocksdb"]
+default = ["mimalloc", "otel", "arrow", "rocksdb", "server"]
 mimalloc = ["dep:mimalloc"]
 # OpenTelemetry trace export (#2077). In the server's default build; a library
 # user (samyama-sdk builds without default features) does not compile it.
-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+otel = ["server", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
 # Arrow and Parquet (HW-05, #1623): result export as Arrow IPC and Parquet,
 # `POST /api/import/parquet` and `LOAD PARQUET`. In the default build. Left out,
 # those refuse by name and the binary drops the arrow and parquet crates, the
@@ -226,12 +228,22 @@ arrow = ["dep:arrow", "dep:parquet"]
 # The Edge tier's build (docs/BINARY-SIZE.md): the default build without
 # `arrow` and `otel`. Build it as
 # `cargo build --release --no-default-features --features edge`.
-edge = ["mimalloc", "rocksdb"]
+edge = ["mimalloc", "rocksdb", "server"]
 # Persistent storage: `--data-path` and `PersistenceManager`. In the default
 # and Edge builds. Left out, the engine is in-memory only and opening a data
 # directory is refused by name. A browser build (HW-14, #1692) cannot compile
 # RocksDB. A dependent built with `default-features = false` has to ask for it.
 rocksdb = ["dep:rocksdb"]
+# The network side: the HTTP and RESP servers, Raft and sharding, and the
+# `samyama` binary, which is a server. In the default and Edge builds. Left out,
+# the crate is the engine as a library. A browser build (HW-14, #1692) has no
+# sockets to serve on. A dependent built with `default-features = false` that
+# starts a server has to ask for it.
+server = [
+    "dep:axum", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:openraft",
+    "dep:rust-embed", "dep:tokio-rustls", "dep:tokio-stream", "dep:tower", "dep:tower-http",
+    "tokio/full",
+]
 # Enable in-engine GPU acceleration. Off by default so users who do not want the
 # large wgpu/cudarc dep tree never compile it. See docs/ADR/ADR-025.
 gpu = ["dep:samyama-gpu", "samyama-graph-algorithms/gpu"]
@@ -255,6 +267,7 @@ seccompiler = "0.5.0"
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1.35", features = ["full"] }
 tempfile = "3.8"
 criterion = "0.5"
 http-body-util = "0.1"
@@ -313,6 +326,11 @@ test = true
 # gungraun-runner 0.20.0).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gungraun = "=0.20.0"
+
+[[bin]]
+name = "samyama"
+path = "src/main.rs"
+required-features = ["server"]
 
 [[bench]]
 name = "instruction_counts"
