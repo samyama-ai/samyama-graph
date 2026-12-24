@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 samyama-sdk = { path = "../samyama-sdk", version = "1.20.0" }
-samyama = { path = "../..", version = "1.20.0", default-features = false }
+samyama = { path = "../..", version = "1.20.0", default-features = false, features = ["rocksdb", "server"] }
 clap = { version = "4", features = ["derive"] }
 # `completions` (API-14 asks for shell completion) and `doctor` (DX-09).
 clap_complete = "4"

@@ -147,8 +147,10 @@ pub mod otel;
 pub mod allocator;
 pub mod graph;
 pub mod query;
+#[cfg(feature = "server")]
 pub mod protocol;
 pub mod persistence;
+#[cfg(feature = "server")]
 pub mod raft;
 pub mod compat;
 // Not beside `snapshot`: samyama-graph#1392 adds `pub mod migrate;` at that
@@ -164,7 +166,9 @@ pub mod sparql;
 pub mod vector;
 pub mod algo;
 pub mod index;
+#[cfg(feature = "server")]
 pub mod sharding;
+#[cfg(feature = "server")]
 pub mod http;
 pub mod embed;
 pub mod export;
@@ -187,6 +191,7 @@ pub use query::{
     QueryEngine, parse_query, Query, RecordBatch,
 };
 
+#[cfg(feature = "server")]
 pub use protocol::{
     RespServer, ServerConfig, RespValue,
 };
@@ -207,6 +212,7 @@ pub use nlq::{
     NLQPipeline, NLQError, NLQResult,
 };
 
+#[cfg(feature = "server")]
 pub use raft::{
     RaftNode, RaftNodeId, RaftError, RaftResult,
     GraphStateMachine, Request as RaftRequest, Response as RaftResponse,

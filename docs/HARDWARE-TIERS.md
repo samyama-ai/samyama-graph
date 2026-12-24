@@ -47,7 +47,7 @@ Every tier runs the same binary today, built from the same features:
 | Workstation tier | `default`, plus `gpu` (wgpu) or `cuda` when a GPU is present | `cuda` needs a CUDA toolkit at build time |
 | Edge tier | `default` | the feature-minimal edge build HW-05 asks for does not exist (#1623) |
 | Micro tier | `default` | the same binary; nothing is cut down for 512 MB yet |
-| Browser tier | none | there is no `wasm32` target (#1692) |
+| Browser tier | none | there is no `wasm32` target (#1692); RocksDB and the server can be left out, `reqwest`, `ring` and `hnsw_rs` cannot yet |
 
 ## Feature manifest
 
