@@ -2367,7 +2367,7 @@ NodeDeleted { id, .. } => {
                         .into_iter()
                         .filter(|&id| {
                             self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(holder) = holder {
@@ -2938,6 +2938,9 @@ NodeDeleted { id, .. } => {
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
         let latest_node = self.get_node(id).ok_or(GraphError::NodeNotFound(id))?.clone();
+        if !self.hierarchy_index.is_empty() {
+            self.hierarchy_index.node_deleted(id);
+        }
 
         // A deletion is the one change the undo log cannot reconstruct, so an
         // open session transaction keeps the whole node to put back (#1200
@@ -3413,7 +3416,6 @@ NodeDeleted { id, .. } => {
         let idx = edge_id_u64 as usize;
 
         let edge_type = edge_type.into();
-        self.invalidate_hierarchies_for_edge_type(&edge_type);
         // No `Edge` is built: endpoints, type id and properties each live in
         // their own array since DS-07c. One was built here anyway -- cloning
         // the type string and reading the clock -- and dropped unread (#491).
@@ -3486,6 +3488,7 @@ NodeDeleted { id, .. } => {
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
         self.structure_log.edge_added(edge_id);
+        self.update_hierarchies_for_edge_insert(&edge_type, source, target);
         Ok(edge_id)
     }
 
@@ -3524,8 +3527,6 @@ NodeDeleted { id, .. } => {
         }
 
         let edge_type = edge_type.into();
-        self.invalidate_hierarchies_for_edge_type(&edge_type);
-
         // Update adjacency lists (sorted insert by target/source NodeId)
         {
             let out_list = &mut self.outgoing[source.as_u64() as usize];
@@ -3596,6 +3597,7 @@ NodeDeleted { id, .. } => {
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
         self.structure_log.edge_added(edge_id);
+        self.update_hierarchies_for_edge_insert(&edge_type, source, target);
         Ok(edge_id)
     }
 
@@ -3853,7 +3855,6 @@ NodeDeleted { id, .. } => {
                 }
             }
         }
-        self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
         // Kept whole while a checkpoint is pinned, as `delete_node` keeps a
         // node (#2093).
         let pinned = self.checkpoints.is_pinned();
@@ -3861,7 +3862,6 @@ NodeDeleted { id, .. } => {
             let born = self.edge_history.get(&id).and_then(|h| h.born);
             self.checkpoints.bury_edge(self.current_version, born, edge.clone());
         }
-
         // Collect catalog info
         let src_labels: Vec<Label> = self.get_node(edge.source).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
         let tgt_labels: Vec<Label> = self.get_node(edge.target).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
@@ -3921,6 +3921,7 @@ NodeDeleted { id, .. } => {
 
         self.journal(crate::graph::event::Mutation::EdgeDeleted(id));
         self.structure_log.rewritten();
+        self.update_hierarchies_for_edge_delete(&edge.edge_type, edge.source, edge.target);
         Ok(edge)
     }
 
@@ -5061,17 +5062,48 @@ NodeDeleted { id, .. } => {
     }
 
     /// Invalidate the cached statistics. Called from every mutation path.
-    /// Mark every hierarchy index built on `edge_type` stale (ADR-035 §6).
-    ///
-    /// OEH is a static index: a write to the covering relation invalidates it. The stale
-    /// index is then invisible to the planner, so the query falls back to variable-length
-    /// expansion and stays correct — a wrong-but-fast answer is the one outcome that is
-    /// never acceptable here. The `is_empty` guard keeps this off the hot write path for
-    /// the overwhelmingly common case of a store with no hierarchy declared.
+    /// Mark every hierarchy index built on `edge_type` stale when a mutation path cannot
+    /// apply an incremental update (for example, a bulk-load stub or recovered edge).
+    /// A stale index is invisible to the planner, which then uses a correct traversal.
     #[inline]
     pub fn invalidate_hierarchies_for_edge_type(&self, edge_type: &EdgeType) {
         if !self.hierarchy_index.is_empty() {
             self.hierarchy_index.mark_stale_for_edge_type(edge_type);
+        }
+    }
+
+    /// Keep compatible hierarchy entries current after a covering-edge insertion.
+    #[inline]
+    fn update_hierarchies_for_edge_insert(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        if !self.hierarchy_index.is_empty() {
+            self.hierarchy_index
+                .edge_inserted(self, edge_type, source, target);
+        }
+    }
+
+    /// Keep compatible hierarchy entries current after a covering-edge deletion.
+    #[inline]
+    fn update_hierarchies_for_edge_delete(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        if self.hierarchy_index.covers_edge_type(edge_type) {
+            let covering_pair_remains = self.get_outgoing_edges(source).iter().any(|edge| {
+                edge.target == target && &edge.edge_type == edge_type
+            });
+            self.hierarchy_index.edge_deleted(
+                edge_type,
+                source,
+                target,
+                covering_pair_remains,
+            );
         }
     }
 
@@ -7447,7 +7479,7 @@ NodeDeleted { id, .. } => {
                         .filter(|&id| {
                             id != node_id
                                 && self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(other) = other {
@@ -7508,7 +7540,7 @@ NodeDeleted { id, .. } => {
             .into_iter()
             .filter(|&id| {
                 self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                    && self.node_property(id, property).as_ref() == Some(value)
+                    && PropertyValue::matches_stored(self.node_property(id, property).as_ref(), value)
             })
             .collect();
         holders.sort();
@@ -8647,6 +8679,7 @@ NodeDeleted { id, .. } => {
         if !self.has_node(target) {
             return Err(GraphError::InvalidEdgeTarget(target));
         }
+        self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
         self.structure_log.edge_added(edge_id);
 
         // Update adjacency lists (sorted insert)

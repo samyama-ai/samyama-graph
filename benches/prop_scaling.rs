@@ -1,6 +1,6 @@
 //! Property-count scaling of node and edge memory in samyama-graph.
 //!
-//! `benches/memory_footprint.rs` fixes the fixture at two node properties and
+//! `crates/samyama-examples/benches/memory_footprint.rs` fixes the fixture at two node properties and
 //! zero edge properties. That is the right shape for LDBC, and the wrong shape
 //! for a transaction graph, where the object carrying the money carries five to
 //! ten attributes. This measures the slope: bytes per *property*, separately for

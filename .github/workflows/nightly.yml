@@ -258,7 +258,9 @@ jobs:
           # are installed rather than left to `importorskip`, because a test
           # that skips in CI is a check that cannot fail: INT-09's magic could
           # stop registering and this job would stay green.
-          .venv/bin/pip install --quiet maturin pytest ipython pandas
+          # langchain-core and llama-index-core: the LangChain and LlamaIndex
+          # adapters' engine suite (#1285), installed for the same reason.
+          .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
       - name: Tests that need the compiled binding
@@ -272,6 +274,7 @@ jobs:
             tests/test_connection.py tests/test_stream.py \
             tests/test_nlq_embedded.py \
             tests/test_env.py \
+            tests/test_integrations_embedded.py \
             | tee /tmp/pytest.out
           if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
             echo "::error::a suite skipped. These tests exist because the thing \

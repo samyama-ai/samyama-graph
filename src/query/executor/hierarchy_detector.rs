@@ -26,7 +26,7 @@
 
 use crate::graph::{GraphStore, Label, NodeId, PropertyValue};
 use crate::index::hierarchy::RollupOp;
-use crate::query::ast::{Direction, Expression, NodePattern, Query};
+use crate::query::ast::{BinaryOp, Direction, Expression, NodePattern, Query};
 
 /// What the detector found.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +55,22 @@ pub enum HierarchyRewrite {
         labels: Vec<Label>,
         /// `NOT subsumes(...)` keeps the rows *outside* the subtree.
         negated: bool,
+        /// What the query asks for once the rows are filtered.
+        output: OrderTestOutput,
+    },
+    /// Enumerate one subtree and exclude a nested subtree, instead of scanning the
+    /// whole label and evaluating two independent subsumption predicates per row.
+    SubtreeDifference {
+        /// Index that answers both order predicates.
+        index_name: String,
+        /// Root of the included subtree.
+        root: NodeId,
+        /// Root of the nested subtree to exclude.
+        excluded_root: NodeId,
+        /// Variable being tested.
+        var: String,
+        /// Labels on the tested node.
+        labels: Vec<Label>,
         /// What the query asks for once the rows are filtered.
         output: OrderTestOutput,
     },
@@ -657,7 +673,7 @@ fn detect_order_test(query: &Query, store: &GraphStore) -> Option<HierarchyRewri
         return None;
     }
     let clause = &query.match_clauses[0];
-    if clause.optional || clause.pattern.paths.len() != 2 {
+    if clause.optional || !(clause.pattern.paths.len() == 2 || clause.pattern.paths.len() == 3) {
         return None;
     }
     // Both paths must be bare nodes — no edges to expand.
@@ -670,8 +686,91 @@ fn detect_order_test(query: &Query, store: &GraphStore) -> Option<HierarchyRewri
         return None;
     }
 
-    // The WHERE must be exactly `subsumes(a, b)` or `NOT subsumes(a, b)`.
+    // A positive subtree minus one nested subtree can be driven directly from the
+    // positive root. This is the common anti-subsumption shape in H6.
     let where_expr = &query.where_clause.as_ref()?.predicate;
+    if let Expression::Binary {
+        left,
+        op: BinaryOp::And,
+        right,
+    } = where_expr
+    {
+        let left = order_test_term(left)?;
+        let right = order_test_term(right)?;
+        let (included, excluded) = match (left.0, right.0) {
+            (false, true) => (left, right),
+            (true, false) => (right, left),
+            _ => return None,
+        };
+        if included.1 != excluded.1
+            || included.1 == included.2
+            || included.1 == excluded.2
+            || included.2 == excluded.2
+            || clause.pattern.paths.len() != 3
+        {
+            return None;
+        }
+        let node_of = |var: &str| {
+            clause
+                .pattern
+                .paths
+                .iter()
+                .map(|p| &p.start)
+                .find(|n| n.variable.as_deref() == Some(var))
+        };
+        let names: Vec<&str> = clause
+            .pattern
+            .paths
+            .iter()
+            .filter_map(|p| p.start.variable.as_deref())
+            .collect();
+        if names.len() != 3
+            || names
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != 3
+            || !names.contains(&included.1.as_str())
+            || !names.contains(&included.2.as_str())
+            || !names.contains(&excluded.2.as_str())
+        {
+            return None;
+        }
+        let child = node_of(&included.1)?;
+        let included_pattern = node_of(&included.2)?;
+        let excluded_pattern = node_of(&excluded.2)?;
+        if child.properties.is_some() {
+            return None;
+        }
+        let root = resolve_pinned_node(store, included_pattern)?;
+        let excluded_root = resolve_pinned_node(store, excluded_pattern)?;
+        let entry = store
+            .hierarchy_index
+            .usable_containing(&[root, excluded_root])?;
+        let index_name = {
+            let guard = entry.read().unwrap();
+            let index = guard.index.as_ref()?;
+            if !index.subsumes_ids(excluded_root, root).unwrap_or(false) {
+                return None;
+            }
+            guard.spec.name.clone()
+        };
+        let output = order_test_output(query, &included.1)?;
+        return Some(HierarchyRewrite::SubtreeDifference {
+            index_name,
+            root,
+            excluded_root,
+            var: included.1,
+            labels: child.labels.clone(),
+            output,
+        });
+    }
+    if clause.pattern.paths.len() != 2 {
+        return None;
+    }
+
+    // The WHERE must be exactly `subsumes(a, b)` or `NOT subsumes(a, b)`.
     let (negated, call) = match where_expr {
         Expression::Unary {
             op: crate::query::ast::UnaryOp::Not,
@@ -718,36 +817,7 @@ fn detect_order_test(query: &Query, store: &GraphStore) -> Option<HierarchyRewri
     let root = resolve_pinned_node(store, root_pattern)?;
     let index_name = entry.read().unwrap().spec.name.clone();
 
-    let ret = query.return_clause.as_ref()?;
-    if ret.items.len() != 1 || ret.distinct {
-        return None;
-    }
-    let item = &ret.items[0];
-    let output = match &item.expression {
-        Expression::Function {
-            name,
-            args,
-            distinct: false,
-        } if name.eq_ignore_ascii_case("count") => {
-            let counts_the_scan = match args.as_slice() {
-                [Expression::Variable(v)] => *v == child_var,
-                [Expression::Literal(_)] => true, // count(*)
-                _ => false,
-            };
-            if !counts_the_scan {
-                return None;
-            }
-            OrderTestOutput::Count(
-                item.alias
-                    .clone()
-                    .unwrap_or_else(|| format!("count({child_var})")),
-            )
-        }
-        Expression::Variable(v) if *v == child_var && item.alias.is_none() => {
-            OrderTestOutput::Nodes
-        }
-        _ => return None,
-    };
+    let output = order_test_output(query, &child_var)?;
 
     Some(HierarchyRewrite::OrderTest {
         index_name,
@@ -757,6 +827,65 @@ fn detect_order_test(query: &Query, store: &GraphStore) -> Option<HierarchyRewri
         negated,
         output,
     })
+}
+
+/// Parse one `subsumes(child, root)` term, with an optional leading NOT.
+fn order_test_term(expr: &Expression) -> Option<(bool, String, String)> {
+    let (negated, call) = match expr {
+        Expression::Unary {
+            op: crate::query::ast::UnaryOp::Not,
+            expr,
+        } => (true, expr.as_ref()),
+        other => (false, other),
+    };
+    let (child, root) = match call {
+        Expression::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("subsumes") && args.len() == 2 => {
+            match (&args[0], &args[1]) {
+                (Expression::Variable(child), Expression::Variable(root)) => {
+                    (child.clone(), root.clone())
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((negated, child, root))
+}
+
+fn order_test_output(query: &Query, child_var: &str) -> Option<OrderTestOutput> {
+    let ret = query.return_clause.as_ref()?;
+    if ret.items.len() != 1 || ret.distinct {
+        return None;
+    }
+    let item = &ret.items[0];
+    match &item.expression {
+        Expression::Function {
+            name,
+            args,
+            distinct: false,
+        } if name.eq_ignore_ascii_case("count") => {
+            let counts_child = match args.as_slice() {
+                [Expression::Variable(v)] => v == child_var,
+                [Expression::Literal(_)] => true,
+                _ => false,
+            };
+            counts_child.then(|| {
+                OrderTestOutput::Count(
+                    item.alias
+                        .clone()
+                        .unwrap_or_else(|| format!("count({child_var})")),
+                )
+            })
+        }
+        Expression::Variable(v) if v == child_var && item.alias.is_none() => {
+            Some(OrderTestOutput::Nodes)
+        }
+        _ => None,
+    }
 }
 
 /// Match `MATCH (d)-[:T*0..]->(root {pinned})` (or its reversed spelling) against a usable

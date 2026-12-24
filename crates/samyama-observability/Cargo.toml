@@ -1,6 +1,7 @@
 [package]
 name = "samyama-observability"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "Observability data as a property graph: OpenTelemetry traces, Prometheus/OpenMetrics samples, Kubernetes objects and alerts, resolved to one set of entities"

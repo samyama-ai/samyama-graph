@@ -7,7 +7,14 @@ members = [
     "crates/samyama-gpu",
     "crates/samyama-cli",
     "crates/samyama-observability",
+    "crates/samyama-examples",
 ]
+# The examples, benches and tests that drive the engine through the SDK live
+# in `crates/samyama-examples` (#1757), so that the engine has no dependency,
+# dev or otherwise, on a crate that depends on it. Listing that crate here
+# keeps `cargo run --example <name>` and `cargo bench --bench <name>` working
+# from the repository root for every example and bench, wherever it lives.
+default-members = [".", "crates/samyama-examples"]
 # `fuzz/` and `soundness/miri/` are their own crates (#2206): cargo-fuzz and
 # Miri need a nightly toolchain, and neither belongs in an ordinary build.
 exclude = ["sdk/python", "fuzz", "soundness/miri"]
@@ -19,10 +26,18 @@ exclude = ["sdk/python", "fuzz", "soundness/miri"]
 # lockstep by hand — the same guard covers it.
 [workspace.package]
 version = "1.20.0"
+# The minimum supported Rust version (API-11, #1757): the oldest compiler the
+# whole workspace builds with, which is where the dependencies put it. It was
+# 1.88 (arrow 60 declares 1.88); roaring 0.12 declares 1.90, so it is 1.90.
+# Raising it is a deliberate change;
+# `tests/workspace_has_no_dependency_cycles.rs` fails when a dependency needs
+# more than this says.
+rust-version = "1.90"
 
 [package]
 name = "samyama"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "High-performance distributed graph database with OpenCypher support"
@@ -111,8 +126,8 @@ ring = "0.17"
 # export needs: `ipc` for the streaming format the HTTP endpoint writes, and
 # `prettyprint` left off deliberately (it pulls comfy-table for a debug
 # rendering nothing here uses).
-arrow = { version = "60", default-features = false, features = ["ipc"] }
-parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+arrow = { version = "60", default-features = false, features = ["ipc"], optional = true }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"], optional = true }
 # RFC 4180 parsing for `/api/import/csv`, which used to split on the delimiter (#1105).
 csv = "1.4"
 # The same parser, fed chunk by chunk, so a CSV upload is parsed as it arrives (#336).
@@ -198,11 +213,20 @@ roaring = "0.12"
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
 # library never installs one: samyama-sdk depends on this crate without default
 # features, so embedded users keep their host's allocator.
-default = ["mimalloc", "otel"]
+default = ["mimalloc", "otel", "arrow"]
 mimalloc = ["dep:mimalloc"]
 # OpenTelemetry trace export (#2077). In the server's default build; a library
 # user (samyama-sdk builds without default features) does not compile it.
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+# Arrow and Parquet (HW-05, #1623): result export as Arrow IPC and Parquet,
+# `POST /api/import/parquet` and `LOAD PARQUET`. In the default build. Left out,
+# those refuse by name and the binary drops the arrow and parquet crates, the
+# largest part of it an Edge build does not need.
+arrow = ["dep:arrow", "dep:parquet"]
+# The Edge tier's build (docs/BINARY-SIZE.md): the default build without
+# `arrow` and `otel`. Build it as
+# `cargo build --release --no-default-features --features edge`.
+edge = ["mimalloc"]
 # Enable in-engine GPU acceleration. Off by default so users who do not want the
 # large wgpu/cudarc dep tree never compile it. See docs/ADR/ADR-025.
 gpu = ["dep:samyama-gpu", "samyama-graph-algorithms/gpu"]
@@ -218,7 +242,6 @@ version = "0.1"
 optional = true
 default-features = false
 
-
 # `samyama --sandbox` (#2218): Landlock and seccomp are Linux kernel features,
 # so the crates are built for Linux only; elsewhere the flag is refused.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -229,14 +252,6 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3.8"
 criterion = "0.5"
-# Path only, deliberately no `version` (#1056). samyama-sdk depends on this
-# crate, so a versioned edge here is a cycle that no publish order satisfies:
-# publishing `samyama` would need `samyama-sdk` on crates.io first, and the SDK
-# needs `samyama`. `cargo publish` strips a path-only dev-dependency from the
-# packaged manifest, which breaks the loop for publication while local test,
-# bench and example builds keep using the SDK. The edge itself remains in the
-# workspace graph; moving these tests out of this crate is the full fix.
-samyama-sdk = { path = "crates/samyama-sdk" }
 http-body-util = "0.1"
 # Reads the GraphML we write back, so the tests check the file against an XML
 # parser rather than against the writer that produced it.
@@ -275,16 +290,9 @@ required-features = ["failpoints"]
 # These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
 # `test = false`, so without this the tests inside them compile and never run —
 # `cargo test --workspace` reported them as passing by never executing them.
-[[example]]
-name = "unified_benchmark"
-test = true
 
 [[example]]
 name = "tck_runner"
-test = true
-
-[[example]]
-name = "property_bridge"
 test = true
 
 [[example]]
@@ -292,34 +300,7 @@ name = "edge_iot_bridge"
 test = true
 
 [[example]]
-name = "ldbc_loader"
-test = true
-
-[[example]]
-name = "aact_biomarker_extractor"
-test = true
-
-[[example]]
-name = "civic_loader"
-test = true
-
-[[example]]
-name = "hgnc_ensembl_loader"
-test = true
-
-[[example]]
-name = "oncokb_loader"
-test = true
-
-# `ic11_probe` includes `benches/common/bench_setup.rs`, whose quiet-host check
-# carries the only tests that cover it. A bench target cannot run them: cargo
-# defaults `test = false` there too, and these benches set `harness = false`.
-[[example]]
-name = "ic11_probe"
-test = true
-
-[[example]]
-name = "supply_chain_demo"
+name = "edge_hub_sync"
 test = true
 
 # Instruction counts under Valgrind for the PR gate (#2207). Linux only, as
@@ -350,10 +331,6 @@ harness = false
 
 [[bench]]
 name = "cardinality_accuracy"
-harness = false
-
-[[bench]]
-name = "memory_footprint"
 harness = false
 
 [[bench]]
@@ -428,10 +405,6 @@ name = "graphalytics_benchmark"
 harness = false
 
 [[bench]]
-name = "plan_share"
-harness = false
-
-[[bench]]
 name = "restore_curve"
 harness = false
 
@@ -448,27 +421,11 @@ name = "rocksdb_write_stalls"
 harness = false
 
 [[bench]]
-name = "result_cache_gain"
-harness = false
-
-[[bench]]
 name = "cold_start_share"
 harness = false
 
 [[bench]]
 name = "traversal_parallelism"
-harness = false
-
-[[bench]]
-name = "ldbc_benchmark"
-harness = false
-
-[[bench]]
-name = "ldbc_bi_benchmark"
-harness = false
-
-[[bench]]
-name = "finbench_benchmark"
 harness = false
 
 [[bench]]

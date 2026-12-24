@@ -22,6 +22,11 @@ pub mod provenance_coverage;
 pub mod persist;
 pub mod verify;
 pub mod results;
+#[cfg(feature = "arrow")]
+pub mod v3;
+// Without Parquet (the Edge build, #1623): v3 is recognised and refused by name.
+#[cfg(not(feature = "arrow"))]
+#[path = "v3_absent.rs"]
 pub mod v3;
 pub mod publish_gate;
 
