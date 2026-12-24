@@ -954,7 +954,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --bin samyama
-          python3 scripts/binary_size.py --binary server=target/release/samyama
+          python3 scripts/binary_size.py --binary server=target/release/samyama --json-out "$RUNNER_TEMP/hw-size.json"
+          # The exact bytes, for re-recording a baseline with --record --reason.
+          cat "$RUNNER_TEMP/hw-size.json"
 
       - name: GATES — every gate this architecture runs ran, and every one passed
         # Each gate is `continue-on-error` so that one red does not skip the
