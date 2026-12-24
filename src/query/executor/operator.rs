@@ -65,6 +65,9 @@
 //! - `BTreeSet` — sorted unique results where ordering matters
 
 use std::sync::Arc;
+use crate::query::executor::column_kernels::{
+    self, column_aggregates, worth_it, ColumnAggregate, ColumnFilter, Decided, RowMask, ROWS_BEFORE_KERNELS,
+};
 use crate::query::executor::record::PropertyCursor;
 use crate::graph::{GraphStore, Label, NodeId, EdgeType};
 use crate::query::ast::{Expression, BinaryOp, UnaryOp, Direction, Pattern};
@@ -6927,6 +6930,21 @@ pub trait PhysicalOperator: Send {
         unreachable!("absorb_filter on an operator that declined it")
     }
 
+    /// Allow this operator to answer from whole columns (#1688). Asked of every
+    /// operator of a plan that writes nothing, and of no other.
+    fn use_column_kernels(&mut self) {}
+
+    /// Every row this operator has left, at once, as the set of nodes it binds
+    /// to `variable` (`None`: any name), for a consumer that needs no other
+    /// column (#1688). `Ok(None)`, with nothing consumed, when it cannot say.
+    fn select_rows(
+        &mut self,
+        _variable: Option<&str>,
+        _store: &GraphStore,
+    ) -> ExecutionResult<Option<RowMask>> {
+        Ok(None)
+    }
+
     /// If this is a `Filter` its input can absorb, hand the input back with
     /// the filter inside it; the caller puts it where the filter was.
     fn fuse_into_input(&mut self) -> Option<OperatorBox> {
@@ -7496,6 +7514,16 @@ pub fn fuse_scan_filters(slot: &mut OperatorBox) {
     fuse_subtree(slot);
 }
 
+/// Let the scans and aggregates of a plan that writes nothing answer from whole
+/// columns (HW-12, #1688). A write could change a column between two rows of the
+/// scan reading it, and the row path sees that where a mask would not.
+pub fn use_column_kernels(slot: &mut OperatorBox) {
+    slot.use_column_kernels();
+    for child in slot.children_mut() {
+        use_column_kernels(child);
+    }
+}
+
 fn fuse_subtree(slot: &mut OperatorBox) {
     for child in slot.children_mut() {
         fuse_subtree(child);
@@ -7534,6 +7562,12 @@ pub struct NodeScanOperator {
     tested: usize,
     /// The named subgraph this scan is confined to (#337).
     subgraph: Option<SubgraphScopeRef>,
+    /// Whether the plan allows answering from whole columns (#1688).
+    kernels: bool,
+    /// What the columns say about each node, once asked. `Some(None)`: nothing.
+    decided: Option<Option<Decided>>,
+    /// Rows a column decided, for PROFILE.
+    by_column: u64,
 }
 
 impl NodeScanOperator {
@@ -7551,6 +7585,9 @@ impl NodeScanOperator {
             retained: None,
             tested: 0,
             subgraph: None,
+            kernels: false,
+            decided: None,
+            by_column: 0,
         }
     }
 
@@ -7646,7 +7683,89 @@ impl NodeScanOperator {
     }
 }
 
+impl NodeScanOperator {
+    /// What the columns say about each node, asked for the first time once
+    /// `after` rows have been tested one at a time.
+    fn decided(&mut self, after: usize, store: &GraphStore) -> Option<&Decided> {
+        if self.decided.is_none() {
+            if self.current < after {
+                return None;
+            }
+            let filter = self.filter.as_ref().filter(|_| self.kernels && worth_it(&self.node_ids));
+            self.decided = Some(filter.and_then(|f| {
+                ColumnFilter::compile(&f.predicate, &self.variable)?.run(store, *self.node_ids.last()?)
+            }));
+        }
+        self.decided.as_ref()?.as_ref()
+    }
+}
+
 impl PhysicalOperator for NodeScanOperator {
+    fn use_column_kernels(&mut self) {
+        self.kernels = column_kernels::enabled();
+    }
+
+    fn work(&self) -> Vec<(&'static str, u64)> {
+        if self.by_column == 0 {
+            return Vec::new();
+        }
+        vec![("rows_by_column", self.by_column)]
+    }
+
+    fn select_rows(&mut self, variable: Option<&str>, store: &GraphStore) -> ExecutionResult<Option<RowMask>> {
+        let named = variable.is_none_or(|v| v == self.variable);
+        if !self.kernels || !named || self.early_limit.is_some() || self.current > 0 {
+            return Ok(None);
+        }
+        self.initialize(store);
+        if !worth_it(&self.node_ids) {
+            return Ok(None);
+        }
+        let rows = RowMask::of(&self.node_ids);
+        let all = self.node_ids.len();
+        let selected = if self.filter.is_none() {
+            self.by_column += all as u64;
+            rows
+        } else {
+            let Some(decided) = self.decided(0, store) else {
+                return Ok(None);
+            };
+            let (mut passed, undecided) = decided.split(&rows);
+            self.by_column += (all - undecided.count()) as u64;
+            let mut failure = None;
+            let mut probe = Record::new();
+            let variable: std::sync::Arc<str> = self.variable.as_str().into();
+            let filter = self.filter.as_ref().expect("checked above");
+            let mut since_check = 0;
+            undecided.for_each(|id| {
+                if failure.is_some() {
+                    return;
+                }
+                since_check += 1;
+                if since_check % AGGREGATE_BATCH_ROWS == 0 {
+                    if let Err(e) = check_deadline() {
+                        failure = Some(e);
+                        return;
+                    }
+                }
+                probe.bind(variable.clone(), Value::NodeRef(NodeId::new(id as u64)));
+                match filter.evaluate_predicate(&probe, store) {
+                    Ok(true) => passed.insert(id),
+                    Ok(false) => {}
+                    Err(e) => failure = Some(e),
+                }
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            self.tested += all;
+            passed
+        };
+        self.current = all;
+        self.produced += selected.count();
+        Ok(Some(selected))
+    }
+
     fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
         self.subgraph = Some(std::sync::Arc::clone(scope));
         self.initialized = false;
@@ -7772,13 +7891,25 @@ impl PhysicalOperator for NodeScanOperator {
             // reused record and cloning only the ones that pass.
             let variable: std::sync::Arc<str> = self.variable.as_str().into();
             let mut retained = filter.retain.as_ref().map(|_| Vec::new());
-            let mut records = Vec::new();
+            let mut records: Vec<Record> = Vec::new();
             let mut probe = Record::new();
             while records.len() < effective_batch && self.current < self.node_ids.len() {
                 let node_id = self.node_ids[self.current];
+                let verdict = self.decided(ROWS_BEFORE_KERNELS, store).and_then(|d| d.verdict(node_id));
                 self.current += 1;
                 self.tested += 1;
+                self.by_column += u64::from(verdict.is_some());
+                if verdict == Some(false) {
+                    continue;
+                }
                 probe.bind(variable.clone(), Value::NodeRef(node_id));
+                // A consumer that wants the value the filter read still needs
+                // the filter to read it.
+                if verdict == Some(true) && retained.is_none() {
+                    records.push(probe.clone());
+                    continue;
+                }
+                let filter = self.filter.as_ref().expect("checked above");
                 let (passed, value) = filter.admit(&probe, store)?;
                 if passed {
                     records.push(probe.clone());
@@ -12451,6 +12582,54 @@ impl AggregatorState {
         Ok(())
     }
 
+    /// Fold `aggregate` over `rows` from its column, or row by row where the
+    /// column alone cannot give the row path's answer (#1688).
+    fn fold_column(
+        &mut self,
+        rows: &RowMask,
+        aggregate: &ColumnAggregate,
+        variable: Option<&str>,
+        reader: &mut RowReader,
+        store: &GraphStore,
+    ) -> ExecutionResult<()> {
+        let (func, property) = match aggregate {
+            ColumnAggregate::Rows => {
+                if let AggregatorState::Count(c) = self {
+                    *c += rows.count() as i64;
+                }
+                return Ok(());
+            }
+            ColumnAggregate::Of(func, property) => (*func, *property),
+        };
+        let Some(folded) = column_kernels::fold(store, rows, func, property) else {
+            let variable: std::sync::Arc<str> = variable.unwrap_or_default().into();
+            let mut record = Record::new();
+            let mut outcome = Ok(());
+            rows.for_each(|id| {
+                if outcome.is_ok() {
+                    record.bind(variable.clone(), Value::NodeRef(NodeId::new(id as u64)));
+                    outcome = reader.read(&record, store).map(|v| self.update(&v));
+                }
+            });
+            return outcome;
+        };
+        if folded.count == 0 {
+            return Ok(());
+        }
+        match self {
+            AggregatorState::Count(c) => *c += folded.count,
+            AggregatorState::Sum { int_acc, float_acc, int_only } => match folded.int_sum {
+                Some(sum) => *int_acc = sum,
+                None => (*float_acc, *int_only) = (folded.float_sum, false),
+            },
+            AggregatorState::Avg { sum, count } => (*sum, *count) = (folded.float_sum, folded.count),
+            AggregatorState::Min(v) => *v = folded.min_max.map(|(lo, _)| lo),
+            AggregatorState::Max(v) => *v = folded.min_max.map(|(_, hi)| hi),
+            other => debug_assert!(false, "not a column aggregate: {other:?}"),
+        }
+        Ok(())
+    }
+
     fn update(&mut self, value: &Value) {
         match self {
             AggregatorState::Count(c) => {
@@ -12816,6 +12995,8 @@ pub struct AggregateOperator {
     executed: bool,
     /// Most bytes buffered, once PROFILE asks for it (#2078).
     peak_bytes: Option<usize>,
+    /// Whether the plan allows answering from whole columns (#1688).
+    kernels: bool,
 }
 
 impl AggregateOperator {
@@ -12828,6 +13009,7 @@ impl AggregateOperator {
         let agg_names = aggregates.iter().map(|a| std::sync::Arc::from(a.alias.as_str())).collect();
         Self {
             peak_bytes: None,
+            kernels: false,
             input,
             group_by,
             aggregates,
@@ -12913,6 +13095,10 @@ impl AggregateOperator {
 
 impl PhysicalOperator for AggregateOperator {
     row_operator_in_subgraph!();
+
+    fn use_column_kernels(&mut self) {
+        self.kernels = column_kernels::enabled();
+    }
 
     /// One row per group, built before the first is returned.
     fn memory_bytes(&self) -> Option<usize> {
@@ -13418,6 +13604,19 @@ impl AggregateOperator {
         let all_simple_count = Self::all_simple_count(&self.aggregates);
         let mut readers: Vec<RowReader> =
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
+
+        // From whole columns, when the input is a scan that can say which nodes
+        // it selects (#1688). It then has no rows left for the loop below.
+        if self.kernels {
+            if let Some((variable, aggregates)) = column_aggregates(&self.aggregates, store) {
+                if let Some(rows) = self.input.select_rows(variable, store)? {
+                    for ((state, aggregate), reader) in states.iter_mut().zip(&aggregates).zip(&mut readers) {
+                        check_deadline()?;
+                        state.fold_column(&rows, aggregate, variable, reader, store)?;
+                    }
+                }
+            }
+        }
 
         while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
             check_deadline()?;

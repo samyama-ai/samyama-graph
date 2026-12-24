@@ -350,6 +350,10 @@ name = "label_index_benchmark"
 harness = false
 
 [[bench]]
+name = "scan_column_kernels"
+harness = false
+
+[[bench]]
 name = "simd_column_kernels"
 harness = false
 

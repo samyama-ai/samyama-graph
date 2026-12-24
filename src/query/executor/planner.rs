@@ -1701,6 +1701,9 @@ impl QueryPlanner {
         // Last, on the finished tree: every rewrite above may still be looking
         // for a `Filter` over a scan (#1615).
         crate::query::executor::operator::fuse_scan_filters(&mut plan.root);
+        if !plan.is_write {
+            crate::query::executor::operator::use_column_kernels(&mut plan.root);
+        }
         Ok(plan)
     }
 
