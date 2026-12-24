@@ -63,9 +63,20 @@ Two checks, kept apart on purpose:
   than its recorded baseline fails, unless the baseline is re-recorded with
   `--reason "why"`, which is kept beside the number. Baselines are per platform.
 
-**No CI job runs this yet.** Wiring it into a workflow, and recording the Linux
-baseline the gate would compare against, is a workflow change for the DevOps
-team.
+**In CI** (#1623):
+
+- `CH-HW-SIZE` in `ci.yml`'s `gates`, on x86_64 and aarch64 Linux, on every pull
+  request: weighs the release **server** binary the job already built and fails
+  on more than 10% growth over the baseline for that target triple. It is one of
+  the gates the job's final GATES step requires.
+- `binary-size.yml`, weekly and on demand: builds **both** profiles with the
+  release profile, weighs them against the budgets and the baselines, and
+  smoke-tests each (`--build --smoke`). The edge build is not weighed per PR
+  because it is a second full build with other features.
+
+A target triple with no baseline is reported, not failed. To accept a growth,
+re-record on that platform with `--record --reason "why"`; the reason is kept
+beside the number.
 
 ## What is left in the Edge build
 
