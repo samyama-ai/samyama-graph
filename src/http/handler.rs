@@ -360,7 +360,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.parquet", "result.parquet"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -371,7 +371,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.arrow.stream", "result.arrows"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -521,11 +521,27 @@ pub async fn import_parquet_handler(
             Json(json!({ "error": e.to_string(), "stats": null })),
         )
             .into_response(),
+        // A build without the `arrow` feature (the Edge build, #1623).
+        Err(e @ crate::export::ExportError::NotInThisBuild(_)) => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": e.to_string(), "stats": null })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// The status for an export that could not be produced: 501 when this build
+/// has no code for the format (built without the `arrow` feature, #1623), 500
+/// for a failure in the encoder itself.
+fn export_error_status(e: &crate::export::ExportError) -> StatusCode {
+    match e {
+        crate::export::ExportError::NotInThisBuild(_) => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -4192,6 +4208,16 @@ pub async fn export_snapshot_handler(
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("version is 2 or 3, not {}", opts.version) })),
+        )
+            .into_response();
+    }
+    // v3 is Parquet; a build without `arrow` (the Edge build, #1623) refuses
+    // it by name, as it does Parquet export and import.
+    #[cfg(not(feature = "arrow"))]
+    if opts.version == crate::snapshot::v3::VERSION {
+        return (
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "snapshot version 3 (Parquet) is not in this build: it was built without the `arrow` feature, as the Edge build is; export version 2, or use a build with default features" })),
         )
             .into_response();
     }

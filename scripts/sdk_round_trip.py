@@ -233,6 +233,12 @@ def main() -> int:
     ap.add_argument("--only", choices=["rust", "typescript", "python"], action="append",
                     help="run only these SDKs (repeatable); the verdict then covers only them")
     args = ap.parse_args()
+    # Absolute, because the Python suite runs it from sdk/python: a relative
+    # path resolves against that directory and is not found (#2567). abspath,
+    # not resolve(): the venv's python is a symlink, and following it would
+    # leave the venv and lose the SDK built into it.
+    if args.python:
+        args.python = os.path.abspath(args.python)
 
     cases = fixture_cases()
     wanted = args.only or ["rust", "typescript", "python"]

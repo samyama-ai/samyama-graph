@@ -16,6 +16,21 @@
 //! The HNSW search is measured on an index built from fixed vectors: hnsw_rs
 //! 0.3.5 seeds its layer generator with a constant (#2146), so the same input
 //! builds the same graph and a search takes the same path every run.
+//!
+//! The one input a fixed setup cannot pin is std's `HashMap` seed. Every
+//! `RandomState` is keyed from `getrandom`, so each run probes, iterates and
+//! sorts the store's maps in a different order, and the count of an expansion
+//! or a snapshot export moved by up to 0.3% between runs. std links `getrandom`
+//! weakly so that it can be replaced; this binary defines it (below), the keys
+//! are the same every run, and CI runs the suite twice and fails if any count
+//! moves by more than `run_to_run_pct` (0.2%).
+//!
+//! The other is thread scheduling. Snapshot import parses on the rayon pool
+//! and export splits with `rayon::join`; how the work is split and stolen, and
+//! how long idle workers spin, changed with every run (import moved 0.28%
+//! between two runs even with the seed fixed). Callgrind counts every thread,
+//! so the benchmarks run with `RAYON_NUM_THREADS=1`: what is counted is the
+//! work itself, not the scheduler.
 
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
@@ -25,17 +40,39 @@ use gungraun::prelude::*;
 #[cfg(target_os = "linux")]
 use samyama::graph::{GraphStore, NodeId};
 #[cfg(target_os = "linux")]
+use samyama::graph::{Label, PropertyValue};
+#[cfg(target_os = "linux")]
 use samyama::index::hierarchy::{OehIndex, Poset};
 #[cfg(target_os = "linux")]
-use samyama::query::executor::QueryExecutor;
-#[cfg(target_os = "linux")]
 use samyama::query::ast::Query;
+#[cfg(target_os = "linux")]
+use samyama::query::executor::QueryExecutor;
 #[cfg(target_os = "linux")]
 use samyama::query::parser::parse_query;
 #[cfg(target_os = "linux")]
 use samyama::vector::{distance, DistanceMetric};
+
+/// std's `HashMap` keys, and anything else in this binary that asks
+/// `getrandom` for bytes, get the same bytes every run.
+///
+/// std calls `getrandom` through a weak symbol so that measurements like this
+/// one can replace it (`library/std/src/sys/random/linux.rs`); a definition in
+/// the executable is what the weak reference binds to. Only this benchmark
+/// binary has it: the server and the other benches keep random keys.
+///
+/// # Safety
+///
+/// `buf` must point to `len` writable bytes, as getrandom(2) requires.
 #[cfg(target_os = "linux")]
-use samyama::graph::{Label, PropertyValue};
+#[no_mangle]
+pub unsafe extern "C" fn getrandom(buf: *mut u8, len: usize, _flags: u32) -> isize {
+    // SAFETY: getrandom(2)'s contract: `buf` points to `len` writable bytes.
+    let out = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(0x9d) ^ 0x22;
+    }
+    len as isize
+}
 
 #[cfg(target_os = "linux")]
 const QUERY: &str = "MATCH (a:Person {name: $name})-[:KNOWS]->(b:Person) \
@@ -51,7 +88,8 @@ fn graph() -> GraphStore {
         .map(|i| {
             let n = g.create_node("P");
             g.set_node_property("default", n, "i", i as i64).unwrap();
-            g.set_node_property("default", n, "name", format!("p{i}")).unwrap();
+            g.set_node_property("default", n, "name", format!("p{i}"))
+                .unwrap();
             n
         })
         .collect();
@@ -98,10 +136,19 @@ type Pairs = Vec<(Vec<f32>, Vec<f32>)>;
 fn vectors_setup() -> Pairs {
     let mut s = 0x2207_u64;
     let mut next = move || {
-        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((s >> 40) as f32) / ((1u64 << 24) as f32) - 0.5
     };
-    (0..256).map(|_| ((0..128).map(|_| next()).collect(), (0..128).map(|_| next()).collect())).collect()
+    (0..256)
+        .map(|_| {
+            (
+                (0..128).map(|_| next()).collect(),
+                (0..128).map(|_| next()).collect(),
+            )
+        })
+        .collect()
 }
 
 /// 2,000 `:Item` nodes with 128-dimensional embeddings from the same fixed
@@ -109,8 +156,12 @@ fn vectors_setup() -> Pairs {
 #[cfg(target_os = "linux")]
 fn hnsw_setup() -> (GraphStore, Vec<f32>) {
     let mut g = GraphStore::new();
-    g.create_vector_index("Item", "embedding", 128, DistanceMetric::Cosine).unwrap();
-    let mut vs = vectors_setup().into_iter().flat_map(|(a, b)| [a, b]).cycle();
+    g.create_vector_index("Item", "embedding", 128, DistanceMetric::Cosine)
+        .unwrap();
+    let mut vs = vectors_setup()
+        .into_iter()
+        .flat_map(|(a, b)| [a, b])
+        .cycle();
     for i in 0..2000 {
         let mut v = vs.next().unwrap();
         v[i % 128] += 1.0; // distinct, still deterministic
@@ -144,7 +195,10 @@ fn parse(cypher: &str) -> Query {
 #[bench::one_hop(args = ("MATCH (a:P)-[:K]->(b) RETURN b.name"), setup = expand_setup)]
 #[bench::two_hop(args = ("MATCH (a:P)-[:K]->()-[:K]->(c) RETURN c.name"), setup = expand_setup)]
 fn expand(input: (GraphStore, Query)) -> (usize, (GraphStore, Query)) {
-    let rows = QueryExecutor::new(&input.0).execute(black_box(&input.1)).unwrap().len();
+    let rows = QueryExecutor::new(&input.0)
+        .execute(black_box(&input.1))
+        .unwrap()
+        .len();
     (black_box(rows), input)
 }
 
@@ -178,7 +232,10 @@ fn vector_distance(pairs: Pairs) -> (f32, Pairs) {
 #[library_benchmark]
 #[bench::top10_of_2000(setup = hnsw_setup)]
 fn hnsw_search(input: (GraphStore, Vec<f32>)) -> (usize, (GraphStore, Vec<f32>)) {
-    let hits = input.0.vector_search("Item", "embedding", black_box(&input.1), 10).unwrap();
+    let hits = input
+        .0
+        .vector_search("Item", "embedding", black_box(&input.1), 10)
+        .unwrap();
     (black_box(hits.len()), input)
 }
 
@@ -207,7 +264,10 @@ library_benchmark_group!(
 );
 
 #[cfg(target_os = "linux")]
-main!(library_benchmark_groups = hot_loops);
+main!(
+    config = LibraryBenchmarkConfig::default().env("RAYON_NUM_THREADS", "1");
+    library_benchmark_groups = hot_loops
+);
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
