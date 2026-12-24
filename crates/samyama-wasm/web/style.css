@@ -20,6 +20,8 @@ label { display: block; margin: .75rem 0 .25rem; }
 select, textarea { width: 100%; padding: .5rem; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 4px; }
 select { font: inherit; }
 textarea { resize: vertical; }
+/* As wide as its button and text otherwise, which on some systems is past a phone's edge. */
+#file { max-width: 100%; }
 .buttons { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .75rem; }
 button { font: inherit; padding: .4rem 1.1rem; border: 1px solid var(--line); border-radius: 4px; background: var(--field); color: inherit; cursor: pointer; }
 #run { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
