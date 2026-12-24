@@ -94,11 +94,26 @@ jobs:
       # A fourth: does this run need the macOS ARM64 and Windows legs? HW-16
       # asks for every release to be tested on four platforms (#1696). Releases
       # are cut from main, so every pull request into main and every push to it
-      # runs them, and the `ci-ok` that main requires waits for them. A pull
-      # request into dev does not: a Windows leg roughly doubles the wall clock,
-      # and dev reaches main only through a pull request that runs it anyway.
+      # runs them, and the `ci-ok` that main requires waits for them.
+      #
+      # A pull request into dev runs them only when it touches a surface where
+      # the platforms can actually differ (`PLATFORM_PATHS` below) -- file I/O,
+      # persistence, the storage layer, the build. A Windows leg roughly
+      # doubles the wall clock, so running it on every dev pull request would
+      # cost that on all of them to learn something about a quarter of them.
       # Editing this file runs them too, so a change to the job is tested by
       # the pull request that makes it.
+      #
+      # The merge queue does NOT run them, and that is deliberate (#2698). The
+      # queue inherited them from the "not a pull request" branch below, which
+      # exists for pushes to main; it meant the queue was the first and only
+      # place macOS ran for a dev pull request. GitHub-hosted macOS arm64
+      # capacity is short enough that the job is often never assigned a runner
+      # at all -- 14 of 20 merge-group runs over three days ended with
+      # `platforms (macos-15)` abandoned having run no steps, each one throwing
+      # a passing pull request out of the queue for a reason that had nothing
+      # to do with it. Measuring the platforms on the pull request, where a
+      # failure reaches whoever can fix it, is both earlier and cheaper.
       platforms: ${{ steps.filter.outputs.platforms }}
       # Two more, for the workflows folded in here. Both were separate
       # PR-triggered workflows, so a pull request started three workflows where
@@ -150,9 +165,20 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
             echo "docs=true" >> "$GITHUB_OUTPUT"
-            echo "platforms=true" >> "$GITHUB_OUTPUT"
             echo "catalogs=true" >> "$GITHUB_OUTPUT"
             echo "sortcost=true" >> "$GITHUB_OUTPUT"
+            # The one exception to "the full suite": the merge queue does not
+            # run the platform legs. The pull request already ran them if it
+            # touched anything they can tell apart, and an unassignable macOS
+            # runner must not be able to evict a pull request that passed
+            # (#2698). A push to main still runs them -- that is the release
+            # path, and HW-16 asks for it.
+            if [ "$EVENT" = "merge_group" ]; then
+              echo "the merge queue does not run the macOS and Windows legs"
+              echo "platforms=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "platforms=true" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
 
@@ -237,13 +263,46 @@ jobs:
           fi
           echo "docs=$DOCS" >> "$GITHUB_OUTPUT"
 
-          # macOS ARM64 and Windows: on the way to a release, or when this file
-          # changes. Skipped with the rest when no code is touched.
+          # macOS ARM64 and Windows: on the way to a release, when this file
+          # changes, or when the diff touches a surface the platforms can tell
+          # apart. Skipped with the rest when no code is touched.
+          #
+          # What belongs here is what actually differs between the three
+          # operating systems: how files are opened, flushed and renamed, how
+          # a mapping behaves, path handling, and what the build links. A
+          # Cypher planner change cannot fail on macOS alone; a change to
+          # `sync_all` can, and did -- `File::open().sync_all()` is error 5 on
+          # Windows, which reached dev untested because the legs ran nowhere a
+          # dev pull request could see them (#2698).
+          #
+          # Deliberately broader than it needs to be. A path that is here and
+          # did not need to be costs a slow run; a path that is missing costs a
+          # regression found at the release boundary, which is the failure this
+          # is meant to stop.
+          # Derived from where the platform-sensitive calls actually are:
+          # `grep -rl 'sync_all\|sync_data\|Mmap' src crates`, plus the
+          # storage engine and the manifests, because a dependency bump can
+          # break one platform's build on its own.
+          PLATFORM_PATHS='(^src/persistence/|^src/snapshot/|^src/graph/storage/|^src/vector/|^src/export/|^src/convert/|^src/failpoints\.rs$|^src/auth/grant\.rs$|^src/agent/memory_dir\.rs$|^src/agent/lifetime\.rs$|^src/main\.rs$|^Cargo\.toml$|^Cargo\.lock$|^crates/samyama-cli/src/export\.rs$)'
+
           PLATFORMS=false
           if [ "$CODE" = "true" ] && [ "${BASE_REF:-}" = "main" ]; then
             echo "a pull request into main: the macOS and Windows legs run"
             PLATFORMS=true
-          else
+          elif [ "$CODE" = "true" ]; then
+            # One path per `grep`, as the conformance filter above does, and
+            # for the same reason the loop below spells out: a single `grep -q`
+            # over the whole list fails open once the list outgrows the pipe
+            # buffer.
+            for f in $CHANGED; do
+              if printf '%s' "$f" | grep -qE "$PLATFORM_PATHS"; then
+                echo "touches a platform-sensitive surface: $f"
+                PLATFORMS=true
+                break
+              fi
+            done
+          fi
+          if [ "$PLATFORMS" = "false" ]; then
             # Deliberately a loop and a string comparison, not
             # `printf '%s\n' $CHANGED | grep -qx`. `grep -q` exits on its first
             # match, and under `pipefail` the printf it orphans exits 141, which
@@ -262,7 +321,7 @@ jobs:
             done
           fi
           if [ "$PLATFORMS" = "false" ]; then
-            echo "not a pull request into main; the macOS and Windows legs will be skipped"
+            echo "no platform-sensitive surface touched; the macOS and Windows legs will be skipped"
           fi
           echo "platforms=$PLATFORMS" >> "$GITHUB_OUTPUT"
           # The KG catalogs, folded in from `kg-catalogs.yml`. These are the
