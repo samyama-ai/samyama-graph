@@ -18,6 +18,7 @@ pub mod format;
 pub mod icons;
 pub mod keys;
 pub mod mapping;
+pub mod moiety;
 pub mod provenance_coverage;
 pub mod persist;
 pub mod verify;
