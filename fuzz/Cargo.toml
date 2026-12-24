@@ -19,7 +19,7 @@ bytes = "1.5"
 flate2 = "1.0"
 # Default features off: mimalloc is the server's allocator, not the library's,
 # and the fuzzer's own allocator hooks are the ones that matter here.
-samyama = { path = "..", default-features = false, features = ["rocksdb"] }
+samyama = { path = "..", default-features = false, features = ["rocksdb", "server"] }
 
 # Its own workspace, so cargo does not look for a parent one to join.
 [workspace]
