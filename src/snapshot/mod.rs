@@ -391,7 +391,7 @@ fn export_v2(
     include_agent_memory: bool,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every v2 export passes here, encrypted ones too.
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let mut counted = Counted { inner: writer, bytes: 0 };
     let memory = MemoryFilter::new(store, include_agent_memory);
     let out = export_tenant_counted(store, &mut counted, compression_level, &memory);
@@ -1474,7 +1474,7 @@ fn import_counted(
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every import reaches here.
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let mut counted = Counted { inner: reader, bytes: 0 };
     let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);

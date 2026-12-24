@@ -147,7 +147,7 @@ impl Problem for CypherProblem {
             self.stats.lock().unwrap().hits += 1;
             return obj;
         }
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Instant::now();
         let query = substitute(&self.objective_template, variables, self.custom_subs.as_ref());
         let store = self.graph.read().unwrap();
         let val = match self.engine.execute(&query, &store) {
@@ -244,7 +244,7 @@ impl MultiObjectiveProblem for CypherMOProblem {
             self.stats.lock().unwrap().hits += 1;
             return v.clone();
         }
-        let t0 = std::time::Instant::now();
+        let t0 = crate::clock::Instant::now();
         let store = self.graph.read().unwrap();
         let mut out = Vec::with_capacity(self.objective_templates.len());
         for tmpl in &self.objective_templates {

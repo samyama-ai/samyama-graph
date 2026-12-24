@@ -12,11 +12,11 @@ section says what getting there would take.
 
 | Profile | Build | Leaves out |
 |---|---|---|
-| server | `cargo build --release --bin samyama` | nothing; default features are `mimalloc`, `otel`, `arrow`, `rocksdb`, `server` |
+| server | `cargo build --release --bin samyama` | nothing; default features are `mimalloc`, `otel`, `arrow`, `rocksdb`, `server`, `hnsw` |
 | edge | `cargo build --release --bin samyama --no-default-features --features edge` | `arrow` (Arrow IPC and Parquet export, `POST /api/import/parquet`, `LOAD PARQUET`) and `otel` (OpenTelemetry trace export) |
 
-`edge` is `["mimalloc", "rocksdb", "server"]`: the server, its allocator and
-persistent storage, and nothing else beyond the always-on engine. What the Edge build
+`edge` is `["mimalloc", "rocksdb", "server", "hnsw"]`: the server, its
+allocator, persistent storage and vector search, and nothing else beyond the always-on engine. What the Edge build
 leaves out is refused by name, never quietly missing:
 
 | In the Edge build | Answer |
@@ -29,28 +29,39 @@ The Rust SDK (`samyama-sdk`) asks for `arrow` itself, because
 `EmbeddedClient::export` uses the engine's Arrow and Parquet encoders, so an
 embedded user keeps them whatever the server is built with.
 
-### Without RocksDB or the server
+### Without RocksDB, the server or HNSW
 
-`rocksdb` and `server` are features too (#1692), and both profiles above have
-them. A browser build can compile neither, so leaving them out is the way to
-one; no profile does yet.
+`rocksdb`, `server` and `hnsw` are features too (#1692), and both profiles above
+have them. A browser build can compile none of the three.
 
 | Left out | What is left |
 |---|---|
 | `rocksdb` | In-memory only. Queries and `.sgsnap` import and export work; a data directory is refused by name before anything is created, so the server needs `--ephemeral` |
-| `server` | The engine as a library: no HTTP or RESP server, no Raft or sharding, and no `samyama` binary. `otel` turns it on |
+| `server` | The engine as a library, with no network side in or out: no HTTP or RESP server, no Raft or sharding, no signed grants, no calls to LLM or embedding providers, and no `samyama` binary. `otel` turns it on |
+| `hnsw` | Vector search stays, but an index declared `hnsw` compares every vector. Exact, and slower as the index grows |
 
 A crate that depends on `samyama` with `default-features = false` has to ask for
-what it uses. `samyama-sdk`, `samyama-cli` and `samyama-convert` ask for
-`rocksdb`; the first two ask for `server` as well, which their tests start.
-
-With neither, `cargo tree` lists 261 crates against the default build's 354.
-Three dependencies still stand between that and `wasm32`: `reqwest` (LLM and
-embedding calls), `ring` (signed access grants) and `hnsw_rs`, whose
-`mmap-rs` has no browser version.
+what it uses. `samyama-sdk` and `samyama-cli` ask for all three, and
+`samyama-convert` for `rocksdb` and `hnsw`.
 
 ```bash
 cargo test -p samyama --no-default-features --test without_rocksdb
+```
+
+### In a browser
+
+`crates/samyama-wasm` is the engine with none of them, built for
+`wasm32-unknown-unknown`: load a `.sgsnap`, run read-only Cypher, get JSON. It
+runs on one thread. The check compares it, in Node, with what the native engine
+answers over a 10,000-edge graph. `wasm-bindgen` has to be the version in
+`Cargo.lock`.
+
+```bash
+cargo run -p samyama-wasm --example fixture -- target/wasm-fixture
+cargo build -p samyama-wasm --lib --target wasm32-unknown-unknown
+wasm-bindgen target/wasm32-unknown-unknown/debug/samyama_wasm.wasm \
+  --target nodejs --out-dir target/wasm-node
+node crates/samyama-wasm/tests/node.mjs target/wasm-node target/wasm-fixture
 ```
 
 ## Measured

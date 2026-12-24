@@ -626,7 +626,7 @@ impl PersistenceManager {
         // `/metrics` counts it here so it cannot miss one (#2080). An empty
         // log is a read or a no-op write, not a persist.
         crate::usdt::persist_start(mutations.len());
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let outcome = self.apply_mutations_uncounted(tenant, store, mutations, keys);
         crate::usdt::persist_done(mutations.len(), started.elapsed(), outcome.is_err());
         if !mutations.is_empty() {

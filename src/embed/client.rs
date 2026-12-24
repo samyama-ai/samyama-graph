@@ -3,7 +3,7 @@
 use crate::persistence::tenant::{AutoEmbedConfig, LLMProvider};
 use crate::embed::{EmbedError, EmbedResult};
 use serde::{Deserialize, Serialize};
-use reqwest::Client;
+use crate::outbound::Client;
 use std::time::Duration;
 
 /// Client for interacting with LLM APIs to generate embeddings

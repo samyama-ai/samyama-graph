@@ -51,7 +51,7 @@ use super::{
 use crate::graph::NodeId;
 use crate::vector::distance;
 use half::f16;
-use hnsw_rs::prelude::Distance;
+use crate::vector::hnsw::Distance;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

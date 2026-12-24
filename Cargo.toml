@@ -8,6 +8,7 @@ members = [
     "crates/samyama-cli",
     "crates/samyama-observability",
     "crates/samyama-examples",
+    "crates/samyama-wasm",
 ]
 # The examples, benches and tests that drive the engine through the SDK live
 # in `crates/samyama-examples` (#1757), so that the engine has no dependency,
@@ -78,8 +79,8 @@ pest_derive = "2.7"
 
 # Async runtime
 # `server` adds "full". These are what the engine itself uses: locks, channels
-# and background tasks, and a child process for the CLI-backed LLM providers.
-tokio = { version = "1.35", features = ["macros", "process", "rt", "sync", "time"] }
+# and background tasks.
+tokio = { version = "1.35", features = ["macros", "rt", "sync", "time"] }
 bytes = "1.5"
 
 # Logging
@@ -118,7 +119,7 @@ sha2 = "0.10"
 argon2 = "0.5"
 # Ed25519 for agent capability grants (#2216). Already in the lockfile through
 # rcgen (a dev-dependency), so this vets no new crate: only the edge is new.
-ring = "0.17"
+ring = { version = "0.17", optional = true }
 
 # Arrow + Parquet export (INT-05 / ML-01, #1097). Version 53 matches what
 # samyama-graph-enterprise already vets and ships, so this adds no new licence
@@ -172,7 +173,7 @@ percent-encoding = "2.3"   # URL encoding
 mime = "0.3"               # MIME types
 
 # Vector Search (Phase 6)
-hnsw_rs = "0.3.5"
+hnsw_rs = { version = "0.3.5", optional = true }
 # Promoted from a transitive dependency for NDS-09's fp16 vector quantization.
 # `half::f16` satisfies `Hnsw`'s `Clone + Send + Sync` bound, so the index holds
 # the quantized values rather than converting at the boundary -- which is what
@@ -200,7 +201,7 @@ tokio-stream = { version = "0.1", optional = true }
 futures = "0.3"
 samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.20.0" }
 ndarray = "0.15"
-reqwest = { version = "0.13.1", features = ["json"] }
+reqwest = { version = "0.13.1", features = ["json"], optional = true }
 
 # GPU acceleration (optional; pulls the wgpu/cudarc dep tree only under --features gpu)
 samyama-gpu = { path = "crates/samyama-gpu", version = "1.20.0", optional = true }
@@ -215,7 +216,7 @@ roaring = "0.12"
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
 # library never installs one: samyama-sdk depends on this crate without default
 # features, so embedded users keep their host's allocator.
-default = ["mimalloc", "otel", "arrow", "rocksdb", "server"]
+default = ["mimalloc", "otel", "arrow", "rocksdb", "server", "hnsw"]
 mimalloc = ["dep:mimalloc"]
 # OpenTelemetry trace export (#2077). In the server's default build; a library
 # user (samyama-sdk builds without default features) does not compile it.
@@ -228,22 +229,27 @@ arrow = ["dep:arrow", "dep:parquet"]
 # The Edge tier's build (docs/BINARY-SIZE.md): the default build without
 # `arrow` and `otel`. Build it as
 # `cargo build --release --no-default-features --features edge`.
-edge = ["mimalloc", "rocksdb", "server"]
+edge = ["mimalloc", "rocksdb", "server", "hnsw"]
 # Persistent storage: `--data-path` and `PersistenceManager`. In the default
 # and Edge builds. Left out, the engine is in-memory only and opening a data
 # directory is refused by name. A browser build (HW-14, #1692) cannot compile
 # RocksDB. A dependent built with `default-features = false` has to ask for it.
 rocksdb = ["dep:rocksdb"]
-# The network side: the HTTP and RESP servers, Raft and sharding, and the
-# `samyama` binary, which is a server. In the default and Edge builds. Left out,
-# the crate is the engine as a library. A browser build (HW-14, #1692) has no
-# sockets to serve on. A dependent built with `default-features = false` that
-# starts a server has to ask for it.
+# The network side, in and out: the HTTP and RESP servers, Raft and sharding,
+# signed grants, calls to LLM and embedding providers, and the `samyama` binary,
+# which is a server. In the default and Edge builds. Left out, the crate is the
+# engine as a library. A browser build (HW-14, #1692) has no sockets to serve on.
+# A dependent built with `default-features = false` that starts a server has to
+# ask for it.
 server = [
+    "dep:reqwest", "dep:ring",
     "dep:axum", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:openraft",
     "dep:rust-embed", "dep:tokio-rustls", "dep:tokio-stream", "dep:tower", "dep:tower-http",
     "tokio/full",
 ]
+# Approximate vector search. Without it an index declared `hnsw` compares every
+# vector: exact, and fit only for small graphs. See `src/vector/hnsw_absent.rs`.
+hnsw = ["dep:hnsw_rs"]
 # Enable in-engine GPU acceleration. Off by default so users who do not want the
 # large wgpu/cudarc dep tree never compile it. See docs/ADR/ADR-025.
 gpu = ["dep:samyama-gpu", "samyama-graph-algorithms/gpu"]
@@ -261,6 +267,13 @@ default-features = false
 
 # `samyama --sandbox` (#2218): Landlock and seccomp are Linux kernel features,
 # so the crates are built for Linux only; elsewhere the flag is refused.
+# A browser build (HW-14, #1692). It has no OS to ask for randomness or the time,
+# so both come from JavaScript: std's clocks compile there and panic when read.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1.8", features = ["v4", "js"] }
+web-time = { version = "1.1", features = ["serde"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"
 seccompiler = "0.5.0"

@@ -129,11 +129,11 @@ fn write_error(e: crate::graph::GraphError) -> ExecutionError {
 // Thread-local query deadline for cooperative timeout inside operator materialization loops.
 // Set by QueryExecutor before execution, checked by JoinOperator/AggregateOperator/SortOperator.
 thread_local! {
-    static QUERY_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static QUERY_DEADLINE: std::cell::Cell<Option<crate::clock::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Set the query deadline for the current thread (called by QueryExecutor)
-pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
+pub fn set_query_deadline(deadline: Option<crate::clock::Instant>) {
     QUERY_DEADLINE.with(|d| d.set(deadline));
 }
 
@@ -149,7 +149,7 @@ fn check_deadline() -> ExecutionResult<()> {
     }
     QUERY_DEADLINE.with(|d| {
         if let Some(deadline) = d.get() {
-            if std::time::Instant::now() > deadline {
+            if crate::clock::Instant::now() > deadline {
                 return Err(ExecutionError::RuntimeError("Query timed out".to_string()));
             }
         }
@@ -5150,7 +5150,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
         }
         // CY-25: randomUUID()
         "randomuuid" => {
-            use std::time::{SystemTime, UNIX_EPOCH};
+            use crate::clock::{SystemTime, UNIX_EPOCH};
             let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             // A seeded statement draws the bits from its seed, so an export
             // that mints ids rebuilds with the same ones (ML-08, #1747).
@@ -23827,7 +23827,7 @@ impl AlgorithmOperator {
         }
         let resource_per_edge = resources.weights.as_deref().unwrap_or(&[]);
 
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let searched = crate::algo::constrained_shortest_path_search(
             &costs,
             resource_per_edge,
@@ -24016,7 +24016,7 @@ impl AlgorithmOperator {
         net.sources = sources.iter().map(|&id| place(id, "source")).collect::<ExecutionResult<_>>()?;
         net.targets = targets.iter().map(|&id| place(id, "target")).collect::<ExecutionResult<_>>()?;
 
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let cut = crate::algo::min_remediation_cut(&net, &|| check_deadline().is_err()).map_err(|e| match e {
             crate::algo::CutError::Interrupted => {
                 ExecutionError::RuntimeError(format!("Query timed out: {call} was still searching"))
@@ -24476,7 +24476,7 @@ impl AlgorithmOperator {
         // implementation wired" guard — a dispatch bug that did not exist.
         // They are implemented; they were unroutable.
         if is_multi_objective {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let res = match algorithm {
                 "MOTLBO" => solve_with_seed!(MOTLBOSolver::new(solver_config), &problem),
                 "MOBMWR" => solve_with_seed!(MOBMWRSolver::new(solver_config, MOBMWRVariant::MOBMR), &problem),
@@ -24547,7 +24547,7 @@ impl AlgorithmOperator {
             self.results.push(record);
 
         } else {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let result = match algorithm {
                 "Rao1" => solve_with_seed!(RaoSolver::new(solver_config, RaoVariant::Rao1), &problem),
                 "Rao2" => solve_with_seed!(RaoSolver::new(solver_config, RaoVariant::Rao2), &problem),
@@ -25237,7 +25237,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 self.write_back(store, tenant_id, &property, column)?;
             }
             if let Some((graph, property, column)) = mutate {
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 self.mutate(store, &graph, &property, column)?;
                 if self.gds_mutate_summary {
                     // GDS's mutate answers with a summary, not the rows: how
@@ -31904,7 +31904,7 @@ mod progress_tests {
     use super::{set_query_deadline, stop_reason, CANCELLED, RUN_PROGRESS, VIEW_PROGRESS};
     use crate::algo::Progress;
     use crate::query::running;
-    use std::time::{Duration, Instant};
+    use crate::clock::{Duration, Instant};
 
     #[test]
     fn a_step_continues_with_no_deadline_and_no_cancel() {

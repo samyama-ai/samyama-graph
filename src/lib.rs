@@ -141,7 +141,14 @@ pub mod logging;
 pub mod sandbox;
 pub mod usdt;
 pub mod store_lock;
+pub(crate) mod clock;
+#[cfg(feature = "server")]
 pub mod healthcheck;
+#[cfg(feature = "server")]
+pub(crate) use reqwest as outbound;
+#[cfg(not(feature = "server"))]
+#[path = "outbound_absent.rs"]
+pub(crate) mod outbound;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod allocator;
