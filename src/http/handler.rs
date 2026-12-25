@@ -2373,8 +2373,10 @@ pub async fn cancel_running_algorithm_handler(
 /// `["Employee","Person"]` on one call and `["Person","Employee"]` on the next
 /// (#1353). Sorted is deterministic and matches what Cypher's `labels()`
 /// already returns.
-pub fn sorted_label_strs(labels: &std::collections::HashSet<crate::graph::Label>) -> Vec<String> {
-    let mut v: Vec<String> = labels.iter().map(|l| l.as_str().to_string()).collect();
+pub fn sorted_label_strs<'a>(
+    labels: impl IntoIterator<Item = &'a crate::graph::Label>,
+) -> Vec<String> {
+    let mut v: Vec<String> = labels.into_iter().map(|l| l.as_str().to_string()).collect();
     v.sort_unstable();
     v
 }
