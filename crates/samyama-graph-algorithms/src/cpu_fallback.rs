@@ -64,6 +64,14 @@ pub enum GpuAlgorithm {
     Cdlp,
     Lcc,
     TriangleCount,
+    /// ArticleRank (ALGO-10, #1691).
+    ArticleRank,
+    /// Katz centrality (ALGO-10, #1691).
+    Katz,
+    /// Personalised PageRank (ALGO-10, #1691).
+    PersonalisedPageRank,
+    /// HITS hubs and authorities (ALGO-10, #1691).
+    Hits,
 }
 
 impl GpuAlgorithm {
@@ -73,6 +81,10 @@ impl GpuAlgorithm {
         GpuAlgorithm::Cdlp,
         GpuAlgorithm::Lcc,
         GpuAlgorithm::TriangleCount,
+        GpuAlgorithm::ArticleRank,
+        GpuAlgorithm::Katz,
+        GpuAlgorithm::PersonalisedPageRank,
+        GpuAlgorithm::Hits,
     ];
 
     /// The name a user calls the algorithm by.
@@ -82,6 +94,10 @@ impl GpuAlgorithm {
             GpuAlgorithm::Cdlp => "CDLP",
             GpuAlgorithm::Lcc => "LCC",
             GpuAlgorithm::TriangleCount => "triangle count",
+            GpuAlgorithm::ArticleRank => "ArticleRank",
+            GpuAlgorithm::Katz => "Katz",
+            GpuAlgorithm::PersonalisedPageRank => "personalised PageRank",
+            GpuAlgorithm::Hits => "HITS",
         }
     }
 
@@ -687,6 +703,10 @@ mod tests {
             crate::cdlp::cdlp(&view, &crate::cdlp::CdlpConfig::default());
             crate::lcc::local_clustering_coefficient(&view);
             crate::topology::count_triangles(&view);
+            crate::article_rank(&view, 0.85, 5);
+            crate::katz_centrality(&view, 0.1, 1.0, 100, 1e-6);
+            crate::personalised_page_rank(&view, &[0], 0.85, 10, 1e-6);
+            crate::hits(&view, 100, 1e-6);
         });
         let messages = messages.lock().unwrap();
         for &algorithm in GpuAlgorithm::ALL {

@@ -97,8 +97,20 @@ This crate is the backend for `algo.*` Cypher procedures in Samyama.
 
 ## GPU acceleration and CPU fallback
 
-PageRank, CDLP, LCC and triangle count have a GPU path, compiled only with
-`--features gpu` (ADR-025). The CPU path is the source of truth, and no call
+PageRank, CDLP, LCC, triangle count, ArticleRank, Katz, personalised PageRank
+and HITS have a GPU path, compiled only with `--features gpu` (ADR-025).
+
+The last four (ALGO-10, #1691) share one pull sparse matrix-vector kernel and
+compute in `f32`; the convergence test, normalisation and personalised
+PageRank's dangling mass are done on the host in `f64`, so they stop by the CPU
+version's own rule. Two limits, by design:
+
+- **HITS** is sent to the GPU only when `tolerance` is at least
+  `samyama_gpu::spmv::HITS_MIN_TOLERANCE` (~3.8e-6). Below it, `f32` rounding
+  noise is larger than the tolerance, so the iteration could never stop; the
+  engine's default (`1e-8`) therefore stays on the CPU, and says so.
+- **Katz** and **HITS** report non-convergence only from the CPU: when the
+  `f32` iterate does not converge, the CPU recomputes in `f64` and decides. The CPU path is the source of truth, and no call
 fails because a GPU is missing: it runs on the CPU instead, and says why on
 the `samyama::gpu` log target (HW-10):
 
@@ -107,7 +119,7 @@ the `samyama::gpu` log target (HW-10):
 | Built without the `gpu` feature (the default build) | `info` | once per algorithm |
 | GPU build, no CUDA or wgpu device available | `warn` | once per algorithm |
 | Graph at or below the GPU threshold (`SAMYAMA_GPU_MIN_NODES`) | `debug` | every call |
-| An option the GPU kernel does not implement (PageRank's dangling redistribution) | `debug` | every call |
+| An option the GPU kernel does not implement (PageRank's dangling redistribution, a HITS tolerance below what `f32` resolves) | `debug` | every call |
 | The GPU kernel returned an error: device busy, lost or failed | `warn` | every call |
 
 "Once" means once recorded. A call made before a subscriber is installed, or
