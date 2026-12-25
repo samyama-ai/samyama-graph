@@ -39,7 +39,10 @@
 //! was trying to change.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
+
+use crate::graph::storage::{ColdHeaderMode, TieringConfig, TieringMode};
 
 const MIB: usize = 1024 * 1024;
 
@@ -181,11 +184,14 @@ impl Default for StorageBudgetConfig {
     }
 }
 
-/// A profile and the storage budget resolved from it and its overrides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A profile, the RocksDB storage budget, and the columnar hot/cold string
+/// tiering policy resolved from flags and environment (`#2374`, `#1656`, `#2420`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeBudget {
     pub profile: RuntimeProfile,
     pub storage: StorageBudgetConfig,
+    pub tiering: TieringConfig,
+    pub max_memory_bytes: Option<usize>,
 }
 
 impl RuntimeBudget {
@@ -205,10 +211,33 @@ impl RuntimeBudget {
             Some(b) => format!("{b} bits/key"),
             None => "off".to_string(),
         };
+        let tier_desc = if self.tiering.is_enabled() {
+            let max_mem = self
+                .max_memory_bytes
+                .map(|m| format!(", max-memory {} MiB", mib(m)))
+                .unwrap_or_default();
+            let cold_dir = self
+                .tiering
+                .cold_path
+                .as_ref()
+                .map(|p| format!(", cold-path {}", p.display()))
+                .unwrap_or_default();
+            format!(
+                "; storage tier {} ({}, hot-budget {} B / {} MiB{}{})",
+                self.tiering.mode.as_str(),
+                self.tiering.header_mode.as_str(),
+                self.tiering.hot_budget_bytes,
+                mib(self.tiering.hot_budget_bytes),
+                max_mem,
+                cold_dir
+            )
+        } else {
+            "; storage tier hot (all columns in RAM)".to_string()
+        };
         format!(
             "runtime profile {}: RocksDB write buffer {} MiB x {} per column family \
              (memtable ceiling {} MiB over {} column families), block cache {}, \
-             background jobs {}, bloom filter {}",
+             background jobs {}, bloom filter {}{}",
             self.profile,
             mib(s.write_buffer_bytes),
             s.max_write_buffers,
@@ -217,23 +246,89 @@ impl RuntimeBudget {
             cache,
             jobs,
             bloom,
+            tier_desc,
         )
     }
 }
 
-/// Flags the issue names whose mechanism does not exist yet. They are refused,
-/// not ignored: an operator who sets a memory cap must not believe it applies.
-const NOT_YET: [(&str, &str); 2] = [
-    (
-        "--max-memory",
-        "a process-wide memory cap needs hot/cold tiering (#1656), which is not built; \
-         the per-tenant quota is --max-memory-bytes",
-    ),
-    (
-        "--hot-budget",
-        "a hot-set budget needs hot/cold tiering (#1656), which is not built",
-    ),
-];
+/// Default [`TieringConfig`] for a [`RuntimeProfile`] before explicit CLI/env overrides (#2420).
+pub fn tiering_for_profile(profile: RuntimeProfile) -> TieringConfig {
+    match profile {
+        RuntimeProfile::Server => TieringConfig {
+            mode: TieringMode::Hot,
+            header_mode: ColdHeaderMode::Prefix16,
+            hot_budget_bytes: 0,
+            min_cold_string_bytes: usize::MAX,
+            cold_path: None,
+        },
+        RuntimeProfile::Workstation => TieringConfig {
+            mode: TieringMode::Hybrid,
+            header_mode: ColdHeaderMode::Prefix16,
+            hot_budget_bytes: 256 * MIB,
+            min_cold_string_bytes: 32,
+            cold_path: None,
+        },
+        RuntimeProfile::Edge => TieringConfig {
+            mode: TieringMode::Hybrid,
+            header_mode: ColdHeaderMode::Compact8,
+            hot_budget_bytes: 32 * MIB,
+            min_cold_string_bytes: 0,
+            cold_path: None,
+        },
+        RuntimeProfile::Micro => TieringConfig {
+            mode: TieringMode::Cold,
+            header_mode: ColdHeaderMode::Compact8,
+            hot_budget_bytes: 4 * MIB,
+            min_cold_string_bytes: 0,
+            cold_path: None,
+        },
+    }
+}
+
+/// Parse a byte budget such as `64MB`, `64MiB`, `2g`, `512KiB`, or plain integer bytes.
+pub fn parse_byte_budget(raw: &str, source: &str) -> Result<usize, String> {
+    let cleaned = raw.trim().replace('_', "");
+    if cleaned.is_empty() {
+        return Err(format!("{source} expects a byte size (e.g. 64MB, 256MiB, 1G), got empty string"));
+    }
+    let split_idx = cleaned
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(cleaned.len());
+    let (digits, unit) = cleaned.split_at(split_idx);
+    if digits.is_empty() {
+        return Err(format!(
+            "{source} expects a positive byte size (e.g. 64MB, 256MiB, 1G), got {raw:?}"
+        ));
+    }
+    let base: u64 = digits
+        .parse()
+        .map_err(|_| format!("{source} expects a positive byte size, got {raw:?}"))?;
+    let mult: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "kib" => 1_024,
+        "m" | "mb" => 1_000_000,
+        "mib" => 1_024 * 1_024,
+        "g" | "gb" => 1_000_000_000,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "t" | "tb" => 1_000_000_000_000,
+        "tib" => 1_024u64 * 1_024 * 1_024 * 1_024,
+        other => {
+            return Err(format!(
+                "{source}: unknown size unit {other:?} in {raw:?}; use B, KB, KiB, MB, MiB, GB, or GiB"
+            ))
+        }
+    };
+    let bytes = base
+        .checked_mul(mult)
+        .ok_or_else(|| format!("{source}: size {raw:?} overflows u64"))?;
+    if bytes < 64 * 1024 {
+        return Err(format!(
+            "{source} must be at least 65536 bytes (64 KiB), got {bytes}"
+        ));
+    }
+    usize::try_from(bytes).map_err(|_| format!("{source}: size {raw:?} exceeds platform address space"))
+}
 
 /// The value of `flag` in `argv`, as `--flag value` or `--flag=value`.
 ///
@@ -303,13 +398,6 @@ pub fn resolve(
     argv: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<RuntimeBudget, String> {
-    for (flag, why) in NOT_YET {
-        let prefix = format!("{flag}=");
-        if argv.iter().any(|a| a == flag || a.starts_with(&prefix)) {
-            return Err(format!("{flag} is not supported yet: {why}"));
-        }
-    }
-
     let profile = match pick(argv, &env, "--profile", "SAMYAMA_PROFILE")? {
         Some((v, source)) => v
             .parse::<RuntimeProfile>()
@@ -317,6 +405,7 @@ pub fn resolve(
         None => RuntimeProfile::Server,
     };
     let mut storage = StorageBudgetConfig::for_profile(profile);
+    let mut tiering = tiering_for_profile(profile);
 
     if let Some((v, source)) = pick(
         argv,
@@ -343,7 +432,59 @@ pub fn resolve(
         storage.max_background_jobs = Some(parse_bounded(&v, &source, 1, 256)? as i32);
     }
 
-    Ok(RuntimeBudget { profile, storage })
+    // Hot/cold storage tiering knobs (#1656, #2420, PERF-11):
+    if let Some((v, source)) = pick(argv, &env, "--tier", "SAMYAMA_STORAGE_TIER")? {
+        let mode = v
+            .parse::<TieringMode>()
+            .map_err(|e| format!("{source}: {e}"))?;
+        tiering.mode = mode;
+        if mode == TieringMode::Hot {
+            tiering.hot_budget_bytes = 0;
+            tiering.min_cold_string_bytes = usize::MAX;
+        } else if tiering.hot_budget_bytes == 0 {
+            tiering.hot_budget_bytes = 256 * MIB;
+            tiering.min_cold_string_bytes = if mode == TieringMode::Cold { 0 } else { 32 };
+        }
+    }
+
+    // `--max-memory` / `SAMYAMA_MAX_MEMORY` allocates 25% of the memory cap to
+    // the hot string cache (at least 64 KiB) and enables hybrid tiering when
+    // `--hot-budget` is not explicitly given.
+    let mut max_memory_bytes = None;
+    if let Some((v, source)) = pick(argv, &env, "--max-memory", "SAMYAMA_MAX_MEMORY")? {
+        let total = parse_byte_budget(&v, &source)?;
+        max_memory_bytes = Some(total);
+        if tiering.mode == TieringMode::Hot {
+            tiering.mode = TieringMode::Hybrid;
+            tiering.min_cold_string_bytes = 32;
+        }
+        tiering.hot_budget_bytes = (total / 4).max(64 * 1024);
+    }
+
+    if let Some((v, source)) = pick(argv, &env, "--hot-budget", "SAMYAMA_HOT_BUDGET")? {
+        let budget = parse_byte_budget(&v, &source)?;
+        if tiering.mode == TieringMode::Hot {
+            tiering.mode = TieringMode::Hybrid;
+            tiering.min_cold_string_bytes = 32;
+        }
+        tiering.hot_budget_bytes = budget;
+    }
+
+    if let Some((v, _source)) = pick(argv, &env, "--cold-path", "SAMYAMA_COLD_PATH")? {
+        tiering.cold_path = Some(PathBuf::from(v));
+        if tiering.mode == TieringMode::Hot {
+            tiering.mode = TieringMode::Hybrid;
+            tiering.hot_budget_bytes = 256 * MIB;
+            tiering.min_cold_string_bytes = 32;
+        }
+    }
+
+    Ok(RuntimeBudget {
+        profile,
+        storage,
+        tiering,
+        max_memory_bytes,
+    })
 }
 
 #[cfg(test)]

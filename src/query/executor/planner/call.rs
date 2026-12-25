@@ -700,6 +700,41 @@ impl QueryPlanner {
             Ok(Box::new(crate::query::executor::operator::CheckIntegrityOperator::new()))
         } else if call_clause.procedure_name == "db.labels" {
             Ok(Box::new(ShowLabelsOperator::new()))
+        } else if call_clause.procedure_name == "db.tier"
+            || call_clause.procedure_name.eq_ignore_ascii_case("db.storageTiers")
+        {
+            use crate::query::executor::operator::{StorageTierAction, StorageTierOperator};
+            if !call_clause.arguments.is_empty() {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "{} takes no arguments; got {}",
+                    call_clause.procedure_name,
+                    call_clause.arguments.len()
+                )));
+            }
+            Ok(Box::new(StorageTierOperator::new(StorageTierAction::Inspect)))
+        } else if call_clause.procedure_name == "db.evict" {
+            use crate::query::executor::operator::{StorageTierAction, StorageTierOperator};
+            if !call_clause.arguments.is_empty() {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "db.evict takes no arguments; got {}",
+                    call_clause.arguments.len()
+                )));
+            }
+            Ok(Box::new(StorageTierOperator::new(StorageTierAction::Evict)))
+        } else if call_clause.procedure_name.eq_ignore_ascii_case("db.setHotBudget") {
+            use crate::query::executor::operator::{StorageTierAction, StorageTierOperator};
+            let bytes = match call_clause.arguments.as_slice() {
+                [Expression::Literal(PropertyValue::Integer(n))] if *n >= 0 => *n as usize,
+                _ => {
+                    return Err(ExecutionError::RuntimeError(
+                        "db.setHotBudget takes one non-negative integer byte budget"
+                            .to_string(),
+                    ))
+                }
+            };
+            Ok(Box::new(StorageTierOperator::new(
+                StorageTierAction::SetHotBudget(bytes),
+            )))
         } else if call_clause.procedure_name == "db.relationshipTypes" {
             Ok(Box::new(ShowRelationshipTypesOperator::new()))
         } else if call_clause.procedure_name == "db.propertyKeys" {

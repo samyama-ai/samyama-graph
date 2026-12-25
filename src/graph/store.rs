@@ -1299,6 +1299,12 @@ pub struct MemoryReport {
     pub label_index: usize,
     /// `edge type -> edges`.
     pub edge_type_index: usize,
+    /// In-RAM directory bytes of `Column::ColdString` columns (subset of `node_columns + edge_columns`, #2420).
+    pub cold_string_index_bytes: usize,
+    /// Resident RAM bytes currently held inside the shared `HotStringCache` LRU (#2420).
+    pub cold_string_cache_bytes: usize,
+    /// On-disk `.strblob` bytes held outside RAM by `Column::ColdString` columns (#2420).
+    pub cold_string_disk_bytes: u64,
 }
 
 impl MemoryReport {
@@ -1319,6 +1325,7 @@ impl MemoryReport {
             + self.adjacency_frozen
             + self.label_index
             + self.edge_type_index
+            + self.cold_string_cache_bytes
     }
 
     /// Named lines, largest first — the order someone reading it wants.
@@ -1337,6 +1344,9 @@ impl MemoryReport {
             ("label index", self.label_index),
             ("edge type index", self.edge_type_index),
         ];
+        if self.cold_string_cache_bytes > 0 {
+            v.push(("cold string hot cache", self.cold_string_cache_bytes));
+        }
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v
     }
@@ -1609,6 +1619,9 @@ pub struct GraphStore {
     /// Columnar storage for edge properties
     pub edge_columns: ColumnStore,
 
+    /// Shared hot/cold string tiering cache (`#1656`, `#2420`, `PERF-11` / `HW-01`).
+    cold_string_cache: Option<Arc<crate::graph::storage::HotStringCache>>,
+
     /// Async index event sender
     pub index_sender: Option<UnboundedSender<crate::graph::event::IndexEvent>>,
 
@@ -1765,6 +1778,7 @@ impl GraphStore {
             subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
             edge_columns: ColumnStore::new(),
+            cold_string_cache: None,
             index_sender: None,
             write_log: None,
             admission: None,
@@ -2181,6 +2195,16 @@ impl GraphStore {
                 + set.capacity() * (std::mem::size_of::<EdgeId>() + 1);
         }
 
+        let cold_string_index_bytes = self.node_columns.cold_string_index_bytes()
+            + self.edge_columns.cold_string_index_bytes();
+        let cold_string_cache_bytes = self
+            .cold_string_cache
+            .as_ref()
+            .map(|c| c.cached_bytes())
+            .unwrap_or(0);
+        let cold_string_disk_bytes = self.node_columns.cold_string_disk_bytes()
+            + self.edge_columns.cold_string_disk_bytes();
+
         MemoryReport {
             node_columns: self.node_columns.heap_bytes(),
             edge_columns: self.edge_columns.heap_bytes(),
@@ -2194,7 +2218,37 @@ impl GraphStore {
             adjacency_frozen: frozen,
             label_index,
             edge_type_index,
+            cold_string_index_bytes,
+            cold_string_cache_bytes,
+            cold_string_disk_bytes,
         }
+    }
+
+    /// Configure hybrid RAM/disk columnar string tiering (`#1656`, `#2420`, `PERF-11`).
+    pub fn configure_tiering(
+        &mut self,
+        config: &crate::graph::storage::TieringConfig,
+        fallback_base_dir: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
+        if !config.is_enabled() {
+            self.cold_string_cache = None;
+            self.node_columns.set_cold_cache(None);
+            self.edge_columns.set_cold_cache(None);
+            return Ok(());
+        }
+        let cache = Arc::new(crate::graph::storage::HotStringCache::new(
+            config,
+            fallback_base_dir,
+        )?);
+        self.node_columns.set_cold_cache(Some(Arc::clone(&cache)));
+        self.edge_columns.set_cold_cache(Some(Arc::clone(&cache)));
+        self.cold_string_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Access the store's shared [`crate::graph::storage::HotStringCache`], if tiering is enabled.
+    pub fn cold_string_cache(&self) -> Option<&Arc<crate::graph::storage::HotStringCache>> {
+        self.cold_string_cache.as_ref()
     }
 
     /// Create a new GraphStore with async indexing enabled
@@ -5778,7 +5832,7 @@ NodeDeleted { id, .. } => {
             // -- which is where #545 is taking every property -- would be skipped,
             // and its index never registered. Nothing would error: vector search
             // would just return nothing for that label.
-            let props = self.node_properties_full(node.id);
+            let props = self.node_properties_full_no_cache(node.id);
             for (k, v) in props.iter() {
                 // Discovery *registers* indices, so it must not treat every
                 // numeric list as an embedding -- `{scores: [1, 2, 3]}` would
@@ -5870,7 +5924,7 @@ NodeDeleted { id, .. } => {
                 // index lookup look more expensive than scanning a smaller label, and the
                 // planner anchored on the wrong end of the pattern and scanned it (#303).
                 {
-                    let props = self.node_properties_full(node_id);
+                    let props = self.node_properties_full_no_cache(node_id);
                     for (key, val) in &props {
                         *property_presence.entry(key.clone()).or_insert(0) += 1;
 
@@ -8698,6 +8752,24 @@ NodeDeleted { id, .. } => {
     }
 
     pub fn node_properties_full(&self, id: NodeId) -> HashMap<String, PropertyValue> {
+        self.node_properties_full_inner(id, true)
+    }
+
+    /// Merged property view that bypasses [`HotStringCache`] population on
+    /// `Column::ColdString` columns (`#2420`: planner statistics sampling and
+    /// background vector discovery must not evict hot working sets).
+    pub(crate) fn node_properties_full_no_cache(
+        &self,
+        id: NodeId,
+    ) -> HashMap<String, PropertyValue> {
+        self.node_properties_full_inner(id, false)
+    }
+
+    fn node_properties_full_inner(
+        &self,
+        id: NodeId,
+        populate_cache: bool,
+    ) -> HashMap<String, PropertyValue> {
         let mut out: HashMap<String, PropertyValue> = HashMap::new();
         if let Some(node) = self.get_node(id) {
             for (k, v) in &node.properties {
@@ -8708,7 +8780,11 @@ NodeDeleted { id, .. } => {
         // for the same key is one a store write has since superseded (#1188).
         let idx = id.as_u64() as usize;
         for key in self.node_columns.get_property_keys(idx) {
-            let value = self.node_columns.get_property(idx, &key);
+            let value = if populate_cache {
+                self.node_columns.get_property(idx, &key)
+            } else {
+                self.node_columns.get_property_no_cache(idx, &key)
+            };
             if !value.is_null() {
                 out.insert(key, value);
             }

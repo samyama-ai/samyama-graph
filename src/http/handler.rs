@@ -2025,6 +2025,21 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         "Resident bytes attributed to the graph. An estimate from a walk of the structures, and a floor: allocator slack is not counted, and the indexes are reported separately in samyama_index_memory_bytes.",
         r.attributed().to_string(),
     );
+    gauge(
+        "samyama_cold_string_index_bytes",
+        "In-RAM offset and German-string prefix directory bytes for Column::ColdString columns (PERF-11).",
+        r.cold_string_index_bytes.to_string(),
+    );
+    gauge(
+        "samyama_cold_string_cache_bytes",
+        "Resident RAM bytes held in the bounded HotStringCache LRU for Column::ColdString columns (PERF-11).",
+        r.cold_string_cache_bytes.to_string(),
+    );
+    gauge(
+        "samyama_cold_string_disk_bytes",
+        "On-disk .strblob bytes stored in the cold tier for Column::ColdString columns (PERF-11).",
+        r.cold_string_disk_bytes.to_string(),
+    );
     // What the OS says the process holds, so the estimates above have something
     // to be compared against (#2080). Absent, not zero, where there is no
     // procfs to read it from: a zero would plot as a process using no memory.
@@ -2224,6 +2239,9 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
                 "adjacency_frozen": r.adjacency_frozen,
                 "label_index": r.label_index,
                 "edge_type_index": r.edge_type_index,
+                "cold_string_index_bytes": r.cold_string_index_bytes,
+                "cold_string_cache_bytes": r.cold_string_cache_bytes,
+                "cold_string_disk_bytes": r.cold_string_disk_bytes,
             },
         },
         "index_memory_bytes": index_bytes,
@@ -2245,6 +2263,114 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
         },
         "tenants": state.tenant_manager.as_ref().map(|tm| tm.list_tenants().len()),
     }))
+}
+
+/// Request body for `POST /api/tiers` (`#1656`, `#2420`, `PERF-11`).
+#[derive(Debug, Default, Deserialize)]
+pub struct TierUpdateRequest {
+    pub hot_budget_bytes: Option<usize>,
+    #[serde(default)]
+    pub evict: bool,
+}
+
+/// `GET /api/tiers` — inspect hot/cold storage tiering state (`PERF-11`).
+pub async fn get_tiers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let store_guard = crate::store_lock::read(&state.store).await;
+    let r = store_guard.memory_report();
+    match store_guard.cold_string_cache() {
+        Some(cache) => {
+            let s = cache.stats();
+            Json(json!({
+                "enabled": true,
+                "mode": s.mode.as_str(),
+                "header_mode": s.header_mode.as_str(),
+                "hot_budget_bytes": s.hot_budget_bytes,
+                "min_cold_string_bytes": s.min_cold_string_bytes,
+                "cold_path": s.cold_path.display().to_string(),
+                "hot_resident_bytes": r.attributed(),
+                "cold_string_index_bytes": r.cold_string_index_bytes,
+                "cold_string_cache_bytes": s.cached_bytes,
+                "cold_string_cached_entries": s.cached_entries,
+                "cold_string_disk_bytes": r.cold_string_disk_bytes,
+                "cache_hits": s.hits,
+                "cache_misses": s.misses,
+                "evictions": s.evictions,
+                "disk_reads": s.disk_reads,
+            }))
+        }
+        None => Json(json!({
+            "enabled": false,
+            "mode": "hot",
+            "header_mode": null,
+            "hot_budget_bytes": 0,
+            "min_cold_string_bytes": null,
+            "cold_path": null,
+            "hot_resident_bytes": r.attributed(),
+            "cold_string_index_bytes": 0,
+            "cold_string_cache_bytes": 0,
+            "cold_string_cached_entries": 0,
+            "cold_string_disk_bytes": 0,
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "evictions": 0,
+            "disk_reads": 0,
+        })),
+    }
+}
+
+/// `POST /api/tiers` — dynamically adjust `hot_budget_bytes`, enable hybrid tiering,
+/// or evict the hot `ColdString` LRU cache (`PERF-11`).
+pub async fn post_tiers_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TierUpdateRequest>,
+) -> impl IntoResponse {
+    let mut store_guard = crate::store_lock::write(&state.store).await;
+    if store_guard.cold_string_cache().is_none() {
+        if let Some(budget) = req.hot_budget_bytes.filter(|&b| b > 0) {
+            let cfg = crate::graph::storage::TieringConfig {
+                mode: crate::graph::storage::TieringMode::Hybrid,
+                header_mode: crate::graph::storage::ColdHeaderMode::Prefix16,
+                hot_budget_bytes: budget,
+                min_cold_string_bytes: 32,
+                cold_path: None,
+            };
+            if let Err(e) = store_guard.configure_tiering(
+                &cfg,
+                state.data_path.as_deref().map(std::path::Path::new),
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("failed to initialize cold string tiering: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let mut evicted_bytes = 0usize;
+    if let Some(cache) = store_guard.cold_string_cache() {
+        if let Some(budget) = req.hot_budget_bytes {
+            cache.set_budget_bytes(budget);
+        }
+        if req.evict {
+            evicted_bytes = cache.evict_all();
+        }
+    }
+    drop(store_guard);
+    let store_guard = crate::store_lock::read(&state.store).await;
+    let r = store_guard.memory_report();
+    let (enabled, budget, cached) = match store_guard.cold_string_cache() {
+        Some(c) => (true, c.budget_bytes(), c.cached_bytes()),
+        None => (false, 0, 0),
+    };
+    Json(json!({
+        "enabled": enabled,
+        "hot_budget_bytes": budget,
+        "cold_string_cache_bytes": cached,
+        "cold_string_index_bytes": r.cold_string_index_bytes,
+        "cold_string_disk_bytes": r.cold_string_disk_bytes,
+        "evicted_bytes": evicted_bytes,
+    }))
+    .into_response()
 }
 
 /// The server process's resident set size in bytes, from `/proc/self/status`.

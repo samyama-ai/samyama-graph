@@ -30,11 +30,13 @@
 //!
 //! So: this is the cheap half, it is measured, and it does not close #531.
 
+use super::cold_string::{ColdStringColumn, HotStringCache};
 use super::packed::IntData;
 use crate::graph::PropertyValue;
 use crate::graph::types::NodeId;
 use rustc_hash::FxHashMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// How one column stores its values.
 ///
@@ -121,11 +123,11 @@ impl<T> ColumnData<T> {
 }
 
 impl<T: Clone + Default> ColumnData<T> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         ColumnData::Sparse(FxHashMap::default())
     }
 
-    fn get(&self, idx: usize) -> Option<&T> {
+    pub(crate) fn get(&self, idx: usize) -> Option<&T> {
         match self {
             ColumnData::Sparse(m) => m.get(&idx),
             ColumnData::Dense { base, values, present, .. } => {
@@ -138,18 +140,18 @@ impl<T: Clone + Default> ColumnData<T> {
         }
     }
 
-    fn has(&self, idx: usize) -> bool {
+    pub(crate) fn has(&self, idx: usize) -> bool {
         self.get(idx).is_some()
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             ColumnData::Sparse(m) => m.len(),
             ColumnData::Dense { count, .. } => *count,
         }
     }
 
-    fn remove(&mut self, idx: usize) {
+    pub(crate) fn remove(&mut self, idx: usize) {
         match self {
             ColumnData::Sparse(m) => {
                 m.remove(&idx);
@@ -172,7 +174,7 @@ impl<T: Clone + Default> ColumnData<T> {
         }
     }
 
-    fn set(&mut self, idx: usize, value: T) {
+    pub(crate) fn set(&mut self, idx: usize, value: T) {
         match self {
             ColumnData::Sparse(m) => {
                 m.insert(idx, value);
@@ -281,7 +283,7 @@ impl<T: Clone + Default> ColumnData<T> {
 
     /// Visit every present `(row index, value)` pair. Used when a column has
     /// to give up its typed representation for one it cannot hold.
-    fn for_each(&self, mut visit: impl FnMut(usize, &T)) {
+    pub(crate) fn for_each(&self, mut visit: impl FnMut(usize, &T)) {
         match self {
             ColumnData::Sparse(m) => {
                 for (idx, value) in m {
@@ -392,6 +394,9 @@ pub enum Column {
     DateTime(IntData),
     Float(ColumnData<f64>),
     String(ColumnData<String>),
+    /// Hybrid RAM/disk tiered string column (`#1656`, `#2420`, `PERF-11` / `HW-01`):
+    /// compact 16 B prefix or 8 B offset directory in RAM + `pread` `.strblob` file.
+    ColdString(ColdStringColumn),
     Bool(ColumnData<bool>),
     /// Anything the typed columns cannot hold, kept as whole values.
     ///
@@ -421,6 +426,7 @@ impl Column {
             Column::Float(d) => d.heap_bytes(std::mem::size_of::<f64>(), |_| 0),
             Column::Bool(d) => d.heap_bytes(std::mem::size_of::<bool>(), |_| 0),
             Column::String(d) => d.heap_bytes(std::mem::size_of::<String>(), |s: &String| s.len()),
+            Column::ColdString(c) => c.ram_index_bytes(),
             Column::Other(m) => {
                 m.capacity()
                     * (std::mem::size_of::<usize>() + std::mem::size_of::<PropertyValue>() + 1)
@@ -474,14 +480,11 @@ impl Column {
             (Column::DateTime(m), PropertyValue::DateTime(val)) => m.set(idx, val),
             (Column::Float(m), PropertyValue::Float(val)) => m.set(idx, val),
             (Column::String(m), PropertyValue::String(val)) => m.set(idx, val),
+            (Column::ColdString(c), PropertyValue::String(val)) => c.set(idx, &val),
             (Column::Bool(m), PropertyValue::Boolean(val)) => m.set(idx, val),
             (Column::Other(m), value) => {
                 m.insert(idx, value);
             }
-            // A value the typed column cannot hold. Promote the whole column
-            // rather than drop it: silently discarding here is what made row
-            // storage load-bearing, because the value was only readable from
-            // the copy kept there (#545).
             (_, value) => {
                 self.promote_to_other();
                 if let Column::Other(m) = self {
@@ -489,6 +492,19 @@ impl Column {
                 }
             }
         }
+    }
+
+    /// Spill an in-RAM `Column::String` column into `Column::ColdString` backed by `cache`.
+    pub fn spill_to_cold_string(&mut self, cache: &Arc<HotStringCache>) -> bool {
+        let Column::String(existing) = self else {
+            return false;
+        };
+        let Ok(mut cold) = ColdStringColumn::new(Arc::clone(cache)) else {
+            return false;
+        };
+        existing.for_each(|row_idx, s| cold.set(row_idx, s));
+        *self = Column::ColdString(cold);
+        true
     }
 
     /// Move every value into an untyped map, preserving what is already here.
@@ -503,6 +519,7 @@ impl Column {
             Column::Float(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Float(*v)); }),
             Column::Bool(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Boolean(*v)); }),
             Column::String(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::String(v.clone())); }),
+            Column::ColdString(c) => c.for_each_no_cache(|idx, s| { spilled.insert(idx, PropertyValue::String(s)); }),
             Column::Other(_) => unreachable!("checked above"),
         }
         *self = Column::Other(spilled);
@@ -514,6 +531,7 @@ impl Column {
             Column::Int(m) | Column::DateTime(m) => m.remove(idx),
             Column::Float(m) => m.remove(idx),
             Column::String(m) => m.remove(idx),
+            Column::ColdString(c) => c.remove(idx),
             Column::Bool(m) => m.remove(idx),
             Column::Other(m) => {
                 m.remove(&idx);
@@ -530,7 +548,20 @@ impl Column {
             Column::Float(m) => m.get(idx).map(|&v| PropertyValue::Float(v)).unwrap_or(PropertyValue::Null),
             Column::Bool(m) => m.get(idx).map(|&v| PropertyValue::Boolean(v)).unwrap_or(PropertyValue::Null),
             Column::String(m) => m.get(idx).map(|s| PropertyValue::String(s.clone())).unwrap_or(PropertyValue::Null),
+            Column::ColdString(c) => c.get_owned(idx).map(PropertyValue::String).unwrap_or(PropertyValue::Null),
             Column::Other(m) => m.get(&idx).cloned().unwrap_or(PropertyValue::Null),
+        }
+    }
+
+    /// Read without populating [`HotStringCache`] when backed by `Column::ColdString`
+    /// (`#2420`: background planner statistics sampling and index discovery).
+    pub fn get_no_cache(&self, idx: usize) -> PropertyValue {
+        match self {
+            Column::ColdString(c) => c
+                .get_owned_no_cache(idx)
+                .map(PropertyValue::String)
+                .unwrap_or(PropertyValue::Null),
+            other => other.get(idx),
         }
     }
 
@@ -552,6 +583,7 @@ impl Column {
             Column::Int(m) | Column::DateTime(m) => m.has(idx),
             Column::Float(m) => m.has(idx),
             Column::String(m) => m.has(idx),
+            Column::ColdString(c) => c.has(idx),
             Column::Bool(m) => m.has(idx),
             Column::Other(m) => m.contains_key(&idx),
         }
@@ -563,6 +595,7 @@ impl Column {
             Column::Int(m) | Column::DateTime(m) => m.len(),
             Column::Float(m) => m.len(),
             Column::String(m) => m.len(),
+            Column::ColdString(c) => c.len(),
             Column::Bool(m) => m.len(),
             Column::Other(m) => m.len(),
         }
@@ -575,6 +608,7 @@ impl Column {
             Column::Int(m) | Column::DateTime(m) => m.is_dense(),
             Column::Float(m) => matches!(m, ColumnData::Dense { .. }),
             Column::String(m) => matches!(m, ColumnData::Dense { .. }),
+            Column::ColdString(c) => c.is_dense(),
             Column::Bool(m) => matches!(m, ColumnData::Dense { .. }),
             // Irregular values are never worth a dense array.
             Column::Other(_) => false,
@@ -635,11 +669,71 @@ pub struct ColumnStore {
     /// `FxHashMap`: property names are short, the set of them is small and
     /// fixed after load.
     index: FxHashMap<String, ColumnId>,
+    /// Optional shared hot/cold string tiering cache (`#1656`, `#2420`).
+    cold_cache: Option<Arc<HotStringCache>>,
 }
 
 impl ColumnStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach or replace the shared [`HotStringCache`] for `Column::ColdString` tiering,
+    /// spilling any existing eligible `Column::String` columns to disk when enabled.
+    pub fn set_cold_cache(&mut self, cache: Option<Arc<HotStringCache>>) {
+        if let Some(ref c) = cache {
+            if c.is_enabled() {
+                for col in &mut self.columns {
+                    let should_spill = match col {
+                        Column::String(d) => {
+                            let mut any_eligible = false;
+                            d.for_each(|_, s| {
+                                if c.should_tier_string(s.len()) {
+                                    any_eligible = true;
+                                }
+                            });
+                            any_eligible
+                        }
+                        _ => false,
+                    };
+                    if should_spill {
+                        col.spill_to_cold_string(c);
+                    }
+                }
+            }
+        }
+        self.cold_cache = cache;
+    }
+
+    /// In-RAM bytes held by `Column::ColdString` offset/prefix directories (subset of `heap_bytes()`).
+    pub fn cold_string_index_bytes(&self) -> usize {
+        self.columns
+            .iter()
+            .filter_map(|c| match c {
+                Column::ColdString(cs) => Some(cs.ram_index_bytes()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// On-disk bytes written to `.strblob` files across all `Column::ColdString` columns.
+    pub fn cold_string_disk_bytes(&self) -> u64 {
+        self.columns
+            .iter()
+            .filter_map(|c| match c {
+                Column::ColdString(cs) => Some(cs.disk_bytes()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Borrow the `ColdStringColumn` for `id`, when `id` is a disk-tiered string column.
+    #[inline]
+    pub fn cold_str_column(&self, id: ColumnId) -> Option<&ColdStringColumn> {
+        match self.columns.get(id.0 as usize) {
+            Some(Column::ColdString(cs)) => Some(cs),
+            _ => None,
+        }
     }
 
     /// Resident bytes across every column (capacity, not length).
@@ -693,13 +787,29 @@ impl ColumnStore {
 
     pub fn set_property(&mut self, idx: usize, key: &str, value: PropertyValue) {
         if let Some(&ColumnId(slot)) = self.index.get(key) {
+            if let PropertyValue::String(ref s) = value {
+                if matches!(self.columns[slot as usize], Column::String(_)) {
+                    if let Some(ref cache) = self.cold_cache {
+                        if cache.should_tier_string(s.len()) {
+                            self.columns[slot as usize].spill_to_cold_string(cache);
+                        }
+                    }
+                }
+            }
             self.columns[slot as usize].set(idx, value);
         } else {
             // Every `PropertyValue` gets a column. Returning early for the
             // ones without a typed representation is what made row storage
             // load-bearing: the value was readable only from the copy kept
             // there, so the duplication could not be removed (#545).
-            let mut col = Column::for_value(&value);
+            let mut col = match (&value, &self.cold_cache) {
+                (PropertyValue::String(s), Some(cache)) if cache.should_tier_string(s.len()) => {
+                    ColdStringColumn::new(Arc::clone(cache))
+                        .map(Column::ColdString)
+                        .unwrap_or_else(|_| Column::new_string())
+                }
+                _ => Column::for_value(&value),
+            };
             col.set(idx, value);
             let id = ColumnId(self.columns.len() as u32);
             self.columns.push(col);
@@ -735,6 +845,14 @@ impl ColumnStore {
     pub fn get_property(&self, idx: usize, key: &str) -> PropertyValue {
         match self.index.get(key) {
             Some(&ColumnId(slot)) => self.columns[slot as usize].get(idx),
+            None => PropertyValue::Null,
+        }
+    }
+
+    /// Read a property without populating [`HotStringCache`] on cold-string misses.
+    pub fn get_property_no_cache(&self, idx: usize, key: &str) -> PropertyValue {
+        match self.index.get(key) {
+            Some(&ColumnId(slot)) => self.columns[slot as usize].get_no_cache(idx),
             None => PropertyValue::Null,
         }
     }
