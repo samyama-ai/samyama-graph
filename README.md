@@ -110,6 +110,21 @@ also deletes the graph data in the volume.
 The server needs no credential by default. For a bearer token, TLS or
 auto-embedding, see [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md).
 
+### Install the prebuilt server (no sudo)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/scripts/install.sh | sh
+samyama    # RESP on :6379, HTTP on :8080
+```
+
+[`scripts/install.sh`](scripts/install.sh) downloads the release tarball for
+this machine, checks it against the release's `.sha256` before unpacking, checks
+it runs, and puts `samyama` in `~/.local/bin`. Linux x86_64 and arm64; macOS
+x86_64 and Apple Silicon from the first release after #2200. Set
+`SAMYAMA_VERSION=1.21.0` for a particular release, or `SAMYAMA_INSTALL_DIR` for
+another directory. The checksum proves the download is intact; who built it is
+checked with the release's [signed provenance](docs/SUPPLY-CHAIN.md).
+
 ### Build from source
 
 `zstd-sys` generates its bindings with `bindgen`, which needs libclang; without
