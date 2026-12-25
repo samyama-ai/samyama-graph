@@ -214,6 +214,7 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         || path == "/api/retract"
         || path.starts_with("/api/agent/changes")
         || path == "/api/slowlog"
+        || path == "/api/cluster/fault"
         || path.starts_with("/api/algorithms/running")
     {
         return Role::Admin;
@@ -1068,6 +1069,8 @@ pub struct HttpServer {
     snapshot_key: Option<Arc<[u8; crate::snapshot::encryption::KEY_BYTES]>>,
     /// Largest request body the CSV, JSON and Parquet import routes accept.
     import_body_limit: usize,
+    /// Optional TCP Raft consensus runtime when running in HA cluster mode (`#1625`).
+    raft_runtime: Option<Arc<crate::raft::runtime::TcpRaftRuntime>>,
 }
 
 /// The import routes' body limit unless the operator sets one (#336).
@@ -1110,6 +1113,7 @@ impl HttpServer {
             audit: None,
             snapshot_key: None,
             import_body_limit: DEFAULT_IMPORT_BODY_LIMIT,
+            raft_runtime: None,
         }
     }
 
@@ -1218,6 +1222,15 @@ impl HttpServer {
         self
     }
 
+    /// Attach a live [`TcpRaftRuntime`](crate::raft::runtime::TcpRaftRuntime) so
+    /// `/api/query` writes replicate across a majority quorum, `CALL dbms.cluster.overview()`
+    /// and `/api/cluster/status` report cluster membership, and `/api/cluster/fault`
+    /// injects partitions/clock-skew (`#1625`, `#1652`).
+    pub fn with_raft_runtime(mut self, rt: Arc<crate::raft::runtime::TcpRaftRuntime>) -> Self {
+        self.raft_runtime = Some(rt);
+        self
+    }
+
     /// Build the router this server serves, layers and all.
     ///
     /// Separate from `start` so tests can exercise the *shipped* stack. The existing HTTP
@@ -1312,6 +1325,8 @@ impl HttpServer {
             .route("/api/changes", get(changes_handler))
             .route("/api/cdc/events", get(super::cdc::events_handler))
             .route("/api/memory", get(memory_handler))
+            .route("/api/cluster/status", get(super::cluster::cluster_status_handler))
+            .route("/api/cluster/fault", post(super::cluster::cluster_fault_handler))
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
@@ -1370,6 +1385,11 @@ impl HttpServer {
         // credentials there is nobody to be Admin, and the handlers answer a
         // JSON 403 that says so.
         app = app.merge(super::grants::router());
+        if let Some(ref rt) = self.raft_runtime {
+            app = app.layer(axum::Extension(super::cluster::RaftHandle(Some(
+                Arc::clone(rt),
+            ))));
+        }
 
         if let Some(tm) = self.tenants.as_ref() {
             app = app.merge(super::tenants::router(Arc::clone(tm), Arc::clone(&embed_cache)));
