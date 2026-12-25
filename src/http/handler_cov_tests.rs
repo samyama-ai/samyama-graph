@@ -2814,6 +2814,89 @@ async fn nlq_says_null_when_the_provider_reported_no_tokens() {
 }
 
 #[tokio::test]
+async fn nlq_maps_upstream_and_validation_errors_to_distinct_http_statuses_and_returns_rejected_cypher() {
+    // 1. Upstream HTTP 500 -> NLQError::ApiError -> 502 Bad Gateway (#2692)
+    let srv_api = crate::nlq::test_http::MockHttp::serve(vec![(500, "upstream boom".to_string())]);
+    let r_api = post_json(
+        routes(state_asking(&srv_api.base_url)),
+        "/api/nlq",
+        json!({ "question": "q1" }),
+    )
+    .await;
+    assert_eq!(r_api.status, StatusCode::BAD_GATEWAY, "{}", r_api.text());
+    assert_eq!(r_api.json()["error_kind"], "api_error");
+
+    // 2. Malformed upstream JSON -> NLQError::SerializationError -> 502 Bad Gateway (#2692)
+    let srv_ser = crate::nlq::test_http::MockHttp::serve(vec![(200, "not-json-at-all".to_string())]);
+    let r_ser = post_json(
+        routes(state_asking(&srv_ser.base_url)),
+        "/api/nlq",
+        json!({ "question": "q2" }),
+    )
+    .await;
+    assert_eq!(r_ser.status, StatusCode::BAD_GATEWAY, "{}", r_ser.text());
+    assert_eq!(r_ser.json()["error_kind"], "serialization_error");
+
+    // 3. Unreachable upstream port -> NLQError::NetworkError -> 502 Bad Gateway (#2692)
+    let r_net = post_json(
+        routes(state_asking("http://127.0.0.1:1")),
+        "/api/nlq",
+        json!({ "question": "q3" }),
+    )
+    .await;
+    assert_eq!(r_net.status, StatusCode::BAD_GATEWAY, "{}", r_net.text());
+    assert_eq!(r_net.json()["error_kind"], "network_error");
+
+    // 4. NLQError::ConfigError mapping -> 503 Service Unavailable (#2692)
+    let cfg_resp = nlq_error_response(&crate::nlq::NLQError::ConfigError("bad provider endpoint".into()), None);
+    assert_eq!(cfg_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5. Generated write query -> 400 Bad Request + clause name + rejected `cypher` (#2362, #2692)
+    let write_body = json!({
+        "choices": [ { "message": { "content": r#"{"cypher":"MATCH (n:Person) CREATE (:Evil) RETURN n"}"# } } ]
+    })
+    .to_string();
+    let srv_write = crate::nlq::test_http::MockHttp::serve(vec![(200, write_body); 4]);
+    let r_write = post_json(
+        routes(state_asking(&srv_write.base_url)),
+        "/api/nlq",
+        json!({ "question": "create evil" }),
+    )
+    .await;
+    assert_eq!(r_write.status, StatusCode::BAD_REQUEST, "{}", r_write.text());
+    let j_write = r_write.json();
+    assert_eq!(j_write["error_kind"], "validation_error");
+    assert!(
+        j_write["error"].as_str().unwrap_or_default().contains("(CREATE)"),
+        "{j_write}"
+    );
+    assert_eq!(
+        j_write["cypher"],
+        "MATCH (n:Person) CREATE (:Evil) RETURN n"
+    );
+
+    // 6. Generated unparseable query -> 400 Bad Request + "does not parse" + rejected `cypher` (#2362)
+    let bad_body = json!({
+        "choices": [ { "message": { "content": r#"{"cypher":"MATCH (n:Person WHERE RETURN n"}"# } } ]
+    })
+    .to_string();
+    let srv_bad = crate::nlq::test_http::MockHttp::serve(vec![(200, bad_body); 4]);
+    let r_bad = post_json(
+        routes(state_asking(&srv_bad.base_url)),
+        "/api/nlq",
+        json!({ "question": "broken query" }),
+    )
+    .await;
+    assert_eq!(r_bad.status, StatusCode::BAD_REQUEST, "{}", r_bad.text());
+    let j_bad = r_bad.json();
+    assert_eq!(j_bad["error_kind"], "validation_error");
+    let err_str = j_bad["error"].as_str().unwrap_or_default();
+    assert!(err_str.contains("does not parse:"), "{j_bad}");
+    assert!(!err_str.contains("write operations"), "{j_bad}");
+    assert_eq!(j_bad["cypher"], "MATCH (n:Person WHERE RETURN n");
+}
+
+#[tokio::test]
 async fn metrics_lists_the_model_call_counters() {
     let t = get_uri(routes(state()), "/metrics").await.text();
     for name in [
