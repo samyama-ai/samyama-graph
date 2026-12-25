@@ -821,6 +821,8 @@ pub async fn request_context(
 }
 
 fn cors_layer(origins: &[String]) -> CorsLayer {
+    use axum::http::{header, HeaderName};
+
     if origins.is_empty() {
         return CorsLayer::new();
     }
@@ -834,15 +836,31 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
             }
         })
         .collect();
+    // WHATWG Fetch §3.2.2 excludes `Authorization` from a wildcard (`*`)
+    // `Access-Control-Allow-Headers` response, causing spec-strict browsers
+    // (Firefox, Safari) to reject authenticated preflights (#2610). List
+    // permitted request headers explicitly instead.
+    let allowed_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+        HeaderName::from_static(crate::idempotency::HEADER),
+        HeaderName::from_static("traceparent"),
+        HeaderName::from_static("tracestate"),
+        HeaderName::from_static("mcp-session-id"),
+        HeaderName::from_static("last-event-id"),
+    ];
     CorsLayer::new()
         .allow_origin(parsed)
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(allowed_headers)
         // A browser hides response headers from script unless they are
         // exposed; the request id is for the caller to read (#2076).
-        .expose_headers([axum::http::HeaderName::from_static(
-            crate::logging::REQUEST_ID_HEADER,
-        )])
+        .expose_headers([
+            HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+            HeaderName::from_static(crate::idempotency::REPLAYED_HEADER),
+        ])
 }
 
 /// The largest plain-text error body `json_error_body` reads. A framework
