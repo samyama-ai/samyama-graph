@@ -946,7 +946,11 @@ impl QueryPlanner {
                         },
                     },
                 };
-                // Add property filter for target node
+                // Add property filter for target node, and push ready `WHERE`
+                // predicates on `{target_var}` (and cross-endpoint predicates
+                // on `{start_var, target_var}`) BEFORE `ShortestPathOperator`
+                // (#2585, ALGO-16) so selective endpoint predicates prune
+                // candidate pairs prior to path search instead of after.
                 let target_op = if let Some(ref props) = last_segment.node.properties {
                     if !props.is_empty() {
                         let filter_expr = self.build_property_filter(&target_var, props);
@@ -957,8 +961,18 @@ impl QueryPlanner {
                 } else {
                     target_scan
                 };
+                let mut target_bound = HashSet::new();
+                target_bound.insert(target_var.clone());
+                let target_op =
+                    Self::apply_ready_predicates(target_op, &mut deferred_predicates, &target_bound);
 
-                let combined = Box::new(CartesianProductOperator::new(path_operator, target_op));
+                let combined: OperatorBox =
+                    Box::new(CartesianProductOperator::new(path_operator, target_op));
+                let mut pair_bound = HashSet::new();
+                pair_bound.insert(start_var.clone());
+                pair_bound.insert(target_var.clone());
+                let combined =
+                    Self::apply_ready_predicates(combined, &mut deferred_predicates, &pair_bound);
                 path_operator = Box::new(ShortestPathOperator::new(
                     combined,
                     start_var.clone(),

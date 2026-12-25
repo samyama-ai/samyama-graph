@@ -3158,6 +3158,34 @@ impl PhysicalOperator for VarLengthExpandOperator {
         self.pending_ends.clear();
     }
 
+    fn estimate_rows(&self, store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
+        let input = children.first().copied().flatten()?;
+        let (rows, _) = crate::query::executor::algo_cost::estimate_var_length_expand(
+            store,
+            input,
+            &self.edge_types,
+            self.min_hops,
+            self.max_hops,
+            self.pinned_target.is_some(),
+        );
+        Some(rows)
+    }
+
+    fn estimate_self_work(&self, store: &GraphStore, children: &[Option<f64>], own_rows: f64) -> f64 {
+        let Some(input) = children.first().copied().flatten() else {
+            return own_rows;
+        };
+        let (_, work) = crate::query::executor::algo_cost::estimate_var_length_expand(
+            store,
+            input,
+            &self.edge_types,
+            self.min_hops,
+            self.max_hops,
+            self.pinned_target.is_some(),
+        );
+        work
+    }
+
     fn describe(&self) -> OperatorDescription {
         let types = if self.edge_types.is_empty() {
             "*".to_string()
@@ -3610,8 +3638,32 @@ impl ShortestPathOperator {
 }
 
 impl PhysicalOperator for ShortestPathOperator {
-    fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
-        pass_through_estimate(children)
+    fn estimate_rows(&self, store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
+        let input = children.first().copied().flatten()?;
+        let (rows, _, _) = crate::query::executor::algo_cost::estimate_shortest_path(
+            store,
+            None,
+            input,
+            &self.edge_types,
+            self.all_paths,
+            None,
+        );
+        Some(rows)
+    }
+
+    fn estimate_self_work(&self, store: &GraphStore, children: &[Option<f64>], own_rows: f64) -> f64 {
+        let Some(input) = children.first().copied().flatten() else {
+            return own_rows;
+        };
+        let (_, work, _) = crate::query::executor::algo_cost::estimate_shortest_path(
+            store,
+            None,
+            input,
+            &self.edge_types,
+            self.all_paths,
+            None,
+        );
+        work
     }
 
     // A write beneath this operator refused with "requires mutable store

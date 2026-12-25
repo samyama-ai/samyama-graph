@@ -6299,6 +6299,18 @@ impl PhysicalOperator for AlgorithmOperator {
         self.results.clear();
         self.projection_used.set(false);
     }
+
+    fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
+        let (rows, _) =
+            crate::query::executor::algo_cost::estimate_algorithm_call(store, &self.name, &self.args);
+        Some(rows)
+    }
+
+    fn estimate_self_work(&self, store: &GraphStore, _children: &[Option<f64>], _own_rows: f64) -> f64 {
+        let (_, work) =
+            crate::query::executor::algo_cost::estimate_algorithm_call(store, &self.name, &self.args);
+        work
+    }
     fn describe(&self) -> OperatorDescription {
         let args: Vec<String> = self.args.iter().map(format_expression).collect();
         let mut details = format!("{}({})", self.name, args.join(", "));
