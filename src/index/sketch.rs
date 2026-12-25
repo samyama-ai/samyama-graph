@@ -348,6 +348,267 @@ impl TDigest {
     }
 }
 
+// ── Multi-Column Joint Correlation Sketches (#2583) ─────────────────────────
+
+const JOINT_CMS_ROWS: usize = 4;
+const JOINT_CMS_WIDTH: usize = 256;
+const MAX_JOINT_MCV: usize = 32;
+
+const JOINT_SEEDS: [u64; JOINT_CMS_ROWS] = [
+    0x9e37_79b9_7f4a_7c15,
+    0xbf58_476d_1ce4_e5b9,
+    0x94d0_49bb_1331_11eb,
+    0xd6e8_feb8_6659_fd93,
+];
+
+fn joint_pair_bytes(a: &PropertyValue, b: &PropertyValue) -> Vec<u8> {
+    let ba = value_bytes(a);
+    let bb = value_bytes(b);
+    let mut out = Vec::with_capacity(ba.len() + bb.len() + 8);
+    out.extend_from_slice(&(ba.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ba);
+    out.extend_from_slice(&(bb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bb);
+    out
+}
+
+fn cms_slot(pair_hash: u64, row: usize) -> usize {
+    let mut z = pair_hash ^ JOINT_SEEDS[row];
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) as usize) & (JOINT_CMS_WIDTH - 1)
+}
+
+/// Bounded-memory 2-column correlation sketch combining:
+/// - exact top-32 heavy-hitter `(PropertyValue, PropertyValue)` pair frequencies,
+/// - a deterministic 4x256 Count-Min Sketch (4 KB) for tail pair counts, and
+/// - a [`HyperLogLog`] over joint non-null pairs.
+///
+/// Captures functional dependencies and correlation in compound `WHERE n.a = x
+/// AND n.b = y` predicates where single-column independence (`P(A) * P(B)`)
+/// underestimates selectivity by orders of magnitude (#2583).
+#[derive(Debug, Clone)]
+pub struct JointPropertySketch {
+    total_rows: u64,
+    non_null_pairs: u64,
+    joint_hll: HyperLogLog,
+    cms: [[u32; JOINT_CMS_WIDTH]; JOINT_CMS_ROWS],
+    most_common_pairs: Vec<((PropertyValue, PropertyValue), f64)>,
+}
+
+impl JointPropertySketch {
+    /// Build a joint sketch from `(val_a, val_b)` observations across `total_rows`
+    /// sampled entities of a label.
+    pub fn build(samples: &[(PropertyValue, PropertyValue)], total_rows: usize) -> Self {
+        use std::collections::HashMap;
+
+        let mut joint_hll = HyperLogLog::new();
+        let mut cms = [[0u32; JOINT_CMS_WIDTH]; JOINT_CMS_ROWS];
+        let mut non_null_pairs = 0u64;
+        // Count exact frequencies within the bounded sample by deterministic hash + verify
+        let mut pair_counts: HashMap<Vec<u8>, ((PropertyValue, PropertyValue), u64)> =
+            HashMap::new();
+
+        for (a, b) in samples {
+            if matches!(a, PropertyValue::Null) || matches!(b, PropertyValue::Null) {
+                continue;
+            }
+            non_null_pairs += 1;
+            let bytes = joint_pair_bytes(a, b);
+            let h = hash64(&bytes);
+            joint_hll.add_hash(h);
+            for row in 0..JOINT_CMS_ROWS {
+                let col = cms_slot(h, row);
+                cms[row][col] = cms[row][col].saturating_add(1);
+            }
+            pair_counts
+                .entry(bytes)
+                .and_modify(|e| e.1 += 1)
+                .or_insert_with(|| ((a.clone(), b.clone()), 1));
+        }
+
+        let denom = (total_rows.max(1)) as f64;
+        let mut ranked: Vec<(Vec<u8>, (PropertyValue, PropertyValue), u64)> = pair_counts
+            .into_iter()
+            .map(|(k, (pair, c))| (k, pair, c))
+            .collect();
+        // Sort descending by count, breaking ties deterministically on serialized bytes.
+        ranked.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)));
+        let most_common_pairs = ranked
+            .into_iter()
+            .take(MAX_JOINT_MCV)
+            .map(|(_, pair, c)| (pair, (c as f64 / denom).clamp(0.0, 1.0)))
+            .collect();
+
+        Self {
+            total_rows: total_rows as u64,
+            non_null_pairs,
+            joint_hll,
+            cms,
+            most_common_pairs,
+        }
+    }
+
+    /// Estimated number of distinct non-null `(a, b)` value pairs.
+    pub fn estimated_distinct_pairs(&self) -> u64 {
+        self.joint_hll.estimate()
+    }
+
+    /// Estimate `P(prop_a = val_a AND prop_b = val_b)` over all rows of the label.
+    pub fn estimate_joint_equality(&self, val_a: &PropertyValue, val_b: &PropertyValue) -> f64 {
+        if self.total_rows == 0
+            || self.non_null_pairs == 0
+            || matches!(val_a, PropertyValue::Null)
+            || matches!(val_b, PropertyValue::Null)
+        {
+            return 0.0;
+        }
+        let target_bytes = joint_pair_bytes(val_a, val_b);
+        for ((pa, pb), freq) in &self.most_common_pairs {
+            if joint_pair_bytes(pa, pb) == target_bytes {
+                return *freq;
+            }
+        }
+
+        let denom = self.total_rows as f64;
+        let h = hash64(&target_bytes);
+        let cms_min = (0..JOINT_CMS_ROWS)
+            .map(|r| self.cms[r][cms_slot(h, r)])
+            .min()
+            .unwrap_or(0) as f64;
+
+        let distinct = self.joint_hll.estimate().max(1) as usize;
+        let mcv_mass: f64 = self.most_common_pairs.iter().map(|(_, f)| *f).sum();
+        let non_null_frac = (self.non_null_pairs as f64 / denom).clamp(0.0, 1.0);
+        let residual_mass = (non_null_frac - mcv_mass).max(0.0);
+        let rem_distinct = distinct.saturating_sub(self.most_common_pairs.len());
+
+        if rem_distinct == 0 {
+            // Every distinct pair observed in the sample is already in `most_common_pairs`.
+            // Guard against unseen rare pairs with a small positive floor bounded by CMS.
+            let floor = (0.5 / denom).min(non_null_frac);
+            return if cms_min == 0.0 {
+                floor * 0.1
+            } else {
+                (cms_min / denom).min(floor)
+            };
+        }
+
+        let uniform_tail = residual_mass / rem_distinct as f64;
+        if cms_min == 0.0 {
+            (uniform_tail * 0.25).max(1.0 / (denom * 10.0))
+        } else {
+            (cms_min / denom).min(uniform_tail.max(1.0 / denom))
+        }
+    }
+}
+
+/// Collection of 2-column [`JointPropertySketch`]es keyed by `(Label, prop_a, prop_b)`
+/// with canonicalized `prop_a < prop_b` (#2583).
+#[derive(Debug, Clone, Default)]
+pub struct CorrelationSketchSet {
+    pairs: std::collections::HashMap<(crate::graph::Label, String, String), JointPropertySketch>,
+}
+
+impl CorrelationSketchSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// Insert a joint sketch for `(label, prop_a, prop_b)`. If `prop_a > prop_b`,
+    /// callers should swap the sample columns before building or use [`Self::build_from_store`].
+    pub fn insert(
+        &mut self,
+        label: crate::graph::Label,
+        prop_a: impl Into<String>,
+        prop_b: impl Into<String>,
+        sketch: JointPropertySketch,
+    ) {
+        let a = prop_a.into();
+        let b = prop_b.into();
+        if a < b {
+            self.pairs.insert((label, a, b), sketch);
+        } else if b < a {
+            self.pairs.insert((label, b, a), sketch);
+        }
+    }
+
+    /// Query joint selectivity `P(prop_a = val_a AND prop_b = val_b)` on `label`.
+    pub fn estimate_pair_equality(
+        &self,
+        label: &crate::graph::Label,
+        prop_a: &str,
+        val_a: &PropertyValue,
+        prop_b: &str,
+        val_b: &PropertyValue,
+    ) -> Option<f64> {
+        if prop_a == prop_b {
+            return None;
+        }
+        if prop_a < prop_b {
+            let sk = self.pairs.get(&(label.clone(), prop_a.to_string(), prop_b.to_string()))?;
+            Some(sk.estimate_joint_equality(val_a, val_b))
+        } else {
+            let sk = self.pairs.get(&(label.clone(), prop_b.to_string(), prop_a.to_string()))?;
+            Some(sk.estimate_joint_equality(val_b, val_a))
+        }
+    }
+
+    /// Build pairwise correlation sketches for labels in `store` by sampling up to
+    /// `max_sample_per_label` nodes and up to `max_props_per_label` sorted property keys.
+    pub fn build_from_store(
+        store: &crate::graph::GraphStore,
+        max_sample_per_label: usize,
+    ) -> Self {
+        let mut set = Self::new();
+        let cap = max_sample_per_label.max(1);
+        const MAX_PROPS: usize = 6;
+
+        for label in store.all_labels() {
+            let ids = store.node_ids_by_label(label, Some(cap));
+            if ids.len() < 2 {
+                continue;
+            }
+            // Discover property keys from the first few sampled nodes deterministically.
+            let mut key_set = std::collections::BTreeSet::new();
+            for &nid in ids.iter().take(8) {
+                for k in store.node_properties_full(nid).into_keys() {
+                    key_set.insert(k);
+                }
+            }
+            let keys: Vec<String> = key_set.into_iter().take(MAX_PROPS).collect();
+            if keys.len() < 2 {
+                continue;
+            }
+
+            for i in 0..keys.len() {
+                for j in (i + 1)..keys.len() {
+                    let ka = &keys[i];
+                    let kb = &keys[j];
+                    let mut samples = Vec::with_capacity(ids.len());
+                    for &nid in &ids {
+                        let va = store.node_property(nid, ka).unwrap_or(PropertyValue::Null);
+                        let vb = store.node_property(nid, kb).unwrap_or(PropertyValue::Null);
+                        samples.push((va, vb));
+                    }
+                    let sk = JointPropertySketch::build(&samples, ids.len());
+                    set.pairs
+                        .insert((label.clone(), ka.clone(), kb.clone()), sk);
+                }
+            }
+        }
+        set
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
