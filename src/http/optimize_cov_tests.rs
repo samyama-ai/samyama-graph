@@ -45,20 +45,8 @@ async fn post(app: Router, uri: &str, body: &str) -> (StatusCode, String) {
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The events of an SSE body, as `(event, data)` pairs.
-async fn stream_events(app: Router, job: &str) -> (StatusCode, Vec<(String, serde_json::Value)>) {
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri(format!("/optimize/solve/{job}/stream"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+/// Parse `(event, data)` pairs out of concatenated SSE chunks.
+fn parse_sse_events(text: &str) -> Vec<(String, serde_json::Value)> {
     let mut events = Vec::new();
     for block in text.split("\n\n") {
         let mut name = None;
@@ -81,7 +69,24 @@ async fn stream_events(app: Router, job: &str) -> (StatusCode, Vec<(String, serd
             events.push((n, d));
         }
     }
-    (status, events)
+    events
+}
+
+/// The events of an SSE body, as `(event, data)` pairs.
+async fn stream_events(app: Router, job: &str) -> (StatusCode, Vec<(String, serde_json::Value)>) {
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/optimize/solve/{job}/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (status, parse_sse_events(&text))
 }
 
 /// `total_time_ms` on a `done` event is a measurement, not a placeholder.
@@ -848,30 +853,77 @@ async fn a_heavier_solve_reports_a_longer_time_than_a_tiny_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn total_time_ms_excludes_time_spent_waiting_for_the_stream_reader() {
-    // 257 iterations exceed the 256-slot channel, so the emitter blocks
-    // until the stream is read. Keep the deliberate reader delay well above
-    // the solve time so the test can distinguish the two on slower CI hosts.
+    // Wait for the first `event: iteration` frame *before* stalling the reader
+    // (#2620). Why sequential rather than sleeping concurrently with `start_job`:
+    //
+    // 1. `start_solve` runs `run_solver_within` to completion in `spawn_blocking`
+    //    before emitting iteration 0. Sleeping in parallel with `start_job`
+    //    measured `wall = max(solve, delay)` rather than `solve + delay`, so
+    //    any runner where `solve` exceeded 25% of `delay` (>2.5 s in a 10 s
+    //    sleep on a busy macOS host) missed `wall - ms >= 0.75 * delay` even
+    //    though `ms` completely excluded the reader wait.
+    // 2. Reading until the first `event: iteration` frame proves the solve has
+    //    already finished (`KeepAlive` comment frames `: ...` are skipped).
+    //    With 514 iterations (> 1 read + 256 channel slots), the emitter is
+    //    still parked on `event_tx.send` and has not yet emitted `done`.
+    // 3. Stalling *after* that frame makes `wall_ms >= pre_stall_ms + stall_ms`
+    //    while a pure solver timer satisfies `ms <= pre_stall_ms`, so
+    //    `wall_ms - ms >= stall_ms` holds regardless of how slow the runner is
+    //    — and fails immediately if `total_time_ms` stops its clock at `done`
+    //    instead of when `run_solver_within` returns.
     let app = app();
     let wall_started = std::time::Instant::now();
     let job = start_job(
         app.clone(),
-        r#"{"algorithm":"jaya","benchmark":"sphere","population_size":2,"iterations":257,"dim":1,"seed":5}"#,
+        r#"{"algorithm":"jaya","benchmark":"sphere","population_size":2,"iterations":514,"dim":1,"seed":5}"#,
     )
     .await;
-    let delay_ms = 10_000.0;
-    tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
-    let (_, events) = stream_events(app, &job).await;
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/optimize/solve/{job}/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut buf = Vec::new();
+    loop {
+        let frame = body
+            .frame()
+            .await
+            .expect("SSE stream ended before emitting the first iteration")
+            .expect("SSE frame error");
+        if let Ok(data) = frame.into_data() {
+            buf.extend_from_slice(&data);
+            if String::from_utf8_lossy(&buf).contains("event: iteration") {
+                break;
+            }
+        }
+    }
+
+    let pre_stall_ms = wall_started.elapsed().as_secs_f64() * 1_000.0;
+    let planned_stall_ms = (pre_stall_ms.ceil() as u64).max(250);
+    let stall_started = std::time::Instant::now();
+    tokio::time::sleep(std::time::Duration::from_millis(planned_stall_ms)).await;
+    let actual_stall_ms = stall_started.elapsed().as_secs_f64() * 1_000.0;
+
+    let rest = body.collect().await.unwrap().to_bytes();
+    buf.extend_from_slice(&rest);
     let wall_ms = wall_started.elapsed().as_secs_f64() * 1_000.0;
+
+    let events = parse_sse_events(&String::from_utf8_lossy(&buf));
     let (name, done) = events.last().unwrap();
     assert_eq!(name, "done");
-    assert_eq!(events.iter().filter(|(n, _)| n == "iteration").count(), 257);
+    assert_eq!(events.iter().filter(|(n, _)| n == "iteration").count(), 514);
     let ms = done["total_time_ms"].as_f64().unwrap();
-    // The solve itself may take longer than this reader delay on a slower
-    // platform. What matters is that total_time_ms excludes the stall: the
-    // whole request must take at least most of the deliberate wait longer.
     assert!(
-        ms > 0.0 && wall_ms - ms >= delay_ms * 0.75,
-        "solver time {ms} ms should exclude the reader stall; wall time was {wall_ms} ms with a {delay_ms} ms wait"
+        ms > 0.0 && ms <= pre_stall_ms && wall_ms - ms >= actual_stall_ms * 0.9,
+        "solver time {ms:.3} ms must not include the {actual_stall_ms:.3} ms reader stall \
+         (first iteration arrived at {pre_stall_ms:.3} ms, total wall {wall_ms:.3} ms)"
     );
 }
 
