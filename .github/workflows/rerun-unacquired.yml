@@ -32,7 +32,7 @@
 # nothing, including for the pull request that adds it.
 name: rerun unacquired
 
-on:
+on: # zizmor: ignore[dangerous-triggers] -- checks out no untrusted code; queries job statuses via GitHub API and triggers at most 1 rerun
   workflow_run:
     workflows: ["CI"]
     types: [completed]
