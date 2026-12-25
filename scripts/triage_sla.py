@@ -87,22 +87,50 @@ class Issue:
     author: str
     created_at: datetime
     url: str
+    is_pr: bool = False
+    author_is_bot: bool = False
 
 
 @dataclass
 class Event:
-    """A comment or a close, already reduced to who did it and when."""
-    kind: str          # "comment" | "closed"
+    """An issue/PR response or lifecycle action, reduced to who did it and when."""
+    kind: str          # "comment" | "review" | "review_comment" | "merged" | "closed"
     actor: str
     actor_is_bot: bool
     at: datetime
     body: str = ""
 
 
+@dataclass
+class PendingWorkflowRun:
+    """A fork workflow run held in `action_required` awaiting maintainer approval (#2660)."""
+    run_id: int
+    name: str
+    actor: str
+    head_branch: str
+    created_at: datetime
+    url: str
+
+
 def first_response(issue: Issue, events: list[Event], is_maintainer) -> Event | None:
-    """The earliest event that counts as a response under the policy, if any."""
+    """The earliest event that counts as a response under the policy, if any.
+
+    Qualifying maintainer actions (#1785, #2660):
+    - `comment`: non-empty issue/PR conversation comment (including commented closure)
+    - `review`: a submitted PR review in any state (APPROVED, CHANGES_REQUESTED, COMMENTED)
+    - `review_comment`: a non-empty inline code review comment on a PR diff
+    - `merged`: merging the contributor's PR
+    A silent `closed` event without an explanatory comment does not count.
+    """
     for e in sorted(events, key=lambda e: e.at):
-        if e.kind != "comment" or not e.body.strip() or e.actor_is_bot or e.actor == issue.author:
+        if e.actor_is_bot or e.actor == issue.author:
+            continue
+        if e.kind in ("comment", "review_comment"):
+            if not e.body.strip():
+                continue
+        elif e.kind in ("review", "merged"):
+            pass
+        else:
             continue
         if is_maintainer(e.actor):
             return e
@@ -192,26 +220,70 @@ class GitHub:
                     raise
             time.sleep(2 ** attempt)
 
-    def pages(self, path: str):
+    def pages(self, path: str, list_key: str | None = None):
         url = path
         while url:
             data, url = self._get(url)
-            yield from data
+            items = data.get(list_key, []) if list_key else data
+            yield from items
 
     def issues(self) -> list[Issue]:
+        """All issues and pull requests in creation order (#1785, #2660)."""
         out = []
         for it in self.pages("issues?state=all&per_page=100&sort=created&direction=asc"):
-            if "pull_request" in it:
-                continue
-            out.append(Issue(it["number"], it["title"], it["user"]["login"],
-                             _ts(it["created_at"]), it["html_url"]))
+            user = it.get("user") or {}
+            out.append(Issue(
+                number=it["number"],
+                title=it["title"],
+                author=user.get("login") or "ghost",
+                created_at=_ts(it["created_at"]),
+                url=it["html_url"],
+                is_pr="pull_request" in it,
+                author_is_bot=(user.get("type") == "Bot"),
+            ))
         return out
 
-    def events(self, number: int) -> list[Event]:
+    def events(self, number: int, is_pr: bool = False) -> list[Event]:
         out = []
         for c in self.pages(f"issues/{number}/comments?per_page=100"):
-            out.append(Event("comment", c["user"]["login"], c["user"]["type"] == "Bot",
+            user = c.get("user") or {}
+            out.append(Event("comment", user.get("login") or "ghost", user.get("type") == "Bot",
                              _ts(c["created_at"]), c.get("body") or ""))
+        if is_pr:
+            for r in self.pages(f"pulls/{number}/reviews?per_page=100"):
+                submitted = r.get("submitted_at")
+                user = r.get("user") or {}
+                state = (r.get("state") or "").upper()
+                if not submitted or state == "PENDING":
+                    continue
+                out.append(Event("review", user.get("login") or "ghost", user.get("type") == "Bot",
+                                 _ts(submitted), r.get("body") or state))
+            for rc in self.pages(f"pulls/{number}/comments?per_page=100"):
+                user = rc.get("user") or {}
+                out.append(Event("review_comment", user.get("login") or "ghost",
+                                 user.get("type") == "Bot", _ts(rc["created_at"]),
+                                 rc.get("body") or ""))
+            pr, _ = self._get(f"pulls/{number}")
+            if pr.get("merged_at") and pr.get("merged_by"):
+                mb = pr["merged_by"]
+                out.append(Event("merged", mb.get("login") or "ghost", mb.get("type") == "Bot",
+                                 _ts(pr["merged_at"]), "merged"))
+        return out
+
+    def action_required_runs(self) -> list[PendingWorkflowRun]:
+        """Fork workflow runs awaiting maintainer approval (`status=action_required`, #2660)."""
+        out = []
+        for run in self.pages("actions/runs?status=action_required&per_page=100",
+                              list_key="workflow_runs"):
+            actor = (run.get("actor") or {}).get("login") or "unknown"
+            out.append(PendingWorkflowRun(
+                run_id=run["id"],
+                name=run.get("name") or "workflow",
+                actor=actor,
+                head_branch=run.get("head_branch") or "",
+                created_at=_ts(run["created_at"]),
+                url=run.get("html_url") or "",
+            ))
         return out
 
     def is_maintainer(self, login: str) -> bool:
@@ -246,7 +318,13 @@ class GitHub:
 
 # ------------------------------------------------------------------ report --
 
-def render(verdicts: list[Verdict], effective: datetime | None) -> str:
+def filter_external_items(items: list[Issue], team: set[str]) -> list[Issue]:
+    """Keep issues and PRs opened by human contributors outside the maintainer team (#2660)."""
+    return [i for i in items if i.author not in team and not i.author_is_bot]
+
+
+def render(verdicts: list[Verdict], effective: datetime | None,
+           pending_runs: list[PendingWorkflowRun] | None = None) -> str:
     lines = ["## First-response SLA (SUPPORT.md, DX-11)", ""]
     if effective is None:
         lines.append(f"Not in effect: `{POLICY_FILE}` is not on the default branch yet. "
@@ -254,16 +332,25 @@ def render(verdicts: list[Verdict], effective: datetime | None) -> str:
     else:
         lines.append(f"In effect since {effective:%Y-%m-%d %H:%M} UTC.")
     lines += ["", (f"Target: a first response within {SLA_BUSINESS_DAYS} business days "
-                   "(Mon-Fri, Asia/Kolkata) on issues opened by people without triage access."), ""]
+                   "(Mon-Fri, Asia/Kolkata) on issues and pull requests opened by people without triage access."), ""]
+    if pending_runs:
+        run_links = ", ".join(
+            f"[{r.name} #{r.run_id} (@{r.actor}, `{r.head_branch}`)]({r.url})"
+            for r in pending_runs
+        )
+        lines += [f"Pending fork CI approvals (`action_required`): {len(pending_runs)} — {run_links}", ""]
+    else:
+        lines += ["Pending fork CI approvals (`action_required`): 0", ""]
     if not verdicts:
-        lines.append("No issues from outside the maintainer team.")
+        lines.append("No issues or pull requests from outside the maintainer team.")
         return "\n".join(lines)
-    lines += ["| Issue | Opened | First response | Business days | Status | Counts |",
-              "|---|---|---|---:|---|---|"]
+    lines += ["| Item | Kind | Opened | First response | Business days | Status | Counts |",
+              "|---|---|---|---|---:|---|---|"]
     for v in verdicts:
+        kind = "PR" if v.issue.is_pr else "Issue"
         resp = f"{v.response.kind} by @{v.response.actor}, {v.response.at:%Y-%m-%d}" if v.response else "--"
         lines.append(f"| [#{v.issue.number}]({v.issue.url}) {v.issue.title[:60]} "
-                     f"| {v.issue.created_at:%Y-%m-%d} | {resp} | {v.elapsed_days:.1f} "
+                     f"| {kind} | {v.issue.created_at:%Y-%m-%d} | {resp} | {v.elapsed_days:.1f} "
                      f"| {v.status} | {'yes' if v.in_scope else 'before policy'} |")
     scoped = [v for v in verdicts if v.in_scope]
     if scoped:
@@ -284,15 +371,19 @@ def main(argv: list[str] | None = None) -> int:
         effective = (datetime.strptime(args.since, "%Y-%m-%d").replace(tzinfo=timezone.utc)
                      if args.since else gh.policy_effective())
         issues = gh.issues()
-        authors = sorted({i.author for i in issues})
-        team = {a for a in authors if gh.is_maintainer(a)}
-        if issues and not team:
-            print("error: no issue author resolved as a maintainer -- the permission lookup is "
-                  "not seeing roles, so every issue would look external. Refusing to report.",
+        human_authors = sorted({i.author for i in issues if not i.author_is_bot})
+        team = {a for a in human_authors if gh.is_maintainer(a)}
+        if human_authors and not team:
+            print("error: no issue/PR author resolved as a maintainer -- the permission lookup is "
+                  "not seeing roles, so every item would look external. Refusing to report.",
                   file=sys.stderr)
             return 2
-        external = [i for i in issues if i.author not in team]
-        verdicts = [judge(i, gh.events(i.number), gh.is_maintainer, effective, now) for i in external]
+        external = filter_external_items(issues, team)
+        verdicts = [
+            judge(i, gh.events(i.number, is_pr=i.is_pr), gh.is_maintainer, effective, now)
+            for i in external
+        ]
+        pending_runs = gh.action_required_runs()
     except urllib.error.HTTPError as e:
         print(f"error: GitHub API {e.code} on {e.url}: {e.read()[:200]!r}", file=sys.stderr)
         return 2
@@ -304,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: could not measure SLA: {e}", file=sys.stderr)
         return 2
 
-    report = render(verdicts, effective)
+    report = render(verdicts, effective, pending_runs)
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
