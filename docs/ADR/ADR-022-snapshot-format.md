@@ -34,13 +34,35 @@ when there was something to lose, so an empty graph produces an empty list: a
 standing list of everything the format *could* drop is a disclaimer, and nobody
 reads those. The field is additive and the format version does not move.
 
-**The header can name its query catalog** (`queries: {file, sha256}`, added
-2026-09-30 for #1154). The `.sgqueries` catalog — the executable form of KG-08
-and DX-08 — ships *beside* the snapshot, not inside it: templates are edited far
-more often than the data changes, and regenerating a multi-GB artifact to fix a
-Cypher string is not a good trade. The header records the catalog's bare file
-name (resolved against the snapshot's directory) and the SHA-256 of its bytes as
-published, so `sha256sum` on the release asset gives the same string.
+**The header can name or embed its query catalog** (`queries: {file, sha256}`,
+added 2026-09-30 for #1154; `catalog: {format: "samyama.queries/1", ...}`,
+added 2026-12-25 for #2680). A snapshot carries one or the other, never both:
+
+- **Embedded (`catalog`, #2680).** Holds the full `samyama.queries/1` document
+  inside line 0, just as `icons` (#2029) holds the node style, capped at
+  `MAX_CATALOG_BYTES` (8 MiB). A knowledge graph ships as one `.sgsnap` file
+  carrying data, icons and queries together.
+  - Set at build time with `samyama catalog-build <snap> --queries q.json --out c.sgqueries --embed [--release]`,
+    or edited offline with `samyama snapshot-catalog <snap> --from c.sgqueries`
+    and `samyama snapshot-catalog <snap> --clear` (which restores a file
+    byte-identical to the snapshot before embedding).
+  - `samyama verify <snap>` and `samyama catalog-gate [--kg08] --snapshot <snap>`
+    read the embedded catalog directly when no catalog file is given.
+  - `POST /api/snapshot/import` with only the `.sgsnap` validates and loads the
+    embedded catalog (`queries: {embedded: true, loaded: true, sha256}`); if a
+    `queries` multipart part is also sent and differs, it refuses with 409
+    `catalog_mismatch` and writes nothing. `POST /api/queries/import` still
+    replaces a live graph's catalog without reloading the snapshot, and
+    `POST /api/snapshot/export` writes the graph's loaded catalog back into
+    `header.catalog`.
+  - As with `--link`, embed before encrypting (`edit_header` refuses an
+    encrypted snapshot).
+- **Linked sidecar (`queries: {file, sha256}`, #1154).** Kept as an option for
+  multi-GB snapshots where templates are edited far more often than the data
+  changes, and streaming a multi-GB artifact through `edit_header` to fix a
+  Cypher string is not a good trade. The header records the catalog's bare file
+  name (resolved against the snapshot's directory) and the SHA-256 of its bytes
+  as published, so `sha256sum` on the release asset gives the same string.
 
 - **Set after export, by `samyama catalog-build … --link`.** The catalog is
   built by running queries against the snapshot, so it cannot exist when the

@@ -42,6 +42,16 @@ pub fn export_with(
     Err(refusal("writing"))
 }
 
+/// Refused: writing v3 needs Parquet.
+pub fn export_with_catalog(
+    _store: &GraphStore,
+    _writer: impl Write,
+    _include_agent_memory: bool,
+    _catalog: Option<&super::verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    Err(refusal("writing"))
+}
+
 /// Refused: editing a v3 header rewrites the archive, which needs its reader.
 pub fn edit_header(
     _reader: impl Read,

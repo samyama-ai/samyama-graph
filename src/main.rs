@@ -95,6 +95,7 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("queries") => std::process::exit(cmd_queries(&argv)),
         Some("snapshot-read-only") => std::process::exit(cmd_snapshot_read_only(&argv)),
         Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
+        Some("snapshot-catalog") => std::process::exit(cmd_snapshot_catalog(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
@@ -539,6 +540,131 @@ fn cmd_snapshot_icons(argv: &[String]) -> i32 {
                         );
                     }
                 }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("could not rewrite {snapshot}: {e}");
+            74
+        }
+    }
+}
+
+/// `samyama snapshot-catalog <snapshot.sgsnap> --from <catalog.sgqueries> | --clear`
+///
+/// Embeds a query catalog (`samyama.queries/1`, #2680) into `snapshot`'s
+/// header, or removes one (`--clear`), rewriting only the header as
+/// `snapshot-icons` does. Refuses a catalog over `MAX_CATALOG_BYTES` (8 MiB),
+/// a catalog with writing or non-parameterized entries, or a snapshot whose
+/// header already links a separate `queries` sidecar.
+fn cmd_snapshot_catalog(argv: &[String]) -> i32 {
+    use samyama::http::queries::{parse_catalog, MAX_CATALOG_BYTES};
+    const USAGE: &str =
+        "usage: samyama snapshot-catalog <snapshot.sgsnap> --from <catalog.sgqueries> | --clear";
+    let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let clear = argv.iter().any(|a| a == "--clear");
+    let from = argv
+        .iter()
+        .position(|a| a == "--from")
+        .map(|i| argv.get(i + 1));
+    if usize::from(clear) + usize::from(from.is_some()) != 1 {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let given = match from {
+        None => None,
+        Some(None) => {
+            eprintln!("{USAGE}");
+            return 64;
+        }
+        Some(Some(path)) if path.starts_with("--") => {
+            eprintln!("{USAGE}");
+            return 64;
+        }
+        Some(Some(path)) => {
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 66;
+                }
+            };
+            if meta.len() > MAX_CATALOG_BYTES as u64 {
+                eprintln!(
+                    "could not embed {path}: {} bytes; a catalog may be at most {MAX_CATALOG_BYTES}",
+                    meta.len()
+                );
+                return 65;
+            }
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 66;
+                }
+            };
+            if bytes.len() > MAX_CATALOG_BYTES {
+                eprintln!(
+                    "could not embed {path}: {} bytes; a catalog may be at most {MAX_CATALOG_BYTES}",
+                    bytes.len()
+                );
+                return 65;
+            }
+            let catalog = match parse_catalog(&bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{path} is not a valid query catalog; nothing was written: {e}");
+                    return 65;
+                }
+            };
+            let canonical = match samyama::snapshot::verify::embedded_catalog_bytes(&catalog) {
+                Ok(b) if b.len() <= MAX_CATALOG_BYTES => b,
+                Ok(b) => {
+                    eprintln!(
+                        "could not embed {path}: {} bytes; a catalog may be at most {MAX_CATALOG_BYTES}",
+                        b.len()
+                    );
+                    return 65;
+                }
+                Err(e) => {
+                    eprintln!("could not serialise {path}: {e}");
+                    return 65;
+                }
+            };
+            let sha = samyama::snapshot::verify::queries_sha256(&canonical);
+            Some((catalog, sha))
+        }
+    };
+
+    let rewritten = rewrite_header(snapshot, |h| {
+        match &given {
+            None => {
+                h.remove("catalog");
+            }
+            Some((cat, _)) => {
+                if h.get("queries").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "snapshot header already links a `queries` sidecar; unlink it \
+                         before embedding a catalog"
+                            .into(),
+                    );
+                }
+                h.insert("catalog".into(), serde_json::to_value(cat)?);
+            }
+        }
+        Ok(())
+    });
+    match rewritten {
+        Ok(_) => {
+            match given {
+                None => println!("{snapshot}: embedded catalog removed"),
+                Some((cat, sha)) => println!(
+                    "{snapshot}: embedded catalog ({} entries, sha256 {sha})",
+                    cat.entries.len()
+                ),
             }
             0
         }
@@ -1491,15 +1617,24 @@ fn cmd_verify(argv: &[String]) -> i32 {
         }
     };
 
-    let (catalog_path, catalog_bytes) = match (explicit, &header.queries) {
-        (Some(pair), _) => pair,
-        (None, None) => {
+    let (catalog_path, catalog_bytes) = match (explicit, &header.queries, &header.catalog) {
+        (Some(pair), _, _) => pair,
+        (None, None, Some(embedded)) => match samyama::snapshot::verify::embedded_catalog_bytes(
+            embedded,
+        ) {
+            Ok(b) => (format!("{snapshot} (embedded)"), b),
+            Err(e) => {
+                eprintln!("could not read embedded catalog in {snapshot}: {e}");
+                return 65;
+            }
+        },
+        (None, None, None) => {
             eprintln!(
                 "verify needs --queries <catalog>: {snapshot} names no catalog in its header"
             );
             return 64;
         }
-        (None, Some(link)) => {
+        (None, Some(link), _) => {
             let beside = std::path::Path::new(snapshot)
                 .parent()
                 .unwrap_or(std::path::Path::new(""))
@@ -1523,6 +1658,14 @@ fn cmd_verify(argv: &[String]) -> i32 {
     };
     if let Some(link) = &header.queries {
         if let Err(e) = samyama::snapshot::verify::check_queries_ref(link, &catalog_bytes) {
+            eprintln!("refusing catalog {catalog_path}: {e}");
+            return 1;
+        }
+    }
+    if let Some(embedded) = &header.catalog {
+        if let Err((_, _, e)) =
+            samyama::snapshot::verify::check_embedded_catalog(embedded, &catalog_bytes)
+        {
             eprintln!("refusing catalog {catalog_path}: {e}");
             return 1;
         }
@@ -1569,7 +1712,7 @@ fn cmd_verify(argv: &[String]) -> i32 {
         );
     }
     println!("  catalog {catalog_path}: {total} entries");
-    if header.queries.is_some() {
+    if header.queries.is_some() || header.catalog.is_some() {
         println!("  catalog sha256 matches the snapshot header");
     }
     for r in &failed {
@@ -1735,7 +1878,7 @@ fn cmd_eval_gen(argv: &[String]) -> i32 {
     0
 }
 
-/// `samyama catalog-build <snapshot.sgsnap> --queries <queries.json> --out <catalog> [--link] [--release]`
+/// `samyama catalog-build <snapshot.sgsnap> --queries <queries.json> --out <catalog> [--link | --embed] [--release]`
 ///
 /// Runs a list of queries against a snapshot and records what they returned, so
 /// the snapshot can later prove it still returns it.
@@ -1746,18 +1889,28 @@ fn cmd_eval_gen(argv: &[String]) -> i32 {
 /// release is decided here, explicitly, never inferred from the tenant's name.
 ///
 /// `--link` then rewrites the snapshot's header to name the catalog and its
-/// SHA-256 (#1154), so `verify` can find it and refuse any other. Only line 0
-/// changes; the snapshot is rewritten beside itself and renamed into place.
-/// Rebuild with `--link` whenever the catalog changes -- the old digest no
-/// longer matches, which is the point.
+/// SHA-256 (#1154), while `--embed` writes the catalog directly into the
+/// snapshot's `catalog` header field (#2680) so data, style and queries travel
+/// in one file. Only line 0 changes; the snapshot is rewritten beside itself
+/// and renamed into place.
+/// Rebuild with `--link` or `--embed` whenever the catalog changes -- the old
+/// digest no longer matches, which is the point.
 fn cmd_catalog_build(argv: &[String]) -> i32 {
     let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
     let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
         eprintln!("usage: samyama catalog-build <snapshot.sgsnap> --queries <queries.json> \
-                   --out <catalog.sgqueries> [--link] [--release]");
+                   --out <catalog.sgqueries> [--link | --embed] [--release]");
         return 64;
     };
     let link = argv.iter().any(|a| a == "--link");
+    let embed = argv.iter().any(|a| a == "--embed");
+    if link && embed {
+        eprintln!(
+            "catalog-build: --link and --embed are mutually exclusive; a snapshot \
+             carries either an embedded catalog or a link to a separate file"
+        );
+        return 64;
+    }
     let release = argv.iter().any(|a| a == "--release");
     let (Some(queries_path), Some(out)) = (flag("--queries"), flag("--out")) else {
         eprintln!("catalog-build needs --queries <queries.json> and --out <catalog.json>");
@@ -1815,6 +1968,12 @@ fn cmd_catalog_build(argv: &[String]) -> i32 {
             catalog.tenant = tenant;
             catalog.publishable = Some(release);
             let json = serde_json::to_string_pretty(&catalog).expect("serialize");
+            if embed {
+                if let Err(e) = samyama::snapshot::check_embedded_catalog_limits(&catalog) {
+                    eprintln!("could not embed catalog into {snapshot}: {e}");
+                    return 65;
+                }
+            }
             if let Err(e) = std::fs::write(out, &json) {
                 eprintln!("could not write {out}: {e}");
                 return 74;
@@ -1830,6 +1989,9 @@ fn cmd_catalog_build(argv: &[String]) -> i32 {
             );
             if link {
                 return link_catalog(snapshot, out, json.as_bytes());
+            }
+            if embed {
+                return embed_built_catalog(snapshot, &catalog, json.as_bytes());
             }
             0
         }
@@ -1910,7 +2072,42 @@ fn link_catalog(snapshot: &str, catalog: &str, bytes: &[u8]) -> i32 {
     }
 }
 
-/// `samyama catalog-gate <catalog> [--allow-observed --signoff <text>] [--kg08] [--snapshot <snapshot.sgsnap>]`
+/// Embed `catalog` directly into `snapshot`'s `catalog` header field (#2680).
+fn embed_built_catalog(
+    snapshot: &str,
+    catalog: &samyama::snapshot::verify::QueryCatalog,
+    bytes: &[u8],
+) -> i32 {
+    let sha = samyama::snapshot::verify::queries_sha256(bytes);
+    let tmp = format!("{snapshot}.embed.tmp");
+    let result = std::fs::File::open(snapshot)
+        .map_err(|e| e.to_string())
+        .and_then(|src| {
+            let dst = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut dst = std::io::BufWriter::new(dst);
+            samyama::snapshot::embed_catalog(BufReader::new(src), &mut dst, Some(catalog))
+                .map_err(|e| e.to_string())?;
+            use std::io::Write;
+            dst.flush().map_err(|e| e.to_string())
+        })
+        .and_then(|()| std::fs::rename(&tmp, snapshot).map_err(|e| e.to_string()));
+    match result {
+        Ok(()) => {
+            println!(
+                "embedded catalog into {snapshot} ({} entries, sha256 {sha})",
+                catalog.entries.len()
+            );
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("could not embed catalog into {snapshot}: {e}");
+            74
+        }
+    }
+}
+
+/// `samyama catalog-gate [<catalog>] [--allow-observed --signoff <text>] [--kg08] [--snapshot <snapshot.sgsnap>]`
 ///
 /// Refuses to publish a catalog drawn from traffic without an explicit flag,
 /// and scans every question and every parameter sample for personal data
@@ -1930,11 +2127,7 @@ fn link_catalog(snapshot: &str, catalog: &str, bytes: &[u8]) -> i32 {
 /// is one whose mismatch nothing downstream can detect.
 fn cmd_catalog_gate(argv: &[String]) -> i32 {
     use samyama::snapshot::publish_gate::gate;
-    let Some(path) = argv.get(2).filter(|s| !s.starts_with("--")) else {
-        eprintln!("usage: samyama catalog-gate <catalog> [--allow-observed --signoff <text>] \
-                   [--kg08] [--snapshot <snapshot.sgsnap>]");
-        return 64;
-    };
+    let explicit_path = argv.get(2).filter(|s| !s.starts_with("--"));
     let allow_observed = argv.iter().any(|a| a == "--allow-observed");
     let signoff_arg = argv
         .iter()
@@ -1964,20 +2157,66 @@ fn cmd_catalog_gate(argv: &[String]) -> i32 {
         return 64;
     }
 
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("could not read {path}: {e}");
-            return 65;
+    let (shown_path, bytes, catalog) = match (explicit_path, snapshot) {
+        (Some(path), _) => {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 65;
+                }
+            };
+            let catalog: samyama::snapshot::verify::QueryCatalog =
+                match serde_json::from_slice(&bytes) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("could not read {path}: {e}");
+                        return 65;
+                    }
+                };
+            (path.clone(), bytes, catalog)
+        }
+        (None, Some(Some(snap))) => {
+            let header = match std::fs::File::open(snap) {
+                Ok(f) => samyama::snapshot::peek_header(f),
+                Err(e) => {
+                    eprintln!("could not open {snap}: {e}");
+                    return 66;
+                }
+            };
+            let header = match header {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("cannot read the header of {snap}: {e}");
+                    return 1;
+                }
+            };
+            let Some(embedded) = header.catalog else {
+                eprintln!(
+                    "catalog-gate needs a catalog file or an embedded catalog in {snap}\n\
+                     usage: samyama catalog-gate [<catalog>] [--allow-observed --signoff <text>] \
+                     [--kg08] [--snapshot <snapshot.sgsnap>]"
+                );
+                return 64;
+            };
+            let bytes = match samyama::snapshot::verify::embedded_catalog_bytes(&embedded) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not read embedded catalog in {snap}: {e}");
+                    return 65;
+                }
+            };
+            (format!("{snap} (embedded)"), bytes, embedded)
+        }
+        _ => {
+            eprintln!(
+                "usage: samyama catalog-gate [<catalog>] [--allow-observed --signoff <text>] \
+                 [--kg08] [--snapshot <snapshot.sgsnap>]"
+            );
+            return 64;
         }
     };
-    let catalog: samyama::snapshot::verify::QueryCatalog = match serde_json::from_slice(&bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("could not read {path}: {e}");
-            return 65;
-        }
-    };
+    let path = &shown_path;
 
     let mut texts: Vec<(String, String)> = Vec::new();
     for e in &catalog.entries {
@@ -2061,12 +2300,22 @@ fn cmd_catalog_gate(argv: &[String]) -> i32 {
         }
         let linked = match header {
             Err(e) => Err(format!("cannot read the header of {snap}: {e}")),
-            Ok(h) => match h.queries {
-                None => Err(format!(
-                    "{snap} names no catalog in its header, so a mismatched pair would go \
-                     undetected. Link them with `samyama catalog-build ... --link`."
+            Ok(h) => match (&h.queries, &h.catalog) {
+                (Some(_), Some(_)) => Err(format!(
+                    "{snap} carries both `catalog` (embedded) and `queries` (linked sidecar); \
+                     only one is allowed"
                 )),
-                Some(link) => samyama::snapshot::verify::check_queries_ref(&link, &bytes),
+                (Some(link), None) => samyama::snapshot::verify::check_queries_ref(link, &bytes),
+                (None, Some(embedded)) => {
+                    samyama::snapshot::verify::check_embedded_catalog(embedded, &bytes)
+                        .map(|_| ())
+                        .map_err(|(_, _, e)| e)
+                }
+                (None, None) => Err(format!(
+                    "{snap} names no catalog in its header, so a mismatched pair would go \
+                     undetected. Link them with `samyama catalog-build ... --link`, or embed \
+                     one with `samyama catalog-build ... --embed`."
+                )),
             },
         };
         match linked {

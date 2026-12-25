@@ -3633,9 +3633,13 @@ components:
     CatalogLinkState:
       type: object
       description: >-
-        `linked: false` is a snapshot whose header names no catalog.
-        `linked: true, loaded: false` means the client should ask for the file.
+        `embedded: true, loaded: true` is a snapshot whose header carries its
+        `.sgqueries` catalog directly (`catalog`, #2680). Otherwise
+        `linked: false` is a snapshot whose header names no catalog, and
+        `linked: true, loaded: false` means the client should upload the linked
+        sidecar file.
       properties:
+        embedded: {type: boolean}
         linked: {type: boolean}
         expected_file: {type: [string, 'null']}
         sha256: {type: [string, 'null']}
