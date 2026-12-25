@@ -419,6 +419,8 @@ term = { unary_op* ~ primary ~ (index_op | member_op)* ~ postfix_op? }
 // `RETURN n:Person AS isPerson`. It is a postfix on a term, which gives it a
 // tighter binding than any comparison — the same shape as `IS NULL`.
 postfix_op = { label_check | (^"IS" ~ ^"NOT" ~ ^"NULL") | (^"IS" ~ ^"NULL") }
+// Used only on an already matched postfix, keeping query diagnostics unchanged.
+is_not_null = _{ ^"IS" ~ ^"NOT" ~ ^"NULL" }
 label_check = { (":" ~ label)+ }
 index_op = { "[" ~ (slice_op | expression) ~ "]" }
 // `.name` applied to whatever the term has produced so far.
