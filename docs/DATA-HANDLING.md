@@ -44,14 +44,18 @@ contains), `src/embed/mod.rs:59`, `src/http/vector.rs:190`, `src/graph/store.rs:
 
 `NLQ_PROVIDER` and `EMBED_PROVIDER` accept `openai`, `ollama`, `gemini`,
 `azure`, `anthropic`, `claudecode` and `mock`. NLQ (`/api/nlq`, `GRAPH.NLQ`,
-enrichment) has no client for `azure` or `anthropic` and refuses them rather
-than failing at the first question.
+enrichment) has no client for `azure` yet and refuses it at configuration time
+rather than failing at the first question.
 
 **`ollama` is a local endpoint** (`http://localhost:11434`) and nothing leaves
 your machine on that setting unless you repoint it with `NLQ_API_BASE_URL` /
 `EMBED_API_BASE_URL`. `mock` makes no call at all. `claudecode` spawns the
-local `claude` CLI, so egress happens inside that binary rather than here —
-note the prompt appears in your process table as an argument.
+local `claude` CLI (`--no-session-persistence` with a 60 s subprocess timeout,
+configurable via `NLQ_TIMEOUT_SECS`), so egress happens inside that binary
+rather than here — note the prompt appears in your process table as an argument.
+For headless deployments, `anthropic` talks directly to Anthropic's stateless
+Messages API (`https://api.anthropic.com/v1/messages`, overrideable via
+`NLQ_API_BASE_URL`) using `ANTHROPIC_API_KEY`.
 
 **What a call costs** (AI-15). `/api/nlq` and `/api/enrich` return the tokens,
 the time and, when the model has a price, the dollars of their model calls.
@@ -66,7 +70,7 @@ returns `decoding`, which says how the model produced its answer:
 
 | `decoding` | What happened |
 |---|---|
-| `json_schema` | The provider was sent a JSON Schema and the model answered in it: constrained while it wrote. `openai`, `ollama` and `gemini` are asked this way. |
+| `json_schema` | The provider was sent a JSON Schema and the model answered in it: constrained while it wrote. `openai`, `anthropic` (via forced `tool_choice` `input_schema`), `ollama` and `gemini` are asked this way. |
 | `schema_ignored` | A schema was sent, but the endpoint answered with text anyway (LocalAI, llama.cpp and gateways that strip the field do this). The text was read as Cypher. |
 | `unconstrained` | The provider takes no schema (`claudecode`, `mock`), so it was asked for text. |
 | `cached` | No model was called; the answer came from the translation cache. |
@@ -94,9 +98,9 @@ already gone by the time anyone looks. See `LLMProvider::parse_named` in
 
 **Your API key is a credential and is read from the environment**, never from
 the graph and never logged. For NLQ each provider reads its own variable —
-`OPENAI_API_KEY` for `openai`, `GEMINI_API_KEY` for `gemini` — and a provider
-whose variable is unset is refused with its name; `ollama`, `claudecode` and
-`mock` take none. (NLQ used to read `OPENAI_API_KEY` for every provider, so a
+`OPENAI_API_KEY` for `openai`, `ANTHROPIC_API_KEY` for `anthropic`,
+`GEMINI_API_KEY` for `gemini` — and a provider whose variable is unset is
+refused with its name; `ollama`, `claudecode` and `mock` take none. (NLQ used to read `OPENAI_API_KEY` for every provider, so a
 Gemini deployment's key lived in a variable named for OpenAI.) One caveat worth knowing: the Gemini API takes its
 key as a URL query parameter (`src/nlq/client.rs:228`), so on that provider the
 key reaches Google's request logs by their design, not ours.

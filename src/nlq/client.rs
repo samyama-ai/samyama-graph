@@ -93,22 +93,26 @@ pub struct ResponseSchema {
 /// capability instead of refusing the call.
 pub fn supports_response_schema(provider: &LLMProvider) -> bool {
     match provider {
-        LLMProvider::OpenAI | LLMProvider::Ollama | LLMProvider::Gemini => true,
+        LLMProvider::OpenAI
+        | LLMProvider::Ollama
+        | LLMProvider::Gemini
+        | LLMProvider::Anthropic => true,
         LLMProvider::ClaudeCode | LLMProvider::Mock => false,
         // Refused by `new`, so not reachable through a constructed client.
-        LLMProvider::AzureOpenAI | LLMProvider::Anthropic => false,
+        LLMProvider::AzureOpenAI => false,
     }
 }
 
 /// Convert the common signature schema subset to the dialect a provider
 /// accepts. OpenAI strict mode requires closed objects and every property to
 /// be required; Gemini uses uppercase OpenAPI types and rejects
-/// `additionalProperties`; Ollama accepts the JSON Schema as authored.
+/// `additionalProperties`; Ollama and Anthropic tool `input_schema` accept
+/// JSON Schema objects directly.
 fn provider_schema(schema: &Value, provider: &LLMProvider) -> NLQResult<Value> {
     match provider {
         LLMProvider::OpenAI => normalize_openai_schema(schema, "$"),
         LLMProvider::Gemini => normalize_gemini_schema(schema, "$"),
-        LLMProvider::Ollama => Ok(schema.clone()),
+        LLMProvider::Ollama | LLMProvider::Anthropic => Ok(schema.clone()),
         _ => Ok(schema.clone()),
     }
     .map_err(|message| NLQError::ConfigError(format!("unsupported response schema: {message}")))
@@ -289,23 +293,28 @@ pub struct NLQClient {
     client: Client,
     config: NLQConfig,
     api_base_url: String,
+    cli_timeout: Duration,
 }
+
+/// Default timeout for `NLQClient` HTTP requests and `claude -p` subprocesses.
+const DEFAULT_LLM_TIMEOUT_SECS: u64 = 60;
+/// Maximum diagnostic excerpt included from failed CLI/HTTP responses.
+const MAX_ERROR_EXCERPT_CHARS: usize = 512;
 
 /// Refuse a provider `generate_cypher` has no implementation for.
 ///
-/// `anthropic` and `azure` parse, because the name is shared with the
-/// embedding and agent configs, but NLQ has no client for them. Such a
-/// config used to be accepted and fail at the first question with "not yet
-/// implemented"; it is now refused when it is built.
+/// `azure` parses because the name is shared with embedding and agent configs,
+/// but NLQ has no client for it yet and refuses it at construction time.
 pub fn check_implemented(provider: &LLMProvider) -> NLQResult<()> {
     match provider {
         LLMProvider::OpenAI
+        | LLMProvider::Anthropic
         | LLMProvider::Ollama
         | LLMProvider::Gemini
         | LLMProvider::ClaudeCode
         | LLMProvider::Mock => Ok(()),
-        LLMProvider::AzureOpenAI | LLMProvider::Anthropic => Err(NLQError::ConfigError(format!(
-            "NLQ provider {provider:?} is not implemented; use openai, ollama, gemini, \
+        LLMProvider::AzureOpenAI => Err(NLQError::ConfigError(format!(
+            "NLQ provider {provider:?} is not implemented; use openai, anthropic, ollama, gemini, \
              claudecode or mock"
         ))),
     }
@@ -333,8 +342,14 @@ pub fn api_base_url(config: &NLQConfig) -> String {
 impl NLQClient {
     pub fn new(config: &NLQConfig) -> NLQResult<Self> {
         check_implemented(&config.provider)?;
+        let timeout_secs = std::env::var("NLQ_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(DEFAULT_LLM_TIMEOUT_SECS);
+        let timeout = Duration::from_secs(timeout_secs);
         let client = Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(timeout)
             .build()
             .map_err(|e| NLQError::ConfigError(e.to_string()))?;
 
@@ -344,6 +359,7 @@ impl NLQClient {
             client,
             config: config.clone(),
             api_base_url,
+            cli_timeout: timeout,
         })
     }
 
@@ -418,6 +434,7 @@ impl NLQClient {
         );
         let answer = tracing::Instrument::instrument(async { match self.config.provider {
             LLMProvider::OpenAI => self.openai_chat(prompt, sent).await,
+            LLMProvider::Anthropic => self.anthropic_chat(prompt, sent).await,
             LLMProvider::Ollama => self.ollama_chat(prompt, sent).await,
             LLMProvider::Gemini => self.gemini_chat(prompt, sent).await,
             LLMProvider::ClaudeCode => self.claude_code_generate(prompt).await,
@@ -429,7 +446,7 @@ impl NLQClient {
                 TokenUsage::default(),
             )),
             // Refused by `new`, so not reachable through a constructed client.
-            LLMProvider::AzureOpenAI | LLMProvider::Anthropic => {
+            LLMProvider::AzureOpenAI => {
                 check_implemented(&self.config.provider)
                     .map(|()| (String::new(), TokenUsage::default()))
             }
@@ -654,30 +671,176 @@ impl NLQClient {
         Ok((result.response, usage))
     }
 
-    async fn claude_code_generate(&self, prompt: &str) -> NLQResult<(String, TokenUsage)> {
-        let output = tokio::process::Command::new("claude")
-            .arg("-p")
-            .arg(prompt)
-            .arg("--max-turns")
-            .arg("2")
-            // JSON, so the answer comes with its token counts (#1732); the
-            // plain-text form carried none and every call read as unknown.
-            .arg("--output-format")
-            .arg("json")
-            .env_remove("CLAUDECODE")
-            .output()
-            .await
-            .map_err(|e| NLQError::ApiError(format!("Claude Code CLI error: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(NLQError::ApiError(format!(
-                "Claude Code CLI failed: {}",
-                stderr
-            )));
+    async fn anthropic_chat(
+        &self,
+        prompt: &str,
+        schema: Option<&ResponseSchema>,
+    ) -> NLQResult<(String, TokenUsage)> {
+        #[derive(Serialize)]
+        struct Message<'a> {
+            role: &'static str,
+            content: &'a str,
         }
 
-        parse_claude_code_output(&String::from_utf8_lossy(&output.stdout))
+        #[derive(Serialize)]
+        struct Tool<'a> {
+            name: &'a str,
+            description: &'static str,
+            input_schema: &'a serde_json::Value,
+        }
+
+        #[derive(Serialize)]
+        struct ToolChoice<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            name: &'a str,
+        }
+
+        #[derive(Serialize)]
+        struct Request<'a> {
+            model: &'a str,
+            max_tokens: u32,
+            temperature: f32,
+            system: String,
+            messages: Vec<Message<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tools: Option<Vec<Tool<'a>>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tool_choice: Option<ToolChoice<'a>>,
+        }
+
+        #[derive(Deserialize)]
+        struct Response {
+            #[serde(default)]
+            content: Vec<ContentBlock>,
+            #[serde(default)]
+            usage: Option<Usage>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(tag = "type")]
+        enum ContentBlock {
+            #[serde(rename = "text")]
+            Text { text: String },
+            #[serde(rename = "tool_use")]
+            ToolUse { input: serde_json::Value },
+            #[serde(other)]
+            Other,
+        }
+
+        #[derive(Deserialize)]
+        struct Usage {
+            input_tokens: Option<u64>,
+            #[serde(default)]
+            cache_creation_input_tokens: Option<u64>,
+            #[serde(default)]
+            cache_read_input_tokens: Option<u64>,
+            output_tokens: Option<u64>,
+        }
+
+        let api_key = self
+            .config
+            .api_key
+            .as_ref()
+            .ok_or_else(|| NLQError::ConfigError("Anthropic requires API key".to_string()))?;
+        let system_prompt = self
+            .config
+            .system_prompt
+            .clone()
+            .unwrap_or_else(|| "You are a Cypher expert.".to_string());
+
+        let url = format!("{}/messages", self.api_base_url);
+        let resp = self
+            .client
+            .post(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&Request {
+                model: &self.config.model,
+                max_tokens: 2048,
+                temperature: 0.0,
+                system: system_prompt,
+                messages: vec![Message {
+                    role: "user",
+                    content: prompt,
+                }],
+                tools: schema.map(|s| {
+                    vec![Tool {
+                        name: &s.name,
+                        description: "Return structured output matching the required JSON schema.",
+                        input_schema: &s.schema,
+                    }]
+                }),
+                tool_choice: schema.map(|s| ToolChoice {
+                    kind: "tool",
+                    name: &s.name,
+                }),
+            })
+            .send()
+            .await
+            .map_err(|e| NLQError::NetworkError(e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let excerpt = truncate_diagnostic(&body);
+            let detail = if excerpt.is_empty() {
+                format!("Anthropic error: {status}")
+            } else {
+                format!("Anthropic error ({status}): {excerpt}")
+            };
+            return Err(NLQError::ApiError(detail));
+        }
+
+        let result: Response = resp
+            .json()
+            .await
+            .map_err(|e| NLQError::SerializationError(e.to_string()))?;
+
+        let usage = result.usage.map_or_else(TokenUsage::default, |u| {
+            let prompt = u.input_tokens.map(|n| {
+                n.saturating_add(u.cache_creation_input_tokens.unwrap_or(0))
+                    .saturating_add(u.cache_read_input_tokens.unwrap_or(0))
+            });
+            TokenUsage::from_counts(prompt, u.output_tokens, None)
+        });
+
+        // Prefer structured `tool_use.input` when schema-constrained tool use was returned;
+        // otherwise concatenate text blocks.
+        for block in &result.content {
+            if let ContentBlock::ToolUse { input } = block {
+                let encoded = serde_json::to_string(input)
+                    .map_err(|e| NLQError::SerializationError(e.to_string()))?;
+                return Ok((encoded, usage));
+            }
+        }
+        let mut texts = Vec::new();
+        for block in result.content {
+            if let ContentBlock::Text { text } = block {
+                texts.push(text);
+            }
+        }
+        Ok((texts.join(""), usage))
+    }
+
+    async fn claude_code_generate(&self, prompt: &str) -> NLQResult<(String, TokenUsage)> {
+        run_claude_code_subprocess(
+            "claude",
+            &[
+                "-p",
+                prompt,
+                "--max-turns",
+                "2",
+                // JSON, so the answer comes with its token counts (#1732); the
+                // plain-text form carried none and every call read as unknown.
+                "--output-format",
+                "json",
+                // Stateless headless execution: do not accumulate session files on every query (#2693).
+                "--no-session-persistence",
+            ],
+            self.cli_timeout,
+        )
+        .await
     }
 
     async fn gemini_chat(
@@ -832,6 +995,93 @@ fn parse_claude_code_output(stdout: &str) -> NLQResult<(String, TokenUsage)> {
     Ok((answer.trim().to_string(), TokenUsage::from_counts(prompt, count("output_tokens"), None)))
 }
 
+fn truncate_diagnostic(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_ERROR_EXCERPT_CHARS {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(MAX_ERROR_EXCERPT_CHARS).collect();
+        format!("{prefix}...")
+    }
+}
+
+/// Extract a concise diagnostic from `claude -p` stdout on non-zero exit:
+/// if stdout is a JSON envelope carrying `"result"` or `"error"`, prefer that
+/// message; otherwise use trimmed stdout directly (#2693).
+fn extract_cli_stdout_diagnostic(stdout: &str) -> String {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(res) = map.get("result").and_then(Value::as_str) {
+            if !res.trim().is_empty() {
+                return truncate_diagnostic(res);
+            }
+        }
+        if let Some(err) = map.get("error") {
+            if let Some(s) = err.as_str() {
+                if !s.trim().is_empty() {
+                    return truncate_diagnostic(s);
+                }
+            } else if let Some(s) = err.get("message").and_then(Value::as_str) {
+                if !s.trim().is_empty() {
+                    return truncate_diagnostic(s);
+                }
+            }
+        }
+    }
+    truncate_diagnostic(trimmed)
+}
+
+async fn run_claude_code_subprocess(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> NLQResult<(String, TokenUsage)> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .env_remove("CLAUDECODE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| NLQError::ApiError(format!("Claude Code CLI error: {e}")))?;
+
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            NLQError::ApiError(format!(
+                "Claude Code CLI timed out after {:.1}s (subprocess killed)",
+                timeout.as_secs_f64()
+            ))
+        })?
+        .map_err(|e| NLQError::ApiError(format!("Claude Code CLI error: {e}")))?;
+
+    if !output.status.success() {
+        let status_desc = match output.status.code() {
+            Some(code) => format!("exit status {code}"),
+            None => format!("{}", output.status),
+        };
+        let stderr = truncate_diagnostic(&String::from_utf8_lossy(&output.stderr));
+        let stdout = extract_cli_stdout_diagnostic(&String::from_utf8_lossy(&output.stdout));
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, false) => format!("stderr: {stderr}; stdout: {stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => "no output on stderr or stdout".to_string(),
+        };
+        return Err(NLQError::ApiError(format!(
+            "Claude Code CLI failed ({status_desc}): {detail}"
+        )));
+    }
+
+    parse_claude_code_output(&String::from_utf8_lossy(&output.stdout))
+}
+
 #[cfg(test)]
 #[path = "client_cov_tests.rs"]
 mod cov_tests;
@@ -915,13 +1165,13 @@ mod tests {
         let config = NLQConfig {
             enabled: true,
             provider: LLMProvider::Anthropic,
-            model: "claude-3".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
             api_key: Some("test-key".to_string()),
             api_base_url: None,
             system_prompt: None,
         };
-        let client = NLQClient::new(&config);
-        assert!(client.is_err());
+        let client = NLQClient::new(&config).expect("Anthropic HTTP client implemented");
+        assert_eq!(client.api_base_url, "https://api.anthropic.com/v1");
     }
 
     #[test]
@@ -968,7 +1218,7 @@ mod tests {
 
     #[test]
     fn test_unimplemented_provider_is_refused_at_construction() {
-        for provider in [LLMProvider::AzureOpenAI, LLMProvider::Anthropic] {
+        for provider in [LLMProvider::AzureOpenAI] {
             let config = NLQConfig {
                 enabled: true,
                 provider: provider.clone(),
