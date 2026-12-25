@@ -112,6 +112,7 @@ async fn cypher(client: &RemoteClient, q: &str) -> samyama_sdk::QueryResult {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let explicit_url = std::env::var("SAMYAMA_URL").is_ok();
     let url = std::env::var("SAMYAMA_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
     println!("UC4-real — AACT link-prediction via SGE @ {url}");
     println!("================================================\n");
@@ -126,12 +127,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
          ORDER BY n DESC LIMIT {}",
         NUM_INTERVENTIONS * 3
     );
-    let r = cypher(&client, &q).await;
+    let r = match client.query_readonly("default", &q).await {
+        Ok(r) => r,
+        Err(e) if !explicit_url => {
+            eprintln!("SKIP: uc4_aact_real needs a running Samyama server at {url} loaded with the AACT KG (set SAMYAMA_URL): {e}");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("Error: query failed against the server: {e}");
+            std::process::exit(1);
+        }
+    };
     let interventions: Vec<(String, i64)> = r.records.iter()
         .map(|row| (as_str(&row[0]), row[1].as_i64().unwrap_or(0)))
         .filter(|(name, n)| !denylist.contains(name.as_str()) && *n >= MIN_TRIALS)
         .take(NUM_INTERVENTIONS)
         .collect();
+    if interventions.is_empty() {
+        eprintln!("SKIP: uc4_aact_real needs the AACT KG (:ClinicalTrial-[:HAS_ARM]->:ArmGroup-[:USES]->:Intervention) loaded at {url}");
+        return Ok(());
+    }
     println!("[probe] {} interventions (≥{MIN_TRIALS} trials each)", interventions.len());
 
     // 2. Candidate conditions — top by trial count.

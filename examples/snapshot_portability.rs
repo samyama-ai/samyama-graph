@@ -177,6 +177,10 @@ fn fixture() -> GraphStore {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: snapshot_portability needs --write <snap> or --verify <snap> --against <wrote.json>");
+        return;
+    }
     let flag = |n: &str| -> Option<String> {
         args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned()
     };

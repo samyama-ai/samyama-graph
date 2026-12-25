@@ -145,6 +145,7 @@ fn as_f(v: &serde_json::Value) -> f64 {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let explicit_url = std::env::var("SAMYAMA_URL").is_ok();
     let url = std::env::var("SAMYAMA_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
     println!("UC1-real — Trial Site Selection on live AACT @ {url}");
     println!("=====================================================\n");
@@ -158,11 +159,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
          ORDER BY trials DESC LIMIT {}",
         NUM_SITES
     );
-    let r = client.query_readonly("default", &q).await?;
+    let r = match client.query_readonly("default", &q).await {
+        Ok(r) => r,
+        Err(e) if !explicit_url => {
+            eprintln!("SKIP: uc1_aact_real needs a running Samyama server at {url} loaded with the AACT KG (set SAMYAMA_URL): {e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let site_rows: Vec<(String, String, i64)> = r.records.iter()
         .map(|row| (as_str(&row[0]), as_str(&row[1]), row[2].as_i64().unwrap_or(0)))
         .filter(|(f, _, _)| !f.is_empty())
         .collect();
+    if site_rows.is_empty() {
+        eprintln!("SKIP: uc1_aact_real needs the AACT KG (:ClinicalTrial-[:CONDUCTED_AT]->:Site) loaded at {url}");
+        return Ok(());
+    }
     println!("[probe] {} sites by trial activity", site_rows.len());
 
     // 2. For each selected site, sum up enrolment across trials (it's a

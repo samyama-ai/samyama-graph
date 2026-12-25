@@ -87,8 +87,11 @@ jobs:
           path: ${{ runner.temp }}/sweep/results/
           retention-days: 30
 
-      - name: Upload logs on failure
-        if: failure()
+      - name: Upload logs
+        # Always upload stage logs (#2187): skip reasons and per-item diagnostics
+        # live in sweep/logs/, and an unexplained SKIP or classification drift on
+        # a green run cannot be audited if logs are discarded on success.
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sweep-logs-${{ matrix.stage }}

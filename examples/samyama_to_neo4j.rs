@@ -14,6 +14,10 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: samyama_to_neo4j needs <snapshot.sgsnap> <output_dir> [id_offset]");
+        return Ok(());
+    }
     if args.len() < 3 {
         eprintln!("usage: {} <snapshot.sgsnap> <output_dir> [id_offset]", args[0]);
         eprintln!("  id_offset (u64): added to every NodeId — use to merge multiple snapshots");

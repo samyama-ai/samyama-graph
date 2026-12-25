@@ -163,7 +163,20 @@ async fn phase(url: Arc<str>, clients: usize, seconds: f64, only: Option<usize>,
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let explicit_port = arg(&args, "--port").is_some();
     let port = arg(&args, "--port").unwrap_or_else(|| "18080".into());
+    if let Ok(addr) = format!("127.0.0.1:{port}").parse::<std::net::SocketAddr>() {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_err() {
+            if !explicit_port {
+                eprintln!(
+                    "SKIP: read_concurrency needs a running Samyama HTTP server on 127.0.0.1:{port} (or pass --port PORT)"
+                );
+                return;
+            }
+            eprintln!("cannot connect to Samyama HTTP server on 127.0.0.1:{port}");
+            std::process::exit(1);
+        }
+    }
     let seconds: f64 = arg(&args, "--seconds").and_then(|v| v.parse().ok()).unwrap_or(10.0);
     let clients: Vec<usize> = arg(&args, "--clients")
         .unwrap_or_else(|| "1,16,64".into())

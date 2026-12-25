@@ -84,6 +84,10 @@ fn show(store: &GraphStore, id: &str, q: &str) {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: bi_timeout_probe needs --data-dir <LDBC extract>");
+        return Ok(());
+    }
     let dir = PathBuf::from(
         args.iter().position(|a| a == "--data-dir").and_then(|i| args.get(i + 1))
             .ok_or("--data-dir <extract> required")?,

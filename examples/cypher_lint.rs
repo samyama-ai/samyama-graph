@@ -61,6 +61,10 @@ fn statements(src: &str) -> Vec<(usize, String)> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!("SKIP: cypher_lint needs one or more Cypher FILE arguments");
+        return;
+    }
     let quiet = args.iter().any(|a| a == "--quiet");
     // A file with nothing to check is not a file that passed. Three KG schema
     // files are legitimately all-comment prose, so this is a report rather than

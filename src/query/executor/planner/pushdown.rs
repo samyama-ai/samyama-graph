@@ -376,9 +376,36 @@ impl QueryPlanner {
         }
         let node_var = Self::vector_node_var(call);
         let only_node: HashSet<String> = std::iter::once(node_var.clone()).collect();
+        let mut outer_vars: HashSet<String> = only_node.clone();
+        for item in &call.yield_items {
+            outer_vars.insert(item.alias.clone().unwrap_or_else(|| item.name.clone()));
+        }
+        for mc in &query.match_clauses {
+            for p in &mc.pattern.paths {
+                outer_vars.extend(p.start.variable.iter().cloned());
+                for seg in &p.segments {
+                    outer_vars.extend(seg.node.variable.iter().cloned());
+                    outer_vars.extend(seg.edge.variable.iter().cloned());
+                }
+            }
+        }
         let vars_of = |e: &Expression| {
             let mut vars = HashSet::new();
             Self::collect_expression_variables(e, &mut vars);
+            if let Expression::ExistsSubquery { pattern, body: None, .. } = e {
+                for p in &pattern.paths {
+                    for v in p
+                        .start
+                        .variable
+                        .iter()
+                        .chain(p.segments.iter().flat_map(|s| s.node.variable.iter().chain(s.edge.variable.iter())))
+                    {
+                        if !outer_vars.contains(v) {
+                            vars.remove(v);
+                        }
+                    }
+                }
+            }
             vars
         };
         let conjuncts: Vec<Expression> = query
@@ -412,10 +439,11 @@ impl QueryPlanner {
 
     /// The one MATCH clause after a vector search as an `EXISTS` on the
     /// yielded node (#2256), with the WHERE conjuncts that name only the
-    /// clause's own variables. `None` when the clause names nothing but the
-    /// node, or has a shape an `EXISTS` does not evaluate the same way: a
-    /// path variable, a shortest-path form, or a written restrictor or
-    /// selector.
+    /// clause's own variables (and `node_var`). `None` when the clause names
+    /// nothing beyond the node itself, does not constrain `node_var` either in
+    /// its pattern or through a WHERE conjunct, or has a shape an `EXISTS`
+    /// does not evaluate the same way: a path variable, a shortest-path form,
+    /// or a written restrictor or selector.
     pub(super) fn vector_seed_reach(
         mc: &MatchClause,
         node_var: &str,
@@ -449,21 +477,31 @@ impl QueryPlanner {
             }
         }
         let has_segments = mc.pattern.paths.iter().any(|p| !p.segments.is_empty());
-        if !pattern_vars.contains(node_var) || (pattern_vars.len() == 1 && !has_segments) {
+        if pattern_vars.contains(node_var) && pattern_vars.len() == 1 && !has_segments {
             return None;
         }
-        let local = conjuncts
+        let only_node: HashSet<String> = std::iter::once(node_var.to_string()).collect();
+        let mut scope_vars = pattern_vars.clone();
+        scope_vars.insert(node_var.to_string());
+        let local_terms: Vec<Expression> = conjuncts
             .iter()
             .filter(|c| {
                 let vars = vars_of(c);
-                !vars.is_empty() && vars.is_subset(&pattern_vars)
+                !vars.is_empty() && vars != only_node && vars.is_subset(&scope_vars)
             })
             .cloned()
-            .reduce(|left, right| Expression::Binary {
-                left: Box::new(left),
-                op: BinaryOp::And,
-                right: Box::new(right),
-            });
+            .collect();
+        if !pattern_vars.contains(node_var)
+            && (pattern_vars.is_empty()
+                || !local_terms.iter().any(|c| vars_of(c).contains(node_var)))
+        {
+            return None;
+        }
+        let local = local_terms.into_iter().reduce(|left, right| Expression::Binary {
+            left: Box::new(left),
+            op: BinaryOp::And,
+            right: Box::new(right),
+        });
         Some(Expression::ExistsSubquery {
             pattern: mc.pattern.clone(),
             where_clause: local.map(|predicate| Box::new(WhereClause { predicate })),
