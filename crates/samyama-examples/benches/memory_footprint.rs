@@ -561,6 +561,9 @@ fn main() {
     if let Some(dir) = arg("--ldbc-data") {
         return measure_real_dataset(std::path::Path::new(&dir), arg("--json"));
     }
+    if args.iter().any(|a| a == "--categorical") {
+        return measure_categorical_fixture(scale, avg_degree, arg("--json"));
+    }
 
     println!(
         "Memory footprint — {scale} nodes, target degree {avg_degree}{}",
@@ -829,4 +832,128 @@ fn main() {
     // Keep the store alive to here so nothing is freed before measurement.
     drop(store);
     let _ = build; // the shared fixture builder is kept for future LDBC wiring
+}
+
+/// Categorical-heavy node + edge string fixture (#2417): compares adaptive
+/// dictionary encoding against unpooled `StringData::Plain` columns in the same
+/// binary under the counting global allocator and Linux RSS.
+fn measure_categorical_fixture(scale: usize, avg_degree: usize, json_out: Option<String>) {
+    use samyama::graph::PropertyValue;
+
+    const GENDERS: &[&str] = &["MALE", "FEMALE", "NON_BINARY"];
+    const BROWSERS: &[&str] = &["Chrome", "Firefox", "Safari", "Edge", "Opera", "Brave"];
+    const COUNTRIES: &[&str] = &[
+        "India", "United States", "Germany", "Japan", "Brazil", "United Kingdom",
+        "France", "Canada", "Australia", "Singapore", "Netherlands", "Sweden",
+        "Spain", "Italy", "South Korea", "Mexico",
+    ];
+    const ROLES: &[&str] = &["AUTHOR", "REVIEWER", "MAINTAINER", "CONTRIBUTOR"];
+    const SOURCES: &[&str] = &["ChEMBL", "DrugBank", "Reactome", "OpenTargets", "CIViC", "ClinVar"];
+
+    let base_heap = live_heap();
+    let base_calls = alloc_calls();
+    let base_rss = rss();
+
+    let mut store = GraphStore::new();
+    let mut node_ids = Vec::with_capacity(scale);
+    for i in 0..scale {
+        let id = store.create_node_stub("Person");
+        store.set_column_property(
+            id,
+            "gender",
+            PropertyValue::String(GENDERS[i % GENDERS.len()].to_string()),
+        );
+        store.set_column_property(
+            id,
+            "browserUsed",
+            PropertyValue::String(BROWSERS[(i * 7) % BROWSERS.len()].to_string()),
+        );
+        store.set_column_property(
+            id,
+            "country",
+            PropertyValue::String(COUNTRIES[(i * 13) % COUNTRIES.len()].to_string()),
+        );
+        store.set_column_property(
+            id,
+            "handle",
+            PropertyValue::String(format!("user-{i:08}")),
+        );
+        node_ids.push(id);
+    }
+
+    let mut edges = 0usize;
+    for (i, &src) in node_ids.iter().enumerate() {
+        for d in 0..avg_degree {
+            let tgt = node_ids[(i * 7 + d * 31 + 1) % scale];
+            if let Ok(eid) = store.create_edge_stub(src, tgt, "INTERACTS") {
+                let _ = store.set_edge_property(
+                    eid,
+                    "role",
+                    PropertyValue::String(ROLES[(i + d) % ROLES.len()].to_string()),
+                );
+                let _ = store.set_edge_property(
+                    eid,
+                    "source_db",
+                    PropertyValue::String(SOURCES[(i * 3 + d) % SOURCES.len()].to_string()),
+                );
+                edges += 1;
+            }
+        }
+    }
+    store.finish_bulk_load();
+
+    let dict_heap = live_heap().saturating_sub(base_heap);
+    let dict_calls = alloc_calls().saturating_sub(base_calls);
+    let dict_rss = rss().zip(base_rss).map(|(f, b)| f.saturating_sub(b) as i64).unwrap_or(-1);
+    let node_col_bytes = store.node_columns.heap_bytes();
+    let edge_col_bytes = store.edge_columns.heap_bytes();
+
+    // Unpooled baseline for the five categorical columns (3 node + 2 edge).
+    let unpooled_cat_bytes: usize = (0..scale)
+        .map(|i| {
+            3 * 24
+                + GENDERS[i % GENDERS.len()].len()
+                + BROWSERS[(i * 7) % BROWSERS.len()].len()
+                + COUNTRIES[(i * 13) % COUNTRIES.len()].len()
+        })
+        .sum::<usize>()
+        + (0..edges)
+            .map(|e| {
+                2 * 24
+                    + ROLES[e % ROLES.len()].len()
+                    + SOURCES[(e * 3) % SOURCES.len()].len()
+            })
+            .sum::<usize>();
+    let dict_cat_bytes: usize = ["gender", "browserUsed", "country"]
+        .iter()
+        .filter_map(|k| store.node_columns.get_column(k).map(|c| c.heap_bytes()))
+        .sum::<usize>()
+        + ["role", "source_db"]
+            .iter()
+            .filter_map(|k| store.edge_columns.get_column(k).map(|c| c.heap_bytes()))
+            .sum::<usize>();
+
+    println!("Categorical string footprint (#2417) — {scale} nodes, {edges} edges");
+    println!("{}", "-".repeat(78));
+    println!("live heap bytes:              {dict_heap}");
+    println!("allocator calls:              {dict_calls}");
+    println!("node_columns.heap_bytes():    {node_col_bytes}");
+    println!("edge_columns.heap_bytes():    {edge_col_bytes}");
+    println!("5 categorical columns (dict): {dict_cat_bytes} B");
+    println!("5 categorical columns (raw):  {unpooled_cat_bytes} B");
+    println!(
+        "categorical column savings:   {:.1}%",
+        100.0 * (1.0 - dict_cat_bytes as f64 / unpooled_cat_bytes.max(1) as f64)
+    );
+    if dict_rss >= 0 {
+        println!("RSS delta:                    {dict_rss} B");
+    }
+
+    if let Some(path) = json_out {
+        let doc = format!(
+            "{{\n  \"nodes\": {scale},\n  \"edges\": {edges},\n  \"live_heap_bytes\": {dict_heap},\n  \"rss_delta_bytes\": {dict_rss},\n  \"node_columns_bytes\": {node_col_bytes},\n  \"edge_columns_bytes\": {edge_col_bytes},\n  \"categorical_dict_bytes\": {dict_cat_bytes},\n  \"categorical_unpooled_bytes\": {unpooled_cat_bytes}\n}}\n"
+        );
+        let _ = std::fs::write(path, doc);
+    }
+    drop(store);
 }
