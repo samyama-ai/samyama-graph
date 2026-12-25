@@ -1016,6 +1016,30 @@ impl QueryPlanner {
             query
         };
         Self::reject_unevaluated_property_exprs(query)?;
+        let cross_paradigm_diag = {
+            let (graph_native, forced) = {
+                let f = self.forcing.lock().unwrap();
+                (f.graph_native.unwrap_or(self.config.graph_native), f.plan)
+            };
+            if graph_native && self.subgraph.is_none() {
+                if let Some(spec) =
+                    crate::query::executor::cross_paradigm::extract_from_cypher_query(query, store)
+                {
+                    let (diag, count) =
+                        crate::query::executor::cross_paradigm::build_cross_paradigm_diagnostics(
+                            &spec, store, forced,
+                        )?;
+                    Some((diag, count, forced))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if cross_paradigm_diag.is_some() {
+            self.forcing.lock().unwrap().plan = None;
+        }
         let mut plan = if query.needs_clause_pipeline {
             self.plan_clause_pipeline(query, store)?
         } else {
@@ -1025,6 +1049,14 @@ impl QueryPlanner {
             // `RETURN DISTINCT p.city LIMIT 3` returned one row (#522).
             self.plan_inner(query, store)?
         };
+        if let Some((diag, count, saved_forced)) = cross_paradigm_diag {
+            self.forcing.lock().unwrap().plan = saved_forced;
+            plan.candidates_evaluated = diag.candidates_evaluated;
+            plan.chosen_plan_cost = diag.chosen_plan_cost;
+            plan.candidate_costs = diag.candidate_costs.clone();
+            PLAN_DIAGNOSTICS.with(|d| *d.borrow_mut() = Some(diag));
+            FORCEABLE_PLANS.with(|f| f.set(Some(count)));
+        }
         // Last, on the finished tree: every rewrite above may still be looking
         // for a `Filter` over a scan (#1615).
         crate::query::executor::operator::fuse_scan_filters(&mut plan.root);
