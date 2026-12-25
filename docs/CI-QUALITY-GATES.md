@@ -9,7 +9,7 @@ fall behind `ci.yml` in that respect.
 | Job | What it measures | Blocks? |
 |---|---|---|
 | `test` | The workspace suite under `cargo nextest run --profile ci`, then `cargo test --doc` | **blocks** |
-| `platforms` | The same on macOS and Windows | **blocks** (runs on PRs into `main`, and when `ci.yml` changes) |
+| `platforms` | The same on macOS and Windows | **blocks** (runs on PRs into `main`, on PRs into `dev` that touch a platform-sensitive path -- persistence, snapshots, the storage layer, the vector files, the manifests -- and when `ci.yml` changes. Not in the merge queue: GitHub-hosted macOS arm64 is often unavailable, and a runner that is never assigned must not evict a pull request that passed, #2698) |
 | `semver` | `cargo-semver-checks` on samyama-sdk, samyama-graph-algorithms, samyama-optimization, samyama-gpu (default features; the `gpu`/`cuda`-gated API is not compared) against the base commit, as a minor release | **blocks**, unless the PR has the `breaking-change` label |
 | `openapi-breaking` | `oasdiff breaking` on `openapi/openapi.yaml` against the base commit's copy | **blocks**, unless the PR has the `breaking-change` label |
 | `coverage` | Diff coverage: the share of changed lines any test executes (`cargo llvm-cov nextest` + diff-cover) | reports, in the job summary |

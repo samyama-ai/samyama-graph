@@ -1,0 +1,98 @@
+# Re-run a CI run that failed only because GitHub never gave it a macOS
+# runner (#2698).
+#
+# GitHub-hosted macOS arm64 capacity is short. When a `platforms (macos-15)`
+# job is never assigned, GitHub ends it as `cancelled` having run **no steps**
+# and annotates it "The job was not acquired by Runner of type hosted even
+# after multiple attempts". `ci-ok` sees `platforms: abandoned`, refuses -- as
+# it should, because a suite that did not run has not passed -- and the whole
+# run reads as a failure that has nothing to do with the code.
+#
+# That is a false red on a pull request, and a person who sees enough of them
+# stops reading the check. So this re-runs it once, and only in that exact
+# shape.
+#
+# ## Why a whole re-run and not just the one job
+#
+# `POST /actions/jobs/{id}/rerun` is the precise tool, but what GitHub does
+# with a *cancelled* job's dependents is not documented, and a re-run that
+# brings macOS back without re-running `ci-ok` would leave the run red anyway.
+# A full re-run has semantics that are certain. It costs a second pass over
+# the suite, which is the cheaper mistake.
+#
+# ## What stops it looping
+#
+# `run_attempt` must be 1: one extra attempt, never a third. If macOS is
+# unavailable twice in a row the run stays red and a person decides.
+#
+# ## Note on where this has to live
+#
+# `workflow_run` only fires for the copy of this file on the **default
+# branch** (`main`). Until this reaches main through a promote it does
+# nothing, including for the pull request that adds it.
+name: rerun unacquired
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: re-run a run that never got a macOS runner
+    # A first attempt that failed. Anything else is not ours to touch.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Re-run, but only if an unacquired platform runner is the only thing wrong
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+
+          jobs=$(gh api --paginate \
+            "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | {name, conclusion, steps: (.steps | length)}' \
+            | jq -s '.')
+
+          # The shape: a cancelled platforms job that ran no steps at all. A
+          # cancelled job that *did* run steps was stopped by something else
+          # and must not be retried on this reasoning.
+          unacquired=$(printf '%s' "$jobs" | jq -r '
+            [ .[]
+              | select(.name | startswith("platforms ("))
+              | select(.conclusion == "cancelled" and .steps == 0)
+              | .name
+            ] | join(", ")')
+
+          if [ -z "$unacquired" ]; then
+            echo "no unacquired platform job; leaving run $RUN_ID alone"
+            exit 0
+          fi
+
+          # Every other job must have succeeded or been skipped. `ci-ok` is
+          # expected to have failed -- it is the job that reports the
+          # abandonment -- so it is not counted against the run.
+          others=$(printf '%s' "$jobs" | jq -r '
+            [ .[]
+              | select((.name | startswith("platforms (")) | not)
+              | select(.name != "ci-ok")
+              | select(.conclusion != "success" and .conclusion != "skipped")
+              | "\(.name)=\(.conclusion)"
+            ] | join(", ")')
+
+          if [ -n "$others" ]; then
+            echo "something else failed too, so this is not just a missing runner: $others"
+            exit 0
+          fi
+
+          echo "::notice::re-running run $RUN_ID: $unacquired was never assigned a runner"
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun"

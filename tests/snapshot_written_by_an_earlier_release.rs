@@ -13,8 +13,11 @@
 //! compares against what the old engine saw, not against what this one expects.
 //! Nothing in the directory is edited by hand.
 //!
-//! The fixtures were written on x86-64. CI runs this on x86-64 and aarch64,
-//! so the aarch64 run is also a cross-architecture read of an older file.
+//! v1.10.0 to v1.14.0 were written on x86-64 Linux, v1.15.0 to v1.20.0 on
+//! x86-64 macOS (each JSON records its own `arch` and `os`). CI runs this on
+//! x86-64 and aarch64 Linux, so the aarch64 run is also a cross-architecture
+//! read of every older file. The `snapshot-portability-read` job also loads each
+//! one in its own named step (#1621).
 //!
 //! To add the next release: build its tag, then run
 //!
@@ -50,7 +53,10 @@ const COMPARED: [&str; 6] = [
 
 /// Every release since the example's fixture stopped changing. A file that
 /// goes missing should fail loudly, not shrink the test.
-const RELEASES: [&str; 5] = ["v1.10.0", "v1.11.0", "v1.12.0", "v1.13.0", "v1.14.0"];
+const RELEASES: [&str; 11] = [
+    "v1.10.0", "v1.11.0", "v1.12.0", "v1.13.0", "v1.14.0", "v1.15.0", "v1.16.0", "v1.17.0",
+    "v1.18.0", "v1.19.0", "v1.20.0",
+];
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/snapshots-by-release")

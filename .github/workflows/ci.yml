@@ -94,11 +94,26 @@ jobs:
       # A fourth: does this run need the macOS ARM64 and Windows legs? HW-16
       # asks for every release to be tested on four platforms (#1696). Releases
       # are cut from main, so every pull request into main and every push to it
-      # runs them, and the `ci-ok` that main requires waits for them. A pull
-      # request into dev does not: a Windows leg roughly doubles the wall clock,
-      # and dev reaches main only through a pull request that runs it anyway.
+      # runs them, and the `ci-ok` that main requires waits for them.
+      #
+      # A pull request into dev runs them only when it touches a surface where
+      # the platforms can actually differ (`PLATFORM_PATHS` below) -- file I/O,
+      # persistence, the storage layer, the build. A Windows leg roughly
+      # doubles the wall clock, so running it on every dev pull request would
+      # cost that on all of them to learn something about a quarter of them.
       # Editing this file runs them too, so a change to the job is tested by
       # the pull request that makes it.
+      #
+      # The merge queue does NOT run them, and that is deliberate (#2698). The
+      # queue inherited them from the "not a pull request" branch below, which
+      # exists for pushes to main; it meant the queue was the first and only
+      # place macOS ran for a dev pull request. GitHub-hosted macOS arm64
+      # capacity is short enough that the job is often never assigned a runner
+      # at all -- 14 of 20 merge-group runs over three days ended with
+      # `platforms (macos-15)` abandoned having run no steps, each one throwing
+      # a passing pull request out of the queue for a reason that had nothing
+      # to do with it. Measuring the platforms on the pull request, where a
+      # failure reaches whoever can fix it, is both earlier and cheaper.
       platforms: ${{ steps.filter.outputs.platforms }}
       # Two more, for the workflows folded in here. Both were separate
       # PR-triggered workflows, so a pull request started three workflows where
@@ -150,9 +165,20 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
             echo "docs=true" >> "$GITHUB_OUTPUT"
-            echo "platforms=true" >> "$GITHUB_OUTPUT"
             echo "catalogs=true" >> "$GITHUB_OUTPUT"
             echo "sortcost=true" >> "$GITHUB_OUTPUT"
+            # The one exception to "the full suite": the merge queue does not
+            # run the platform legs. The pull request already ran them if it
+            # touched anything they can tell apart, and an unassignable macOS
+            # runner must not be able to evict a pull request that passed
+            # (#2698). A push to main still runs them -- that is the release
+            # path, and HW-16 asks for it.
+            if [ "$EVENT" = "merge_group" ]; then
+              echo "the merge queue does not run the macOS and Windows legs"
+              echo "platforms=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "platforms=true" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
 
@@ -237,13 +263,46 @@ jobs:
           fi
           echo "docs=$DOCS" >> "$GITHUB_OUTPUT"
 
-          # macOS ARM64 and Windows: on the way to a release, or when this file
-          # changes. Skipped with the rest when no code is touched.
+          # macOS ARM64 and Windows: on the way to a release, when this file
+          # changes, or when the diff touches a surface the platforms can tell
+          # apart. Skipped with the rest when no code is touched.
+          #
+          # What belongs here is what actually differs between the three
+          # operating systems: how files are opened, flushed and renamed, how
+          # a mapping behaves, path handling, and what the build links. A
+          # Cypher planner change cannot fail on macOS alone; a change to
+          # `sync_all` can, and did -- `File::open().sync_all()` is error 5 on
+          # Windows, which reached dev untested because the legs ran nowhere a
+          # dev pull request could see them (#2698).
+          #
+          # Deliberately broader than it needs to be. A path that is here and
+          # did not need to be costs a slow run; a path that is missing costs a
+          # regression found at the release boundary, which is the failure this
+          # is meant to stop.
+          # Derived from where the platform-sensitive calls actually are:
+          # `grep -rl 'sync_all\|sync_data\|Mmap' src crates`, plus the
+          # storage engine and the manifests, because a dependency bump can
+          # break one platform's build on its own.
+          PLATFORM_PATHS='(^src/persistence/|^src/snapshot/|^src/graph/storage/|^src/vector/|^src/export/|^src/convert/|^src/failpoints\.rs$|^src/auth/grant\.rs$|^src/agent/memory_dir\.rs$|^src/agent/lifetime\.rs$|^src/main\.rs$|^Cargo\.toml$|^Cargo\.lock$|^crates/samyama-cli/src/export\.rs$)'
+
           PLATFORMS=false
           if [ "$CODE" = "true" ] && [ "${BASE_REF:-}" = "main" ]; then
             echo "a pull request into main: the macOS and Windows legs run"
             PLATFORMS=true
-          else
+          elif [ "$CODE" = "true" ]; then
+            # One path per `grep`, as the conformance filter above does, and
+            # for the same reason the loop below spells out: a single `grep -q`
+            # over the whole list fails open once the list outgrows the pipe
+            # buffer.
+            for f in $CHANGED; do
+              if printf '%s' "$f" | grep -qE "$PLATFORM_PATHS"; then
+                echo "touches a platform-sensitive surface: $f"
+                PLATFORMS=true
+                break
+              fi
+            done
+          fi
+          if [ "$PLATFORMS" = "false" ]; then
             # Deliberately a loop and a string comparison, not
             # `printf '%s\n' $CHANGED | grep -qx`. `grep -q` exits on its first
             # match, and under `pipefail` the printf it orphans exits 141, which
@@ -262,7 +321,7 @@ jobs:
             done
           fi
           if [ "$PLATFORMS" = "false" ]; then
-            echo "not a pull request into main; the macOS and Windows legs will be skipped"
+            echo "no platform-sensitive surface touched; the macOS and Windows legs will be skipped"
           fi
           echo "platforms=$PLATFORMS" >> "$GITHUB_OUTPUT"
           # The KG catalogs, folded in from `kg-catalogs.yml`. These are the
@@ -1051,8 +1110,10 @@ jobs:
           if-no-files-found: warn
 
   # PERF-18 (#2207): retired-instruction counts of five hot loops under
-  # Valgrind, which -- unlike wall-clock time on a shared runner -- repeat to
-  # within ~0.3%. Fails on growth over 3% against benches/instruction_counts.json.
+  # Valgrind, which -- unlike wall-clock time on a shared runner -- repeat
+  # exactly once the bench pins std's HashMap seed and rayon's thread count. Fails on growth over 3%
+  # against benches/instruction_counts.json, and on any count that moves more
+  # than 0.2% between two runs of the same build in this job.
   # The toolchain is pinned because a new rustc moves the counts on its own;
   # bumping it means re-running scripts/check_instruction_counts.py --update.
   instruction-counts:
@@ -1078,8 +1139,16 @@ jobs:
 
       - name: PERF-18
         run: |
+          grep -m1 'model name' /proc/cpuinfo
           cargo bench --locked --bench instruction_counts -- --save-summary=json
-          python3 scripts/check_instruction_counts.py
+          python3 scripts/check_instruction_counts.py --save-run "$RUNNER_TEMP/run1.json"
+
+      # The same build again: the count of every benchmark must repeat to
+      # within run_to_run_pct (0.2%), or the 3% gate above is measuring noise.
+      - name: PERF-18 run-to-run variance
+        run: |
+          cargo bench --locked --bench instruction_counts -- --save-summary=json
+          python3 scripts/check_instruction_counts.py --repeat-of "$RUNNER_TEMP/run1.json"
 
 
   # The two release platforms the `test` matrix does not cover (HW-16, #1696).
@@ -1312,7 +1381,10 @@ jobs:
         # each inside the function that needs it -- but without them installed
         # here the Arrow helper's suite `importorskip`s itself and reports as
         # passed while asserting nothing (#1097).
-        run: pip install pytest fastmcp pyyaml pyarrow pandas
+        # langchain-core and llama-index-core are not SDK dependencies either
+        # (extras), but the adapters' wiring suite imports them, and is not
+        # allowed to skip itself when they are missing.
+        run: pip install pytest fastmcp pyyaml pyarrow pandas langchain-core llama-index-core
       - name: python -- tests
         id: py_tests
         continue-on-error: true
@@ -1330,7 +1402,9 @@ jobs:
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
             tests/test_samyama_mcp_launcher.py \
-            tests/test_arrow_helper.py
+            tests/test_arrow_helper.py \
+            tests/test_integrations_cypher.py \
+            tests/test_integrations_wiring.py
 
       - name: SDKS -- every step above ran, and every one of them passed
         # The only step that fails this job. See the comment on the job.
@@ -1445,6 +1519,26 @@ jobs:
           set -euo pipefail
           cargo run --release --example snapshot_portability -- \
             --verify snap.sgsnap --against wrote.json
+      # KG-11 / AI-18 (#1621): the step above writes and reads with one build,
+      # which says nothing about versions. This loads the snapshot each earlier
+      # release wrote (v1.10.0 onward, one per tag, in
+      # tests/fixtures/snapshots-by-release/) and compares it with what that
+      # release recorded. `cargo test` runs the same files; this step names
+      # them, so a release whose file stops loading is its own red line.
+      - name: Load the snapshot every earlier release wrote
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fixtures=(tests/fixtures/snapshots-by-release/v*.sgsnap)
+          if [ ${#fixtures[@]} -eq 0 ]; then
+            echo "no earlier-release snapshots found" >&2
+            exit 1
+          fi
+          for snap in "${fixtures[@]}"; do
+            echo "== ${snap}"
+            cargo run --release --example snapshot_portability -- \
+              --verify "$snap" --against "${snap%.sgsnap}.json"
+          done
 
   # What this job asserts, and what it does not.
   #
@@ -2450,6 +2544,33 @@ jobs:
     permissions:
       contents: read
 
+  secrets:
+    # SEC-GITLEAKS (#2209, REL-12). Every pull request, whatever it touches: a
+    # key pasted into a README is as public as one in src/. The whole history
+    # is scanned, because a secret added and then removed is still published.
+    name: secrets (gitleaks over the git history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: SEC-GITLEAKS
+        # Pinned and checksummed: another version has other rules, and the
+        # verdict would move without a change here.
+        env:
+          GITLEAKS_VERSION: 8.21.2
+          GITLEAKS_SHA256: 5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${tarball}"
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum -c -
+          tar xzf "$tarball" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/check_gitleaks.py --gitleaks "$RUNNER_TEMP/gitleaks"
+
   ci-ok:
     name: ci-ok
     # always() is load-bearing. Without it a failed dependency SKIPS this job, and
@@ -2478,6 +2599,7 @@ jobs:
       - tls-scan
       - semver
       - openapi-breaking
+      - secrets
     runs-on: ubuntu-24.04
     steps:
       - name: Every suite either succeeded or was skipped

@@ -5,7 +5,7 @@
 //! | Call | Yields | Writes |
 //! |---|---|---|
 //! | `agent.memory.remember(session_id, episode, entities, relations, embedding)` | `episode_id, superseded_edges` | yes |
-//! | `agent.memory.recall(query_text, query_embedding, session_filter, temporal_as_of, k, max_hops)` | `node, score, memory_tier, provenance_episode` | no |
+//! | `agent.memory.recall(query_text, query_embedding, session_filter, temporal_as_of, k, max_hops, scope)` | `node, score, memory_tier, provenance_episode` | no |
 //! | `agent.memory.record_decision(session_id, parent_step_id, action, rationale, evidence_node_ids, outcome)` | `decision_node_id, trace_id` | yes |
 //! | `agent.memory.inspect_trace(trace_id)` | `step_order, decision_node, retrieved_context_nodes, tool_calls, causal_edges` | no |
 //! | `agent.memory.consolidate(session_filter, min_support, min_reward, dry_run, options)` | `run_id, dry_run, consolidated_episodes, new_semantic_facts, updated_semantic_facts, new_procedural_rules, updated_procedural_rules, remaining_episodes` | yes |
@@ -19,7 +19,8 @@
 //! `agent_memory/archive/` and put on the returned node.
 //!
 //! - `episode` is the content as a string, or a map with `content` and any of
-//!   `agent_id`, `user_id`, `namespace`, `observed_at`, and for
+//!   `agent_id`, `user_id`, `namespace`, `visibility` (`private`, `session`,
+//!   `user` or `shared`, #2133), `observed_at`, and for
 //!   consolidation (#2132) `task`, `tools` (the tool names called, in order),
 //!   `reward` (0 to 1) and `latency_ms`.
 //! - `entities` is a list of names, or of maps with `name` and any of `kind`
@@ -148,7 +149,7 @@ impl MemoryProcedure {
     fn max_args(self) -> usize {
         match self {
             Self::Remember => 5,
-            Self::Recall => 6,
+            Self::Recall => 7,
             Self::RecordDecision => 7,
             Self::InspectTrace => 1,
             Self::Consolidate => 5,
@@ -348,12 +349,15 @@ const EPISODE_KEYS: &[&str] = &[
     "agent_id",
     "user_id",
     "namespace",
+    "visibility",
     "observed_at",
     "task",
     "tools",
     "reward",
     "latency_ms",
 ];
+/// The reader's keys a scoped `recall` takes (#2133).
+const SCOPE_KEYS: &[&str] = &["agent_id", "session_id", "user_id", "namespace"];
 const CONSOLIDATE_OPTION_KEYS: &[&str] = &[
     "namespace",
     "min_sources",
@@ -474,6 +478,14 @@ impl MemoryOperator {
                 episode.agent_id = field("agent_id").string()?;
                 episode.user_id = field("user_id").string()?;
                 episode.namespace = field("namespace").string()?;
+                let visibility = field("visibility");
+                episode.visibility = visibility
+                    .string()?
+                    .map(|v| {
+                        smriti::Visibility::parse(&v)
+                            .map_err(|_| visibility.bad("private, session, user or shared"))
+                    })
+                    .transpose()?;
                 episode.observed_at = field("observed_at").millis()?;
                 episode.task = field("task").string()?;
                 let tools = field("tools");
@@ -556,8 +568,25 @@ impl MemoryOperator {
                 "temporal_as_of",
                 "k",
                 "max_hops",
+                "scope",
             ],
         )?;
+        let scope = if a[6].value.is_null() {
+            None
+        } else {
+            let entries = a[6].map(SCOPE_KEYS)?;
+            let field = |key: &'static str| Arg {
+                call: self.procedure.name(),
+                what: key,
+                value: entries.get(key).cloned().unwrap_or(Value::Null),
+            };
+            Some(smriti::MemoryScope {
+                agent_id: field("agent_id").string()?,
+                session_id: field("session_id").string()?,
+                user_id: field("user_id").string()?,
+                namespace: field("namespace").string()?,
+            })
+        };
         let sessions = match &a[2].value {
             v if v.is_null() => None,
             Value::Property(PropertyValue::String(s)) => Some(vec![s.clone()]),
@@ -580,6 +609,7 @@ impl MemoryOperator {
             k: a[4].non_negative()?.unwrap_or(defaults.k),
             max_hops: a[5].non_negative()?.unwrap_or(defaults.max_hops),
             include_consolidated: defaults.include_consolidated,
+            scope,
         })
     }
 
