@@ -23,6 +23,7 @@
 
 use std::collections::HashSet;
 
+use super::extraction::labels as extraction;
 use super::smriti::labels as smriti;
 use crate::graph::{GraphStore, Label, Node, NodeId};
 
@@ -32,18 +33,13 @@ pub const AGENT_DECISION: &str = "AgentDecision";
 pub const AGENT_QUESTION: &str = "AgentQuestion";
 /// A tool the plan executor called (formerly `Tool`).
 pub const AGENT_TOOL: &str = "AgentTool";
-/// Extraction telemetry `graphrag-rs` writes: one extraction attempt.
-pub const EXTRACTION_ATTEMPT: &str = "ExtractionAttempt";
-/// Extraction telemetry: the source an extraction read.
-pub const EXTRACTION_SOURCE: &str = "ExtractionSource";
-/// Extraction telemetry: a verified extraction kept as a demonstration.
-pub const VERIFIED_EXTRACTION_DEMO: &str = "VerifiedExtractionDemo";
 
 /// Every label that marks a node as agent memory.
 ///
-/// The Smriti labels are named where Smriti writes them
-/// ([`crate::agent::smriti::labels`]) and listed here, so the strings exist
-/// once and the list stays the one place that says what memory is.
+/// Each label is named where it is written -- Smriti's in
+/// [`crate::agent::smriti::labels`], the extraction telemetry's in
+/// [`crate::agent::extraction::labels`] -- and listed here, so the strings
+/// exist once and the list stays the one place that says what memory is.
 pub const MEMORY_LABELS: &[&str] = &[
     AGENT_DECISION,
     AGENT_QUESTION,
@@ -53,9 +49,9 @@ pub const MEMORY_LABELS: &[&str] = &[
     smriti::ENTITY,
     smriti::PROCEDURAL_RULE,
     smriti::CONSOLIDATION_RUN,
-    EXTRACTION_ATTEMPT,
-    EXTRACTION_SOURCE,
-    VERIFIED_EXTRACTION_DEMO,
+    extraction::ATTEMPT,
+    extraction::SOURCE,
+    extraction::DEMO,
 ];
 
 /// Is `label` one of the memory labels? Exact and case-sensitive, as labels
@@ -139,6 +135,9 @@ mod tests {
         for label in smriti::ALL.iter().chain([
             &smriti::CONSOLIDATION_RUN,
             &crate::agent::memory::DECISION_LABEL,
+            &extraction::ATTEMPT,
+            &extraction::SOURCE,
+            &extraction::DEMO,
         ]) {
             assert!(
                 is_memory_label(label),

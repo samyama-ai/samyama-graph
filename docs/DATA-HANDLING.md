@@ -188,7 +188,13 @@ Agent memory -- the labels listed once in `src/agent/memory_labels.rs`:
 `AgentEpisode`, `AgentFact`, `AgentEntity`, `AgentProceduralRule`,
 `AgentConsolidationRun`, and the extraction telemetry `ExtractionAttempt`,
 `ExtractionSource`, `VerifiedExtractionDemo` -- shares the tenant with the
-domain data and can hold user conversations and agent decisions. Export, the
+domain data and can hold user conversations and agent decisions. The
+extraction telemetry is written by `agent::extraction::record` and attested by
+`agent::extraction::verify` (#2130), so an extractor records what it tried
+through the engine rather than inventing labels of its own, and every rule
+below covers it from the first write. A `VerifiedExtractionDemo` holds the
+exact input and output a person inspected, which is why it is memory and not
+publishable: the text came from the source document. Export, the
 publish gates, the memory procedures (archive, memory snapshots) and the
 `samyama_agent_memory_nodes` metric all read that one list. Three rules keep
 memory out of what leaves the machine:
