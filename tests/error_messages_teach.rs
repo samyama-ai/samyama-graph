@@ -1,63 +1,71 @@
 //! Error messages that teach (DX-06, #2270): a code, a span, a cause and a
-//! suggested repair.
+//! suggested repair, on the top 50 error classes.
 //!
-//! The fault classes are the 17 the benchmarks harness probes (`CH-ERR`,
-//! `harness/suites/ch_err.py`), each a broken query a user writes. The four
-//! parts are checked the way that suite checks them, so this test and the
-//! scorecard cannot disagree about what "carries a repair" means:
+//! The classes are in `tests/fixtures/error_classes.json`, one list for this
+//! test and for anything else that wants to probe the same faults. DX-06's H1
+//! asks for "the top 50 error classes", and there is no error telemetry to say
+//! which those are, so the list is built from sources outside this engine
+//! rather than from the errors it already produces -- a list taken from our
+//! own error variants would report full coverage of whatever we already do:
+//!
+//! - **CH-ERR**: the 17 fault classes the benchmarks harness probes
+//!   (`harness/suites/ch_err.py`), with the same queries;
+//! - **openCypher TCK**: every error detail the TCK expects that CH-ERR does
+//!   not already cover, most-tested first -- the language's own catalogue of
+//!   what a user can get wrong;
+//! - **common mistake**: three habits from SQL and elsewhere.
+//!
+//! Each class carries the query the user meant as well as the broken one.
+//! The intended query has to run: a class whose control fails is a defect in
+//! the list, not in the engine, the same rule CH-ERR applies.
+//!
+//! The four parts are checked the way CH-ERR checks them, so this test and
+//! the scorecard cannot disagree about what "carries a repair" means:
 //!
 //! - **code**: `[Samyama.…]`;
 //! - **span**: a `--> line:column` pointer;
 //! - **cause**: at least 30 characters of explanation before the span, with
 //!   the code removed -- not just a restated fault name;
 //! - **repair**: the message tells the reader what to write instead.
+//!
+//! CH-ERR's three traps (`backslash_escape_in_a_single_quoted_string`,
+//! `call_yield_followed_by_with`, `date_component_by_index`) are not here:
+//! all three now run, and a query that runs needs no error message.
 
 use samyama::graph::GraphStore;
 use samyama::query::QueryEngine;
 
-/// `(class, broken query)`, as in `CH-ERR`'s `FAULTS`.
-const FAULTS: &[(&str, &str)] = &[
-    ("syntax_missing_label", "MATCH (n:) RETURN n.name"),
-    ("syntax_unclosed_paren", "MATCH (n:P RETURN n.name"),
-    ("unknown_function", "MATCH (n:P) RETURN nosuchfn(n.name)"),
-    ("unbound_variable", "MATCH (n:P) RETURN m.name"),
-    ("unknown_procedure", "CALL db.nosuchProc() YIELD x RETURN x"),
-    ("wrong_arity", "MATCH (n:P) RETURN toUpper()"),
-    ("type_error_operand", "MATCH (n:P) RETURN n.name + n"),
-    (
-        "aggregate_in_where",
-        "MATCH (n:P) WHERE count(n) > 1 RETURN n.name",
-    ),
-    (
-        "undefined_parameter",
-        "MATCH (n:P) WHERE n.name = $who RETURN n.name",
-    ),
-    (
-        "order_by_unprojected_column",
-        "MATCH (n:P) RETURN n.name ORDER BY nosuch",
-    ),
-    (
-        "dangling_relationship_pattern",
-        "MATCH (a:P)-[:KNOWS]->  RETURN a.name",
-    ),
-    ("property_on_a_scalar", "MATCH (n:P) RETURN n.name.first"),
-    ("divide_by_zero", "RETURN 1/0 AS x"),
-    ("list_index_not_an_integer", "RETURN [1,2,3]['a'] AS x"),
-    (
-        "duplicate_result_column",
-        "MATCH (n:P) RETURN n.name AS a, n.age AS a",
-    ),
-    ("missing_label_after_set", "MATCH (n:P) SET n:"),
-    ("index_does_not_exist", "DROP INDEX ON :P(nope)"),
-];
+/// The list, parsed once per test.
+struct Class {
+    name: String,
+    source: String,
+    broken: String,
+    intended: String,
+}
+
+fn classes() -> (String, Vec<Class>) {
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/error_classes.json")).expect("valid JSON");
+    let text = |v: &serde_json::Value, k: &str| -> String {
+        v[k].as_str().unwrap_or_else(|| panic!("`{k}` in {v}")).to_string()
+    };
+    let list = doc["classes"]
+        .as_array()
+        .expect("a `classes` array")
+        .iter()
+        .map(|c| Class {
+            name: text(c, "class"),
+            source: text(c, "source"),
+            broken: text(c, "broken"),
+            intended: text(c, "intended"),
+        })
+        .collect();
+    (text(&doc, "fixture"), list)
+}
 
 /// Classes that do not carry all four yet, and which part they lack. A class
 /// that gains it fails the test until it is moved off this list.
-///
-/// `unknown_function` with no near match: there is no published list of the
-/// functions to point the reader to, so the message says only "check its
-/// spelling". A near match does get "Did you mean `toUpper()`?".
-const KNOWN_GAPS: &[(&str, &str)] = &[("unknown_function", "repair")];
+const KNOWN_GAPS: &[(&str, &str)] = &[];
 
 /// The same words `CH-ERR` looks for.
 const REPAIR_MARKERS: &[&str] = &[
@@ -76,12 +84,7 @@ const REPAIR_MARKERS: &[&str] = &[
 fn fixture() -> GraphStore {
     let mut store = GraphStore::new();
     QueryEngine::new()
-        .execute_mut(
-            "CREATE (a:P {name:'alice', age:30}), (b:P {name:'bob', age:41}), \
-             (a)-[:KNOWS {since:2020}]->(b)",
-            &mut store,
-            "default",
-        )
+        .execute_mut(&classes().0, &mut store, "default")
         .expect("fixture");
     store
 }
@@ -109,14 +112,53 @@ fn parts(message: &str) -> Vec<(&'static str, bool)> {
 }
 
 #[test]
+fn the_list_holds_at_least_50_classes_each_named_once_with_its_source() {
+    let (_, list) = classes();
+    assert!(list.len() >= 50, "DX-06's H1 is the top 50; the list has {}", list.len());
+    let mut names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+    names.sort_unstable();
+    let before = names.len();
+    names.dedup();
+    assert_eq!(names.len(), before, "a class is listed twice");
+    for c in &list {
+        assert!(
+            ["CH-ERR", "openCypher TCK", "common mistake"].contains(&c.source.as_str()),
+            "{}: unknown source `{}`",
+            c.name,
+            c.source
+        );
+    }
+    // CH-ERR's 17 are all here, so the harness and this test measure the
+    // same classes at least.
+    assert_eq!(list.iter().filter(|c| c.source == "CH-ERR").count(), 17);
+}
+
+#[test]
+fn the_query_the_user_meant_runs_for_every_class() {
+    let engine = QueryEngine::new();
+    let failures: Vec<String> = classes()
+        .1
+        .iter()
+        .filter_map(|c| {
+            let mut store = fixture();
+            engine
+                .execute_mut(&c.intended, &mut store, "default")
+                .err()
+                .map(|e| format!("{}: `{}` failed: {e}", c.name, c.intended))
+        })
+        .collect();
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
 fn every_fault_class_carries_a_code_span_cause_and_repair() {
     let engine = QueryEngine::new();
     let mut failures = Vec::new();
-    for (class, query) in FAULTS {
+    for c in classes().1 {
         let mut store = fixture();
-        let message = match engine.execute_mut(query, &mut store, "default") {
+        let message = match engine.execute_mut(&c.broken, &mut store, "default") {
             Ok(_) => {
-                failures.push(format!("{class}: `{query}` ran; it should be refused"));
+                failures.push(format!("{}: `{}` ran; it should be refused", c.name, c.broken));
                 continue;
             }
             Err(e) => e.to_string(),
@@ -128,16 +170,59 @@ fn every_fault_class_carries_a_code_span_cause_and_repair() {
             .collect();
         let expected: Vec<&str> = KNOWN_GAPS
             .iter()
-            .filter(|(c, _)| c == class)
+            .filter(|(k, _)| *k == c.name)
             .map(|(_, part)| *part)
             .collect();
         if missing != expected {
             failures.push(format!(
-                "{class}: missing {missing:?}, expected {expected:?}\n{message}\n"
+                "{}: missing {missing:?}, expected {expected:?}\n{message}\n",
+                c.name
             ));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn an_unknown_function_lists_the_real_ones_with_its_initial_or_none() {
+    let engine = QueryEngine::new();
+    let err = engine.execute("RETURN nosuchfn(1)", &fixture()).unwrap_err().to_string();
+    assert!(err.contains("`nodes()`"), "{err}");
+    // A function some others share an initial with gets them all, up to a
+    // dozen, and every one is a function that runs.
+    let err = engine.execute("RETURN taxicab(1)", &fixture()).unwrap_err().to_string();
+    assert!(err.contains("start with `t` are"), "{err}");
+    assert!(err.contains("`tail()`"), "{err}");
+    // An initial no function has: the spelling advice alone, not an
+    // invented list.
+    let err = engine.execute("RETURN qqq(1)", &fixture()).unwrap_err().to_string();
+    assert!(err.contains("Check its spelling"), "{err}");
+    assert!(!err.contains("start with"), "{err}");
+    assert!(!err.contains("Did you mean"), "{err}");
+}
+
+#[test]
+fn a_schema_procedure_given_an_argument_refuses_it() {
+    // It used to drop the argument and return every label, which looks like
+    // a filtered answer and is not one.
+    for name in ["db.labels", "db.relationshipTypes", "db.propertyKeys"] {
+        let err = QueryEngine::new()
+            .execute(&format!("CALL {name}('P')"), &fixture())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("`{name}` takes no arguments")), "{err}");
+    }
+    assert!(QueryEngine::new().execute("CALL db.labels()", &fixture()).is_ok());
+}
+
+#[test]
+fn a_nested_aggregate_is_named_as_one_not_as_an_unknown_function() {
+    let err = QueryEngine::new()
+        .execute("MATCH (n:P) RETURN sum(count(n)) AS c", &fixture())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("NestedAggregation: `sum` has another aggregate, count()"), "{err}");
+    assert!(!err.contains("Unknown function"), "{err}");
 }
 
 #[test]
