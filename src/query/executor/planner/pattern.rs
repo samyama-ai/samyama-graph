@@ -2451,7 +2451,7 @@ impl QueryPlanner {
             candidates.extend(flatten_and_predicates(&w.predicate));
         }
         let mut looked: Vec<String> = Vec::new();
-        let mut steps: Vec<(String, Label, String, Expression)> = Vec::new();
+        let mut steps: Vec<(String, Label, String, Expression, Option<Expression>)> = Vec::new();
         let mut used: Vec<usize> = Vec::new();
         while !pending.is_empty() {
             let is_bound = |x: &str| bound(x) || looked.iter().any(|y| y == x);
@@ -2460,15 +2460,22 @@ impl QueryPlanner {
             });
             let Some((pos, (i, property, key))) = found else { return Err(base) };
             let (v, l) = pending.remove(pos);
-            if i < preds.len() {
+            let satisfied = if i < preds.len() {
                 used.push(i);
-            }
+                Some(candidates[i].clone())
+            } else {
+                None
+            };
             looked.push(v.clone());
-            steps.push((v.clone(), l.clone(), property, key));
+            steps.push((v.clone(), l.clone(), property, key, satisfied));
         }
         let mut op = base;
-        for (v, l, property, key) in steps {
-            op = Box::new(CorrelatedIndexLookupOperator::new(op, v, l, property, key));
+        for (v, l, property, key, satisfied) in steps {
+            let mut lookup = CorrelatedIndexLookupOperator::new(op, v, l, property, key);
+            if let Some(pred) = satisfied {
+                lookup = lookup.with_satisfied(pred);
+            }
+            op = Box::new(lookup);
         }
         for (start, seg) in hops {
             let target = seg.node.variable.clone().expect("lookup_hop requires a named target");

@@ -20,12 +20,18 @@ pub struct CorrelatedIndexLookupOperator {
     label: Label,
     property: String,
     key: Expression,
+    satisfied: Option<Expression>,
     pending: Option<(Record, Vec<NodeId>, usize)>,
 }
 
 impl CorrelatedIndexLookupOperator {
     pub fn new(input: OperatorBox, variable: String, label: Label, property: String, key: Expression) -> Self {
-        Self { input, variable, label, property, key, pending: None }
+        Self { input, variable, label, property, key, satisfied: None, pending: None }
+    }
+
+    pub fn with_satisfied(mut self, predicate: Expression) -> Self {
+        self.satisfied = Some(predicate);
+        self
     }
 
     /// The next output row from the pending input row, if it has one left.
@@ -59,6 +65,10 @@ impl CorrelatedIndexLookupOperator {
 }
 
 impl PhysicalOperator for CorrelatedIndexLookupOperator {
+    fn filter_predicate(&self) -> Option<&Expression> {
+        self.satisfied.as_ref()
+    }
+
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         vec![&mut self.input]
     }

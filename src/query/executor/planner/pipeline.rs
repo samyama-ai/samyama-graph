@@ -21,15 +21,16 @@ impl QueryPlanner {
         // hardest part of the planner.
         let split = clauses
             .iter()
-            .position(|c| {
-                !matches!(
-                    c,
-                    Clause::Match(_)
-                        | Clause::Where(_)
-                        | Clause::Unwind(_)
-                        | Clause::LoadCsv(_)
-                        | Clause::LoadParquet(_)
-                )
+            .enumerate()
+            .position(|(idx, c)| match c {
+                Clause::Match(_) | Clause::Where(_) | Clause::Unwind(_) => false,
+                // Only a *leading* `LOAD CSV` / `LOAD PARQUET` belongs in the
+                // by-kind reading prefix (`plan_inner` seeds it at the base);
+                // one that follows an earlier clause (`MATCH (f) LOAD CSV FROM
+                // f.path ...`) may read a variable that clause bound and must
+                // run in order in the pipeline loop below (#2640).
+                Clause::LoadCsv(_) | Clause::LoadParquet(_) => idx > 0,
+                _ => true,
             })
             .unwrap_or(clauses.len());
 
@@ -128,7 +129,14 @@ impl QueryPlanner {
         // Set when a RETURN has already placed the sort below its projection.
         let mut order_by_applied = false;
 
-        for clause in &clauses[split..] {
+        let mut skip_next_where = false;
+        for (rel_idx, clause) in clauses[split..].iter().enumerate() {
+            if skip_next_where {
+                skip_next_where = false;
+                if matches!(clause, Clause::Where(_)) {
+                    continue;
+                }
+            }
             match clause {
                 Clause::Create(cc) => {
                     // Scope as it stands *before* this CREATE decides what to
@@ -187,9 +195,41 @@ impl QueryPlanner {
                         bound.extend(clause_vars);
                         continue;
                     }
-                    let match_op = self.dispatch_plan_match(mc, None, store)?;
                     let mut shared: Vec<String> = bound.intersection(&clause_vars).cloned().collect();
                     shared.sort();
+                    if shared.is_empty() && !mc.optional {
+                        if let Some(Clause::Where(next_where)) = clauses.get(split + rel_idx + 1) {
+                            let mut cross_preds = flatten_and_predicates(&next_where.predicate);
+                            match Self::try_correlated_index_lookup(
+                                operator,
+                                mc,
+                                None,
+                                &bound,
+                                &mut cross_preds,
+                                store,
+                            ) {
+                                Ok(mut lookup) => {
+                                    if let Some(rem) = cross_preds.into_iter().reduce(|a, b| {
+                                        Expression::Binary {
+                                            left: Box::new(a),
+                                            op: BinaryOp::And,
+                                            right: Box::new(b),
+                                        }
+                                    }) {
+                                        lookup = Box::new(FilterOperator::new(lookup, rem));
+                                    }
+                                    operator = lookup;
+                                    skip_next_where = true;
+                                    bound.extend(clause_vars);
+                                    continue;
+                                }
+                                Err(returned_op) => {
+                                    operator = returned_op;
+                                }
+                            }
+                        }
+                    }
+                    let match_op = self.dispatch_plan_match(mc, None, store)?;
                     operator = if shared.is_empty() {
                         Box::new(CartesianProductOperator::new(operator, match_op)) as OperatorBox
                     } else if mc.optional {
