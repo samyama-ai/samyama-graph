@@ -656,6 +656,32 @@ impl QueryPlanner {
             known_vars.insert(u.variable.clone());
         }
 
+        // `LOAD CSV` and `LOAD PARQUET` in `plan_inner` are always leading row
+        // sources (#2640): seeding the pipeline here — before `pre_with_clauses`
+        // runs — puts `load.variable` in `known_vars` so a directly following
+        // `MATCH (a:P {id: toInteger(row.src)}), (b:P {id: toInteger(row.dst)})`
+        // plans `CorrelatedIndexLookup` per row (and `OPTIONAL MATCH` attaches
+        // its join predicate on `LeftOuterJoin`) instead of scanning every node
+        // pair below `LoadCsv` / `LoadParquet`.
+        if let Some(load) = &query.load_csv_clause {
+            use crate::query::executor::operator::{LoadCsvOperator, SingleRowOperator};
+            let base: OperatorBox = match operator.take() {
+                Some(op) => op,
+                None => Box::new(SingleRowOperator::new()),
+            };
+            operator = Some(Box::new(LoadCsvOperator::new(base, load.clone())));
+            known_vars.insert(load.variable.clone());
+        }
+        if let Some(load) = &query.load_parquet_clause {
+            use crate::query::executor::operator::{LoadParquetOperator, SingleRowOperator};
+            let base: OperatorBox = match operator.take() {
+                Some(op) => op,
+                None => Box::new(SingleRowOperator::new()),
+            };
+            operator = Some(Box::new(LoadParquetOperator::new(base, load.clone())));
+            known_vars.insert(load.variable.clone());
+        }
+
         // Predicates deferred past match planning because they name a leading
         // UNWIND's variable. Kept rather than dropped: the claim above -- that
         // the top-level WHERE re-applies them -- holds only when there is no
@@ -991,29 +1017,6 @@ impl QueryPlanner {
         let unwind_before_barrier = query.unwind_leading
             || query.with_clause.is_some()
             || !query.extra_with_stages.is_empty();
-
-        // `LOAD CSV` is a source: it opens the file and produces the rows the rest of
-        // the query is written against, so it goes at the bottom of the pipeline, the
-        // same place a leading UNWIND goes.
-        if let Some(load) = &query.load_csv_clause {
-            use crate::query::executor::operator::{CreateFullTextIndexOperator, DropFullTextIndexOperator, FullTextSearchOperator, LoadCsvOperator, SingleRowOperator};
-            let base: OperatorBox = match operator.take() {
-                Some(op) => op,
-                None => Box::new(SingleRowOperator::new()),
-            };
-            operator = Some(Box::new(LoadCsvOperator::new(base, load.clone())));
-            known_vars.insert(load.variable.clone());
-        }
-        // `LOAD PARQUET` is a source in exactly the same way.
-        if let Some(load) = &query.load_parquet_clause {
-            use crate::query::executor::operator::{LoadParquetOperator, SingleRowOperator};
-            let base: OperatorBox = match operator.take() {
-                Some(op) => op,
-                None => Box::new(SingleRowOperator::new()),
-            };
-            operator = Some(Box::new(LoadParquetOperator::new(base, load.clone())));
-            known_vars.insert(load.variable.clone());
-        }
 
         if unwind_before_barrier && !unwind_at_base {
             // A batch lookup against an index is planned as an index probe per
