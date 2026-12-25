@@ -363,11 +363,13 @@ fn dedup_import_against_v3_matches_v2() {
         let stats =
             snapshot::import_tenant_with_dedup(&mut target, bytes.as_slice(), &["Person.name"])
                 .expect("dedup import");
+        let recorded = without_merge_times(&mut target);
         (
             stats.node_count,
             stats.merged_count,
             target.node_count(),
             content_hash(&target),
+            recorded,
         )
     };
     let via_v3 = merge(v3(&incoming));
@@ -375,6 +377,41 @@ fn dedup_import_against_v3_matches_v2() {
     assert_eq!(via_v3, via_v2);
     assert_eq!(via_v3.1, 1, "Ada merges");
     assert_eq!(via_v3.2, 3, "Ada, Bob, Cy");
+    assert_eq!(
+        via_v3.4, 1,
+        "the merge is recorded on the survivor (#1796), in both formats"
+    );
+}
+
+/// Clear the two clocks in every `_merged_from` record (#1796): when the
+/// snapshot was written and when the import ran. Two imports of the same graph
+/// a moment apart record different times, so leaving them in would compare
+/// the clock, not the formats. Everything else the record holds -- the
+/// absorbed id, the key, labels, properties and edges -- stays and is covered
+/// by `content_hash`. Returns how many records it found.
+fn without_merge_times(store: &mut GraphStore) -> usize {
+    use samyama::snapshot::unmerge::{merge_records, MERGE_PROVENANCE_KEY};
+    let ids: Vec<_> = store.all_nodes().iter().map(|n| n.id).collect();
+    let mut found = 0;
+    for id in ids {
+        let records = merge_records(store, id);
+        if records.is_empty() {
+            continue;
+        }
+        found += records.len();
+        let list = records
+            .into_iter()
+            .map(|mut r| {
+                r.snapshot_created_at.clear();
+                r.imported_at.clear();
+                PropertyValue::String(serde_json::to_string(&r).unwrap())
+            })
+            .collect();
+        store
+            .set_node_property(T, id, MERGE_PROVENANCE_KEY, PropertyValue::Array(list))
+            .unwrap();
+    }
+    found
 }
 
 #[test]
