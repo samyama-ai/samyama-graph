@@ -54,6 +54,10 @@ pub mod budget;
 pub mod cdc;
 pub mod format;
 pub mod health;
+#[cfg(feature = "rocksdb")]
+pub mod storage;
+#[cfg(not(feature = "rocksdb"))]
+#[path = "storage_absent.rs"]
 pub mod storage;
 pub mod tenant;
 pub mod wal;
@@ -126,6 +130,9 @@ impl PersistenceManager {
         budget: &StorageBudgetConfig,
     ) -> Result<Self, PersistenceError> {
         let base_path = base_path.as_ref().to_path_buf();
+
+        // A build without RocksDB refuses here, before it creates anything.
+        storage::available()?;
 
         // Which format wrote this directory, asked before anything is created
         // or opened: a directory this engine refuses is left as it was found

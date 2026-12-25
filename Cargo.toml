@@ -93,7 +93,7 @@ opentelemetry-otlp = { version = "0.33", optional = true, default-features = fal
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 
 # Persistence (Phase 3)
-rocksdb = { version = "0.22", default-features = false, features = ["lz4", "zstd"] }
+rocksdb = { version = "0.22", default-features = false, features = ["lz4", "zstd"], optional = true }
 bincode = "1.3"
 # CRC32 (IEEE) for WAL records (#1311). Already in the lockfile through
 # flate2; ADR-023 names CRC32C, which would be a new crate.
@@ -223,7 +223,7 @@ roaring = "0.12"
 # mimalloc is the server's and the benchmarks' global allocator (ADR-038). A
 # library never installs one: samyama-sdk depends on this crate without default
 # features, so embedded users keep their host's allocator.
-default = ["mimalloc", "otel", "arrow"]
+default = ["mimalloc", "otel", "arrow", "rocksdb"]
 mimalloc = ["dep:mimalloc"]
 # OpenTelemetry trace export (#2077). In the server's default build; a library
 # user (samyama-sdk builds without default features) does not compile it.
@@ -236,7 +236,12 @@ arrow = ["dep:arrow", "dep:parquet"]
 # The Edge tier's build (docs/BINARY-SIZE.md): the default build without
 # `arrow` and `otel`. Build it as
 # `cargo build --release --no-default-features --features edge`.
-edge = ["mimalloc"]
+edge = ["mimalloc", "rocksdb"]
+# Persistent storage: `--data-path` and `PersistenceManager`. In the default
+# and Edge builds. Left out, the engine is in-memory only and opening a data
+# directory is refused by name. A browser build (HW-14, #1692) cannot compile
+# RocksDB. A dependent built with `default-features = false` has to ask for it.
+rocksdb = ["dep:rocksdb"]
 # Enable in-engine GPU acceleration. Off by default so users who do not want the
 # large wgpu/cudarc dep tree never compile it. See docs/ADR/ADR-025.
 gpu = ["dep:samyama-gpu", "samyama-graph-algorithms/gpu"]
@@ -245,7 +250,7 @@ cuda = ["gpu", "samyama-gpu/cuda"]
 # Named fault-injection points at WAL append and sync, the RocksDB batch write,
 # and `.sgsnap` export and import (#2208). For the fault suites only; see
 # docs/FAULT-INJECTION.md. Never in a release build.
-failpoints = ["dep:fail", "fail/failpoints"]
+failpoints = ["rocksdb", "dep:fail", "fail/failpoints"]
 
 [dependencies.mimalloc]
 version = "0.1"
