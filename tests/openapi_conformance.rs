@@ -323,6 +323,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
         ],
+        ("POST", "/api/evidence/query") => vec![
+            json("read query", "/api/evidence/query", r#"{"query": "MATCH (n) RETURN n LIMIT 1"}"#),
+            json("write refused", "/api/evidence/query", r#"{"query": "CREATE (:X)"}"#),
+            json("broken JSON", "/api/evidence/query", BROKEN),
+        ],
+        ("GET", "/api/evidence/compliance") => vec![
+            bare("default mode", "/api/evidence/compliance"),
+            bare("commercial mode", "/api/evidence/compliance?mode=commercial_saas"),
+            bare("invalid mode", "/api/evidence/compliance?mode=nope"),
+        ],
+        ("POST", "/api/evidence/sync") => vec![
+            json(
+                "empty sync batch",
+                "/api/evidence/sync",
+                r#"{"source_system":"clinicaltrials.gov","source_version":"2026-06","license":"Public-Domain-NLM","redistributable":true,"synced_at":"2026-06-01T00:00:00Z"}"#,
+            ),
+            json("broken JSON", "/api/evidence/sync", BROKEN),
+        ],
         // #1716. The router these probes run against has no credentials and no
         // audit log, which is the state each of these routes refuses in: the
         // two lookup/revert routes want an authenticated Admin (401) and the

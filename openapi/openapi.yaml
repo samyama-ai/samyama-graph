@@ -2184,6 +2184,129 @@ paths:
         '503':
           description: Writes are refused because persistence is degraded
 
+  /api/evidence/query:
+    post:
+      operationId: postEvidenceQuery
+      summary: Execute a read-only biomedical query with structured path & citation provenance
+      description: >
+        Evaluates a read-only Cypher query against the evidence graph and returns
+        structured multi-hop `paths`, per-edge `relationship_evidence`,
+        deduplicated canonical `PMID` / `NCT` / `Reactome` / `ChEMBL` `sources`,
+        and dataset license compliance (`#1280`). Refuses write statements with
+        `403`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                graph:
+                  type: string
+                  default: default
+                parameters:
+                  type: object
+      responses:
+        '200':
+          description: Structured evidence response
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Write statement refused on read-only evidence layer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/evidence/compliance:
+    get:
+      operationId: getEvidenceCompliance
+      summary: Audit biomedical dataset licensing and redistribution compliance
+      description: >
+        Audits all nodes and edges against the biomedical dataset licensing
+        matrix (`PubMed`, `ClinicalTrials.gov`, `Reactome`, `ChEMBL`,
+        `OpenTargets`, `SIDER`, `DrugBank`, `UMLS`) for a target deployment mode
+        (`#1286`).
+      parameters:
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - enterprise_evidence_layer
+              - commercial_saas
+              - public_redistribution
+              - academic_research
+        - name: licensed
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Dataset compliance report
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/evidence/sync:
+    post:
+      operationId: postEvidenceSync
+      summary: Idempotent CDC / external biomedical evidence sync
+      description: >
+        Upserts external clinical, safety, or research nodes and relationships
+        while preserving original source identity (`__external_source_id`,
+        `__source_system`, `__synced_at`) and accumulating edge citations across
+        updates (`#1286`). Requires `Write` role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_system, source_version, license, redistributable, synced_at]
+              properties:
+                source_system:
+                  type: string
+                source_version:
+                  type: string
+                license:
+                  type: string
+                redistributable:
+                  type: boolean
+                synced_at:
+                  type: string
+                nodes:
+                  type: array
+                  items:
+                    type: object
+                edges:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Sync applied
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          description: Writes are refused because persistence is degraded
+
   /api/agent/changes/{id}:
     get:
       operationId: getAgentChange
