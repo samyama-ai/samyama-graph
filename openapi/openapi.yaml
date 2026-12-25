@@ -1259,6 +1259,79 @@ paths:
         '403':
           description: The credential may not read this graph
 
+  /api/sql:
+    post:
+      operationId: postSql
+      summary: Run a read-only SQL/PGQ query (GRAPH_TABLE + virtual views)
+      description: |
+        Evaluates a read-only analytical SQL/PGQ query (ADR-044, #2383) over the
+        active property graph (`GRAPH_TABLE` under `Dialect::Gql`, virtual
+        node-label and edge-type views, and `INFORMATION_SCHEMA.{TABLES,COLUMNS}`).
+        All SQL DDL/DML statements are refused with 400 and
+        `Samyama.ClientError.Statement.WriteInReadTransaction`. Supports JSON
+        (default), CSV (`text/csv`), and Apache Arrow IPC stream
+        (`application/vnd.apache.arrow.stream`). Read role, as `/api/query`.
+      requestBody:
+        required: true
+        content:
+          application/sql:
+            schema:
+              type: string
+            example: "SELECT table_name, table_type FROM INFORMATION_SCHEMA.TABLES"
+          text/plain:
+            schema:
+              type: string
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                graph:
+                  type: string
+                  default: default
+                  description: Must be `default`; this build serves one graph.
+                format:
+                  type: string
+                  enum: [json, csv, arrow]
+                  default: json
+                params:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Tabular SQL/PGQ result in JSON, CSV, or Apache Arrow IPC stream format
+          content:
+            application/json:
+              schema:
+                type: object
+            text/csv:
+              schema:
+                type: string
+            application/vnd.apache.arrow.stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Syntax error, DDL/DML refusal, unknown table/column, or unknown format/graph
+          content:
+            application/json:
+              schema:
+                type: object
+        '403':
+          description: The credential may not read this graph
+          content:
+            application/json:
+              schema:
+                type: object
+        '501':
+          description: Arrow format requested on an Edge build compiled without the `arrow` feature
+          content:
+            application/json:
+              schema:
+                type: object
+
   /api/changes:
     get:
       operationId: getChanges

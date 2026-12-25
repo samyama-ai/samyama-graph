@@ -44,6 +44,7 @@ eight of eighteen documents (#1450).
 
 - **[CYPHER-COMPATIBILITY.md](./CYPHER-COMPATIBILITY.md)** — OpenCypher coverage against the TCK, with the pass rate quoted beside its coverage.
 - **[GQL-GAP-ANALYSIS.md](./GQL-GAP-ANALYSIS.md)** — a historical planning analysis of possible GQL gaps, explicitly not a GQL conformance claim.
+- **[SQL-PGQ-SUBSET.md](./SQL-PGQ-SUBSET.md)** — the read-only SQL/PGQ (`ISO/IEC 9075-16` `GRAPH_TABLE`) and virtual relational-view subset served by `/api/sql` (#2383, #2384).
 - **[FULL-TEXT-SEARCH.md](./FULL-TEXT-SEARCH.md)** — the full-text index and how it is queried.
 - **[HYBRID-RETRIEVAL.md](./HYBRID-RETRIEVAL.md)** — `db.hybrid.search`: BM25 and vector search fused, a bounded graph expansion around the hits, a rerank, and per-stage timings.
 - **[INDEX-CONTRACT.md](./INDEX-CONTRACT.md)** — the six clauses every index structure implements (build, maintain under MVCC, cost, plan, persist, snapshot), and how to add one.

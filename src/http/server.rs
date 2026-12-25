@@ -1309,6 +1309,7 @@ impl HttpServer {
             .route("/api/nlq", post(nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
+            .route("/api/sql", post(super::sql::sql_handler))
             .route("/api/changes", get(changes_handler))
             .route("/api/cdc/events", get(super::cdc::events_handler))
             .route("/api/memory", get(memory_handler))

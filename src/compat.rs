@@ -101,6 +101,143 @@ pub fn judge_all(queries: &[String], store: &GraphStore) -> Vec<Verdict> {
     queries.iter().map(|q| judge(q, store)).collect()
 }
 
+/// Judge one SQL/PGQ query against `store` without executing it (`ADR-044`, `#2384`).
+pub fn judge_sql(query: &str, store: &GraphStore) -> Verdict {
+    let engine = crate::sql::SqlEngine::new();
+    let refusal = match engine.parse_and_bind(query, store) {
+        Ok(_) => None,
+        Err(e) => Some(refusal_from(&e.to_string())),
+    };
+    Verdict {
+        query: query.to_string(),
+        refusal,
+    }
+}
+
+/// Judge a whole corpus of SQL/PGQ queries (`ADR-044`, `#2384`).
+pub fn judge_all_sql(queries: &[String], store: &GraphStore) -> Vec<Verdict> {
+    queries.iter().map(|q| judge_sql(q, store)).collect()
+}
+
+/// Support classification for a construct in the documented `SQL/PGQ`-style subset (`ADR-044`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlConstructStatus {
+    /// Supported in the read-only `src/sql/` frontend.
+    Supported,
+    /// Deterministically refused because `src/sql/` is strictly read-only.
+    RefusedReadOnly,
+    /// Deterministically refused as outside the documented `ADR-044` analytical subset.
+    RefusedOutOfScope,
+}
+
+/// Entry in Samyama's published `SQL/PGQ` construct support matrix (`#2384`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlConstructSupport {
+    pub construct: &'static str,
+    pub category: &'static str,
+    pub status: SqlConstructStatus,
+    /// Error code emitted when `status != Supported` (`None` when supported).
+    pub error_code: Option<&'static str>,
+}
+
+const SQL_PGQ_MATRIX: &[SqlConstructSupport] = &[
+    SqlConstructSupport {
+        construct: "FROM GRAPH_TABLE (<graph> MATCH ... [WHERE ...] COLUMNS (...))",
+        category: "SQL/PGQ Pattern Matching",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "GPML Path Modes (WALK, TRAIL, ACYCLIC, SIMPLE) & Selectors (ALL, ANY, ALL SHORTEST, ANY SHORTEST)",
+        category: "SQL/PGQ Pattern Matching",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "Virtual Node-Label Views (_node_id + ColumnStore properties)",
+        category: "Virtual Views",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "Virtual Edge-Type Views (_edge_id, _src_id, _dst_id + edge properties)",
+        category: "Virtual Views",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "INFORMATION_SCHEMA.TABLES & INFORMATION_SCHEMA.COLUMNS",
+        category: "Catalog Introspection",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "SELECT [DISTINCT], CASE WHEN, COALESCE, NULLIF, CAST, EXTRACT",
+        category: "Relational Projection",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "INNER / LEFT OUTER / RIGHT OUTER / FULL OUTER / CROSS JOIN (ON / USING)",
+        category: "Relational Joins",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "WHERE [NOT] EXISTS (...), [NOT] IN (...), [NOT] BETWEEN, LIKE / ILIKE, IS [NOT] NULL",
+        category: "Predicates & 3VL",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "GROUP BY, HAVING, COUNT/SUM/AVG/MIN/MAX/ARRAY_AGG/STRING_AGG, FILTER (WHERE ...)",
+        category: "Aggregation (ADR-017 Guarded)",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "Window Functions (ROW_NUMBER, RANK, DENSE_RANK, SUM/AVG/COUNT OVER (PARTITION BY ... ORDER BY ...))",
+        category: "Analytical Windows",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "Non-Recursive WITH CTEs, UNION [ALL], INTERSECT, EXCEPT, ORDER BY [NULLS FIRST|LAST], LIMIT, OFFSET, EXPLAIN",
+        category: "Query Composition",
+        status: SqlConstructStatus::Supported,
+        error_code: None,
+    },
+    SqlConstructSupport {
+        construct: "SQL DDL (CREATE, ALTER, DROP, TRUNCATE, RENAME, GRANT, REVOKE)",
+        category: "Anti-Scope (Read-Only)",
+        status: SqlConstructStatus::RefusedReadOnly,
+        error_code: Some(crate::query::error_code::WRITE_IN_READ),
+    },
+    SqlConstructSupport {
+        construct: "SQL DML & Session Mutations (INSERT, UPDATE, DELETE, MERGE, COPY, SET, CALL, BEGIN, COMMIT, ROLLBACK)",
+        category: "Anti-Scope (Read-Only)",
+        status: SqlConstructStatus::RefusedReadOnly,
+        error_code: Some(crate::query::error_code::WRITE_IN_READ),
+    },
+    SqlConstructSupport {
+        construct: "WITH RECURSIVE, NATURAL JOIN, EXPLAIN ANALYZE, SHOW / DESCRIBE",
+        category: "Out-of-Scope SQL Extensions",
+        status: SqlConstructStatus::RefusedOutOfScope,
+        error_code: Some(crate::query::error_code::UNSUPPORTED),
+    },
+    SqlConstructSupport {
+        construct: "Unbounded WALK in GRAPH_TABLE without ANY / ANY SHORTEST (#1648)",
+        category: "Cycle Safety",
+        status: SqlConstructStatus::RefusedOutOfScope,
+        error_code: Some(crate::query::error_code::INVALID_PATTERN),
+    },
+];
+
+/// Return the published `SQL/PGQ` construct support and refusal matrix (`ADR-044`, `#2384`).
+pub fn sql_pgq_support_matrix() -> &'static [SqlConstructSupport] {
+    SQL_PGQ_MATRIX
+}
+
 fn refusal_from(message: &str) -> Refusal {
     let code = message
         .strip_prefix('[')

@@ -224,6 +224,17 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("another graph", "/api/sparql", r#"{"query": "ASK { ?s ?p ?o }", "graph": "other"}"#),
             json("broken JSON", "/api/sparql", BROKEN),
         ],
+        ("POST", "/api/sql") => vec![
+            json("a SELECT", "/api/sql", r#"{"query": "SELECT 1 AS x"}"#),
+            json("a CSV export", "/api/sql", r#"{"query": "SELECT 1 AS x", "format": "csv"}"#),
+            json("an Arrow export", "/api/sql", r#"{"query": "SELECT 1 AS x", "format": "arrow"}"#),
+            raw("a SQL body", "/api/sql", "application/sql", "SELECT table_name FROM INFORMATION_SCHEMA.TABLES"),
+            json("a syntax error", "/api/sql", r#"{"query": "SELEKT 1"}"#),
+            json("a DDL refusal", "/api/sql", r#"{"query": "CREATE TABLE t (x INT)"}"#),
+            json("unknown format", "/api/sql", r#"{"query": "SELECT 1", "format": "xls"}"#),
+            json("another graph", "/api/sql", r#"{"query": "SELECT 1", "graph": "other"}"#),
+            json("broken JSON", "/api/sql", BROKEN),
+        ],
         ("GET", "/api/changes") => vec![
             bare("no token", "/api/changes"),
             bare("a token that does not parse", "/api/changes?since=nope"),

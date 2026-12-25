@@ -175,6 +175,7 @@ impl CommandHandler {
         match cmd_name.as_str() {
             "GRAPH.QUERY" => self.handle_graph_query(args, store, auth).await,
             "GRAPH.RO_QUERY" => self.handle_graph_ro_query(args, store, auth).await,
+            "GRAPH.SQL" => self.handle_graph_sql(args, store, auth).await,
             "GRAPH.NLQ" => self.handle_graph_nlq(args, store, auth).await,
             "GRAPH.DELETE" => self.handle_graph_delete(args, store, auth).await,
             "GRAPH.LIST" => self.handle_graph_list(args, store, auth).await,
@@ -1143,6 +1144,95 @@ impl CommandHandler {
             }
         }
         self.handle_graph_query(args, store, auth).await
+    }
+
+    /// Parse key/value parameter pairs for `GRAPH.SQL` without running Cypher's
+    /// AST unused-parameter check (`src/sql/` validates bound `$param` names itself).
+    fn sql_params_from_args(rest: &[RespValue]) -> Result<crate::query::BoundParams, String> {
+        if !rest.len().is_multiple_of(2) {
+            return Err(format!(
+                "parameters are key/value pairs; got {} trailing argument{} after the query",
+                rest.len(),
+                if rest.len() == 1 { "" } else { "s" }
+            ));
+        }
+        let mut params = crate::query::BoundParams::new();
+        for pair in rest.chunks(2) {
+            let name = match pair[0].as_string() {
+                Ok(Some(s)) => s,
+                Ok(None) => return Err("null parameter name".to_string()),
+                Err(e) => return Err(e.to_string()),
+            };
+            let value = match pair[1].as_string() {
+                Ok(Some(s)) => crate::query::bind::property_from_resp_text(&s),
+                Ok(None) => crate::graph::PropertyValue::Null,
+                Err(e) => return Err(e.to_string()),
+            };
+            params.insert(name, value);
+        }
+        Ok(params)
+    }
+
+    /// Execute `GRAPH.SQL <graph> <sql> [param value ...]` against an already-acquired `&GraphStore`
+    /// (shared by top-level `GRAPH.SQL` and in-transaction `GRAPH.SQL`).
+    pub fn sql_on_store(
+        &self,
+        args: &[RespValue],
+        store: &GraphStore,
+        auth: Option<&crate::auth::Credential>,
+    ) -> RespValue {
+        if args.len() < 3 {
+            return RespValue::Error(
+                "ERR wrong number of arguments for 'GRAPH.SQL' command".to_string(),
+            );
+        }
+        let graph_name = match args[1].as_string() {
+            Ok(Some(s)) => s,
+            Ok(None) => return RespValue::Error("ERR null graph name".to_string()),
+            Err(e) => return RespValue::Error(format!("ERR {e}")),
+        };
+        if graph_name != "default" {
+            return RespValue::Error(format!(
+                "ERR this build serves a single graph ('default'); graph '{}' does not exist",
+                graph_name
+            ));
+        }
+        if let Some(user) = auth {
+            if let Err(e) = user.authorize_statement(&graph_name, Ok::<bool, ()>(false)) {
+                return RespValue::Error(format!("ERR {e}"));
+            }
+        }
+        let sql_str = match args[2].as_string() {
+            Ok(Some(s)) => s,
+            Ok(None) => return RespValue::Error("ERR null SQL query".to_string()),
+            Err(e) => return RespValue::Error(format!("ERR {e}")),
+        };
+        let params = match Self::sql_params_from_args(&args[3..]) {
+            Ok(p) => p,
+            Err(e) => return RespValue::Error(format!("ERR {e}")),
+        };
+        let time_limit = self.tenant_manager.query_time_limit(&graph_name);
+        let engine = crate::sql::SqlEngine::new().with_time_limit(time_limit);
+        match engine.execute_with_params(&sql_str, store, &params) {
+            Ok(batch) => self.format_query_result(batch),
+            Err(e) => RespValue::Error(format!("ERR {e}")),
+        }
+    }
+
+    /// Handle `GRAPH.SQL <graph> <sql> [param value ...]` (`ADR-044`, `#2383`).
+    async fn handle_graph_sql(
+        &self,
+        args: &[RespValue],
+        store: &Arc<RwLock<GraphStore>>,
+        auth: Option<&crate::auth::Credential>,
+    ) -> RespValue {
+        if args.len() < 3 {
+            return RespValue::Error(
+                "ERR wrong number of arguments for 'GRAPH.SQL' command".to_string(),
+            );
+        }
+        let store_guard = crate::store_lock::read(store).await;
+        self.sql_on_store(args, &store_guard, auth)
     }
 
     /// Handle GRAPH.NLQ: translate a natural-language question into read-only
