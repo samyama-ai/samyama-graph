@@ -551,6 +551,25 @@ of Paradise, California, for wildfire evacuation modelling.
 
 The repository has no sample query yet.
 
+## Engine issues found while building a KG
+
+A KG build is the engine's most demanding user, so what it runs into is filed
+here, in the engine's tracker, and counted per KG (KG-12, #1797):
+
+1. Open the issue with the **Engine issue found while building a KG** form
+   (`.github/ISSUE_TEMPLATE/kg_build_finding.yml`). It applies the `bug` and
+   `kg-build` labels and asks for the KG's repository name, the build step,
+   the engine version, the smallest query that shows it and any workaround
+   the build uses.
+2. An issue filed another way can be counted by adding `kg-build` and a
+   `kg:<repo>` label by hand, e.g. `kg:cybersec-kg`.
+3. A defect in a KG's own data belongs in that KG's repository, not here.
+
+`scripts/kg_bug_count.py` reads the labelled issues back and prints, for each
+KG, how many are open, how many closed and which they are;
+`kg-bug-count.yml` runs it every Monday. Each KG's build checklist should name
+this as a step: no build is done until what it found in the engine is filed.
+
 ## Not listed
 
 - **Private repositories** are left out, because a reader outside the organisation cannot

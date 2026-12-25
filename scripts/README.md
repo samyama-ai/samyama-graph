@@ -3,7 +3,8 @@
 This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
-`.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`, and `.github/workflows/triage-sla.yml`.
+`.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`,
+`.github/workflows/triage-sla.yml`, and `.github/workflows/kg-bug-count.yml`.
 
 ## Automated checks
 
@@ -20,6 +21,8 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `test_snapshot_property_audit.py` | Tests the property audit against snapshots built to have the defects it exists to find. | `python3 scripts/test_snapshot_property_audit.py` |
 | `test_check_release_gate.py` | Tests the release-gate validator. | `python3 scripts/test_check_release_gate.py` |
 | `check_release_gate.py` | Blocks a release tag when its CH-REGRESS verdict is missing, stale, red, or does not cover the commit being tagged. | `python3 scripts/check_release_gate.py RELEASE-GATE.json --commit SHA` |
+| `kg_bug_count.py` | Counts, per KG, the engine issues filed from KG builds: issues labelled `kg-build` by the KG-build issue form, grouped by a `kg:<repo>` label or the form's Knowledge graph field (KG-12, #1797). An issue that names no KG is listed as unnamed, never dropped; a missing label exits 1 rather than print 0. `kg-bug-count.yml` runs it weekly. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/kg_bug_count.py --json kg-bugs.json` |
+| `test_kg_bug_count.py` | Tests the per-KG count offline, with hand-built issues and a fake GitHub. | `python3 scripts/test_kg_bug_count.py` |
 | `verify_release.py` | Checks every attested artifact of a release (tarballs, `.deb`, `.rpm`, source SBOM, the GHCR image and its SBOM, the crates on crates.io) against the release policy: signer workflow, the tag's commit, a GitHub-hosted runner (#2198), and for the installable files a release-gate attestation that says the release passed (#2513). A crate crates.io does not have at that version is reported, not failed. `verify-release.yml` runs it after every publish. Needs `gh`. | `python3 scripts/verify_release.py --version 1.19.0 --only image` |
 | `test_verify_release.py` | Tests the release verifier offline, with `gh`, `curl` and crates.io replaced by fakes. | `python3 scripts/test_verify_release.py` |
 | `sbom_diff.py` | Reports the packages added, removed and changed version between two SPDX SBOMs, keyed by ecosystem and name, duplicates collapsed. `verify-release.yml` runs it against the previous release. | `python3 scripts/sbom_diff.py old.spdx.json new.spdx.json` |
