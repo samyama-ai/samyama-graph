@@ -920,6 +920,32 @@ impl<'a> Shard<'a> {
     }
 }
 
+impl GraphCatalog {
+    /// Construct a sanitized optimizer [`GraphCatalog`] from differentially-private summary
+    /// statistics without retaining any per-node `source_degrees` or `target_degrees` maps
+    /// (TRUST-13, #2592).
+    pub fn from_sanitized_summary(
+        label_counts: HashMap<Label, usize>,
+        triples: impl IntoIterator<Item = (TriplePattern, usize, f64, f64, usize, usize, usize)>,
+    ) -> Self {
+        let mut catalog = GraphCatalog::new();
+        catalog.label_counts = label_counts;
+        for (pattern, count, avg_out, avg_in, dist_src, dist_tgt, dp_upper_deg) in triples {
+            let mut stats = TripleStats::new();
+            stats.count = count;
+            stats.avg_out_degree = avg_out;
+            stats.avg_in_degree = avg_in;
+            stats.distinct_sources = dist_src;
+            stats.distinct_targets = dist_tgt;
+            stats.max_out_degree = dp_upper_deg;
+            catalog.triple_stats.insert(pattern, stats);
+        }
+        catalog.degrees_stale = true;
+        catalog.generation = 1;
+        catalog
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
