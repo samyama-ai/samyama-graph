@@ -481,6 +481,28 @@ pub fn report(nodes: &[ProfileNode], wall: Duration, uninstrumented: Option<Dura
 
     out.push_str(&estimate_section(nodes, &selves));
 
+    if let Some(cliff_idx) = find_first_zero_row_cliff(nodes) {
+        let cliff = &nodes[cliff_idx];
+        let child_summary = direct_children_of(nodes, cliff_idx)
+            .into_iter()
+            .map(|c| format!("{}={}", nodes[c].name, nodes[c].rows()))
+            .collect::<Vec<_>>();
+        let transition = if child_summary.is_empty() {
+            "leaf produced 0 rows".to_string()
+        } else {
+            format!("children [{}] -> 0 rows", child_summary.join(", "))
+        };
+        let detail_part = if cliff.details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", cliff.details)
+        };
+        out.push_str(&format!(
+            "\nZero-row cliff: {}{} [node #{}, {}]\n",
+            cliff.name, detail_part, cliff_idx, transition
+        ));
+    }
+
     out.push_str(&format!(
         "\nInstrumented execution: {:.2}ms; attributed to operators: {:.2}ms ({:.1}%)\n",
         wall.as_secs_f64() * 1000.0,
@@ -502,6 +524,845 @@ pub fn report(nodes: &[ProfileNode], wall: Duration, uninstrumented: Option<Dura
         ));
     }
     out
+}
+
+// ── Zero-row & budget-cliff RepairWitness extraction (#2588) ────────────────
+
+/// What kind of cardinality collapse or budget cliff triggered witness extraction.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WitnessKind {
+    /// A leaf scan or index seek produced 0 rows directly.
+    ZeroRowLeaf,
+    /// An interior operator (`Expand`, `ExpandInto`, `Filter`, `HashJoin`, etc.)
+    /// produced 0 rows even though every direct child produced `> 0` rows.
+    ZeroRowCliff,
+    /// Execution aborted on a row-budget or work-ceiling refusal.
+    BudgetCliff {
+        cliff: crate::query::executor::budget::BudgetCliffWitness,
+    },
+}
+
+/// Whether an empty / budget-cliff query reflects a recoverable query-formulation
+/// defect or a genuine empty answer (`correct_empty`) against the live store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyClassification {
+    /// Live store evidence shows a reversed edge direction, alternative incident
+    /// edge type, 2-hop bridge, case/substring/CURIE property near-match, near
+    /// label match, or unjoined cartesian blowup.
+    RecoverableFormulation,
+    /// Every label, edge orientation `(L_src)-[:T]->(L_tgt)` and property key in
+    /// the query is valid in the store schema, and no near-matching entity or
+    /// reversed edge orientation exists: the right answer is 0 rows.
+    CorrectEmpty,
+}
+
+/// Schema orientation evidence for an edge pattern that collapsed to 0 rows.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EdgeOrientationHint {
+    pub dead_src_label: Option<String>,
+    pub edge_type: String,
+    pub dead_dst_label: Option<String>,
+    /// Live `(src_label, edge_type, dst_label)` orientations present in `GraphStore`.
+    pub live_orientations: Vec<(String, String, String)>,
+    /// Populated 2-hop bridges `(L_src)-[:R1]-(L_mid)-[:R2]-(L_dst)` when no
+    /// direct 1-hop edge connects `dead_src_label` and `dead_dst_label`.
+    pub two_hop_bridges: Vec<String>,
+}
+
+/// Data near-match evidence for a string equality predicate that matched 0 rows.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PropertyNearMatchHint {
+    pub label: Option<String>,
+    pub property: String,
+    pub queried_value: String,
+    /// Actual values in `GraphStore` matching case-insensitively, by substring,
+    /// or by CURIE/punctuation normalization.
+    pub sample_matches: Vec<String>,
+    pub suggest_contains_or_tolower: bool,
+}
+
+/// Structured diagnostic pinpointing why a profiled/monitored query returned 0
+/// rows or tripped a row-budget cliff (#2588).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RepairWitness {
+    pub kind: WitnessKind,
+    pub classification: EmptyClassification,
+    /// Pre-order index of the collapsing operator in `ProfileNode`s (`None` for budget cliffs).
+    pub cliff_node_index: Option<usize>,
+    pub cliff_operator: String,
+    pub cliff_details: String,
+    /// Direct child `(operator_name, actual_rows)` inputs feeding the cliff operator.
+    pub child_rows: Vec<(String, u64)>,
+    /// Dead `(src_label, edge_type, dst_label)` triples that have 0 edges in the store
+    /// and MUST NOT be repeated on regeneration.
+    pub banned_orientations: Vec<(String, String, String)>,
+    /// Orientation and 2-hop bridge hints for edge patterns in the query.
+    pub edge_hints: Vec<EdgeOrientationHint>,
+    /// Populated neighbor edge types incident on labels bound in the query.
+    pub neighbor_edge_types: Vec<String>,
+    /// Near-matching property values for string equality predicates that matched 0 rows.
+    pub property_hints: Vec<PropertyNearMatchHint>,
+    /// Label spelling / near-match suggestions when a queried label has 0 nodes in the store.
+    pub label_hints: Vec<(String, Vec<String>)>,
+    /// Most-common values (MCVs) from `PropertyStats` for `(Label.property)` referenced in the query.
+    pub mcv_samples: Vec<(String, Vec<String>)>,
+}
+
+impl RepairWitness {
+    /// Whether trace-guided repair should attempt to rewrite the query (`true`)
+    /// or preserve the empty result as `correct_empty` (`false`).
+    pub fn is_recoverable(&self) -> bool {
+        self.classification == EmptyClassification::RecoverableFormulation
+    }
+}
+
+fn direct_children_of(nodes: &[ProfileNode], parent_idx: usize) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, n)| (n.parent == Some(parent_idx)).then_some(idx))
+        .collect()
+}
+
+/// Pinpoint the exact first zero-cardinality cliff operator in a `0`-row
+/// instrumented plan tree.
+///
+/// Returns `None` when `nodes` is empty or the root produced `> 0` rows.
+/// When `nodes[0].rows() == 0`, walks downward into the first child with
+/// `0` rows until reaching a node `i` with `nodes[i].rows() == 0` whose direct
+/// children **all** produced `> 0` rows (vacuously true at a `0`-row leaf).
+/// By finite-tree induction this terminates and uniquely identifies a `0`-row
+/// collapsing operator on 100% of `0`-row `PROFILE` trees.
+pub fn find_first_zero_row_cliff(nodes: &[ProfileNode]) -> Option<usize> {
+    let root = nodes.first()?;
+    if root.rows() > 0 {
+        return None;
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(p) = node.parent {
+            if p < children.len() {
+                children[p].push(idx);
+            }
+        }
+    }
+    let mut cur = 0usize;
+    loop {
+        if let Some(&zero_child) = children[cur].iter().find(|&&c| nodes[c].rows() == 0) {
+            cur = zero_child;
+        } else {
+            return Some(cur);
+        }
+    }
+}
+
+/// Extract a structured [`RepairWitness`] from an instrumented `0`-row execution.
+///
+/// Returns `None` when `nodes` is empty or `nodes[0].rows() > 0`.
+pub fn extract_repair_witness(
+    nodes: &[ProfileNode],
+    query: Option<&crate::query::ast::Query>,
+    store: &GraphStore,
+) -> Option<RepairWitness> {
+    let cliff_idx = find_first_zero_row_cliff(nodes)?;
+    let cliff = &nodes[cliff_idx];
+    let child_indices = direct_children_of(nodes, cliff_idx);
+    let kind = if child_indices.is_empty() {
+        WitnessKind::ZeroRowLeaf
+    } else {
+        WitnessKind::ZeroRowCliff
+    };
+    let child_rows: Vec<(String, u64)> = child_indices
+        .into_iter()
+        .map(|c| (nodes[c].name.clone(), nodes[c].rows()))
+        .collect();
+
+    Some(enrich_witness_from_store(
+        kind,
+        Some(cliff_idx),
+        cliff.name.clone(),
+        cliff.details.clone(),
+        child_rows,
+        query,
+        store,
+    ))
+}
+
+/// Build a structured [`RepairWitness`] when execution aborts on a row-budget cliff.
+pub fn extract_budget_repair_witness(
+    cliff: crate::query::executor::budget::BudgetCliffWitness,
+    query: Option<&crate::query::ast::Query>,
+    store: &GraphStore,
+) -> RepairWitness {
+    let op = cliff.operator.clone();
+    let details = format!(
+        "produced_rows={}, budget_limit={}, per_query_total={}",
+        cliff.produced_rows, cliff.budget_limit, cliff.per_query_total
+    );
+    let mut witness = enrich_witness_from_store(
+        WitnessKind::BudgetCliff { cliff },
+        None,
+        op,
+        details,
+        Vec::new(),
+        query,
+        store,
+    );
+    witness.classification = EmptyClassification::RecoverableFormulation;
+    witness
+}
+
+fn enrich_witness_from_store(
+    kind: WitnessKind,
+    cliff_node_index: Option<usize>,
+    cliff_operator: String,
+    cliff_details: String,
+    child_rows: Vec<(String, u64)>,
+    query: Option<&crate::query::ast::Query>,
+    store: &GraphStore,
+) -> RepairWitness {
+    use crate::graph::{Label, PropertyValue};
+    use crate::query::ast::{BinaryOp, Clause, Direction, Expression, MatchClause};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Collect live `(src_label, edge_type, dst_label)` orientations in `store`
+    //    deterministically (sampling up to 32 lowest-ID edges per edge type).
+    let label_of = |id: crate::graph::NodeId| -> Vec<String> {
+        store
+            .get_node(id)
+            .map(|n| {
+                let mut ls: Vec<String> = n.labels.iter().map(|l| l.as_str().to_string()).collect();
+                ls.sort();
+                ls
+            })
+            .unwrap_or_default()
+    };
+
+    let mut live_triples: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut all_store_labels: BTreeSet<String> = BTreeSet::new();
+    for lbl in store.all_labels() {
+        if !store.node_ids_by_label(lbl, Some(1)).is_empty() {
+            all_store_labels.insert(lbl.as_str().to_string());
+        }
+    }
+    for (tp, ts) in store.catalog().all_triple_stats() {
+        if ts.count > 0 {
+            live_triples.insert((
+                tp.source_label.as_str().to_string(),
+                tp.edge_type.as_str().to_string(),
+                tp.target_label.as_str().to_string(),
+            ));
+        }
+    }
+    // Fallback for bulk stub-loaded stores whose incremental catalog was bypassed:
+    if live_triples.is_empty() {
+        for lbl_name in &all_store_labels {
+            let lbl = Label::new(lbl_name.as_str());
+            for nid in store.node_ids_by_label(&lbl, Some(16)) {
+                for edge_type in store.all_edge_types() {
+                    let mut sampled = 0usize;
+                    store.for_each_outgoing_neighbor_of_type(nid, edge_type, |dst| {
+                        if sampled < 4 {
+                            sampled += 1;
+                            for d_lbl in label_of(dst) {
+                                live_triples.insert((
+                                    lbl_name.clone(),
+                                    edge_type.as_str().to_string(),
+                                    d_lbl,
+                                ));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Extract variable->label bindings, edge patterns, and string equality
+    //    predicates from `query` (if provided).
+    let mut var_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut queried_labels: BTreeSet<String> = BTreeSet::new();
+    // (src_var, edge_types, direction, dst_var, max_hops)
+    let mut edge_patterns: Vec<(Option<String>, Vec<String>, Direction, Option<String>, usize)> =
+        Vec::new();
+    // (var, prop, queried_string)
+    let mut eq_filters: Vec<(Option<String>, String, String)> = Vec::new();
+
+    let mut record_match =
+        |mc: &MatchClause, eq_out: &mut Vec<(Option<String>, String, String)>| {
+        for path in &mc.pattern.paths {
+            if let Some(lbl) = path.start.labels.first() {
+                queried_labels.insert(lbl.as_str().to_string());
+                if let Some(v) = &path.start.variable {
+                    var_labels.entry(v.clone()).or_insert_with(|| lbl.as_str().to_string());
+                }
+            }
+            if let Some(props) = &path.start.properties {
+                for (k, v) in props {
+                    if let PropertyValue::String(s) = v {
+                        eq_out.push((path.start.variable.clone(), k.clone(), s.clone()));
+                    }
+                }
+            }
+            let mut prev_var = path.start.variable.clone();
+            let mut prev_inline_label = path.start.labels.first().map(|l| l.as_str().to_string());
+            for seg in &path.segments {
+                if let Some(lbl) = seg.node.labels.first() {
+                    queried_labels.insert(lbl.as_str().to_string());
+                    if let Some(v) = &seg.node.variable {
+                        var_labels.entry(v.clone()).or_insert_with(|| lbl.as_str().to_string());
+                    }
+                }
+                if let Some(props) = &seg.node.properties {
+                    for (k, v) in props {
+                        if let PropertyValue::String(s) = v {
+                            eq_out.push((seg.node.variable.clone(), k.clone(), s.clone()));
+                        }
+                    }
+                }
+                // Synthesize an anonymous anchor key if an endpoint had a label without a variable.
+                let src_key = match (&prev_var, &prev_inline_label) {
+                    (Some(v), _) => Some(v.clone()),
+                    (None, Some(l)) => {
+                        let synth = format!("__anon_{l}");
+                        var_labels.entry(synth.clone()).or_insert_with(|| l.clone());
+                        Some(synth)
+                    }
+                    (None, None) => None,
+                };
+                let dst_inline = seg.node.labels.first().map(|l| l.as_str().to_string());
+                let dst_key = match (&seg.node.variable, &dst_inline) {
+                    (Some(v), _) => Some(v.clone()),
+                    (None, Some(l)) => {
+                        let synth = format!("__anon_{l}");
+                        var_labels.entry(synth.clone()).or_insert_with(|| l.clone());
+                        Some(synth)
+                    }
+                    (None, None) => None,
+                };
+                let max_hops = seg
+                    .edge
+                    .length
+                    .as_ref()
+                    .map(|lp| lp.max.unwrap_or(usize::MAX))
+                    .unwrap_or(1);
+                let types: Vec<String> = seg.edge.types.iter().map(|t| t.as_str().to_string()).collect();
+                edge_patterns.push((src_key, types, seg.edge.direction.clone(), dst_key, max_hops));
+                prev_var = seg.node.variable.clone();
+                prev_inline_label = dst_inline;
+            }
+        }
+    };
+
+    fn collect_eq_expr(expr: &Expression, out: &mut Vec<(Option<String>, String, String)>) {
+        match expr {
+            Expression::Binary { left, op: BinaryOp::Eq, right } => match (&**left, &**right) {
+                (
+                    Expression::Property { variable, property },
+                    Expression::Literal(PropertyValue::String(s)),
+                )
+                | (
+                    Expression::Literal(PropertyValue::String(s)),
+                    Expression::Property { variable, property },
+                ) => {
+                    out.push((Some(variable.clone()), property.clone(), s.clone()));
+                }
+                _ => {
+                    collect_eq_expr(left, out);
+                    collect_eq_expr(right, out);
+                }
+            },
+            Expression::Binary { left, right, .. } => {
+                collect_eq_expr(left, out);
+                collect_eq_expr(right, out);
+            }
+            Expression::Unary { expr, .. } => collect_eq_expr(expr, out),
+            _ => {}
+        }
+    }
+
+    if let Some(q) = query {
+        if q.needs_clause_pipeline {
+            for c in &q.clauses {
+                match c {
+                    Clause::Match(mc) => record_match(mc, &mut eq_filters),
+                    Clause::Where(wc) => collect_eq_expr(&wc.predicate, &mut eq_filters),
+                    _ => {}
+                }
+            }
+        } else {
+            for mc in &q.match_clauses {
+                record_match(mc, &mut eq_filters);
+            }
+            if let Some(wc) = &q.where_clause {
+                collect_eq_expr(&wc.predicate, &mut eq_filters);
+            }
+            if let Some(wc) = &q.post_with_where_clause {
+                collect_eq_expr(&wc.predicate, &mut eq_filters);
+            }
+            for (_, _, mcs, wc) in &q.extra_with_stages {
+                for mc in mcs {
+                    record_match(mc, &mut eq_filters);
+                }
+                if let Some(w) = wc {
+                    collect_eq_expr(&w.predicate, &mut eq_filters);
+                }
+            }
+        }
+    }
+
+    // 3. Check missing / misspelled labels.
+    let mut label_hints: Vec<(String, Vec<String>)> = Vec::new();
+    for ql in &queried_labels {
+        if !all_store_labels.contains(ql) {
+            let ql_low = ql.to_ascii_lowercase();
+            let near: Vec<String> = all_store_labels
+                .iter()
+                .filter(|sl| {
+                    let sl_low = sl.to_ascii_lowercase();
+                    sl_low == ql_low || sl_low.contains(&ql_low) || ql_low.contains(&sl_low)
+                })
+                .cloned()
+                .collect();
+            if !near.is_empty() {
+                label_hints.push((ql.clone(), near));
+            }
+        }
+    }
+
+    // 4. Analyze edge patterns against live store triples (orientation, alternate type, 2-hop bridge).
+    let mut banned_orientations: Vec<(String, String, String)> = Vec::new();
+    let mut edge_hints: Vec<EdgeOrientationHint> = Vec::new();
+    let mut neighbor_set: BTreeSet<String> = BTreeSet::new();
+
+    for ql in &queried_labels {
+        for (s, t, d) in &live_triples {
+            if s == ql {
+                neighbor_set.insert(format!("(:{s})-[:{t}]->(:{d})"));
+            } else if d == ql {
+                neighbor_set.insert(format!("(:{s})-[:{t}]->(:{d})"));
+            }
+        }
+    }
+
+    for (src_var, types, dir, dst_var, max_hops) in &edge_patterns {
+        let src_lbl = src_var.as_ref().and_then(|v| var_labels.get(v)).cloned();
+        let dst_lbl = dst_var.as_ref().and_then(|v| var_labels.get(v)).cloned();
+
+        // Effective directed endpoints `(from_lbl, to_lbl)` for directed patterns.
+        let (eff_src, eff_dst, directed) = match dir {
+            Direction::Outgoing => (src_lbl.clone(), dst_lbl.clone(), true),
+            Direction::Incoming => (dst_lbl.clone(), src_lbl.clone(), true),
+            Direction::Both => (src_lbl.clone(), dst_lbl.clone(), false),
+        };
+
+        let check_types: Vec<String> = if types.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            types.clone()
+        };
+
+        for et in check_types {
+            let exact_exists = live_triples.iter().any(|(s, t, d)| {
+                let type_ok = et == "*" || t == &et;
+                if !type_ok {
+                    return false;
+                }
+                if directed {
+                    eff_src.as_ref().map_or(true, |es| es == s)
+                        && eff_dst.as_ref().map_or(true, |ed| ed == d)
+                } else {
+                    (eff_src.as_ref().map_or(true, |es| es == s)
+                        && eff_dst.as_ref().map_or(true, |ed| ed == d))
+                        || (eff_src.as_ref().map_or(true, |es| es == d)
+                            && eff_dst.as_ref().map_or(true, |ed| ed == s))
+                }
+            });
+
+            if !exact_exists {
+                if directed {
+                    if let (Some(es), Some(ed)) = (&eff_src, &eff_dst) {
+                        if et != "*" {
+                            banned_orientations.push((es.clone(), et.clone(), ed.clone()));
+                        }
+                    }
+                }
+                // Find live orientations involving these labels or this edge type:
+                // (a) reversed orientation `(ed, et, es)`,
+                // (b) alternative edge type `(es, other_t, ed)` or `(ed, other_t, es)`,
+                // (c) valid endpoints of `et` when one label was wrong.
+                let mut live_for_hint: Vec<(String, String, String)> = Vec::new();
+                for (s, t, d) in &live_triples {
+                    let reversed_same_type = directed
+                        && (et == "*" || t == &et)
+                        && eff_src.as_ref().map_or(true, |es| es == d)
+                        && eff_dst.as_ref().map_or(true, |ed| ed == s);
+                    let same_endpoints_other_type = match (&eff_src, &eff_dst) {
+                        (Some(es), Some(ed)) => (s == es && d == ed) || (s == ed && d == es),
+                        _ => false,
+                    };
+                    let same_type_any_endpoint = et != "*"
+                        && t == &et
+                        && (eff_src.as_ref().map_or(false, |es| es == s || es == d)
+                            || eff_dst.as_ref().map_or(false, |ed| ed == s || ed == d));
+                    if reversed_same_type || same_endpoints_other_type || same_type_any_endpoint {
+                        live_for_hint.push((s.clone(), t.clone(), d.clone()));
+                    }
+                }
+
+                // Check 2-hop bridges `(es)-[r1]-(mid)-[r2]-(ed)` when `max_hops == 1`.
+                let mut bridges: Vec<String> = Vec::new();
+                if *max_hops == 1 {
+                    if let (Some(es), Some(ed)) = (&eff_src, &eff_dst) {
+                        for (s1, t1, d1) in &live_triples {
+                            let (mid_opt, leg1) = if s1 == es {
+                                (Some(d1), format!("(:{es})-[:{t1}]->(:{d1})"))
+                            } else if d1 == es {
+                                (Some(s1), format!("(:{es})<-[:{t1}]-(:{s1})"))
+                            } else {
+                                (None, String::new())
+                            };
+                            if let Some(mid) = mid_opt {
+                                if mid == es || mid == ed {
+                                    continue;
+                                }
+                                for (s2, t2, d2) in &live_triples {
+                                    if s2 == mid && d2 == ed {
+                                        bridges.push(format!("{leg1}-[:{t2}]->(:{ed})"));
+                                    } else if d2 == mid && s2 == ed {
+                                        bridges.push(format!("{leg1}<-[:{t2}]-(:{ed})"));
+                                    }
+                                }
+                            }
+                        }
+                        bridges.sort();
+                        bridges.dedup();
+                        bridges.truncate(6);
+                    }
+                }
+
+                if !live_for_hint.is_empty() || !bridges.is_empty() {
+                    edge_hints.push(EdgeOrientationHint {
+                        dead_src_label: eff_src.clone(),
+                        edge_type: et,
+                        dead_dst_label: eff_dst.clone(),
+                        live_orientations: live_for_hint,
+                        two_hop_bridges: bridges,
+                    });
+                }
+            }
+        }
+    }
+    banned_orientations.sort();
+    banned_orientations.dedup();
+
+    // 5. Inspect string equality filters against MCVs and a bounded node sample
+    //    (up to 512 nodes per label) to distinguish recoverable near-matches
+    //    (case mismatch, substring, CURIE/synonym punctuation) from true `correct_empty`.
+    let stats = store.statistics();
+    let mut mcv_samples: Vec<(String, Vec<String>)> = Vec::new();
+    let mut seen_mcv_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut property_hints: Vec<PropertyNearMatchHint> = Vec::new();
+
+    let normalize_alnum = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+
+    for (var_opt, prop, queried_val) in &eq_filters {
+        let lbl_opt = var_opt.as_ref().and_then(|v| var_labels.get(v)).cloned();
+        let candidate_labels: Vec<String> = match &lbl_opt {
+            Some(l) => vec![l.clone()],
+            None => all_store_labels.iter().cloned().collect(),
+        };
+
+        let q_low = queried_val.trim().to_lowercase();
+        let q_norm = normalize_alnum(queried_val);
+        if q_low.is_empty() {
+            continue;
+        }
+
+        let mut near_matches: BTreeSet<String> = BTreeSet::new();
+        for lbl_name in &candidate_labels {
+            let lbl = Label::new(lbl_name.as_str());
+            if seen_mcv_keys.insert((lbl_name.clone(), prop.clone())) {
+                if let Some(pstats) = stats.property_stats.get(&(lbl.clone(), prop.clone())) {
+                    let vals: Vec<String> = pstats
+                        .most_common
+                        .iter()
+                        .take(8)
+                        .filter_map(|(pv, _)| match pv {
+                            PropertyValue::String(s) => Some(s.clone()),
+                            other => Some(other.to_cypher_string()),
+                        })
+                        .collect();
+                    if !vals.is_empty() {
+                        mcv_samples.push((format!("{lbl_name}.{prop}"), vals));
+                    }
+                }
+            }
+
+            let sample_ids = store.node_ids_by_label(&lbl, Some(512));
+            for nid in sample_ids {
+                // Check main property as well as common synonym/identifier columns on the same node.
+                if let Some(PropertyValue::String(actual)) = store.node_property(nid, prop) {
+                    let a_low = actual.to_lowercase();
+                    let a_norm = normalize_alnum(&actual);
+                    let is_near = actual != *queried_val
+                        && (a_low == q_low
+                            || (q_low.len() >= 3 && (a_low.contains(&q_low) || q_low.contains(&a_low)))
+                            || (q_norm.len() >= 4 && (a_norm == q_norm || a_norm.contains(&q_norm))));
+                    if is_near {
+                        near_matches.insert(actual);
+                    }
+                }
+                for alt_key in ["curie", "id", "code", "alias", "synonyms", "symbol"] {
+                    if alt_key == prop {
+                        continue;
+                    }
+                    match store.node_property(nid, alt_key) {
+                        Some(PropertyValue::String(alt_val)) => {
+                            let alt_low = alt_val.to_lowercase();
+                            if alt_low == q_low || (q_low.len() >= 4 && alt_low.contains(&q_low)) {
+                                if let Some(PropertyValue::String(primary)) = store.node_property(nid, prop) {
+                                    near_matches.insert(format!("{primary} (matched via {alt_key}='{alt_val}')"));
+                                } else {
+                                    near_matches.insert(format!("{alt_key}='{alt_val}'"));
+                                }
+                            }
+                        }
+                        Some(PropertyValue::Array(items)) => {
+                            for item in items {
+                                if let PropertyValue::String(s) = item {
+                                    if s.to_lowercase() == q_low
+                                        || (q_low.len() >= 4 && s.to_lowercase().contains(&q_low))
+                                    {
+                                        if let Some(PropertyValue::String(primary)) =
+                                            store.node_property(nid, prop)
+                                        {
+                                            near_matches
+                                                .insert(format!("{primary} (synonym '{s}' in {alt_key})"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if near_matches.len() >= 6 {
+                    break;
+                }
+            }
+        }
+
+        if !near_matches.is_empty() {
+            property_hints.push(PropertyNearMatchHint {
+                label: lbl_opt,
+                property: prop.clone(),
+                queried_value: queried_val.clone(),
+                sample_matches: near_matches.into_iter().take(6).collect(),
+                suggest_contains_or_tolower: true,
+            });
+        }
+    }
+
+    // Also inspect narrow variable-length hop bounds (`*1..k` where `k < 4`)
+    // when endpoints exist with valid edge orientations that need a wider hop bound.
+    let has_narrow_varlen_with_live_edges = edge_patterns.iter().any(|(sv, types, _, _, max_hops)| {
+        *max_hops >= 1
+            && *max_hops <= 2
+            && query
+                .map(|q| {
+                    q.match_clauses.iter().any(|mc| {
+                        mc.pattern
+                            .paths
+                            .iter()
+                            .any(|p| p.segments.iter().any(|s| s.edge.length.is_some()))
+                    })
+                })
+                .unwrap_or(false)
+            && types.iter().any(|et| live_triples.iter().any(|(_, t, _)| t == et))
+            && sv
+                .as_ref()
+                .and_then(|v| var_labels.get(v))
+                .map_or(true, |sl| all_store_labels.contains(sl))
+    });
+
+    let recoverable = matches!(kind, WitnessKind::BudgetCliff { .. })
+        || !edge_hints.is_empty()
+        || !property_hints.is_empty()
+        || !label_hints.is_empty()
+        || has_narrow_varlen_with_live_edges;
+
+    let classification = if recoverable {
+        EmptyClassification::RecoverableFormulation
+    } else {
+        EmptyClassification::CorrectEmpty
+    };
+
+    RepairWitness {
+        kind,
+        classification,
+        cliff_node_index,
+        cliff_operator,
+        cliff_details,
+        child_rows,
+        banned_orientations,
+        edge_hints,
+        neighbor_edge_types: neighbor_set.into_iter().take(16).collect(),
+        property_hints,
+        label_hints,
+        mcv_samples,
+    }
+}
+
+/// Execute a read-only `Query` in a **single** instrumented + budgeted pass,
+/// returning a structured [`RepairWitness`] whenever the query produces `0`
+/// rows or trips a row-budget ceiling (#2588).
+pub fn execute_monitored_with_witness(
+    query: &crate::query::ast::Query,
+    store: &GraphStore,
+    row_budget: u64,
+    deadline: Option<std::time::Instant>,
+) -> Result<(RecordBatch, Option<RepairWitness>), (crate::query::executor::ExecutionError, Option<RepairWitness>)> {
+    use crate::query::executor::{
+        budget,
+        operator::{self, notifications, statement_clock},
+        planner::{PlannerConfig, QueryPlanner},
+        ExecutionError, QueryExecutor,
+    };
+
+    if query.is_write() {
+        let clause = query.write_clause().unwrap_or("this query");
+        return Err((
+            ExecutionError::write_in_read(format!(
+                "`{clause}` writes, and this connection is read-only. Send the \
+                 statement on a write path instead."
+            )),
+            None,
+        ));
+    }
+
+    // Compound queries (UNION, outer CALL subquery, EXPLAIN/PROFILE meta-queries)
+    // delegate to QueryExecutor and attach store/budget witness metadata on 0 rows or budget cliff.
+    if !query.union_queries.is_empty()
+        || query.call_subquery.is_some()
+        || query.explain
+        || query.profile
+        || !query.params.is_empty()
+        || query.has_deferred_row_counts()
+    {
+        let mut exec = if crate::query::graph_native_enabled() {
+            QueryExecutor::with_planner(
+                store,
+                QueryPlanner::with_config(PlannerConfig {
+                    graph_native: true,
+                    max_candidate_plans: 64,
+                }),
+            )
+        } else {
+            QueryExecutor::new(store)
+        }
+        .with_row_budget(row_budget);
+        if let Some(dl) = deadline {
+            exec = exec.with_deadline(dl);
+        }
+        return match exec.execute(query) {
+            Ok(batch) => {
+                let witness = if batch.records.is_empty() && !query.explain && !query.profile {
+                    Some(enrich_witness_from_store(
+                        WitnessKind::ZeroRowCliff,
+                        None,
+                        "CompoundQuery".to_string(),
+                        String::new(),
+                        Vec::new(),
+                        Some(query),
+                        store,
+                    ))
+                } else {
+                    None
+                };
+                Ok((batch, witness))
+            }
+            Err(err) => {
+                let witness = budget::extract_budget_cliff(&err)
+                    .map(|c| extract_budget_repair_witness(c, Some(query), store));
+                Err((err, witness))
+            }
+        };
+    }
+
+    let _clock = statement_clock::begin();
+    notifications::begin();
+    let planner = if crate::query::graph_native_enabled() {
+        QueryPlanner::with_config(PlannerConfig {
+            graph_native: true,
+            max_candidate_plans: 64,
+        })
+    } else {
+        QueryPlanner::new()
+    };
+
+    let mut plan = planner.plan(query, store).map_err(|e| (e, None))?;
+    if plan.is_write {
+        let clause = query.write_clause().unwrap_or("this query");
+        return Err((
+            ExecutionError::write_in_read(format!(
+                "`{clause}` writes, and this connection is read-only. Send the \
+                 statement on a write path instead."
+            )),
+            None,
+        ));
+    }
+
+    let nodes = instrument_with_estimates(&mut plan.root, store);
+    budget::enforce(&mut plan.root, row_budget);
+    operator::set_query_deadline(deadline);
+
+    let mut records = Vec::new();
+    let pull_outcome = (|| -> ExecutionResult<()> {
+        while let Some(mut batch) = plan.root.next_batch(store, 1024)? {
+            records.append(&mut batch.records);
+            if let Some(dl) = deadline {
+                if std::time::Instant::now() > dl {
+                    return Err(ExecutionError::RuntimeError(format!(
+                        "Query timed out after {} rows",
+                        records.len()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })();
+    operator::set_query_deadline(None);
+
+    match pull_outcome {
+        Ok(()) => {
+            let witness = if records.is_empty() {
+                extract_repair_witness(&nodes, Some(query), store)
+            } else {
+                None
+            };
+            Ok((
+                RecordBatch {
+                    records,
+                    columns: plan.output_columns,
+                    plan_hash: None,
+                },
+                witness,
+            ))
+        }
+        Err(err) => {
+            let witness = budget::extract_budget_cliff(&err)
+                .map(|c| extract_budget_repair_witness(c, Some(query), store));
+            Err((err, witness))
+        }
+    }
 }
 
 #[cfg(test)]

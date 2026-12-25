@@ -13,8 +13,10 @@ use crate::agent::planner::{PlanRunResult, ToolCall, ToolCallRecord, ToolPlan};
 use crate::agent::{AgentError, AgentResult, Tool};
 use crate::graph::{GraphStore, Label, NodeId, PropertyMap, PropertyValue};
 use crate::persistence::PersistedWriter;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -255,6 +257,426 @@ fn hex_prefix(bytes: &[u8], n_chars: usize) -> String {
     }
     s.truncate(n_chars);
     s
+}
+
+// ── Subgraph-Inclusion Lattice & Deterministic Termination Guard (#2588) ────
+
+/// Verified evidence accumulated across multi-step agentic graph querying,
+/// ordered by component-wise subset inclusion `(V_t, E_t, F_t)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubgraphCoverage {
+    /// Verified `NodeId` values witnessed in tool responses.
+    pub nodes: BTreeSet<u64>,
+    /// Verified `EdgeId` values witnessed in tool responses.
+    pub edges: BTreeSet<u64>,
+    /// Verified canonical scalar/row facts witnessed when projections return
+    /// properties without raw `node_id`/`edge_id` envelopes.
+    pub facts: BTreeSet<String>,
+}
+
+impl SubgraphCoverage {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Total number of verified elements `|V| + |E| + |F|`.
+    pub fn cardinality(&self) -> usize {
+        self.nodes.len() + self.edges.len() + self.facts.len()
+    }
+
+    /// Lattice partial order `other <= self` (`V_other <= V_self && E_other <= E_self && F_other <= F_self`).
+    pub fn includes(&self, other: &Self) -> bool {
+        other.nodes.is_subset(&self.nodes)
+            && other.edges.is_subset(&self.edges)
+            && other.facts.is_subset(&self.facts)
+    }
+
+    /// Strict lattice progression `prev < self`.
+    pub fn strictly_expands(&self, prev: &Self) -> bool {
+        self.includes(prev) && self.cardinality() > prev.cardinality()
+    }
+
+    /// Least upper bound (join) `(V_a U V_b, E_a U E_b, F_a U F_b)`.
+    pub fn join(&self, other: &Self) -> Self {
+        Self {
+            nodes: self.nodes.union(&other.nodes).copied().collect(),
+            edges: self.edges.union(&other.edges).copied().collect(),
+            facts: self.facts.union(&other.facts).cloned().collect(),
+        }
+    }
+
+    /// Extract verified node IDs, edge IDs, path elements, and canonical row
+    /// facts from a structured tool output payload.
+    pub fn from_tool_value(value: &serde_json::Value) -> Self {
+        let mut cov = Self::empty();
+        Self::collect_json(value, &mut cov, true);
+        cov
+    }
+
+    fn collect_json(v: &serde_json::Value, cov: &mut Self, top_level: bool) {
+        use serde_json::Value;
+        match v {
+            Value::Object(map) => {
+                if let Some(nid) = map.get("node_id").and_then(Value::as_u64) {
+                    cov.nodes.insert(nid);
+                }
+                if let Some(eid) = map.get("edge_id").and_then(Value::as_u64) {
+                    cov.edges.insert(eid);
+                }
+                if let Some(Value::Array(ns)) = map.get("nodes") {
+                    for n in ns {
+                        if let Some(nid) = n.as_u64() {
+                            cov.nodes.insert(nid);
+                        } else {
+                            Self::collect_json(n, cov, false);
+                        }
+                    }
+                }
+                if let Some(Value::Array(es)) = map.get("edges") {
+                    for e in es {
+                        if let Some(eid) = e.as_u64() {
+                            cov.edges.insert(eid);
+                        } else {
+                            Self::collect_json(e, cov, false);
+                        }
+                    }
+                }
+                if top_level {
+                    if let Some(Value::Array(records)) = map.get("records") {
+                        for row in records {
+                            let before = cov.nodes.len() + cov.edges.len();
+                            Self::collect_json(row, cov, false);
+                            let after = cov.nodes.len() + cov.edges.len();
+                            // If a row projected pure scalar properties (no node_id/edge_id)
+                            // and is non-null, record its canonical JSON serialization as a fact.
+                            if after == before && !row_is_all_null(row) {
+                                if let Ok(canon) = serde_json::to_string(row) {
+                                    cov.facts.insert(canon);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                for (k, child) in map {
+                    if k != "node_id"
+                        && k != "edge_id"
+                        && k != "nodes"
+                        && k != "edges"
+                        && k != "headers"
+                        && k != "repair_witness"
+                    {
+                        Self::collect_json(child, cov, false);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    Self::collect_json(item, cov, false);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn row_is_all_null(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(a) => a.is_empty() || a.iter().all(row_is_all_null),
+        _ => false,
+    }
+}
+
+/// Violation logged when an agent step proposes an evidence state that retracts
+/// previously verified nodes, edges, or facts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonotonicityViolation {
+    pub step: usize,
+    pub missing_nodes: Vec<u64>,
+    pub missing_edges: Vec<u64>,
+    pub missing_facts: Vec<String>,
+}
+
+/// Configuration for bounded, monotonic multi-step agentic execution (#2588).
+#[derive(Clone, Copy, Debug)]
+pub struct MonotonicLoopConfig {
+    /// Safety upper bound on iterations (`0` terminates immediately at fixed point).
+    pub max_steps: usize,
+    /// Decidable maximum number of sub-queries / tool calls allowed in a single step.
+    pub max_step_fanout: usize,
+    /// When `true`, any proposal that retracts previously verified bindings halts
+    /// immediately with [`TerminationReason::MonotonicityViolation`]; when `false`,
+    /// the violation is logged and repaired via lattice `join`, then checked for
+    /// strict expansion.
+    pub halt_on_violation: bool,
+}
+
+impl Default for MonotonicLoopConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 12,
+            max_step_fanout: 4,
+            halt_on_violation: true,
+        }
+    }
+}
+
+/// Why a monotonic multi-step agentic loop halted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum TerminationReason {
+    /// Agent marked the task complete after monotonic progression.
+    GoalSatisfied,
+    /// Step produced zero new verified subgraph elements (`\perp` fixed point).
+    LatticeFixedPointBottom,
+    /// Step attempted to discard previously verified subgraph bindings.
+    MonotonicityViolation,
+    /// Step requested more sub-queries than `max_step_fanout` permits.
+    StepFanoutExceeded {
+        requested: usize,
+        max_fanout: usize,
+    },
+    /// Reached `max_steps` while strictly expanding on every step.
+    MaxStepsReached,
+}
+
+/// Formal completeness and monotonicity certificate emitted on loop termination.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatticeCompletenessAnnotation {
+    pub steps_executed: usize,
+    pub verified_node_count: usize,
+    pub verified_edge_count: usize,
+    pub verified_fact_count: usize,
+    /// `true` when termination occurred at `\perp` because no new verified
+    /// evidence could be added (`LatticeFixedPointBottom`).
+    pub terminated_at_bottom: bool,
+    /// `true` when `coverage_0 < coverage_1 < ... < coverage_k` held across all
+    /// accepted transitions.
+    pub monotonic_chain_verified: bool,
+    pub violations: Vec<MonotonicityViolation>,
+}
+
+/// One step proposed by an iterative agent controller.
+#[derive(Clone, Debug)]
+pub struct MonotonicStepProposal {
+    /// Sub-queries / tool calls to run in this step (subject to `max_step_fanout`).
+    pub calls: Vec<ToolCall>,
+    /// Optional agent-proposed evidence state; checked for superset inclusion
+    /// against accumulated verified coverage.
+    pub proposed_coverage: Option<SubgraphCoverage>,
+    /// Set `true` when the controller already has sufficient verified evidence.
+    pub done: bool,
+}
+
+/// Full outcome of a monotonic multi-step agentic run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonotonicLoopOutcome {
+    pub question_id: String,
+    pub termination: TerminationReason,
+    pub annotation: LatticeCompletenessAnnotation,
+    pub coverage: SubgraphCoverage,
+    /// Coverage cardinality after each accepted step (`strictly increasing`).
+    pub step_cardinalities: Vec<usize>,
+    pub records: Vec<ToolCallRecord>,
+    pub total_latency_ms: u64,
+    pub total_token_cost: u64,
+}
+
+/// Check whether `proposed` preserves every verified binding in `previous`,
+/// returning a structured [`MonotonicityViolation`] if any element was dropped.
+pub fn detect_monotonicity_violation(
+    step: usize,
+    previous: &SubgraphCoverage,
+    proposed: &SubgraphCoverage,
+) -> Option<MonotonicityViolation> {
+    if proposed.includes(previous) {
+        return None;
+    }
+    Some(MonotonicityViolation {
+        step,
+        missing_nodes: previous.nodes.difference(&proposed.nodes).copied().collect(),
+        missing_edges: previous.edges.difference(&proposed.edges).copied().collect(),
+        missing_facts: previous.facts.difference(&proposed.facts).cloned().collect(),
+    })
+}
+
+impl PlanExecutor {
+    /// Execute a static [`ToolPlan`] while enforcing a strict per-group fan-out
+    /// ceiling (`max_step_fanout`). Any parallel group exceeding `max_step_fanout`
+    /// is refused before execution (#2588).
+    pub async fn execute_with_fanout_bound(
+        &self,
+        prompt: &str,
+        plan: &ToolPlan,
+        max_step_fanout: usize,
+    ) -> AgentResult<PlanRunResult> {
+        if max_step_fanout == 0 {
+            return Err(AgentError::ConfigError(
+                "max_step_fanout must be >= 1".to_string(),
+            ));
+        }
+        for (group_idx, group) in plan.parallel_groups().iter().enumerate() {
+            if group.len() > max_step_fanout {
+                return Err(AgentError::ExecutionError(format!(
+                    "parallel step group #{group_idx} fan-out {} exceeds max_step_fanout {max_step_fanout}",
+                    group.len()
+                )));
+            }
+        }
+        self.execute(prompt, plan).await
+    }
+
+    /// Execute an iterative multi-step agent loop over the subgraph-inclusion
+    /// lattice `(V_t, E_t, F_t)` (#2588):
+    ///
+    /// 1. Enforces `proposal.calls.len() <= config.max_step_fanout` per step.
+    /// 2. Detects and logs any non-monotonic retraction in `proposal.proposed_coverage`.
+    /// 3. Requires every step to **strictly expand** verified subgraph coverage
+    ///    (`|C_t| > |C_{t-1}|` with `C_{t-1} <= C_t`), terminating deterministically
+    ///    at `\perp` ([`TerminationReason::LatticeFixedPointBottom`]) as soon as a
+    ///    step adds no new verified evidence.
+    pub async fn execute_monotonic_loop<F, Fut>(
+        &self,
+        prompt: &str,
+        config: &MonotonicLoopConfig,
+        mut next_step: F,
+    ) -> AgentResult<MonotonicLoopOutcome>
+    where
+        F: FnMut(usize, &SubgraphCoverage, &[ToolCallRecord]) -> Fut,
+        Fut: Future<Output = AgentResult<MonotonicStepProposal>>,
+    {
+        if config.max_step_fanout == 0 {
+            return Err(AgentError::ConfigError(
+                "MonotonicLoopConfig::max_step_fanout must be >= 1".to_string(),
+            ));
+        }
+
+        let qid = Self::question_id(prompt);
+        let t0 = Instant::now();
+        let mut coverage = SubgraphCoverage::empty();
+        let mut all_records: Vec<ToolCallRecord> = Vec::new();
+        let mut violations: Vec<MonotonicityViolation> = Vec::new();
+        let mut step_cardinalities: Vec<usize> = Vec::new();
+        let mut steps_executed = 0usize;
+        let mut termination = TerminationReason::MaxStepsReached;
+
+        for step in 1..=config.max_steps {
+            let proposal = next_step(step, &coverage, &all_records).await?;
+
+            if let Some(ref proposed_cov) = proposal.proposed_coverage {
+                if let Some(v) = detect_monotonicity_violation(step, &coverage, proposed_cov) {
+                    tracing::warn!(
+                        step = v.step,
+                        missing_nodes = ?v.missing_nodes,
+                        missing_edges = ?v.missing_edges,
+                        missing_facts = v.missing_facts.len(),
+                        "agent step violated subgraph-inclusion monotonicity"
+                    );
+                    violations.push(v);
+                    if config.halt_on_violation {
+                        termination = TerminationReason::MonotonicityViolation;
+                        break;
+                    }
+                }
+            }
+
+            if proposal.done {
+                termination = TerminationReason::GoalSatisfied;
+                break;
+            }
+
+            if proposal.calls.len() > config.max_step_fanout {
+                termination = TerminationReason::StepFanoutExceeded {
+                    requested: proposal.calls.len(),
+                    max_fanout: config.max_step_fanout,
+                };
+                break;
+            }
+
+            if proposal.calls.is_empty() {
+                termination = TerminationReason::LatticeFixedPointBottom;
+                break;
+            }
+
+            // Execute this step's bounded fan-out concurrently.
+            let mut futures = Vec::with_capacity(proposal.calls.len());
+            for (idx, call) in proposal.calls.into_iter().enumerate() {
+                let tool = self.tools.get(&call.tool).cloned();
+                futures.push(async move { run_one(idx, call, tool).await });
+            }
+            let step_records = futures::future::join_all(futures).await;
+            steps_executed += 1;
+
+            let mut step_delta = SubgraphCoverage::empty();
+            for rec in &step_records {
+                if let Some(ref val) = rec.result {
+                    step_delta = step_delta.join(&SubgraphCoverage::from_tool_value(val));
+                }
+            }
+            all_records.extend(step_records);
+
+            let candidate_next = match proposal.proposed_coverage {
+                // When `halt_on_violation` is false, lattice-join restores monotonicity.
+                Some(prop) => coverage.join(&prop).join(&step_delta),
+                None => coverage.join(&step_delta),
+            };
+
+            if !candidate_next.strictly_expands(&coverage) {
+                termination = TerminationReason::LatticeFixedPointBottom;
+                break;
+            }
+
+            coverage = candidate_next;
+            step_cardinalities.push(coverage.cardinality());
+        }
+
+        if config.max_steps == 0 {
+            termination = TerminationReason::LatticeFixedPointBottom;
+        }
+
+        let total_latency_ms = t0.elapsed().as_millis() as u64;
+        let total_token_cost: u64 = all_records.iter().map(|r| r.token_cost).sum();
+
+        if !all_records.is_empty() {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let tenant = self.tenant.as_str();
+            self.writer
+                .write(tenant, |store| {
+                    write_telemetry(store, tenant, &qid, prompt, &all_records, now_ms)
+                })
+                .await
+                .map_err(|e| {
+                    AgentError::ExecutionError(format!("telemetry was not recorded: {e}"))
+                })?;
+        }
+
+        let monotonic_chain_verified =
+            step_cardinalities.windows(2).all(|w| w[0] < w[1]);
+        let terminated_at_bottom =
+            matches!(termination, TerminationReason::LatticeFixedPointBottom);
+
+        let annotation = LatticeCompletenessAnnotation {
+            steps_executed,
+            verified_node_count: coverage.nodes.len(),
+            verified_edge_count: coverage.edges.len(),
+            verified_fact_count: coverage.facts.len(),
+            terminated_at_bottom,
+            monotonic_chain_verified,
+            violations,
+        };
+
+        Ok(MonotonicLoopOutcome {
+            question_id: qid,
+            termination,
+            annotation,
+            coverage,
+            step_cardinalities,
+            records: all_records,
+            total_latency_ms,
+            total_token_cost,
+        })
+    }
 }
 
 #[cfg(test)]
