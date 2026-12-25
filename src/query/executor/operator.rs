@@ -22301,6 +22301,119 @@ impl AlgorithmOperator {
         Ok(())
     }
 
+    /// `algo.structural.motif({structure, nodes, distances, edges, limit})` --
+    /// every placement of a small pattern in the graph's space (#2037 part 4).
+    ///
+    /// `nodes` is a list of what each pattern node must be: a label string,
+    /// or a map of `label` and property values (`{label: 'Residue', name:
+    /// 'HIS'}`). `distances` is a list of `[a, b, min, max]`: pattern nodes
+    /// `a` and `b` (numbered from 0) lie `min` to `max` apart. `edges`, if
+    /// given, is a list of `[a, b]` or `[a, b, 'TYPE']`: a relationship joins
+    /// them, either way. Only distances are compared, so a match does not
+    /// depend on how the structure is turned or moved.
+    ///
+    /// One row per match, at most `limit` (default 1000): `nodes` (node ids,
+    /// in pattern order) and `distances` (in the order of `distances`).
+    fn execute_structural_motif(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        use crate::algo::structural::{motif, MotifDistance, MotifEdge, MotifNode, MotifPattern, Structure};
+        const DEFAULT_LIMIT: i64 = 1000;
+        let (config, structure) = self.structural_config(&["distances", "edges", "limit", "nodes", "structure"])?;
+        let name = self.name.clone();
+        let bad = |what: String| ExecutionError::bad_argument(format!("{name}: {what}"));
+        let limit = match config.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(PropertyValue::Integer(i)) if *i >= 1 => *i,
+            Some(other) => return Err(bad(format!("`limit` must be a positive integer, got {other:?}"))),
+        } as usize;
+        let list = |key: &str, required: bool| -> ExecutionResult<Vec<PropertyValue>> {
+            match config.get(key) {
+                Some(PropertyValue::Array(items)) => Ok(items.clone()),
+                None if !required => Ok(Vec::new()),
+                None => Err(bad(format!("give `{key}`, e.g. {}", MOTIF_EXAMPLE))),
+                Some(other) => Err(bad(format!("`{key}` must be a list, got {other:?}"))),
+            }
+        };
+        const MOTIF_EXAMPLE: &str = "{nodes: ['His', 'Asp', 'Ser'], distances: [[0, 1, 4.0, 8.0], [1, 2, 4.0, 8.0]]}";
+        let index = |v: &PropertyValue, what: &str| -> ExecutionResult<usize> {
+            match v {
+                PropertyValue::Integer(i) if *i >= 0 => Ok(*i as usize),
+                other => Err(bad(format!("{what}: a node index must be a whole number from 0, got {other:?}"))),
+            }
+        };
+        let number = |v: &PropertyValue, what: &str| -> ExecutionResult<f64> {
+            match v {
+                PropertyValue::Integer(i) => Ok(*i as f64),
+                PropertyValue::Float(f) => Ok(*f),
+                other => Err(bad(format!("{what}: a distance must be a number, got {other:?}"))),
+            }
+        };
+        let mut pattern = MotifPattern::default();
+        for (k, item) in list("nodes", true)?.iter().enumerate() {
+            pattern.nodes.push(match item {
+                PropertyValue::String(l) => MotifNode { label: Some(l.clone()), properties: Vec::new() },
+                PropertyValue::Map(m) => {
+                    let label = match m.get("label") {
+                        None => None,
+                        Some(PropertyValue::String(l)) => Some(l.clone()),
+                        Some(other) => return Err(bad(format!("node {k}: `label` must be a string, got {other:?}"))),
+                    };
+                    let mut properties: Vec<(String, PropertyValue)> = m
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "label")
+                        .map(|(key, v)| (key.clone(), v.clone()))
+                        .collect();
+                    properties.sort_by(|x, y| x.0.cmp(&y.0));
+                    MotifNode { label, properties }
+                }
+                other => return Err(bad(format!("node {k} must be a label or a map, got {other:?}"))),
+            });
+        }
+        for (k, item) in list("distances", true)?.iter().enumerate() {
+            let what = format!("distance {k}");
+            match item {
+                PropertyValue::Array(v) if v.len() == 4 => pattern.distances.push(MotifDistance {
+                    a: index(&v[0], &what)?,
+                    b: index(&v[1], &what)?,
+                    min: number(&v[2], &what)?,
+                    max: number(&v[3], &what)?,
+                }),
+                other => return Err(bad(format!("{what} must be [a, b, min, max], got {other:?}"))),
+            }
+        }
+        for (k, item) in list("edges", false)?.iter().enumerate() {
+            let what = format!("edge {k}");
+            match item {
+                PropertyValue::Array(v) if v.len() == 2 || v.len() == 3 => pattern.edges.push(MotifEdge {
+                    a: index(&v[0], &what)?,
+                    b: index(&v[1], &what)?,
+                    edge_type: match v.get(2) {
+                        None => None,
+                        Some(PropertyValue::String(t)) => Some(t.clone()),
+                        Some(other) => return Err(bad(format!("{what}: a type must be a string, got {other:?}"))),
+                    },
+                }),
+                other => return Err(bad(format!("{what} must be [a, b] or [a, b, 'TYPE'], got {other:?}"))),
+            }
+        }
+        let structure = Structure::resolve(store, structure.as_deref()).map_err(&bad)?;
+        let (matches, _more) = motif(&structure, store, &pattern, limit).map_err(&bad)?;
+        for m in matches {
+            let mut rec = Record::new();
+            rec.bind(
+                "nodes".to_string(),
+                Value::Property(PropertyValue::Array(
+                    m.nodes.iter().map(|id| PropertyValue::Integer(id.as_u64() as i64)).collect(),
+                )),
+            );
+            rec.bind(
+                "distances".to_string(),
+                Value::Property(PropertyValue::Array(m.distances.into_iter().map(PropertyValue::Float).collect())),
+            );
+            self.results.push(rec);
+        }
+        Ok(())
+    }
+
     /// `algo.sample.neighbors(seeds, {fanout, direction, weightProperty,
     /// batchSize, seed})` yielding `batch, hop, node, neighbour`: GNN-style
     /// neighbour sampling, one minibatch at a time (ML-02, #1717). See
@@ -25052,6 +25165,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "structural.astar" => self.execute_structural_astar(store)?,
                 "structural.stress" => self.execute_structural_stress(store)?,
                 "structural.spatiallouvain" => self.execute_structural_spatial_louvain(store)?,
+                "structural.motif" => self.execute_structural_motif(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
@@ -25200,6 +25314,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 "structural.astar" => self.execute_structural_astar(store)?,
                 "structural.stress" => self.execute_structural_stress(store)?,
                 "structural.spatiallouvain" => self.execute_structural_spatial_louvain(store)?,
+                "structural.motif" => self.execute_structural_motif(store)?,
                 "articlerank" => self.execute_article_rank(store)?,
                 "katz" | "katzcentrality" => self.execute_katz(store)?,
                 "hits" | "hubsandauthorities" => self.execute_hits(store)?,
