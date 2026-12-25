@@ -920,6 +920,8 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
           python3 scripts/test_release_gate_predicate.py
+          # cargo binstall asks for the tarball tag-release.yml uploads (#2200)
+          python3 scripts/test_binstall_metadata.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
