@@ -432,10 +432,6 @@ impl FilterOperator {
 impl PhysicalOperator for FilterOperator {
     row_operator_in_subgraph!();
 
-    fn enable_factorized_multiplicity(&mut self) -> bool {
-        self.input.enable_factorized_multiplicity()
-    }
-
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         vec![&mut self.input]
     }

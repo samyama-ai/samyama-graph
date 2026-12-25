@@ -84,11 +84,6 @@ impl PhysicalOperator for EagerOperator {
         Ok(self.emit())
     }
 
-    /// Enable factorized bag-multiplicity tuple emission (#2596).
-    fn enable_factorized_multiplicity(&mut self) -> bool {
-        false
-    }
-
     /// **Refuses a pushed-down limit.** Accepting one would let the limit reach
     /// the write again, which is the defect this operator exists to prevent.
     fn try_push_limit(&mut self, _n: usize) -> bool {

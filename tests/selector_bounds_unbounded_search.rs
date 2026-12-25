@@ -234,14 +234,17 @@ fn the_start_node_is_a_reachable_endpoint_and_must_not_be_lost() {
 }
 
 #[test]
-fn all_shortest_over_unbounded_walk_keeps_every_minimum_walk() {
-    // Tropical-Counting Semiring BFS (#2596) expands each product state once at its
-    // minimum depth and preserves full parallel-edge multiplicities: from `a`,
-    // `a` (len 0: 1) + `b` (len 1, two parallel edges: 2) + `c` (len 2 via b: 2) = 5.
+fn a_selector_that_needs_every_candidate_is_refused() {
+    // ALL SHORTEST wants every minimum-length walk, which the single-walk search cannot
+    // give -- the two parallel edges a->b are two shortest walks and it keeps one.
+    // Refusing is the honest answer until a search that keeps every one exists;
+    // returning one of them and calling it ALL SHORTEST would be the
+    // silent-wrong-answer class.
     let q = "MATCH ALL SHORTEST (x:N)-[:E*0..]->(y:N) WHERE x.name = 'a' RETURN x.eid, y.eid";
-    assert_eq!(
-        run(&cyclic(), q).expect("ALL SHORTEST bounds an unbounded WALK in ISO/IEC 39075"),
-        5
+    let err = run(&cyclic(), q).expect_err("ALL SHORTEST over an unbounded walk must be refused");
+    assert!(
+        err.to_lowercase().contains("walk") || err.to_lowercase().contains("unbounded"),
+        "the refusal must name the limit: {err}"
     );
 }
 

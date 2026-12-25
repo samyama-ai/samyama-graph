@@ -156,22 +156,30 @@ fn an_unbounded_walk_is_refused_and_the_alternatives_are_not() {
         msg.contains("*1..4") && msg.contains("TRAIL"),
         "the error must name a way out, not only refuse: {msg}"
     );
-    // And it must name all three bounding selectors, including ALL SHORTEST (#2596).
+    // And it must distinguish this engine's limit from the standard's, since the
+    // standard would allow a shortest selector here.
     assert!(
-        msg.contains("ALL SHORTEST"),
-        "the error must mention ALL SHORTEST as a valid bounding selector: {msg}"
+        msg.contains("enumerated before the selector"),
+        "the error must say which limit is being hit: {msg}"
     );
 
-    // Every non-ALL selector bounds an unbounded WALK (#1648, #2596). On the
+    // A single-path selector bounds it (#1648): one walk per endpoint pair. On the
     // triangle every node reaches all three, itself included round the cycle, so
-    // 3 sources x 3 ends = 9 rows across ANY, ANY SHORTEST, and ALL SHORTEST.
+    // 3 sources x 3 ends. A first-reach answer would be 6, missing each (v, v).
     for answered in [
         "MATCH ANY SHORTEST WALK (a)-[:E*]->(b) RETURN b",
         "MATCH ANY WALK (a)-[:E*]->(b) RETURN b",
-        "MATCH ALL SHORTEST WALK (a)-[:E*]->(b) RETURN b",
     ] {
         assert_eq!(rows(&g, answered), 9, "{answered}");
     }
+    // ALL SHORTEST still needs every candidate, so it stays refused.
+    assert!(
+        QueryEngine::new()
+            .execute("MATCH ALL SHORTEST WALK (a)-[:E*]->(b) RETURN b", &g)
+            .is_err(),
+        "ALL SHORTEST over an unbounded walk must be refused while it is answered by \
+         enumeration"
+    );
 
     // Each of the ways out actually works.
     for ok in [

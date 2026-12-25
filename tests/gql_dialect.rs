@@ -190,10 +190,11 @@ fn gql_answers_a_single_path_selector_over_an_unbounded_walk() {
     ] {
         assert_eq!(rows(&s, q, Dialect::Gql), 3, "{q}");
     }
-    // Tropical-Counting Semiring (#2596) evaluates ALL SHORTEST over unbounded WALK in PTIME:
-    // (a,a) at length 0 (1 walk), (a,b) at length 1 (2 parallel edges), (a,c) at length 2 (2 walks) = 5 rows.
+    // And ALL SHORTEST is still refused, rather than run past validation.
     let q = "MATCH ALL SHORTEST (x:N)-[:E*]->(y:N) WHERE x.name = 'a' RETURN x.eid, y.eid";
-    assert_eq!(rows(&s, q, Dialect::Gql), 5, "{q}");
+    assert!(QueryEngine::new()
+        .execute_with_dialect(q, &s, Dialect::Gql)
+        .is_err());
 }
 
 /// The same pattern with a restrictor named out loud stays runnable in both dialects:

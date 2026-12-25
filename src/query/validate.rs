@@ -376,8 +376,10 @@ impl std::fmt::Display for ValidationError {
                  edges and nodes, so any cycle makes the result infinite, and \
                  ISO/IEC 39075 forbids the combination. Give the quantifier an upper \
                  bound (`*1..4`), use TRAIL, ACYCLIC or SIMPLE, each of which is \
-                 finite by construction, or bound the walk with ANY, ANY SHORTEST, \
-                 or ALL SHORTEST (#1648, #2596)"
+                 finite by construction, or select one path per endpoint pair with \
+                 ANY or ANY SHORTEST. ALL SHORTEST is finite in the standard but not \
+                 here: its candidates are enumerated before the selector is applied, \
+                 so an unbounded walk never reaches it (#1648)"
             ),
             Self::CreateOnBoundRelationship(name) => write!(
                 f,
