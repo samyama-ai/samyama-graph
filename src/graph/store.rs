@@ -2866,7 +2866,7 @@ NodeDeleted { id, .. } => {
     }
 
     /// Intern an edge type string → u16 index. Returns existing index if already interned.
-    fn intern_edge_type(&mut self, edge_type: &EdgeType) -> u16 {
+    pub fn intern_edge_type(&mut self, edge_type: &EdgeType) -> u16 {
         if let Some(&id) = self.edge_type_to_id.get(edge_type) {
             return id;
         }
@@ -2874,6 +2874,105 @@ NodeDeleted { id, .. } => {
         self.edge_type_table.push(edge_type.clone());
         self.edge_type_to_id.insert(edge_type.clone(), id);
         id
+    }
+
+    /// Pre-reserve capacity in `edge_type_ids` and `edge_endpoints` ahead of
+    /// billion-edge bulk loads to avoid geometric `Vec` doubling spikes (#2525).
+    pub fn reserve_edges(&mut self, total_edges: usize) {
+        if total_edges > self.edge_type_ids.capacity() {
+            self.edge_type_ids
+                .reserve_exact(total_edges - self.edge_type_ids.len());
+        }
+        if total_edges > self.edge_endpoints.capacity() {
+            self.edge_endpoints
+                .reserve_exact(total_edges - self.edge_endpoints.len());
+        }
+    }
+
+    /// Fast bulk stub-edge insertion using a pre-interned `type_id` from
+    /// [`Self::intern_edge_type`] (#2525).
+    ///
+    /// Eliminates per-edge `EdgeType` allocation, `edge_type_to_id` hash lookup,
+    /// and atomic `RwLock` / `AtomicU64` traffic by exploiting `&mut self`
+    /// exclusive access (`get_mut()`), while preserving every cache-invalidation,
+    /// admission-accounting, journal, and structure-log invariant of
+    /// [`Self::create_edge_stub`].
+    ///
+    /// # Panics
+    /// Panics if `type_id` was not previously returned by [`Self::intern_edge_type`]
+    /// on this store.
+    #[inline]
+    pub fn create_edge_stub_fast(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        type_id: u16,
+    ) -> EdgeId {
+        assert!(
+            (type_id as usize) < self.edge_type_table.len(),
+            "edge type_id {type_id} is out of range (interned types: {})",
+            self.edge_type_table.len()
+        );
+
+        // Non-atomic epoch & cache invalidation via `&mut self` exclusive access.
+        *self.epoch.get_mut() += 1;
+        *self.data_changes.get_mut() += 1;
+        if let Ok(slot) = self.statistics_cache.get_mut() {
+            *slot = None;
+        } else {
+            *self.statistics_cache.write().unwrap() = None;
+        }
+        if *self.type_adj_live.get_mut() {
+            *self.type_adj_live.get_mut() = false;
+            if let Ok(map) = self.type_adj.get_mut() {
+                map.clear();
+            } else {
+                self.type_adj.write().unwrap().clear();
+            }
+        }
+        if !self.hierarchy_index.is_empty() {
+            let et = self.edge_type_table[type_id as usize].clone();
+            self.invalidate_hierarchies_for_edge_type(&et);
+        }
+
+        let edge_id_u64 = if !self.free_edge_ids.is_empty() {
+            if let Some(id) = self.checkpoints.reuse(&mut self.free_edge_ids) {
+                id
+            } else {
+                let id = self.next_edge_id;
+                self.next_edge_id += 1;
+                id
+            }
+        } else {
+            let id = self.next_edge_id;
+            self.next_edge_id += 1;
+            id
+        };
+        let edge_id = EdgeId::new(edge_id_u64);
+        let idx = edge_id_u64 as usize;
+
+        self.outgoing.push(source.as_u64() as usize, (target, edge_id));
+        self.buffer_edge_count += 1;
+        self.incoming.push(target.as_u64() as usize, (source, edge_id));
+
+        if idx >= self.edge_type_ids.len() {
+            self.edge_type_ids.resize(idx + 1, Self::EDGE_TYPE_UNSET);
+        }
+        self.edge_type_ids[idx] = type_id;
+
+        if idx >= self.edge_endpoints.len() {
+            self.edge_endpoints
+                .resize(idx + 1, (NodeId::new(0), NodeId::new(0)));
+        }
+        self.edge_endpoints[idx] = (source, target);
+
+        self.catalog.note_degrees_may_be_stale();
+        self.note_edge_created(edge_id);
+        if self.write_log.is_some() {
+            self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
+        }
+        self.structure_log.edge_added(edge_id);
+        edge_id
     }
 
     /// Get edge type for an edge — checks compact type array first, then full Edge store.
