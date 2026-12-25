@@ -203,6 +203,11 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
+        ("GET", "/api/memory/estimate") => vec![
+            bare("default estimate", "/api/memory/estimate"),
+            bare("parametric estimate", "/api/memory/estimate?nodes=1000&edges=5000"),
+            bare("invalid snapshot path", "/api/memory/estimate?snapshot=/nonexistent/missing.sgsnap"),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
