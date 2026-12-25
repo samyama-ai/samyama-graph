@@ -572,3 +572,423 @@ fn recording_extraction_telemetry_is_routed_to_the_write_path() {
         "{error}"
     );
 }
+
+// ----------------------------------------------------- attestation (#2130) --
+
+use samyama::agent::extraction::{demos_for_signature, verified_demos, verify_in, ATTESTED_REWARD};
+
+const INPUT: &str = r#"{"text":"Acme was founded in Pune."}"#;
+const OUTPUT: &str = r#"{"entities":[{"name":"Acme","kind":"Organisation"}]}"#;
+
+fn sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// A recorded, eligible attempt whose hashes match [`INPUT`]/[`OUTPUT`], with
+/// its source declared current: everything `verify` insists on.
+fn attestable(store: &mut GraphStore, id: &str) -> NodeId {
+    record_source_in(store, T, URI, "v3", NOW).expect("source");
+    let written = record_in(
+        store,
+        T,
+        &Attempt {
+            input_hash: sha(INPUT.as_bytes()),
+            output_hash: Some(sha(OUTPUT.as_bytes())),
+            ..attempt(id)
+        },
+        NOW,
+    )
+    .expect("record");
+    // Reconciliation is the extractor's to declare; `record` never infers it.
+    store
+        .set_node_property(
+            T,
+            written.attempt_id,
+            "document_eligible",
+            PropertyValue::Boolean(true),
+        )
+        .unwrap();
+    written.attempt_id
+}
+
+fn attest(
+    store: &mut GraphStore,
+    id: &str,
+) -> Result<samyama::agent::extraction::Attested, String> {
+    verify_in(
+        store,
+        T,
+        id,
+        INPUT,
+        OUTPUT,
+        "reviewer@example.test",
+        NOW + 10,
+    )
+}
+
+#[test]
+fn attesting_a_clean_extraction_stores_the_demonstration_it_was_made_against() {
+    let mut store = GraphStore::new();
+    let a = attestable(&mut store, "a1");
+
+    let done = attest(&mut store, "a1").expect("attested");
+    assert!(done.created);
+    assert_eq!(
+        done.demo_id,
+        sha(format!("a1:{}", sha(INPUT.as_bytes())).as_bytes()),
+        "the demonstration is identified by the attempt and the input attested"
+    );
+
+    let d = done.demo;
+    assert_eq!(
+        text(&store, d, "demo_id").as_deref(),
+        Some(done.demo_id.as_str())
+    );
+    assert_eq!(text(&store, d, "signature_id").as_deref(), Some(SIG));
+    assert_eq!(text(&store, d, "contract_hash").as_deref(), Some("c0ffee"));
+    assert_eq!(text(&store, d, "source_uri").as_deref(), Some(URI));
+    assert_eq!(text(&store, d, "source_version").as_deref(), Some("v3"));
+    assert_eq!(
+        text(&store, d, "verified_by").as_deref(),
+        Some("reviewer@example.test")
+    );
+    assert_eq!(flag(&store, d, "verified"), Some(true));
+    assert_eq!(int(&store, d, "verified_at"), Some(NOW + 10));
+    assert_eq!(
+        store.node_property(d, "reward"),
+        Some(PropertyValue::Float(ATTESTED_REWARD))
+    );
+
+    // Stored as given, so the text and the hash it was checked by cannot
+    // disagree.
+    assert_eq!(text(&store, d, "input_json").as_deref(), Some(INPUT));
+    assert_eq!(text(&store, d, "output_json").as_deref(), Some(OUTPUT));
+
+    // The attempt is now attested, and the demonstration names it.
+    assert_eq!(flag(&store, a, "verified"), Some(true));
+    let edges: Vec<(NodeId, String)> = store
+        .get_outgoing_edge_targets_owned(d)
+        .into_iter()
+        .map(|(_, _, target, t)| (target, t.as_str().to_owned()))
+        .collect();
+    assert_eq!(edges, vec![(a, labels::DEMONSTRATES.to_owned())]);
+}
+
+#[test]
+fn attesting_the_same_result_twice_confirms_the_one_demonstration() {
+    let mut store = GraphStore::new();
+    attestable(&mut store, "a1");
+    let first = attest(&mut store, "a1").expect("first");
+    let again = attest(&mut store, "a1").expect("again");
+
+    assert_eq!(again.demo_id, first.demo_id);
+    assert_eq!(again.demo, first.demo);
+    assert!(
+        !again.created,
+        "a second signature made a second demonstration"
+    );
+    assert_eq!(ids(&store, labels::DEMO).len(), 1);
+}
+
+#[test]
+fn a_revoked_demonstration_is_never_revived() {
+    let mut store = GraphStore::new();
+    attestable(&mut store, "a1");
+    let done = attest(&mut store, "a1").expect("attested");
+
+    // Retiring it keeps the record and withdraws the demonstration.
+    store
+        .set_node_property(T, done.demo, "verified", PropertyValue::Boolean(false))
+        .unwrap();
+
+    let error = attest(&mut store, "a1").expect_err("refused");
+    assert!(error.contains("was revoked"), "{error}");
+    assert!(
+        error.contains("new extraction"),
+        "the refusal must say what is actually required: {error}"
+    );
+    assert_eq!(flag(&store, done.demo, "verified"), Some(false), "revived");
+}
+
+/// One way an attestation can be wrong: what it is, how to make it so, and
+/// what the refusal must say.
+type Case = (&'static str, Box<dyn Fn(&mut GraphStore)>, &'static str);
+
+#[test]
+fn an_attestation_is_refused_unless_everything_about_it_holds() {
+    // Each case leaves one requirement unmet; none may write a demonstration.
+    let cases: Vec<Case> = vec![
+        (
+            "a failed extraction",
+            Box::new(|s: &mut GraphStore| {
+                let a = find(s, "a1");
+                s.set_node_property(T, a, "status", PropertyValue::String("http_error".into()))
+                    .unwrap();
+            }),
+            "only a success",
+        ),
+        (
+            "an unreconciled document",
+            Box::new(|s: &mut GraphStore| {
+                let a = find(s, "a1");
+                s.set_node_property(T, a, "document_eligible", PropertyValue::Boolean(false))
+                    .unwrap();
+            }),
+            "not a clean complete-document extraction",
+        ),
+        (
+            "an input that is not the one recorded",
+            Box::new(|s: &mut GraphStore| {
+                let a = find(s, "a1");
+                s.set_node_property(T, a, "input_hash", PropertyValue::String("other".into()))
+                    .unwrap();
+            }),
+            "not the input",
+        ),
+        (
+            "an output that is not the one recorded",
+            Box::new(|s: &mut GraphStore| {
+                let a = find(s, "a1");
+                s.set_node_property(T, a, "output_hash", PropertyValue::String("other".into()))
+                    .unwrap();
+            }),
+            "not the output",
+        ),
+        (
+            "a source that has moved on",
+            Box::new(|s: &mut GraphStore| {
+                record_source_in(s, T, URI, "v4", NOW).expect("newer version");
+            }),
+            "which is now at `v4`",
+        ),
+    ];
+
+    for (what, break_it, expected) in cases {
+        let mut store = GraphStore::new();
+        attestable(&mut store, "a1");
+        break_it(&mut store);
+        let error = attest(&mut store, "a1").expect_err(what);
+        assert!(
+            error.contains(expected),
+            "{what}: {expected:?} not in {error:?}"
+        );
+        assert!(ids(&store, labels::DEMO).is_empty(), "{what}: demo written");
+    }
+
+    // An unnamed verifier, an absent attempt, and text that is not JSON.
+    let mut store = GraphStore::new();
+    attestable(&mut store, "a1");
+    for (input, output, by, expected) in [
+        (INPUT, OUTPUT, "   ", "must name the person"),
+        (INPUT, "not json", "r", "output is not JSON"),
+        ("not json", OUTPUT, "r", "input is not JSON"),
+    ] {
+        let error = verify_in(&mut store, T, "a1", input, output, by, NOW).expect_err("refused");
+        assert!(error.contains(expected), "{expected:?} not in {error:?}");
+    }
+    let error = verify_in(&mut store, T, "absent", INPUT, OUTPUT, "r", NOW).expect_err("refused");
+    assert!(error.contains("no extraction attempt `absent`"), "{error}");
+    assert!(ids(&store, labels::DEMO).is_empty());
+}
+
+#[test]
+fn an_attempt_with_no_declared_source_cannot_be_attested() {
+    // Not a stale source: no source at all. Refused for its own reason, so the
+    // message does not claim a version it never saw.
+    let mut store = GraphStore::new();
+    let written = record_in(
+        &mut store,
+        T,
+        &Attempt {
+            input_hash: sha(INPUT.as_bytes()),
+            output_hash: Some(sha(OUTPUT.as_bytes())),
+            ..attempt("a1")
+        },
+        NOW,
+    )
+    .expect("record");
+    store
+        .set_node_property(
+            T,
+            written.attempt_id,
+            "document_eligible",
+            PropertyValue::Boolean(true),
+        )
+        .unwrap();
+
+    let error = attest(&mut store, "a1").expect_err("refused");
+    assert!(error.contains("no version of"), "{error}");
+    assert!(ids(&store, labels::DEMO).is_empty());
+}
+
+#[test]
+fn only_eligible_demonstrations_are_offered_for_a_signature_and_contract() {
+    let mut store = GraphStore::new();
+
+    // Three attested demonstrations over the same current source.
+    attestable(&mut store, "a1");
+    let keep = attest(&mut store, "a1").expect("a1");
+
+    // A revoked one, and one whose verifier is blank, are not offered.
+    attestable(&mut store, "a2");
+    let revoked = verify_in(&mut store, T, "a2", INPUT, OUTPUT, "r", NOW).expect("a2");
+    store
+        .set_node_property(T, revoked.demo, "verified", PropertyValue::Boolean(false))
+        .unwrap();
+
+    attestable(&mut store, "a3");
+    let unnamed = verify_in(&mut store, T, "a3", INPUT, OUTPUT, "r", NOW).expect("a3");
+    store
+        .set_node_property(
+            T,
+            unnamed.demo,
+            "verified_by",
+            PropertyValue::String("  ".into()),
+        )
+        .unwrap();
+
+    let offered = verified_demos(&store, SIG, "c0ffee");
+    assert_eq!(
+        offered
+            .iter()
+            .map(|d| d.demo_id.clone())
+            .collect::<Vec<_>>(),
+        vec![keep.demo_id.clone()],
+        "a revoked or unattributed demonstration was offered"
+    );
+    assert_eq!(
+        offered[0].input,
+        serde_json::json!({"text": "Acme was founded in Pune."})
+    );
+    assert_eq!(offered[0].verified_by, "reviewer@example.test");
+
+    // Another signature or another contract gets nothing of this one's.
+    assert!(verified_demos(&store, "smriti.other.v1", "c0ffee").is_empty());
+    assert!(verified_demos(&store, SIG, "different-contract").is_empty());
+
+    // Moving the source on withdraws it: a demonstration of a superseded
+    // version is not a demonstration of the current one.
+    record_source_in(&mut store, T, URI, "v9", NOW + 1).expect("newer");
+    assert!(
+        verified_demos(&store, SIG, "c0ffee").is_empty(),
+        "a demonstration of a superseded source version was still offered"
+    );
+
+    // And the runner's own form of them.
+    record_source_in(&mut store, T, URI, "v3", NOW + 2).expect("back");
+    let demos = demos_for_signature(&store, SIG, "c0ffee");
+    assert_eq!(demos.len(), 1);
+    assert_eq!(
+        demos[0].output,
+        serde_json::json!({"entities":[{"name":"Acme","kind":"Organisation"}]})
+    );
+}
+
+/// The attempt node with this `attempt_id`.
+fn find(store: &GraphStore, attempt_id: &str) -> NodeId {
+    ids(store, labels::ATTEMPT)
+        .into_iter()
+        .find(|&id| text(store, id, "attempt_id").as_deref() == Some(attempt_id))
+        .expect("the attempt")
+}
+
+#[test]
+fn the_attestation_procedures_run_from_cypher() {
+    let engine = samyama::query::QueryEngine::new();
+    let mut store = GraphStore::new();
+    attestable(&mut store, "a1");
+
+    let attested = engine
+        .execute_mut(
+            &format!(
+                "CALL agent.extraction.verify('a1', '{INPUT}', '{OUTPUT}', 'reviewer@example.test')"
+            ),
+            &mut store,
+            T,
+        )
+        .expect("verify");
+    assert_eq!(
+        attested.records[0]
+            .get("created")
+            .and_then(|v| v.as_property()),
+        Some(&PropertyValue::Boolean(true))
+    );
+
+    let offered = engine
+        .execute(
+            &format!("CALL agent.extraction.demos('{SIG}', 'c0ffee')"),
+            &store,
+        )
+        .expect("demos");
+    assert_eq!(offered.records.len(), 1);
+    assert_eq!(
+        offered.records[0]
+            .get("input_json")
+            .and_then(|v| v.as_property()),
+        Some(&PropertyValue::String(INPUT.into())),
+        "the demonstration did not come back as it was attested"
+    );
+    assert_eq!(
+        offered.records[0]
+            .get("verified_by")
+            .and_then(|v| v.as_property()),
+        Some(&PropertyValue::String("reviewer@example.test".into()))
+    );
+
+    // `verify` writes, so the read path must refuse it; `demos` does not.
+    assert!(
+        samyama::query::parse_query("CALL agent.extraction.verify('a','b','c','d')")
+            .expect("parses")
+            .is_write()
+    );
+    assert!(!samyama::query::parse_query(&format!(
+        "CALL agent.extraction.demos('{SIG}', 'c0ffee')"
+    ))
+    .expect("parses")
+    .is_write());
+}
+
+#[test]
+fn an_attestation_matches_the_bytes_recorded_not_a_reserialisation_of_them() {
+    // The same JSON, written with incidental spacing. Re-serialising it would
+    // produce different bytes and a different hash, so an attestation that
+    // re-serialised would refuse this -- or, with the keys in another order,
+    // accept it against bytes nobody inspected.
+    const SPACED: &str = "{ \"text\" : \"Acme was founded in Pune.\" }";
+    assert_ne!(
+        SPACED,
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(SPACED).unwrap()).unwrap(),
+        "the fixture no longer differs from its re-serialisation, so it proves nothing"
+    );
+
+    let mut store = GraphStore::new();
+    record_source_in(&mut store, T, URI, "v3", NOW).expect("source");
+    let written = record_in(
+        &mut store,
+        T,
+        &Attempt {
+            input_hash: sha(SPACED.as_bytes()),
+            output_hash: Some(sha(OUTPUT.as_bytes())),
+            ..attempt("a1")
+        },
+        NOW,
+    )
+    .expect("record");
+    store
+        .set_node_property(
+            T,
+            written.attempt_id,
+            "document_eligible",
+            PropertyValue::Boolean(true),
+        )
+        .unwrap();
+
+    let done = verify_in(&mut store, T, "a1", SPACED, OUTPUT, "reviewer", NOW)
+        .expect("the exact bytes recorded were refused");
+    assert_eq!(
+        text(&store, done.demo, "input_json").as_deref(),
+        Some(SPACED),
+        "the demonstration was stored as something other than what was attested"
+    );
+}
