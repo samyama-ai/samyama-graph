@@ -283,7 +283,7 @@ jobs:
           # `grep -rl 'sync_all\|sync_data\|Mmap' src crates`, plus the
           # storage engine and the manifests, because a dependency bump can
           # break one platform's build on its own.
-          PLATFORM_PATHS='(^src/persistence/|^src/snapshot/|^src/graph/storage/|^src/vector/|^src/export/|^src/convert/|^src/failpoints\.rs$|^src/auth/grant\.rs$|^src/agent/memory_dir\.rs$|^src/agent/lifetime\.rs$|^src/main\.rs$|^Cargo\.toml$|^Cargo\.lock$|^crates/samyama-cli/src/export\.rs$)'
+          PLATFORM_PATHS='(^src/persistence/|^src/snapshot/|^src/graph/storage/|^src/vector/|^src/export/|^src/convert/|^src/failpoints\.rs$|^src/sandbox\.rs$|^src/query/csv_source\.rs$|^src/auth/grant\.rs$|^src/agent/memory_dir\.rs$|^src/agent/lifetime\.rs$|^src/main\.rs$|^Cargo\.toml$|^Cargo\.lock$|^crates/samyama-cli/src/export\.rs$)'
 
           PLATFORMS=false
           if [ "$CODE" = "true" ] && [ "${BASE_REF:-}" = "main" ]; then
