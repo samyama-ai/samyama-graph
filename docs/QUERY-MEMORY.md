@@ -123,6 +123,15 @@ parse-cache entry, which is kept on purpose; every later run keeps 0.
    memory of the queries in flight. The row budget bounds rows per operator,
    and the tenant memory quota (#2225) bounds stored data, not execution.
 
+   *Addressed in #2276.* `QueryEngine` now supports both a per-query byte
+   budget (`with_memory_budget` / `SAMYAMA_QUERY_MEMORY_BUDGET`, refusing past
+   `N` bytes while building intermediates with
+   `Samyama.ClientError.Statement.MemoryBudgetExceeded`) and a server-wide
+   in-flight memory cap (`with_in_flight_memory_cap` /
+   `SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP`, gating concurrent query admission
+   through `QueryMemoryPool`). `tests/query_memory_ceiling.rs` gates both
+   properties using the counting allocator (`PeakAlloc`).
+
 ## Recommendations
 
 In order of what they would bound:
