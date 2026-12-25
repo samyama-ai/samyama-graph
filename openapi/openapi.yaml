@@ -1106,6 +1106,71 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/cluster:
+    get:
+      operationId: getCluster
+      summary: Tenant-sharding topology
+      description: >
+        The topology the server was started with (PERF-13, #1661). `mode` is
+        `standalone` unless the server was started with `--shard-node-id` and
+        `--shard-peers`, in which case it is `tenant-sharded` and lists every
+        node's RESP address and each routed tenant's node. A routed tenant lives
+        on one node; RESP `GRAPH.*` commands for it are forwarded there, HTTP
+        requests are not. `replication` is always `none`: there is no Raft
+        replication or quorum. Admin role when credentials are configured, since
+        the answer names peer addresses. `CALL db.shards()` yields the same
+        routes.
+      responses:
+        '200':
+          description: The topology
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mode, node_id, nodes, routes, replication, forwarded_protocols]
+                properties:
+                  mode:
+                    type: string
+                    enum: [standalone, tenant-sharded]
+                  node_id:
+                    type: [integer, 'null']
+                  nodes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                        resp_address:
+                          type: string
+                        local:
+                          type: boolean
+                        tenants:
+                          type: array
+                          items:
+                            type: string
+                  routes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        tenant:
+                          type: string
+                        node_id:
+                          type: integer
+                        resp_address:
+                          type: string
+                        local:
+                          type: boolean
+                  replication:
+                    type: string
+                    enum: [none]
+                  forwarded_protocols:
+                    type: array
+                    items:
+                      type: string
+                  note:
+                    type: string
   /metrics:
     get:
       operationId: getMetrics

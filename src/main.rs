@@ -2498,6 +2498,25 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         .and_then(|p| p.parse().ok())
         .unwrap_or(6379);
 
+    // Tenant sharding (PERF-13, #1661). Read before anything is opened, so a
+    // malformed topology or a guessed cluster flag (`--cluster`, `--join`, ...)
+    // stops the server instead of being ignored by it.
+    let shard_topology = {
+        let args: Vec<String> = std::env::args().collect();
+        match samyama::sharding::ShardTopology::from_args(&args, |k| std::env::var(k).ok()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    // Installed before either listener starts, so `GET /api/cluster` and
+    // `CALL db.shards()` never answer `standalone` for a sharded node.
+    if let Some(t) = &shard_topology {
+        let _ = samyama::sharding::topology::install(t.clone());
+    }
+
     // Parse --http-port (HTTP REST API port; default 8080).
     let http_port: u16 = std::env::args()
         .position(|a| a == "--http-port")
@@ -3235,6 +3254,27 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     }
     if let Some(log) = audit_log {
         server = server.with_audit_log(log);
+    }
+    if let Some(topology) = shard_topology {
+        let cluster = match samyama::raft::ClusterManager::new(topology.cluster_config()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: tenant sharding: {e}");
+                std::process::exit(2);
+            }
+        };
+        println!(
+            "Tenant sharding: node {} of {}, {} tenant route(s); RESP GRAPH.* commands \
+             for a tenant on another node are forwarded there. No replication.",
+            topology.node_id,
+            topology.nodes.len(),
+            topology.routes.len()
+        );
+        server = server.with_sharding(
+            Arc::new(topology.router()),
+            Arc::new(samyama::sharding::Proxy::new()),
+            Arc::new(cluster),
+        );
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");
