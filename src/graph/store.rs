@@ -32,7 +32,7 @@
 //!
 //! ## Secondary indices: label and edge-type
 //!
-//! `label_index: HashMap<Label, HashSet<NodeId>>` and
+//! `label_index: HashMap<Label, NodeIdSet>` (a Roaring bitmap per label) and
 //! `edge_type_index: HashMap<EdgeType, HashSet<EdgeId>>` act as secondary
 //! indices, analogous to B-tree indices in an RDBMS. When a Cypher query
 //! specifies `MATCH (n:Person)`, the engine looks up the `Person` entry in
@@ -80,6 +80,7 @@
 use super::catalog::GraphCatalog;
 use super::edge::{Edge, EdgeView};
 use super::node::Node;
+use super::node_id_set::NodeIdSet;
 use super::property::{PropertyMap, PropertyValue};
 use super::types::{EdgeId, EdgeType, Label, NodeId};
 use crate::vector::{VectorIndexManager, DistanceMetric, VectorResult};
@@ -88,7 +89,7 @@ use crate::index::hierarchy::HierarchyIndexManager;
 use crate::graph::storage::ColumnStore;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use std::collections::{HashMap, HashSet};
-use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use thiserror::Error;
 use crate::agent::{AgentRuntime, tools::WebSearchTool};
@@ -645,9 +646,9 @@ impl GraphStatistics {
 /// |---|---|---|---|
 /// | `nodes` | `Vec<Vec<Node>>` | Arena-allocated node versions, indexed by `NodeId` | O(1) |
 /// | `edges` | `Vec<Vec<Edge>>` | Arena-allocated edge versions, indexed by `EdgeId` | O(1) |
-/// | `outgoing` | `Vec<Vec<(NodeId, EdgeId)>>` | Sorted adjacency list per node (outgoing) | O(log d) binary search |
-/// | `incoming` | `Vec<Vec<(NodeId, EdgeId)>>` | Sorted adjacency list per node (incoming) | O(log d) binary search |
-/// | `label_index` | `HashMap<Label, HashSet<NodeId>>` | Secondary index: label -> node set | O(1) lookup, O(n) scan |
+/// | `outgoing` | `DeltaAdjacency` | Write buffer: adjacency per node with recent edges (outgoing) | O(1) hash + O(log d) |
+/// | `incoming` | `DeltaAdjacency` | Write buffer: adjacency per node with recent edges (incoming) | O(1) hash + O(log d) |
+/// | `label_index` | `HashMap<Label, NodeIdSet>` | Secondary index: label -> Roaring bitmap of nodes | O(1) lookup, O(n) ascending scan |
 /// | `edge_type_index` | `HashMap<EdgeType, HashSet<EdgeId>>` | Secondary index: type -> edge set | O(1) lookup, O(n) scan |
 /// | `node_columns` | `ColumnStore` | Columnar property storage for late materialization | O(1) per cell |
 /// | `catalog` | `GraphCatalog` | Triple-level statistics for graph-native planning (ADR-015) | O(1) |
@@ -763,6 +764,139 @@ impl FrozenAdjacencyStore {
     }
 }
 
+/// The adjacency write buffer for one direction: edges created since the last
+/// `compact_adjacency`, keyed by node.
+///
+/// This used to be a `Vec<Vec<(NodeId, EdgeId)>>` with a slot for **every node
+/// id in the store**, edges or not. Compaction emptied the inner `Vec`s but kept
+/// their 24-byte headers, so a fully compacted store still paid 48 bytes per node
+/// across the two directions for buffers holding nothing -- 15.7 GB of resident
+/// zeroes at 328M nodes (#2487). Only nodes with at least one buffered edge hold
+/// an entry here, and `clear` releases the table itself, so a compacted store
+/// pays nothing.
+///
+/// A node's list is removed as soon as it becomes empty, so "has an entry" and
+/// "has a buffered edge" are the same thing. Lookups on an empty buffer -- the
+/// steady state after a load -- return before hashing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeltaAdjacency {
+    lists: FxHashMap<u64, Vec<(NodeId, EdgeId)>>,
+    /// One past the largest node index that has held an entry since the last
+    /// `clear`. An upper bound for walks that visit nodes by index; it is not
+    /// lowered when a list empties, which keeps it O(1) to maintain.
+    span: usize,
+}
+
+impl DeltaAdjacency {
+    /// This node's buffered entries, or `None` when it has none.
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&Vec<(NodeId, EdgeId)>> {
+        if self.lists.is_empty() {
+            return None;
+        }
+        self.lists.get(&(idx as u64))
+    }
+
+    /// This node's list, created empty if it has none. A caller that may leave
+    /// it empty must remove it again (see `remove_edge`).
+    #[inline]
+    fn list_mut(&mut self, idx: usize) -> &mut Vec<(NodeId, EdgeId)> {
+        if idx >= self.span {
+            self.span = idx + 1;
+        }
+        self.lists.entry(idx as u64).or_default()
+    }
+
+    /// Append without keeping the list sorted (`create_edge_stub`).
+    #[inline]
+    fn push(&mut self, idx: usize, entry: (NodeId, EdgeId)) {
+        self.list_mut(idx).push(entry);
+    }
+
+    /// Insert keeping the list sorted by neighbour.
+    #[inline]
+    fn insert_sorted(&mut self, idx: usize, entry: (NodeId, EdgeId)) {
+        let list = self.list_mut(idx);
+        let pos = list
+            .binary_search_by_key(&entry.0, |(nid, _)| *nid)
+            .unwrap_or_else(|p| p);
+        list.insert(pos, entry);
+    }
+
+    /// Remove and return every entry of this node.
+    #[inline]
+    fn take(&mut self, idx: usize) -> Vec<(NodeId, EdgeId)> {
+        if self.lists.is_empty() {
+            return Vec::new();
+        }
+        self.lists.remove(&(idx as u64)).unwrap_or_default()
+    }
+
+    /// Drop this node's entries for `edge`; returns how many went.
+    fn remove_edge(&mut self, idx: usize, edge: EdgeId) -> usize {
+        if self.lists.is_empty() {
+            return 0;
+        }
+        let key = idx as u64;
+        let Some(list) = self.lists.get_mut(&key) else {
+            return 0;
+        };
+        let before = list.len();
+        list.retain(|&(_, eid)| eid != edge);
+        let removed = before - list.len();
+        if list.is_empty() {
+            self.lists.remove(&key);
+        }
+        removed
+    }
+
+    /// Upper bound on the node indexes holding entries (exclusive).
+    #[inline]
+    fn span(&self) -> usize {
+        self.span
+    }
+
+    /// Entries across every node.
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.lists.values().map(Vec::len).sum()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+
+    /// Every non-empty list with its node index, in no particular order.
+    fn iter(&self) -> impl Iterator<Item = (usize, &Vec<(NodeId, EdgeId)>)> + '_ {
+        self.lists.iter().map(|(&k, v)| (k as usize, v))
+    }
+
+    /// Resident bytes: the table's slots plus every list's capacity.
+    fn heap_bytes(&self) -> usize {
+        let slot = std::mem::size_of::<u64>() + std::mem::size_of::<Vec<(NodeId, EdgeId)>>() + 1;
+        self.lists.capacity() * slot
+            + self
+                .lists
+                .values()
+                .map(|v| v.capacity() * std::mem::size_of::<(NodeId, EdgeId)>())
+                .sum::<usize>()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        for v in self.lists.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.lists.shrink_to_fit();
+    }
+
+    /// Drop every entry and release the table.
+    fn clear(&mut self) {
+        self.lists = FxHashMap::default();
+        self.span = 0;
+    }
+}
+
 /// Compressed Sparse Row (CSR) storage for bulk-loaded adjacency data.
 /// Immutable after construction — all new edges go to the write buffer (Vec-of-Vec).
 /// Queries merge results from frozen tier + write buffer transparently.
@@ -774,7 +908,7 @@ impl FrozenAdjacencyStore {
 /// `LIKES` and 2.2 of them `WORK_AT` — and the walk is ~75% of the query
 /// (#738).
 ///
-/// This is the same shape as `label_bitset`: **derived, never authoritative,
+/// This is the shape the label bitsets had before #2488: **derived, never authoritative,
 /// and dropped wholesale when the thing it derives from changes.** It is built
 /// by walking the adjacency exactly as `for_each_outgoing_neighbor` does, so
 /// it contains precisely what that walk would have visited — including the
@@ -852,6 +986,7 @@ impl FrozenAdjacency {
     /// Per-node neighbor lists are sorted by NodeId so binary-search lookups
     /// (find_neighbor / find_all_neighbors) are correct. `create_edge_stub`
     /// appends unsorted, so the sort must happen here.
+    #[cfg(test)]
     fn from_vec_of_vec(adj: &[Vec<(NodeId, EdgeId)>]) -> Self {
         let num_nodes = adj.len();
         let total_edges: usize = adj.iter().map(|v| v.len()).sum();
@@ -872,6 +1007,67 @@ impl FrozenAdjacency {
         }
         offsets.push(offset); // sentinel
 
+        Self { offsets, edges }
+    }
+
+    /// Build a segment from the sparse write buffer.
+    ///
+    /// Same result as `from_vec_of_vec` over the dense buffer this replaced:
+    /// each node's entries in one run, sorted by neighbour, parallel edges to
+    /// the same neighbour in insertion order (the sort is stable). Built by
+    /// counting -- offsets first, then each list copied to its place -- so it
+    /// needs no per-node scratch and visits only the nodes that have entries.
+    fn from_delta(delta: &DeltaAdjacency) -> Self {
+        let num_nodes = delta.span();
+        let mut offsets = vec![0u32; num_nodes + 1];
+        let mut total = 0usize;
+        for (idx, list) in delta.iter() {
+            offsets[idx + 1] = list.len() as u32;
+            total += list.len();
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+
+        let mut edges = vec![(NodeId::new(0), EdgeId::new(0)); total];
+        for (idx, list) in delta.iter() {
+            let start = offsets[idx] as usize;
+            let run = &mut edges[start..start + list.len()];
+            run.copy_from_slice(list);
+            run.sort_by_key(|(nid, _)| *nid);
+        }
+
+        Self { offsets, edges }
+    }
+
+    /// One segment holding every live entry of `frozen`'s segments and of
+    /// `delta`, for nodes `0..capacity` (`merge_frozen_segments`).
+    ///
+    /// Written straight into the CSR rather than through a per-node
+    /// `Vec<Vec<..>>`, which would cost a 24-byte header per node on top of the
+    /// result. Within a node, frozen entries come before buffered ones and the
+    /// stable sort keeps that order among parallel edges, as before.
+    fn from_merge(
+        capacity: usize,
+        frozen: &FrozenAdjacencyStore,
+        delta: &DeltaAdjacency,
+        live: impl Fn(EdgeId) -> bool,
+    ) -> Self {
+        let mut offsets = Vec::with_capacity(capacity + 1);
+        let mut edges: Vec<(NodeId, EdgeId)> = Vec::with_capacity(frozen.edge_count());
+        for idx in 0..capacity {
+            offsets.push(edges.len() as u32);
+            let start = edges.len();
+            for seg in &frozen.segments {
+                edges.extend(seg.neighbors(idx).iter().copied().filter(|&(_, e)| live(e)));
+            }
+            if let Some(buf) = delta.get(idx) {
+                edges.extend(buf.iter().copied().filter(|&(_, e)| live(e)));
+            }
+            edges[start..].sort_by_key(|(nid, _)| *nid);
+        }
+        offsets.push(edges.len() as u32);
+        edges.shrink_to_fit();
         Self { offsets, edges }
     }
 
@@ -1095,7 +1291,7 @@ pub struct MemoryReport {
     pub edge_type_ids: usize,
     /// Sparse edge property maps.
     pub edge_properties: usize,
-    /// Mutable `Vec<Vec<..>>` adjacency, both directions.
+    /// Mutable write-buffer adjacency (`DeltaAdjacency`), both directions.
     pub adjacency_write_buffer: usize,
     /// Frozen CSR segments, both directions.
     pub adjacency_frozen: usize,
@@ -1187,6 +1383,13 @@ struct SessionTxn {
     deleted_nodes: Vec<(Node, PropertyMap)>,
     /// Relationships it deleted, each with the properties `get_edge` gave it.
     deleted_edges: Vec<Edge>,
+    /// Node ids it freed, held back from the free list until it ends. A
+    /// `CREATE` after a `DELETE` in the same transaction would otherwise take
+    /// the deleted node's id, and ROLLBACK would then put the deleted node
+    /// back over a node it is about to remove as born, losing both (#2488).
+    freed_node_ids: Vec<u64>,
+    /// Relationship ids it freed, held back for the same reason.
+    freed_edge_ids: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -1213,16 +1416,17 @@ pub struct GraphStore {
     /// MVCC version log for edges. Sparse — only edges that have been updated get entries.
     edge_history: HashMap<EdgeId, EdgeHistory>,
 
-    /// Outgoing edges write buffer: new edges from CREATE go here (mutable, Vec-of-Vec)
-    outgoing: Vec<Vec<(NodeId, EdgeId)>>,
+    /// Outgoing edges write buffer: new edges from CREATE go here, keyed by
+    /// node and holding nothing for nodes without buffered edges (#2487).
+    outgoing: DeltaAdjacency,
 
-    /// Incoming edges write buffer: new edges from CREATE go here (mutable, Vec-of-Vec)
-    incoming: Vec<Vec<(NodeId, EdgeId)>>,
+    /// Incoming edges write buffer, the mirror of `outgoing`.
+    incoming: DeltaAdjacency,
 
     /// Number of entries across `outgoing`, kept in step with it.
     ///
-    /// `edge_count` used to sum the lengths of `outgoing`, which has a slot per
-    /// node id in the store whether or not the node has an edge in the buffer.
+    /// `edge_count` used to sum the lengths of `outgoing`, which had a slot per
+    /// node id in the store whether or not the node had an edge in the buffer.
     /// That made a count of edges cost a pass over every node: 46 ms at 33M
     /// nodes, and the planner and `AdjacencyCountAggregate` each ask once per
     /// query to decide whether the catalog's degrees are exact -- so the
@@ -1302,23 +1506,19 @@ pub struct GraphStore {
     /// drop; the measure `merge_frozen_segments_if_needed` judges by (#740).
     frozen_dead_edges: usize,
 
-    /// Label index for fast lookups
-    label_index: HashMap<Label, HashSet<NodeId>>,
-
-    /// `label_index` as a dense bitset per label, built on demand.
+    /// Label index: the nodes carrying each label, as a Roaring bitmap.
     ///
-    /// The membership test on the expand's hot path is per **candidate edge**,
-    /// and probing the `HashSet` above means a random probe into a structure
-    /// the size of the label. Measured with `benches/adjacency_walk`, that cost
-    /// grows 10.2 -> 36.7 ns/edge as the label goes from 300k to 1.2M nodes —
-    /// 35% of the whole traversal — while everything under it stays flat
-    /// (#730). A bit per node is 150 KB for 1.2M and a load-shift-mask.
+    /// One structure for every reader (#2488). It used to be a
+    /// `HashSet<NodeId>` plus a dense `Vec<u64>` bitset derived from it for
+    /// the expand's per-edge membership test (#730), dropped and rebuilt
+    /// wholesale on every label change. The bitmap answers that test without
+    /// a hash, iterates in ascending id without a sort (#1448), counts, and
+    /// intersects for multi-label scans; a label change is one bit. See
+    /// `NodeIdSet` for why ids are held as `u32` with a `u64` overflow.
     ///
-    /// Derived, never authoritative: `label_index` remains the representation
-    /// and this is dropped wholesale whenever it changes. Two structures that
-    /// can disagree is #491's shape, and the single `invalidate_label_bits`
-    /// call site per mutation is what keeps that from happening here.
-    label_bits: std::sync::RwLock<HashMap<Label, std::sync::Arc<Vec<u64>>>>,
+    /// An entry is removed when its last member goes: absent means "no node
+    /// carries this label", which the expansion filter relies on (#592).
+    label_index: HashMap<Label, NodeIdSet>,
 
     /// Edge type index for fast lookups
     edge_type_index: HashMap<EdgeType, HashSet<EdgeId>>,
@@ -1368,6 +1568,12 @@ pub struct GraphStore {
     /// worth of definitions on every statement would put a RocksDB write on the
     /// path of writes that changed no index at all.
     index_catalog_dirty: std::sync::atomic::AtomicBool,
+
+    /// Replies to keyed writes, so a retried write is answered and not run
+    /// again (#2176). Here rather than in a transport so that every transport
+    /// sharing the store shares the keys, and under the same lock as the
+    /// writes they describe.
+    idempotency: crate::idempotency::IdempotencyLog,
 
     /// Hierarchy (OEH) index registry — subsumption + index-resident roll-up (ADR-035)
     pub hierarchy_index: Arc<HierarchyIndexManager>,
@@ -1519,8 +1725,8 @@ impl GraphStore {
             edge_endpoints: Vec::with_capacity(4096),
             edge_properties: HashMap::new(),
             edge_history: HashMap::new(),
-            outgoing: Vec::with_capacity(1024),
-            incoming: Vec::with_capacity(1024),
+            outgoing: DeltaAdjacency::default(),
+            incoming: DeltaAdjacency::default(),
             buffer_edge_count: 0,
             frozen_outgoing: FrozenAdjacencyStore::new(),
             frozen_incoming: FrozenAdjacencyStore::new(),
@@ -1539,7 +1745,6 @@ impl GraphStore {
             frozen_edge_watermark: 0,
             frozen_dead_edges: 0,
             label_index: HashMap::new(),
-            label_bits: std::sync::RwLock::new(HashMap::new()),
             edge_type_index: HashMap::new(),
             bulk_load_defer_depth: 0,
             bulk_load_pending: false,
@@ -1549,6 +1754,7 @@ impl GraphStore {
             point_index: Default::default(),
             property_index: Arc::new(IndexManager::new()),
             index_catalog_dirty: std::sync::atomic::AtomicBool::new(false),
+            idempotency: Default::default(),
             hierarchy_index: Arc::new(HierarchyIndexManager::new()),
             structure_registry: Arc::new(crate::index::structure::StructureRegistry::new()),
             icon_style: None,
@@ -1813,9 +2019,6 @@ impl GraphStore {
         // built at exactly their size already.
         self.outgoing.shrink_to_fit();
         self.incoming.shrink_to_fit();
-        for v in self.outgoing.iter_mut().chain(self.incoming.iter_mut()) {
-            v.shrink_to_fit();
-        }
         self.free_node_ids.shrink_to_fit();
         self.free_edge_ids.shrink_to_fit();
     }
@@ -1947,15 +2150,7 @@ impl GraphStore {
             }
         }
 
-        let write_buffer: usize = self
-            .outgoing
-            .iter()
-            .chain(self.incoming.iter())
-            .map(|v| {
-                v.capacity() * std::mem::size_of::<(NodeId, EdgeId)>()
-                    + std::mem::size_of::<Vec<(NodeId, EdgeId)>>()
-            })
-            .sum();
+        let write_buffer = self.outgoing.heap_bytes() + self.incoming.heap_bytes();
         let frozen = self.frozen_outgoing.heap_bytes() + self.frozen_incoming.heap_bytes();
 
         let edge_endpoints = self.edge_endpoints.capacity()
@@ -1975,10 +2170,9 @@ impl GraphStore {
         }
 
         let mut label_index = self.label_index.capacity()
-            * (std::mem::size_of::<Label>() + std::mem::size_of::<HashSet<NodeId>>() + 1);
+            * (std::mem::size_of::<Label>() + std::mem::size_of::<NodeIdSet>() + 1);
         for (l, set) in self.label_index.iter() {
-            label_index += l.as_str().len()
-                + set.capacity() * (std::mem::size_of::<NodeId>() + 1);
+            label_index += l.as_str().len() + set.heap_bytes();
         }
         let mut edge_type_index = self.edge_type_index.capacity()
             * (std::mem::size_of::<EdgeType>() + std::mem::size_of::<HashSet<EdgeId>>() + 1);
@@ -2271,8 +2465,6 @@ NodeDeleted { id, .. } => {
         node.version = self.current_version;
         self.note_node_birth(node_id);
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         for label in &labels {
             self.label_index
                 .entry(label.clone())
@@ -2284,8 +2476,6 @@ NodeDeleted { id, .. } => {
         // Ensure storage capacity
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // Build the event only where it is actually consumed. A subscriber may
@@ -2360,7 +2550,7 @@ NodeDeleted { id, .. } => {
                         .into_iter()
                         .filter(|&id| {
                             self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(holder) = holder {
@@ -2417,8 +2607,6 @@ NodeDeleted { id, .. } => {
         self.note_node_birth(node_id);
 
         // Add to label indices
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         for label in &labels {
             self.label_index
                 .entry(label.clone())
@@ -2431,8 +2619,6 @@ NodeDeleted { id, .. } => {
         // Ensure storage capacity
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // Index here, on the writing thread, whether or not a subscriber
@@ -2636,8 +2822,6 @@ NodeDeleted { id, .. } => {
         node.version = self.current_version;
         self.note_node_birth(node_id);
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         self.label_index
             .entry(label.clone())
             .or_default()
@@ -2647,8 +2831,6 @@ NodeDeleted { id, .. } => {
 
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // `Vec` grows 0 -> capacity 4 on first push, and `Node` is 128 bytes, so
@@ -2935,6 +3117,9 @@ NodeDeleted { id, .. } => {
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
         let latest_node = self.get_node(id).ok_or(GraphError::NodeNotFound(id))?.clone();
+        if !self.hierarchy_index.is_empty() {
+            self.hierarchy_index.node_deleted(id);
+        }
 
         // A deletion is the one change the undo log cannot reconstruct, so an
         // open session transaction keeps the whole node to put back (#1200
@@ -2973,7 +3158,12 @@ NodeDeleted { id, .. } => {
         }
 
         // Add to free list for reuse (In true MVCC, we only reuse after compaction/vacuum)
-        self.free_node_ids.push(id.as_u64());
+        // Not while a session transaction is open: its ROLLBACK puts this node
+        // back under this id, so nothing else may take it first (#2488).
+        match &mut self.session_txn {
+            Some(txn) => txn.freed_node_ids.push(id.as_u64()),
+            None => self.free_node_ids.push(id.as_u64()),
+        }
         // The id is reused: a materialized feature must not answer for the
         // next node that takes it (ML-13).
         self.features.forget_node(id);
@@ -3002,8 +3192,6 @@ NodeDeleted { id, .. } => {
         // old vector would answer for whichever node takes it next (#1968).
         self.vector_index.remove_node(id);
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         for label in &latest_node.labels {
             if let Some(node_set) = self.label_index.get_mut(label) {
                 node_set.remove(&id);
@@ -3050,13 +3238,13 @@ NodeDeleted { id, .. } => {
         // Remove all connected edges — collect from both frozen tier and write buffer
         let mut outgoing_edges: Vec<EdgeId> = self.frozen_outgoing.neighbors_collected(idx)
             .iter().map(|&(_, eid)| eid).collect();
-        let buffered_out = std::mem::take(&mut self.outgoing[idx]);
+        let buffered_out = self.outgoing.take(idx);
         self.buffer_edge_count -= buffered_out.len();
         outgoing_edges.extend(buffered_out.into_iter().map(|(_, eid)| eid));
         let mut incoming_edges: Vec<EdgeId> = self.frozen_incoming.neighbors_collected(idx)
             .iter().map(|&(_, eid)| eid).collect();
         incoming_edges.extend(
-            std::mem::take(&mut self.incoming[idx]).into_iter().map(|(_, eid)| eid)
+            self.incoming.take(idx).into_iter().map(|(_, eid)| eid)
         );
 
         // The node's labels came off above, before its edges come off here, so
@@ -3150,8 +3338,6 @@ NodeDeleted { id, .. } => {
             self.catalog.note_degrees_may_be_stale();
         }
 
-        // `label_index` changes here, so the derived bitsets are stale (#730).
-        self.invalidate_label_bits();
         if let Some(members) = self.label_index.get_mut(label) {
             members.remove(&node_id);
             // An empty set is not the same as an absent one to the expansion
@@ -3248,11 +3434,6 @@ NodeDeleted { id, .. } => {
         }
 
         self.invalidate_statistics_cache();
-        // Get the node and add the label
-        // Invalidated before the mutable borrow below, not after: the derived
-        // bitsets are stale either way, and taking `&self` while `node` is
-        // borrowed mutably does not compile (#730).
-        self.invalidate_label_bits();
 
         if !had
             && self.undo_needed(
@@ -3356,9 +3537,9 @@ NodeDeleted { id, .. } => {
 
         // Unsorted append — O(1) per edge. Sorted at compact_adjacency().
         // Saves ~50% of edge phase time vs sorted insert (no binary search + shift).
-        self.outgoing[source.as_u64() as usize].push((target, edge_id));
+        self.outgoing.push(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        self.incoming[target.as_u64() as usize].push((source, edge_id));
+        self.incoming.push(target.as_u64() as usize, (source, edge_id));
 
         // Compact edge type: 2 bytes per edge (DS-07c)
         let type_id = self.intern_edge_type(&edge_type);
@@ -3414,25 +3595,14 @@ NodeDeleted { id, .. } => {
         let idx = edge_id_u64 as usize;
 
         let edge_type = edge_type.into();
-        self.invalidate_hierarchies_for_edge_type(&edge_type);
         // No `Edge` is built: endpoints, type id and properties each live in
         // their own array since DS-07c. One was built here anyway -- cloning
         // the type string and reading the clock -- and dropped unread (#491).
 
         // Update adjacency lists (sorted insert by target/source NodeId)
-        {
-            let out_list = &mut self.outgoing[source.as_u64() as usize];
-            let pos = out_list.binary_search_by_key(&target, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            out_list.insert(pos, (target, edge_id));
-        }
+        self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        {
-            let in_list = &mut self.incoming[target.as_u64() as usize];
-            let pos = in_list.binary_search_by_key(&source, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            in_list.insert(pos, (source, edge_id));
-        }
+        self.incoming.insert_sorted(target.as_u64() as usize, (source, edge_id));
 
         // DS-07c: Edge endpoints + compact type
         if idx >= self.edge_endpoints.len() {
@@ -3487,6 +3657,7 @@ NodeDeleted { id, .. } => {
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
         self.structure_log.edge_added(edge_id);
+        self.update_hierarchies_for_edge_insert(&edge_type, source, target);
         Ok(edge_id)
     }
 
@@ -3525,22 +3696,10 @@ NodeDeleted { id, .. } => {
         }
 
         let edge_type = edge_type.into();
-        self.invalidate_hierarchies_for_edge_type(&edge_type);
-
         // Update adjacency lists (sorted insert by target/source NodeId)
-        {
-            let out_list = &mut self.outgoing[source.as_u64() as usize];
-            let pos = out_list.binary_search_by_key(&target, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            out_list.insert(pos, (target, edge_id));
-        }
+        self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        {
-            let in_list = &mut self.incoming[target.as_u64() as usize];
-            let pos = in_list.binary_search_by_key(&source, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            in_list.insert(pos, (source, edge_id));
-        }
+        self.incoming.insert_sorted(target.as_u64() as usize, (source, edge_id));
 
         // DS-07c: Edge endpoints + compact type + sparse properties
         if idx >= self.edge_endpoints.len() {
@@ -3597,6 +3756,7 @@ NodeDeleted { id, .. } => {
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
         self.structure_log.edge_added(edge_id);
+        self.update_hierarchies_for_edge_insert(&edge_type, source, target);
         Ok(edge_id)
     }
 
@@ -3854,7 +4014,6 @@ NodeDeleted { id, .. } => {
                 }
             }
         }
-        self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
         // Kept whole while a checkpoint is pinned, as `delete_node` keeps a
         // node (#2093).
         let pinned = self.checkpoints.is_pinned();
@@ -3862,7 +4021,6 @@ NodeDeleted { id, .. } => {
             let born = self.edge_history.get(&id).and_then(|h| h.born);
             self.checkpoints.bury_edge(self.current_version, born, edge.clone());
         }
-
         // Collect catalog info
         let src_labels: Vec<Label> = self.get_node(edge.source).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
         let tgt_labels: Vec<Label> = self.get_node(edge.target).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
@@ -3871,7 +4029,11 @@ NodeDeleted { id, .. } => {
         // stale entry for this id. Reusing one that is frozen overwrites the
         // tombstone that hides it and resurrects a deleted edge.
         if id.as_u64() >= self.frozen_edge_watermark {
-            self.free_edge_ids.push(id.as_u64());
+            // Held back while a session transaction is open, as for nodes.
+            match &mut self.session_txn {
+                Some(txn) => txn.freed_edge_ids.push(id.as_u64()),
+                None => self.free_edge_ids.push(id.as_u64()),
+            }
         } else {
             // Below the watermark every id is in a frozen segment: ids that
             // low are never handed out again until a merge releases them.
@@ -3884,14 +4046,8 @@ NodeDeleted { id, .. } => {
         }
 
         // Remove from adjacency lists
-        if let Some(adj) = self.outgoing.get_mut(edge.source.as_u64() as usize) {
-            let before = adj.len();
-            adj.retain(|&(_, eid)| eid != id);
-            self.buffer_edge_count -= before - adj.len();
-        }
-        if let Some(adj) = self.incoming.get_mut(edge.target.as_u64() as usize) {
-            adj.retain(|&(_, eid)| eid != id);
-        }
+        self.buffer_edge_count -= self.outgoing.remove_edge(edge.source.as_u64() as usize, id);
+        self.incoming.remove_edge(edge.target.as_u64() as usize, id);
 
         // Clear DS-07c fields
         if idx < self.edge_endpoints.len() {
@@ -3918,6 +4074,7 @@ NodeDeleted { id, .. } => {
 
         self.journal(crate::graph::event::Mutation::EdgeDeleted(id));
         self.structure_log.rewritten();
+        self.update_hierarchies_for_edge_delete(&edge.edge_type, edge.source, edge.target);
         Ok(edge)
     }
 
@@ -4457,41 +4614,68 @@ NodeDeleted { id, .. } => {
     /// *string*, all per node tested. `ExpandOperator` was doing that once per
     /// edge visited, and it was 26.7% of a profiled LDBC IC9 run (#592).
     ///
-    /// `None` means no node carries the label, which matches nothing.
-    pub fn nodes_with_label(&self, label: &Label) -> Option<&HashSet<NodeId>> {
+    /// `None` means no node carries the label, which matches nothing --
+    /// distinct from "no label required", and conflating the two makes
+    /// `-[:R]->(x:NoSuchLabel)` match everything.
+    ///
+    /// The set is the label index's own Roaring bitmap, not a copy, so a
+    /// membership test is a container lookup and a bit test with no hash, and
+    /// it is never stale: there is no derived structure to rebuild after a
+    /// label changes (#730, #2488). Iterates in ascending id.
+    pub fn nodes_with_label(&self, label: &Label) -> Option<&NodeIdSet> {
         self.label_index.get(label)
     }
 
-    /// `nodes_with_label` as a dense bitset, for callers testing many nodes
-    /// against one label.
+    /// Nodes carrying **every** label in `labels`, in ascending node id,
+    /// optionally only the first `limit` (`None` = all).
     ///
-    /// Same contract as `nodes_with_label`: `None` means no node carries the
-    /// label, which matches nothing — distinct from "no label required", and
-    /// conflating the two makes `-[:R]->(x:NoSuchLabel)` match everything.
+    /// A bitmap intersection, smallest label first, so `MATCH (n:A:B)` costs
+    /// the smaller label rather than a walk of each one into a `Vec` and a
+    /// `HashSet` (#944, #2488). Any label no node carries makes the answer
+    /// empty; an empty `labels` is empty too, not "every node" -- the caller
+    /// handles the unlabelled scan, which is a different question.
+    pub fn node_ids_with_all_labels(&self, labels: &[Label], limit: Option<usize>) -> Vec<NodeId> {
+        if labels.is_empty() || limit == Some(0) {
+            return Vec::new();
+        }
+        let Some(sets) = labels
+            .iter()
+            .map(|l| self.label_index.get(l))
+            .collect::<Option<Vec<&NodeIdSet>>>()
+        else {
+            return Vec::new();
+        };
+        if let [only] = sets.as_slice() {
+            return only.iter().take(limit.unwrap_or(usize::MAX)).collect();
+        }
+        if let Some(n) = limit {
+            // With a limit, stop at the nth match instead of building the
+            // whole intersection: walk the smallest set in ascending id and
+            // probe the others.
+            let mut sets = sets;
+            sets.sort_by_key(|s| s.len());
+            let (smallest, rest) = sets.split_first().expect("two or more labels");
+            return smallest
+                .iter()
+                .filter(|id| rest.iter().all(|s| s.contains(id)))
+                .take(n)
+                .collect();
+        }
+        NodeIdSet::intersection_of(&sets).iter().collect()
+    }
+
+    /// Re-encode every label's bitmap in its smallest form.
     ///
-    /// Built on first use and cached until any label changes. Sized by the node
-    /// vector, so a `NodeId` beyond it simply reads as absent rather than
-    /// panicking — which is what a node created after the bitset was built
-    /// would be, and it cannot happen, because creating one invalidates this.
-    pub fn label_bitset(&self, label: &Label) -> Option<std::sync::Arc<Vec<u64>>> {
-        if let Some(bits) = self.label_bits.read().unwrap().get(label) {
-            return Some(bits.clone());
+    /// Roaring builds run containers only when asked, so a label loaded as a
+    /// contiguous band of ids holds an 8 KB bitset per 65,536 ids until this
+    /// runs, and a handful of intervals after. Membership and iteration are
+    /// unchanged; later single-bit updates work on either form. Called after
+    /// bulk loads -- snapshot import and recovery -- and safe to call any
+    /// time.
+    pub fn optimize_label_index(&mut self) {
+        for set in self.label_index.values_mut() {
+            set.optimize();
         }
-        let ids = self.label_index.get(label)?;
-        let words = (self.nodes.len() / 64) + 1;
-        let mut bits = vec![0u64; words];
-        for id in ids {
-            let idx = id.as_u64() as usize;
-            if let Some(w) = bits.get_mut(idx / 64) {
-                *w |= 1u64 << (idx % 64);
-            }
-        }
-        let bits = std::sync::Arc::new(bits);
-        self.label_bits
-            .write()
-            .unwrap()
-            .insert(label.clone(), bits.clone());
-        Some(bits)
     }
 
     /// Entries a single `(type, direction)` index may hold before it is
@@ -4568,8 +4752,8 @@ NodeDeleted { id, .. } => {
             .frozen_outgoing
             .node_capacity()
             .max(self.frozen_incoming.node_capacity())
-            .max(self.outgoing.len())
-            .max(self.incoming.len());
+            .max(self.outgoing.span())
+            .max(self.incoming.span());
 
         let mut index: HashMap<NodeId, (u32, u32)> = HashMap::new();
         let mut entries: Vec<(NodeId, EdgeId)> = Vec::new();
@@ -4661,7 +4845,7 @@ NodeDeleted { id, .. } => {
         let node_capacity = self
             .frozen_outgoing
             .node_capacity()
-            .max(self.outgoing.len());
+            .max(self.outgoing.span());
         for idx in 0..node_capacity {
             let node = NodeId::new(idx as u64);
             self.for_each_outgoing_neighbor(node, None, |_, eid| {
@@ -4742,9 +4926,9 @@ NodeDeleted { id, .. } => {
     /// Drop every derived type index.
     ///
     /// Called wherever adjacency or edge types change. Wholesale, for the same
-    /// reason `invalidate_label_bits` is: an index that can disagree with the
-    /// thing it derives from is #491's shape, and a stale one here would
-    /// silently drop or invent edges.
+    /// reason the derived label bitsets were before #2488 (#730): an index
+    /// that can disagree with the thing it derives from is #491's shape, and a
+    /// stale one here would silently drop or invent edges.
     fn invalidate_type_adj(&self) {
         if self
             .type_adj_live
@@ -4762,32 +4946,14 @@ NodeDeleted { id, .. } => {
         self.type_adj.read().unwrap().len()
     }
 
-    /// Whether `id` is set in a bitset from `label_bitset`.
-    #[inline]
-    pub fn bitset_contains(bits: &[u64], id: NodeId) -> bool {
-        let idx = id.as_u64() as usize;
-        bits.get(idx / 64).is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
-    }
-
-    /// Drop the derived label bitsets. Called wherever `label_index` changes.
-    ///
-    /// Wholesale rather than per-label on purpose: the cost is rebuilding on
-    /// next use, and the alternative is a second place where the two
-    /// structures can drift apart.
-    fn invalidate_label_bits(&self) {
-        let mut w = self.label_bits.write().unwrap();
-        if !w.is_empty() {
-            w.clear();
-        }
-    }
-
     /// Every node carrying `label`, **in ascending node id**.
     ///
-    /// Read off the label bitset, not the `HashSet<NodeId>` in `label_index`.
-    /// `std`'s default hasher is keyed per `HashSet` instance, so the hash set
-    /// iterates in a different order on every store — measured: twelve stores
-    /// built from identical data gave **twelve different orders**, while
-    /// `all_nodes()` (a flattened `Vec`) gave one (#1448).
+    /// Read off the label's Roaring bitmap, which iterates in ascending id.
+    /// It used to read a `HashSet<NodeId>`, and `std`'s default hasher is
+    /// keyed per `HashSet` instance, so the hash set iterated in a different
+    /// order on every store — measured: twelve stores built from identical
+    /// data gave **twelve different orders**, while `all_nodes()` (a flattened
+    /// `Vec`) gave one (#1448).
     ///
     /// That is the same defect `node_ids_by_label` was given an ordering
     /// guarantee for in #1364, and this sibling did not inherit it. Downstream,
@@ -4796,28 +4962,17 @@ NodeDeleted { id, .. } => {
     /// graph-sample handler strided across it, so the same graph sampled twice
     /// returned different nodes.
     ///
-    /// Bits are in ascending id order by construction, so this is ordered
-    /// without a sort. Sorting the hash-set result instead costs 11.4 ms on a
-    /// 1M-node label against a 13.3 ms scan — 86% — which is why the ordering
-    /// comes from the structure rather than from a `sort_unstable` at the end.
-    /// The bitset is cached and is the same one the expand's membership test
-    /// builds, so this shares that cost rather than adding one.
+    /// The order comes from the structure, not from a `sort_unstable` at the
+    /// end: sorting the hash-set result cost 11.4 ms on a 1M-node label against
+    /// a 13.3 ms scan (#1448).
     pub fn get_nodes_by_label(&self, label: &Label) -> Vec<&Node> {
         let Some(set) = self.label_index.get(label) else {
             return Vec::new();
         };
-        let Some(bits) = self.label_bitset(label) else {
-            return Vec::new();
-        };
         let mut out = Vec::with_capacity(set.len());
-        for (w, word) in bits.iter().enumerate() {
-            let mut word = *word;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                if let Some(node) = self.get_node(NodeId::new((w * 64 + bit) as u64)) {
-                    out.push(node);
-                }
+        for id in set.iter() {
+            if let Some(node) = self.get_node(id) {
+                out.push(node);
             }
         }
         out
@@ -4835,9 +4990,9 @@ NodeDeleted { id, .. } => {
     /// that was legal and still wrong to ship: a query ported from an engine
     /// with a stable scan starts dropping rows here with nothing looking amiss.
     ///
-    /// The limited path reads the **bitset**, not a sort of the hash set. Bits
-    /// are already in ascending id order, so the scan stops at the `n`th set
-    /// bit and never touches the rest of the label — which is the whole point
+    /// The limited path reads the label's **bitmap**, not a sort of a hash
+    /// set. Members iterate in ascending id, so the scan stops at the `n`th
+    /// one and never touches the rest of the label — which is the whole point
     /// of the pushdown, and what sorting the full set would have thrown away.
     pub fn node_ids_by_label(&self, label: &Label, limit: Option<usize>) -> Vec<NodeId> {
         let Some(set) = self.label_index.get(label) else {
@@ -4846,38 +5001,12 @@ NodeDeleted { id, .. } => {
         if limit == Some(0) {
             return Vec::new();
         }
-        // Both paths walk the bitset (#1507). The unlimited one used to return
-        // `set.iter().copied().collect()` -- hash-set order -- while the doc
-        // above promised ascending ids "with or without a limit". Nothing had
-        // broken, because `NodeScanOperator` sorts the unlimited result
-        // afterwards and says so; but the guarantee was the caller's, not this
-        // function's, and the three other unlimited callers were relying on a
-        // sentence rather than on code.
-        //
-        // Reading the bitset is not a cost added to buy the ordering. On the
-        // sibling `get_nodes_by_label` it measured 13.3 ms -> 4.8 ms on a
-        // 1M-node label, 2.8x, because it skips the hash iteration entirely
-        // (#1448). One branch fewer here, not one more.
-        //
-        // No bitset means no node carries the label; `label_bitset` builds one
-        // otherwise, and it is the same structure the expand's membership test
-        // uses, so this shares that cost rather than adding one.
-        let Some(bits) = self.label_bitset(label) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(limit.unwrap_or(usize::MAX).min(set.len()));
-        for (w, word) in bits.iter().enumerate() {
-            let mut word = *word;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                word &= word - 1;
-                out.push(NodeId::new((w * 64 + bit) as u64));
-                if Some(out.len()) == limit {
-                    return out;
-                }
-            }
-        }
-        out
+        // Both paths walk the bitmap in ascending id (#1507). The unlimited
+        // one once returned hash-set order while the doc above promised
+        // ascending ids "with or without a limit"; the guarantee now comes
+        // from the structure, and a limited walk stops at the `n`th member
+        // without touching the rest of the label.
+        set.iter().take(limit.unwrap_or(usize::MAX)).collect()
     }
 
     /// Get all edges of a specific type, in ascending edge id.
@@ -4979,7 +5108,7 @@ NodeDeleted { id, .. } => {
         #[cfg(test)]
         assert_eq!(
             self.buffer_edge_count,
-            self.outgoing.iter().map(|v| v.len()).sum::<usize>(),
+            self.outgoing.entry_count(),
             "buffer_edge_count drifted from the outgoing write buffer"
         );
         frozen + self.buffer_edge_count
@@ -5086,17 +5215,48 @@ NodeDeleted { id, .. } => {
     }
 
     /// Invalidate the cached statistics. Called from every mutation path.
-    /// Mark every hierarchy index built on `edge_type` stale (ADR-035 §6).
-    ///
-    /// OEH is a static index: a write to the covering relation invalidates it. The stale
-    /// index is then invisible to the planner, so the query falls back to variable-length
-    /// expansion and stays correct — a wrong-but-fast answer is the one outcome that is
-    /// never acceptable here. The `is_empty` guard keeps this off the hot write path for
-    /// the overwhelmingly common case of a store with no hierarchy declared.
+    /// Mark every hierarchy index built on `edge_type` stale when a mutation path cannot
+    /// apply an incremental update (for example, a bulk-load stub or recovered edge).
+    /// A stale index is invisible to the planner, which then uses a correct traversal.
     #[inline]
     pub fn invalidate_hierarchies_for_edge_type(&self, edge_type: &EdgeType) {
         if !self.hierarchy_index.is_empty() {
             self.hierarchy_index.mark_stale_for_edge_type(edge_type);
+        }
+    }
+
+    /// Keep compatible hierarchy entries current after a covering-edge insertion.
+    #[inline]
+    fn update_hierarchies_for_edge_insert(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        if !self.hierarchy_index.is_empty() {
+            self.hierarchy_index
+                .edge_inserted(self, edge_type, source, target);
+        }
+    }
+
+    /// Keep compatible hierarchy entries current after a covering-edge deletion.
+    #[inline]
+    fn update_hierarchies_for_edge_delete(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        if self.hierarchy_index.covers_edge_type(edge_type) {
+            let covering_pair_remains = self.get_outgoing_edges(source).iter().any(|edge| {
+                edge.target == target && &edge.edge_type == edge_type
+            });
+            self.hierarchy_index.edge_deleted(
+                edge_type,
+                source,
+                target,
+                covering_pair_remains,
+            );
         }
     }
 
@@ -5286,6 +5446,8 @@ NodeDeleted { id, .. } => {
         self.compact_adjacency();
         self.rebuild_edge_type_index();
         self.rebuild_catalog();
+        // Run-encode the label bitmaps a bulk load filled in id bands (#2488).
+        self.optimize_label_index();
         self.bulk_load_pending = false;
         self.bulk_load_finishes += 1;
     }
@@ -5697,8 +5859,10 @@ NodeDeleted { id, .. } => {
             let mut property_samples: HashMap<String, Vec<PropertyValue>> = HashMap::new();
             let mut unorderable: HashSet<String> = HashSet::new();
 
-            for (i, &node_id) in node_ids.iter().enumerate() {
-                if i >= sample_size { break; }
+            // Spread over the label, not its lowest ids: those are the oldest
+            // nodes, and a property that varies with insertion order would be
+            // estimated from one end of its range (#2488).
+            for node_id in node_ids.sample(sample_size) {
                 // Read the merged view, not `node.properties` alone. A snapshot import
                 // populates only the columnar store, so sampling row storage found *no*
                 // properties at all and produced zero statistics -- leaving every
@@ -5808,8 +5972,8 @@ NodeDeleted { id, .. } => {
     /// nodes before connecting them.
     fn has_any_incident_edge(&self, id: NodeId) -> bool {
         let idx = id.as_u64() as usize;
-        self.outgoing.get(idx).is_some_and(|v| !v.is_empty())
-            || self.incoming.get(idx).is_some_and(|v| !v.is_empty())
+        self.outgoing.get(idx).is_some()
+            || self.incoming.get(idx).is_some()
             || self
                 .frozen_outgoing
                 .segments
@@ -5827,8 +5991,9 @@ NodeDeleted { id, .. } => {
         self.label_index.get(label).map(|s| s.len()).unwrap_or(0)
     }
 
-    /// Get the raw node ID set for a label (for sampling without full materialization)
-    pub fn label_index_ids(&self, label: &Label) -> Option<&HashSet<NodeId>> {
+    /// Get the raw node ID set for a label (for sampling without full
+    /// materialization). Ascending id; see `nodes_with_label`.
+    pub fn label_index_ids(&self, label: &Label) -> Option<&NodeIdSet> {
         self.label_index.get(label)
     }
 
@@ -6016,67 +6181,32 @@ NodeDeleted { id, .. } => {
             .frozen_outgoing
             .node_capacity()
             .max(self.frozen_incoming.node_capacity())
-            .max(self.outgoing.len())
-            .max(self.incoming.len());
+            .max(self.outgoing.span())
+            .max(self.incoming.span());
 
-        let live = |st: &Self, eid: EdgeId| -> bool {
-            st.edge_type_ids
-                .get(eid.as_u64() as usize)
-                .copied()
-                .unwrap_or(Self::EDGE_TYPE_UNSET)
-                != Self::EDGE_TYPE_UNSET
+        let (fo, fi) = {
+            let types = &self.edge_type_ids;
+            let live = |eid: EdgeId| -> bool {
+                types
+                    .get(eid.as_u64() as usize)
+                    .copied()
+                    .unwrap_or(Self::EDGE_TYPE_UNSET)
+                    != Self::EDGE_TYPE_UNSET
+            };
+            let (fo_store, fi_store) = (&self.frozen_outgoing, &self.frozen_incoming);
+            let (out_buf, in_buf) = (&self.outgoing, &self.incoming);
+            rayon::join(
+                || FrozenAdjacency::from_merge(capacity, fo_store, out_buf, live),
+                || FrozenAdjacency::from_merge(capacity, fi_store, in_buf, live),
+            )
         };
-
-        let mut out: Vec<Vec<(NodeId, EdgeId)>> = vec![Vec::new(); capacity];
-        let mut inc: Vec<Vec<(NodeId, EdgeId)>> = vec![Vec::new(); capacity];
-        for idx in 0..capacity {
-            for seg in &self.frozen_outgoing.segments {
-                for &(t, e) in seg.neighbors(idx) {
-                    if live(self, e) {
-                        out[idx].push((t, e));
-                    }
-                }
-            }
-            if let Some(buf) = self.outgoing.get(idx) {
-                for &(t, e) in buf {
-                    if live(self, e) {
-                        out[idx].push((t, e));
-                    }
-                }
-            }
-            for seg in &self.frozen_incoming.segments {
-                for &(sv, e) in seg.neighbors(idx) {
-                    if live(self, e) {
-                        inc[idx].push((sv, e));
-                    }
-                }
-            }
-            if let Some(buf) = self.incoming.get(idx) {
-                for &(sv, e) in buf {
-                    if live(self, e) {
-                        inc[idx].push((sv, e));
-                    }
-                }
-            }
-        }
-
-        let (fo, fi) = rayon::join(
-            || FrozenAdjacency::from_vec_of_vec(&out),
-            || FrozenAdjacency::from_vec_of_vec(&inc),
-        );
         self.frozen_outgoing.clear();
         self.frozen_incoming.clear();
         self.frozen_outgoing.push(fo);
         self.frozen_incoming.push(fi);
-        for v in &mut self.outgoing {
-            v.clear();
-            v.shrink_to_fit();
-        }
+        self.outgoing.clear();
+        self.incoming.clear();
         self.buffer_edge_count = 0;
-        for v in &mut self.incoming {
-            v.clear();
-            v.shrink_to_fit();
-        }
 
         // Nothing references a dead id any more, so it can be reused — which is
         // what #739's watermark had to forbid. Every tombstoned id is free.
@@ -6133,17 +6263,16 @@ NodeDeleted { id, .. } => {
     pub fn compact_adjacency(&mut self) {
         // The same relationships, laid out differently.
         self.bump_epoch_for_housekeeping();
-        let buffer_out: usize = self.outgoing.iter().map(|v| v.len()).sum();
-        let buffer_in: usize = self.incoming.iter().map(|v| v.len()).sum();
-        if buffer_out == 0 && buffer_in == 0 {
+        // A list is removed when it empties, so no entries means no lists.
+        if self.outgoing.is_empty() && self.incoming.is_empty() {
             return; // Nothing to compact
         }
 
         // Build CSR segments in parallel (outgoing + incoming simultaneously)
         // Uses rayon's join for two independent tasks
         let (frozen_out, frozen_in) = rayon::join(
-            || FrozenAdjacency::from_vec_of_vec(&self.outgoing),
-            || FrozenAdjacency::from_vec_of_vec(&self.incoming),
+            || FrozenAdjacency::from_delta(&self.outgoing),
+            || FrozenAdjacency::from_delta(&self.incoming),
         );
         self.frozen_outgoing.push(frozen_out);
         self.frozen_incoming.push(frozen_in);
@@ -6159,14 +6288,10 @@ NodeDeleted { id, .. } => {
         self.frozen_edge_watermark = self.next_edge_id;
         self.free_edge_ids.retain(|&id| id >= self.frozen_edge_watermark);
 
-        // Clear write buffers in parallel (can be millions of Vecs)
-        if self.outgoing.len() >= 10_000 {
-            self.outgoing.par_iter_mut().for_each(|v| { v.clear(); v.shrink_to_fit(); });
-            self.incoming.par_iter_mut().for_each(|v| { v.clear(); v.shrink_to_fit(); });
-        } else {
-            for v in &mut self.outgoing { v.clear(); v.shrink_to_fit(); }
-            for v in &mut self.incoming { v.clear(); v.shrink_to_fit(); }
-        }
+        // Release the write buffers outright: no per-node header survives
+        // compaction, so `adjacency_write_buffer` reads 0 afterwards (#2487).
+        self.outgoing.clear();
+        self.incoming.clear();
         self.buffer_edge_count = 0;
 
         let frozen_edge_count = self.frozen_outgoing.edge_count();
@@ -6265,6 +6390,9 @@ NodeDeleted { id, .. } => {
     /// COMMIT: keep everything the transaction wrote and stop recording.
     pub fn commit_session_transaction(&mut self) -> GraphResult<u64> {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
+        // The ids it freed stay free now that nothing can put them back.
+        self.free_node_ids.extend(txn.freed_node_ids);
+        self.free_edge_ids.extend(txn.freed_edge_ids);
         Ok(txn.version)
     }
 
@@ -6316,6 +6444,11 @@ NodeDeleted { id, .. } => {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
         self.bump_epoch();
         let version = txn.version;
+        // Released before the restore below, which takes back the ids of
+        // everything it puts back; what is left were ids of entities the
+        // transaction both created and deleted.
+        self.free_node_ids.extend(txn.freed_node_ids);
+        self.free_edge_ids.extend(txn.freed_edge_ids);
 
         for (node, properties) in txn.deleted_nodes {
             let id = node.id;
@@ -7096,6 +7229,16 @@ NodeDeleted { id, .. } => {
             .count()
     }
 
+    /// The replies remembered for keyed writes (#2176).
+    pub fn idempotency(&self) -> &crate::idempotency::IdempotencyLog {
+        &self.idempotency
+    }
+
+    /// The replies remembered for keyed writes, to record one (#2176).
+    pub fn idempotency_mut(&mut self) -> &mut crate::idempotency::IdempotencyLog {
+        &mut self.idempotency
+    }
+
     /// Every index declaration in the store, in the order `SHOW INDEXES` sorts
     /// them.
     ///
@@ -7121,6 +7264,17 @@ NodeDeleted { id, .. } => {
                     label: label.as_str().to_string(),
                     property,
                 }),
+        );
+        definitions.extend(
+            self.property_index
+                .list_upsert_constraints()
+                .into_iter()
+                .map(
+                    |(label, property)| IndexDefinition::UniqueConstraintUpsert {
+                        label: label.as_str().to_string(),
+                        property,
+                    },
+                ),
         );
         definitions.extend(self.fulltext.listing().into_iter().map(
             |(name, label, property)| IndexDefinition::FullText { name, label, property },
@@ -7212,6 +7366,9 @@ NodeDeleted { id, .. } => {
             IndexDefinition::Structure { convention } => {
                 (11u8, convention.name.clone(), String::new(), String::new())
             }
+            IndexDefinition::UniqueConstraintUpsert { label, property } => {
+                (12u8, label.clone(), property.clone(), String::new())
+            }
         });
         IndexCatalog { definitions }
     }
@@ -7300,6 +7457,166 @@ NodeDeleted { id, .. } => {
         Ok(filled)
     }
 
+    /// Declare what a `CREATE` that repeats a key of the unique constraint on
+    /// `label.property` does: update the node holding the key (`update`), or
+    /// be refused, which is the default (#2176).
+    ///
+    /// `CREATE CONSTRAINT ... OPTIONS {onDuplicate: 'update'}` sets it, and
+    /// `OPTIONS {onDuplicate: 'error'}` puts it back. Persisted in the index
+    /// catalog beside the constraint, so a restart does not quietly turn
+    /// retried writes back into refusals.
+    pub fn set_unique_constraint_on_duplicate(
+        &mut self,
+        label: &Label,
+        property: &str,
+        update: bool,
+    ) -> Result<(), String> {
+        if !self.property_index.has_unique_constraint(label, property) {
+            return Err(format!(
+                "no unique constraint on :{}({})",
+                label.as_str(),
+                property
+            ));
+        }
+        if self
+            .property_index
+            .set_constraint_upsert(label, property, update)
+        {
+            self.bump_epoch();
+            self.mark_index_catalog_changed();
+        }
+        Ok(())
+    }
+
+    /// The existing node a `CREATE` of `labels` with `properties` updates
+    /// instead of creating a new one, or `None` to create (#2176).
+    ///
+    /// Only keys whose unique constraint was declared `onDuplicate: 'update'`
+    /// are consulted; under any other constraint a repeated key is still
+    /// refused by the write itself. Two such keys held by two different nodes
+    /// are refused here: one `CREATE` updates one node and does not merge two.
+    pub fn upsert_target<'a>(
+        &self,
+        labels: &[Label],
+        properties: impl IntoIterator<Item = (&'a String, &'a PropertyValue)>,
+    ) -> GraphResult<Option<NodeId>> {
+        if !self.property_index.has_any_upsert_constraints() {
+            return Ok(None);
+        }
+        let properties: Vec<(&String, &PropertyValue)> = properties.into_iter().collect();
+        let mut found: Option<(NodeId, &Label, &String)> = None;
+        for label in labels {
+            for &(key, value) in &properties {
+                if value.is_null() || !self.property_index.is_upsert_constraint(label, key) {
+                    continue;
+                }
+                let Some(holder) = self.find_node_by_unique(label, key, value)? else {
+                    continue;
+                };
+                match found {
+                    None => found = Some((holder, label, key)),
+                    Some((first, first_label, first_key)) if first != holder => {
+                        return Err(GraphError::ConstraintViolation(format!(
+                            ":{}({}) is held by node {} and :{}({}) by node {}; \
+                             a CREATE updates one node, it does not merge two",
+                            first_label.as_str(),
+                            first_key,
+                            first,
+                            label.as_str(),
+                            key,
+                            holder
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(found.map(|(node, _, _)| node))
+    }
+
+    /// Apply a `CREATE` to the node [`upsert_target`](Self::upsert_target)
+    /// returned: add the labels it lacks and set every property given, each
+    /// write a new version of the node, as `SET n += {...}` would make
+    /// (#2176). Properties the `CREATE` does not mention are kept.
+    ///
+    /// Every unique constraint the node will be under afterwards is checked
+    /// before anything is written, so a refused update leaves the node as it
+    /// was rather than half-updated.
+    pub fn upsert_node<'a>(
+        &mut self,
+        tenant_id: &str,
+        node_id: NodeId,
+        labels: &[Label],
+        properties: impl IntoIterator<Item = (&'a String, &'a PropertyValue)>,
+    ) -> GraphResult<()> {
+        let properties: Vec<(String, PropertyValue)> = properties
+            .into_iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let held: Vec<Label> = self
+            .get_node(node_id)
+            .ok_or(GraphError::NodeNotFound(node_id))?
+            .labels
+            .iter()
+            .cloned()
+            .collect();
+        let added: Vec<Label> = {
+            let mut added: Vec<Label> = Vec::new();
+            for label in labels {
+                if !held.contains(label) && !added.contains(label) {
+                    added.push(label.clone());
+                }
+            }
+            added
+        };
+
+        if self.property_index.has_any_unique_constraints() {
+            let mut after = self.node_properties_full(node_id);
+            for (key, value) in &properties {
+                if value.is_null() {
+                    after.remove(key);
+                } else {
+                    after.insert(key.clone(), value.clone());
+                }
+            }
+            for label in held.iter().chain(added.iter()) {
+                for (key, value) in &after {
+                    if !self.property_index.has_unique_constraint(label, key) {
+                        continue;
+                    }
+                    let other = self
+                        .property_index
+                        .unique_constraint_holders(label, key, value)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|&id| {
+                            id != node_id
+                                && self.get_node(id).is_some_and(|n| n.labels.contains(label))
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
+                        })
+                        .min();
+                    if let Some(other) = other {
+                        return Err(GraphError::ConstraintViolation(format!(
+                            ":{}({}) already has value {:?} on node {}",
+                            label.as_str(),
+                            key,
+                            value,
+                            other
+                        )));
+                    }
+                }
+            }
+        }
+
+        for label in added {
+            self.add_label_to_node(tenant_id, node_id, label)?;
+        }
+        for (key, value) in properties {
+            self.set_node_property(tenant_id, node_id, key, value)?;
+        }
+        Ok(())
+    }
+
     /// The node holding `value` for `:label(property)` under a unique
     /// constraint: a lookup by external key (#542).
     ///
@@ -7336,7 +7653,7 @@ NodeDeleted { id, .. } => {
             .into_iter()
             .filter(|&id| {
                 self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                    && self.node_property(id, property).as_ref() == Some(value)
+                    && PropertyValue::matches_stored(self.node_property(id, property).as_ref(), value)
             })
             .collect();
         holders.sort();
@@ -7399,6 +7716,7 @@ NodeDeleted { id, .. } => {
             IndexDefinition::Projection { .. } => 6,
             IndexDefinition::Hierarchy { .. } => 7,
             IndexDefinition::Structure { .. } => 8,
+            IndexDefinition::UniqueConstraintUpsert { .. } => 0,
         };
         let changed_families: Vec<u8> = (0..=8)
             .filter(|id| {
@@ -7442,6 +7760,25 @@ NodeDeleted { id, .. } => {
         let after_constraints = property_pairs(&self.index_catalog());
         for (label, property) in target_properties.difference(&after_constraints) {
             self.create_property_index(&Label::new(label), property);
+        }
+        // Upsert flags while every constraint they name still exists: the
+        // flag is cleared before its constraint is dropped, set after it is made.
+        // Dropping a constraint clears its flag too, so a flag removed together
+        // with its constraint needs no step of its own; clearing it here first
+        // is harmless and keeps this loop correct for a flag removed alone.
+        let upsert_pairs = |catalog: &crate::index::catalog::IndexCatalog| {
+            catalog.definitions.iter().filter_map(|definition| match definition {
+                IndexDefinition::UniqueConstraintUpsert { label, property } => Some((label.clone(), property.clone())),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        let current_upsert = upsert_pairs(expected);
+        let target_upsert = upsert_pairs(target);
+        for (label, property) in current_upsert.difference(&target_upsert) {
+            self.set_unique_constraint_on_duplicate(&Label::new(label), property, false)?;
+        }
+        for (label, property) in target_upsert.difference(&current_upsert) {
+            self.set_unique_constraint_on_duplicate(&Label::new(label), property, true)?;
         }
         for (label, property) in current_unique.difference(&target_unique) {
             self.drop_unique_constraint(&Label::new(label), property);
@@ -7697,6 +8034,8 @@ NodeDeleted { id, .. } => {
         // another index, but building it last keeps the order independent of
         // where its record sorts (#2254).
         let mut hierarchies = Vec::new();
+        // Likewise: the mode of a constraint is set once the constraint exists.
+        let mut upserts = Vec::new();
 
         for def in &catalog.definitions {
             match def {
@@ -7802,6 +8141,9 @@ NodeDeleted { id, .. } => {
                 IndexDefinition::Structure { convention } => {
                     self.structure_registry.upsert(convention.clone());
                 }
+                IndexDefinition::UniqueConstraintUpsert { label, property } => {
+                    upserts.push((label, property));
+                }
                 IndexDefinition::VectorParams { label, property, m, ef_construction, ef } => {
                     vector_params.push((
                         label,
@@ -7836,6 +8178,13 @@ NodeDeleted { id, .. } => {
                     }
                 },
             }
+        }
+
+        for (label, property) in upserts {
+            // A constraint that could not be restored is already counted as
+            // failed; its mode has nothing to attach to.
+            self.property_index
+                .set_constraint_upsert(&Label::new(label), property, true);
         }
 
         for (label, property, params) in vector_params {
@@ -8394,8 +8743,6 @@ NodeDeleted { id, .. } => {
         // Ensure storage capacity
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // Update label indices for all labels
@@ -8443,22 +8790,13 @@ NodeDeleted { id, .. } => {
         if !self.has_node(target) {
             return Err(GraphError::InvalidEdgeTarget(target));
         }
+        self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
         self.structure_log.edge_added(edge_id);
 
         // Update adjacency lists (sorted insert)
-        {
-            let out_list = &mut self.outgoing[source.as_u64() as usize];
-            let pos = out_list.binary_search_by_key(&target, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            out_list.insert(pos, (target, edge_id));
-        }
+        self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        {
-            let in_list = &mut self.incoming[target.as_u64() as usize];
-            let pos = in_list.binary_search_by_key(&source, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            in_list.insert(pos, (source, edge_id));
-        }
+        self.incoming.insert_sorted(target.as_u64() as usize, (source, edge_id));
 
         // DS-07c: populate endpoints + compact type + properties
         if idx >= self.edge_endpoints.len() {
@@ -8677,6 +9015,7 @@ mod tests {
             ("note_node_birth", "records a new node's creation version for reads at an earlier version; a query reads the current version, which never consults it (#1200)"),
             ("journal", "appends to the journal, which no query reads"),
             ("shrink_to_fit", "returns unused capacity; every element and every id is unchanged"),
+            ("optimize_label_index", "re-encodes each label's bitmap in its smallest container form; every member, count and order is unchanged (#2488)"),
             ("intern_edge_type", "adds a type name to the table; no edge exists at that type until the caller creates one, and that path bumps"),
             ("begin_transaction", "opens a transaction record; nothing is visible until commit_transaction, which bumps"),
             ("txn_write_node", "records an id in the write set for conflict detection; the write itself bumps"),
@@ -8690,6 +9029,7 @@ mod tests {
             ("add_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
             ("record_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
             ("set_icon_style", "replaces the graph's display style, which only GET /api/icons and a snapshot export read; no query returns it, so no cached result can go stale (#2029)"),
+            ("idempotency_mut", "hands out the log of replies remembered for keyed writes; no query reads it, and the write a key guards bumps on its own path (#2176)"),
         ];
 
         let src = std::fs::read_to_string(concat!(
@@ -10395,7 +10735,7 @@ mod tests {
         store.create_edge(n1, n2, "KNOWS").unwrap();
 
         // Outgoing from n1 should be sorted by target: n2 before n3
-        let out = &store.outgoing[n1.as_u64() as usize];
+        let out = store.outgoing.get(n1.as_u64() as usize).unwrap();
         assert_eq!(out.len(), 2);
         assert!(out[0].0 <= out[1].0, "outgoing adjacency should be sorted by target NodeId");
     }
@@ -10412,7 +10752,7 @@ mod tests {
 
         store.delete_edge(e1).unwrap();
 
-        let out = &store.outgoing[n1.as_u64() as usize];
+        let out = store.outgoing.get(n1.as_u64() as usize).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, n3); // only n3 remains
     }
@@ -10427,7 +10767,7 @@ mod tests {
         let e2 = store.create_edge(n1, n2, "FOLLOWS").unwrap();
 
         // Both edges should be to the same target
-        let out = &store.outgoing[n1.as_u64() as usize];
+        let out = store.outgoing.get(n1.as_u64() as usize).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].0, n2);
         assert_eq!(out[1].0, n2);
@@ -10611,15 +10951,61 @@ mod tests {
         }
 
         // Before compaction: write buffer has data
-        let buffer_non_empty: usize = store.outgoing.iter().filter(|v| !v.is_empty()).count();
+        let buffer_non_empty: usize = store.outgoing.iter().filter(|(_, v)| !v.is_empty()).count();
         assert!(buffer_non_empty > 0);
 
         store.compact_adjacency();
 
         // After compaction: write buffer should be empty
-        let buffer_non_empty: usize = store.outgoing.iter().filter(|v| !v.is_empty()).count();
+        let buffer_non_empty: usize = store.outgoing.iter().filter(|(_, v)| !v.is_empty()).count();
         assert_eq!(buffer_non_empty, 0, "Write buffer should be empty after compaction");
         assert_eq!(store.frozen_outgoing.edge_count(), 99);
+    }
+
+    /// A compacted store keeps no per-node write-buffer state: the buffer holds
+    /// entries only for nodes with buffered edges, and compaction releases it
+    /// (#2487). Before, two empty `Vec` headers per node survived compaction.
+    #[test]
+    fn test_write_buffer_is_sparse_and_released_by_compaction() {
+        let mut store = GraphStore::new();
+        let nodes: Vec<NodeId> = (0..1_000).map(|_| store.create_node("Node")).collect();
+        // Nodes without edges hold nothing in the buffer.
+        assert_eq!(store.memory_report().adjacency_write_buffer, 0);
+
+        store.create_edge(nodes[0], nodes[999], "LINK").unwrap();
+        store.create_edge(nodes[0], nodes[500], "LINK").unwrap();
+        assert_eq!(store.outgoing.iter().count(), 1);
+        assert_eq!(store.incoming.iter().count(), 2);
+        assert!(store.memory_report().adjacency_write_buffer > 0);
+
+        store.compact_adjacency();
+        assert_eq!(store.memory_report().adjacency_write_buffer, 0);
+        assert_eq!(store.outgoing.iter().count(), 0);
+        assert_eq!(store.edge_count(), 2);
+        let targets: Vec<NodeId> = store
+            .get_outgoing_edge_targets(nodes[0])
+            .into_iter()
+            .map(|(_, _, t, _)| t)
+            .collect();
+        assert_eq!(targets, vec![nodes[500], nodes[999]]);
+        assert_eq!(store.get_incoming_edges(nodes[999]).len(), 1);
+
+        // A write after compaction buffers one node's entry, not one per node.
+        let e = store.create_edge(nodes[10], nodes[20], "LINK").unwrap();
+        assert_eq!(store.outgoing.iter().count(), 1);
+        store.delete_edge(e).unwrap();
+        // Emptied lists are removed, not kept as empty headers.
+        assert_eq!(store.outgoing.iter().count(), 0);
+        assert_eq!(store.incoming.iter().count(), 0);
+        assert_eq!(store.edge_count(), 2);
+
+        // Merging keeps every live edge and leaves the buffer released.
+        store.create_edge(nodes[999], nodes[0], "BACK").unwrap();
+        store.merge_frozen_segments();
+        assert_eq!(store.memory_report().adjacency_write_buffer, 0);
+        assert_eq!(store.edge_count(), 3);
+        assert_eq!(store.get_outgoing_edges(nodes[999]).len(), 1);
+        assert_eq!(store.get_incoming_edges(nodes[0]).len(), 1);
     }
 
     #[test]

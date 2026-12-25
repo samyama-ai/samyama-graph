@@ -203,3 +203,106 @@ fn a_malformed_trace_names_its_line() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("trace line 2:"), "{err}");
 }
+
+// --- A pinned snapshot plus a seed (AI-18, #1621) ---
+
+/// The actions that answer each task correctly.
+fn solve(task: &str) -> Vec<Action> {
+    match task {
+        "knows" => vec![Action::Answer(vec![json!("Bob"), json!("Carol")])],
+        "retire" => vec![
+            Action::Query("MATCH (p:Person {name: 'Dan'}) DELETE p".into()),
+            Action::Answer(vec![]),
+        ],
+        other => panic!("no solution for {other}"),
+    }
+}
+
+/// The tasks `reset(None)` draws, in order, for `n` episodes under `seed`.
+fn draws(d: &Path, seed: u64, n: usize) -> Vec<String> {
+    let mut env = SamyamaEnv::open(d.join("g.sgsnap"), d.join("tasks.jsonl"), seed).unwrap();
+    (0..n).map(|_| env.reset(None).unwrap().task_id).collect()
+}
+
+/// A run of six episodes, each on the task the seed drew, written as
+/// `seeded.jsonl` beside the usual fixture.
+fn seeded_run(tag: &str, seed: u64) -> PathBuf {
+    let d = fixture(tag);
+    let mut env = SamyamaEnv::open(d.join("g.sgsnap"), d.join("tasks.jsonl"), seed).unwrap();
+    let mut lines = Vec::new();
+    for _ in 0..6 {
+        let task = env.reset(None).unwrap().task_id;
+        for a in solve(&task) {
+            env.step(a).unwrap();
+        }
+        lines.push(serde_json::to_string(&env.record().unwrap()).unwrap());
+    }
+    std::fs::write(d.join("seeded.jsonl"), lines.join("\n") + "\n").unwrap();
+    d
+}
+
+fn replay_seeded(d: &Path, trace: &str, seed: u64, json: bool) -> Output {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_samyama-cli"));
+    if json {
+        c.args(["--format", "json"]);
+    }
+    c.args(["eval-replay", "--snapshot"])
+        .arg(d.join("g.sgsnap"))
+        .arg("--tasks")
+        .arg(d.join("tasks.jsonl"))
+        .arg("--trace")
+        .arg(d.join(trace))
+        .args(["--seed", &seed.to_string()]);
+    c.env_remove("SAMYAMA_URL");
+    c.output().expect("run samyama-cli")
+}
+
+#[test]
+fn a_seeded_run_replays_from_the_snapshot_and_the_seed() {
+    let d = seeded_run("seeded", 7);
+    let o = replay_seeded(&d, "seeded.jsonl", 7, false);
+    let text = out(&o);
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("6 episode(s): 6 same, 0 failed"), "{text}");
+    assert!(
+        text.contains("Seed 7: every episode ran the task the seed draws."),
+        "{text}"
+    );
+
+    let o = replay_seeded(&d, "seeded.jsonl", 7, true);
+    let last: Value = serde_json::from_str(out(&o).lines().last().unwrap()).unwrap();
+    assert_eq!(last["seed"], 7);
+    assert_eq!(last["failed"], 0);
+}
+
+#[test]
+fn a_trace_that_did_not_run_what_the_seed_draws_fails() {
+    let d = seeded_run("offseed", 7);
+    let ran = draws(&d, 7, 6);
+    // Another seed whose draws differ from the run's somewhere. Found rather
+    // than assumed, so the test does not depend on what one seed happens to draw.
+    let other = (0..1000)
+        .find(|s| *s != 7 && draws(&d, *s, 6) != ran)
+        .expect("some seed draws a different order");
+    let o = replay_seeded(&d, "seeded.jsonl", other, false);
+    let text = out(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("off-seed"), "{text}");
+    assert!(text.contains("the seed draws `"), "{text}");
+}
+
+#[test]
+fn a_hand_picked_trace_passes_without_a_seed_and_fails_with_one_it_does_not_follow() {
+    // The three-episode fixture picks its tasks: knows, knows, retire.
+    let d = fixture("picked");
+    let picked = ["knows", "knows", "retire"];
+    let o = replay(&d, "trace.jsonl", false);
+    assert_eq!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(out(&o).contains("the order of the episodes was not checked"));
+
+    let other = (0..1000)
+        .find(|s| draws(&d, *s, 3) != picked)
+        .expect("some seed draws a different order");
+    let o = replay_seeded(&d, "trace.jsonl", other, false);
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+}

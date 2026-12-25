@@ -43,6 +43,7 @@ cargo bench --bench ldbc_benchmark -- --derive-params 50 # parameters valid for 
 cargo bench --bench ldbc_bi_benchmark          # LDBC SNB BI queries (needs data)
 cargo bench --bench finbench_benchmark         # LDBC FinBench queries (synthetic data)
 cargo bench --bench hierarchy_benchmark        # OEH index: build, order test, roll-up vs subtree size
+cargo bench --bench label_index_benchmark      # Label bitmaps: probe, scan, count, intersection, heap
 cargo bench --bench rocksdb_write_stalls       # Read latency while persisting writes stall RocksDB
 
 # Run examples
@@ -144,7 +145,8 @@ src/
 ```
 
 Outside `src/`: `crates/` (samyama-graph-algorithms, samyama-optimization,
-samyama-gpu, samyama-sdk, samyama-convert, samyama-cli), `sdk/` (Python, TypeScript), `openapi/`,
+samyama-gpu, samyama-sdk, samyama-convert, samyama-cli, and samyama-examples -- the examples,
+loaders and benches that use the SDK; see docs/CRATES.md), `sdk/` (Python, TypeScript), `openapi/`,
 `case_studies/`, `benches/` (harnesses and their inputs), `examples/`,
 `tests/`, `docs/`, `scripts/`, `ops/` — see CONTRIBUTING.md's Project Layout.
 

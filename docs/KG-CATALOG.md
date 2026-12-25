@@ -83,6 +83,28 @@ curl -X POST localhost:8080/api/snapshot/import -F "file=@cricket.sgsnap"
 
 *Build it* means running the repository's own ETL against a local engine.
 
+**Before publishing a snapshot**, check that its properties carry content as well as
+structure:
+
+```bash
+samyama-cli snapshot audit sider.sgsnap health-systems.sgsnap   # exits 1 on a defect
+```
+
+It counts, per label and property, the nodes that carry the key, those where it is not
+empty, and its distinct values. Three shapes are reported as defects, each of which reached
+a published snapshot while every structural check passed (#1815):
+
+- a key on every node that is empty on every node (`Country.who_region`);
+- a name with a handful of values across many nodes (SIDER's `SideEffect.name`, which held
+  `PT` and `LLT`, the MedDRA term types);
+- an `<ns>_id` field whose values are mostly in that namespace and partly in another
+  (`BFO:` identifiers in `mondo_id`, a dedup key).
+
+A property with the same value on every node is a *note*, not a defect: it is sometimes a
+loader bug and sometimes a constant that is meant (`Pathway.organism`). Run over eleven published
+snapshots (2026-12-01), the audit found no defects and four notes, one of them
+dbms-research's `System.kind`, which is `production` on every node.
+
 ## The graphs
 
 ### ai-research-kg

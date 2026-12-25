@@ -47,18 +47,18 @@
 //!
 //! ## Labels
 //!
-//! The labels are in [`labels`], in one place. They belong in the single
-//! memory label list of #2242 (`memory_labels::MEMORY_LABELS`), so that export
-//! leaves them out and the publish gate refuses them; until that list is on
-//! `dev`, nothing excludes them.
+//! The labels are in [`labels`], in one place, and every one of them is in
+//! the single memory label list of #2242
+//! ([`crate::agent::memory_labels::MEMORY_LABELS`]), so export leaves them out
+//! unless asked and the publish gate refuses them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyMap, PropertyValue};
 use crate::persistence::PersistedWriter;
 
-/// The labels and relationship types this module writes. One place, so that
-/// moving them into the shared memory label list (#2242) is one change.
+/// The labels and relationship types this module writes. Each label is also
+/// in the shared memory label list (#2242), which names these constants.
 pub mod labels {
     /// One interaction: what was said or observed, in one session.
     pub const EPISODE: &str = "AgentEpisode";
@@ -99,6 +99,57 @@ pub const MAX_K: usize = 1000;
 /// What each hop away from a match multiplies its score by.
 const HOP_DECAY: f64 = 0.5;
 
+/// Who a memory is for (#2133, the four tiers of `MemoryScope`). A scoped
+/// `recall` returns a memory only to a reader it is for; an unscoped one
+/// (no [`RecallQuery::scope`]) is a trusted read and sees everything, as
+/// before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    /// Only the agent that wrote it (`agent_id`).
+    Private,
+    /// Every turn of its conversation (`session_id`).
+    Session,
+    /// Every session of its user (`user_id`).
+    User,
+    /// Every agent of its team (`namespace`).
+    Shared,
+}
+
+impl Visibility {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Session => "session",
+            Self::User => "user",
+            Self::Shared => "shared",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim() {
+            "private" => Ok(Self::Private),
+            "session" => Ok(Self::Session),
+            "user" => Ok(Self::User),
+            "shared" => Ok(Self::Shared),
+            other => Err(format!(
+                "visibility must be private, session, user or shared, got `{other}`"
+            )),
+        }
+    }
+}
+
+/// Who is recalling: the reader's own keys. A memory is returned when the
+/// reader wrote it, or when its visibility reaches the reader: `session` by
+/// the same session, `user` by the same user or session, `shared` by the same
+/// namespace, user or session. A key the reader leaves out matches nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryScope {
+    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
+    pub user_id: Option<String>,
+    pub namespace: Option<String>,
+}
+
 /// The episode a `remember` records.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EpisodeInput {
@@ -107,6 +158,10 @@ pub struct EpisodeInput {
     pub agent_id: Option<String>,
     pub user_id: Option<String>,
     pub namespace: Option<String>,
+    /// Who it is for. Absent: private to `agent_id` when there is one, else
+    /// the session's. A memory written before #2133 carries none and is read
+    /// the same way, so an agent's old memory is private too.
+    pub visibility: Option<Visibility>,
     /// When it happened, epoch milliseconds; the time of the write when
     /// absent. A relation without its own `valid_from` starts here.
     pub observed_at: Option<i64>,
@@ -219,6 +274,12 @@ pub fn remember_in(
         if let Some(value) = value {
             scope.push((key, PropertyValue::String(value.clone())));
         }
+    }
+    if let Some(visibility) = episode.visibility {
+        scope.push((
+            "visibility",
+            PropertyValue::String(visibility.name().into()),
+        ));
     }
     // `tenant` because every tenant's memory shares one in-memory store:
     // without it, a per-tenant snapshot, archive or retention pass (#2244)
@@ -433,6 +494,18 @@ fn validate(store: &GraphStore, input: &RememberInput) -> Result<(), String> {
     if episode.content.trim().is_empty() {
         return Err("the episode's content must not be empty".into());
     }
+    let present = |key: &Option<String>| key.as_deref().is_some_and(|k| !k.trim().is_empty());
+    let needs = match episode.visibility {
+        Some(Visibility::Private) => Some(("private", "agent_id", present(&episode.agent_id))),
+        Some(Visibility::User) => Some(("user", "user_id", present(&episode.user_id))),
+        Some(Visibility::Shared) => Some(("shared", "namespace", present(&episode.namespace))),
+        Some(Visibility::Session) | None => None,
+    };
+    if let Some((visibility, key, false)) = needs {
+        return Err(format!(
+            "visibility `{visibility}` needs `{key}`: without it nobody could recall the memory"
+        ));
+    }
     if episode.tools.iter().any(|t| t.trim().is_empty()) {
         return Err("a tool name must not be empty".into());
     }
@@ -541,7 +614,6 @@ fn find_entity(store: &GraphStore, namespace: Option<&str>, key: &str) -> Option
     store
         .nodes_with_label(&Label::new(labels::ENTITY))?
         .iter()
-        .copied()
         .filter(|&id| string_property(store, id, "key").as_deref() == Some(key))
         .filter(|&id| string_property(store, id, "namespace").as_deref() == namespace)
         .min()
@@ -652,6 +724,8 @@ pub struct RecallQuery {
     /// into, and they are still reported as that memory's provenance. With
     /// `as_of` they are always included, since history is what was asked.
     pub include_consolidated: bool,
+    /// Who is recalling (#2133). `None` is a trusted, unscoped read.
+    pub scope: Option<MemoryScope>,
 }
 
 impl Default for RecallQuery {
@@ -664,6 +738,7 @@ impl Default for RecallQuery {
             k: 10,
             max_hops: 1,
             include_consolidated: false,
+            scope: None,
         }
     }
 }
@@ -723,7 +798,7 @@ pub fn recall(store: &GraphStore, query: &RecallQuery) -> Result<Vec<Recalled>, 
         let Some(ids) = store.nodes_with_label(&Label::new(*label)) else {
             continue;
         };
-        for &id in ids {
+        for id in ids.iter() {
             if !view.visible(id) || view.retired(id) {
                 continue;
             }
@@ -817,15 +892,55 @@ impl View<'_> {
         }
     }
 
+    /// No session filter, no instant and no reader scope: entities and rules
+    /// are then visible on their own. Under any of the three they are
+    /// visible only through an episode that is, so a scoped reader cannot
+    /// reach another agent's memory by way of an entity they share.
+    fn unfiltered(&self) -> bool {
+        self.query.sessions.is_none() && self.query.as_of.is_none() && self.query.scope.is_none()
+    }
+
+    /// Whether the reader's scope may see this episode or fact (#2133). The
+    /// writer always may; otherwise the memory's visibility decides, read as
+    /// private when it names an agent and none is stored, else as session.
+    fn in_scope(&self, id: NodeId) -> bool {
+        let Some(reader) = &self.query.scope else {
+            return true;
+        };
+        let store = self.store;
+        let mine = |key: &str, have: &Option<String>| {
+            have.as_deref()
+                .is_some_and(|h| string_property(store, id, key).as_deref() == Some(h))
+        };
+        if mine("agent_id", &reader.agent_id) {
+            return true;
+        }
+        let visibility = match string_property(store, id, "visibility") {
+            Some(v) => Visibility::parse(&v).unwrap_or(Visibility::Private),
+            None if string_property(store, id, "agent_id").is_some() => Visibility::Private,
+            None => Visibility::Session,
+        };
+        let session = mine("session_id", &reader.session_id);
+        let user = mine("user_id", &reader.user_id);
+        let team = mine("namespace", &reader.namespace);
+        match visibility {
+            Visibility::Private => false,
+            Visibility::Session => session,
+            Visibility::User => user || session,
+            Visibility::Shared => team || user || session,
+        }
+    }
+
     fn visible(&self, id: NodeId) -> bool {
         let store = self.store;
         if has_label(store, id, labels::EPISODE) {
             self.in_session(id)
+                && self.in_scope(id)
                 && self.query.as_of.is_none_or(|t| {
                     int_property(store, id, "observed_at").is_some_and(|at| at <= t)
                 })
         } else if has_label(store, id, labels::FACT) {
-            if !self.in_session(id) {
+            if !self.in_session(id) || !self.in_scope(id) {
                 return false;
             }
             let status = string_property(store, id, "status");
@@ -846,8 +961,7 @@ impl View<'_> {
             if matches!(status.as_deref(), Some("disputed" | "stale")) {
                 return false;
             }
-            (self.query.sessions.is_none() && self.query.as_of.is_none())
-                || self.distilled_from(id).is_some()
+            self.unfiltered() || self.distilled_from(id).is_some()
         } else if has_label(store, id, labels::ENTITY) {
             // Entities are shared across sessions: under a session filter one
             // is visible when a visible episode of those sessions mentions it.
@@ -855,8 +969,7 @@ impl View<'_> {
             // when facts held, and an entity is not a claim -- so the same
             // test covers it: an entity no episode up to `as_of` mentions is
             // not visible then.
-            (self.query.sessions.is_none() && self.query.as_of.is_none())
-                || self.mentioning_episode(id).is_some()
+            self.unfiltered() || self.mentioning_episode(id).is_some()
         } else {
             // A domain node is reached only through memory that is visible.
             store.has_node(id)

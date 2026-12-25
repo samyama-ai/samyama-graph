@@ -6857,7 +6857,7 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
         }
         // The path with positions (x, x^2, x) under a 3D structure, so
         // every node can be routed and 0 - 2 is a close, unjoined pair.
-        "structural.astar" | "structural.stress" => {
+        "structural.astar" | "structural.stress" | "structural.spatiallouvain" => {
             use crate::index::structure::{ManifoldSpec, StructuralConvention};
             path.structure_registry.upsert(StructuralConvention {
                 name: "pos".to_string(),
@@ -7086,7 +7086,22 @@ fn catalogue_names_are_unique_and_write_access_matches_the_operator() {
 /// not a third copy of the list.
 #[test]
 fn every_dispatched_algorithm_is_catalogued() {
-    let src = include_str!("operator.rs");
+    // The dispatch matches live in the `operator/` submodules since #2001.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor");
+    let mut files = vec![dir.join("operator.rs")];
+    let mut subs: Vec<_> = std::fs::read_dir(dir.join("operator"))
+        .expect("operator/")
+        .map(|e| e.expect("dir entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    subs.sort();
+    files.extend(subs);
+    let src: String = files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).expect("read operator source"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = src.as_str();
     let opening = "match Self::canonical_name(&self.name).as_str() {";
     let closing = "_ => return Err(Self::unknown_algorithm(&self.name)),";
     let mut dispatched = Vec::new();

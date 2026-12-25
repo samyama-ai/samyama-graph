@@ -119,6 +119,12 @@ fn authenticate(credentials: &[Credential], header: &str) -> Option<Credential> 
     let rest = rest.trim();
 
     if scheme.eq_ignore_ascii_case("bearer") {
+        // A capability grant (#2216) is verified against the server's grant
+        // key, not looked up. The prefix decides which it is: a grant that
+        // fails verification is refused, not retried as a machine token.
+        if rest.starts_with(crate::auth::grant::TOKEN_PREFIX) {
+            return crate::auth::authenticate_grant(rest).ok();
+        }
         use sha2::{Digest, Sha256};
         let got: [u8; 32] = Sha256::digest(rest.as_bytes()).into();
         // Every token credential is compared even after one matches, so the
@@ -202,6 +208,7 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     // Likewise the running algorithms: every tenant's calls are listed, and a
     // cancel stops one whoever started it (#1693).
     if path.starts_with("/api/tenants")
+        || path.starts_with("/api/auth/")
         || path == "/api/snapshot/import"
         || path == "/api/enrich/policy"
         || path == "/api/retract"
@@ -274,6 +281,20 @@ async fn hold_connection_slot(
     axum::response::Response::from_parts(parts, axum::body::Body::from_stream(held))
 }
 
+/// The routes a capability grant may use (#2216).
+///
+/// A grant's caveats are written in terms of statements, and only the routes
+/// that run one check them. Every other route -- imports, exports, enrichment,
+/// algorithms, vector search -- would let a grant act outside its caveats, so
+/// it is refused until it is taught to check them.
+pub(crate) fn grant_route_allowed(method: &axum::http::Method, path: &str) -> Result<(), String> {
+    if *method == axum::http::Method::POST && path == "/api/query" {
+        Ok(())
+    } else {
+        Err(format!("unauthorized: a capability grant may not use {method} {path}"))
+    }
+}
+
 async fn require_credential(
     credentials: Arc<Vec<Credential>>,
     req: axum::extract::Request,
@@ -308,7 +329,13 @@ async fn require_credential(
         // mutating endpoint -- imports, snapshot restore, tenants -- from being
         // open to a read-only credential.
         let needed = required_role(req.method(), req.uri().path());
-        if let Err(e) = matched_cred.authorize_role(needed) {
+        // A grant also has to be on a route that checks its caveats.
+        let route_ok = if matched_cred.is_grant() {
+            grant_route_allowed(req.method(), req.uri().path())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = route_ok.and_then(|()| matched_cred.authorize_role(needed)) {
             return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({ "error": e })))
                 .into_response();
         }
@@ -359,7 +386,16 @@ fn tls_acceptor(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
 
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    // The aws-lc-rs provider by name rather than `ServerConfig::builder()`'s
+    // process default (#2457). The default is whichever provider rustls was
+    // built with, and if some dependency ever enabled rustls's `ring` feature
+    // as well, `builder()` would stop choosing one at all and panic here; with
+    // `ring` alone it would silently lose the hybrid post-quantum group, which
+    // `ring` does not implement. Naming the provider makes either a build
+    // error or nothing.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
@@ -978,11 +1014,15 @@ impl AppState {
             store.set_write_admission(pm.write_admission(graph));
         }
         let out = body(&mut store);
+        // Idempotency keys the body recorded go to disk in the same commit as
+        // its rows (#2176). Taken without persistence too, so they do not pile
+        // up in a queue nothing drains.
+        let keys = store.idempotency_mut().take_pending();
         if let Some(pm) = &self.persistence {
             let mutations = store.take_write_log();
             let _persist =
                 tracing::debug_span!("samyama.storage.persist", mutations = mutations.len() as i64, entities = tracing::field::Empty).entered();
-            match pm.apply_mutations(graph, &store, &mutations) {
+            match pm.apply_mutations_keyed(graph, &store, &mutations, &keys) {
                 Ok(n) => {
                     _persist.record("entities", n as i64);
                     tracing::debug!("persisted {n} entities from {} mutations", mutations.len())
@@ -1253,6 +1293,7 @@ impl HttpServer {
             .route("/api/tx/begin", post(super::transactions::begin_handler))
             .route("/api/tx/:id/commit", post(super::transactions::commit_handler))
             .route("/api/tx/:id/rollback", post(super::transactions::rollback_handler))
+            .route("/api/requests/:key", get(super::handler::request_status_handler))
             .route(
                 "/api/import/parquet",
                 post(import_parquet_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
@@ -1324,6 +1365,11 @@ impl HttpServer {
 
         let mut app = main_router
             .merge(super::optimize::router().with_state(optimize_state));
+        // Grant management (#2216). Always mounted, so the route answers as
+        // `openapi/openapi.yaml` documents it on every server. Without
+        // credentials there is nobody to be Admin, and the handlers answer a
+        // JSON 403 that says so.
+        app = app.merge(super::grants::router());
 
         if let Some(tm) = self.tenants.as_ref() {
             app = app.merge(super::tenants::router(Arc::clone(tm), Arc::clone(&embed_cache)));
@@ -1629,6 +1675,8 @@ mod role_tests {
             (Method::GET, "/api/slowlog"),
             (Method::GET, "/api/algorithms/running"),
             (Method::POST, "/api/algorithms/running/7/cancel"),
+            (Method::POST, "/api/auth/grants"),
+            (Method::POST, "/api/auth/grants/0123/revoke"),
         ] {
             assert_eq!(required_role(&method, path), Role::Admin, "{method} {path}");
         }
@@ -1637,5 +1685,24 @@ mod role_tests {
             Role::Read
         );
         assert_eq!(required_role(&Method::GET, "/api/status"), Role::Read);
+    }
+
+    /// A grant is checked statement by statement, so it may use only the route
+    /// that runs one and checks it (#2216).
+    #[test]
+    fn a_grant_may_use_only_the_query_route() {
+        use super::grant_route_allowed;
+        assert!(grant_route_allowed(&Method::POST, "/api/query").is_ok());
+        for (method, path) in [
+            (Method::POST, "/api/query/export"),
+            (Method::POST, "/api/tx/begin"),
+            (Method::POST, "/api/import/csv"),
+            (Method::POST, "/api/nlq"),
+            (Method::GET, "/api/status"),
+            (Method::POST, "/api/auth/grants"),
+            (Method::POST, "/api/vector-search"),
+        ] {
+            assert!(grant_route_allowed(&method, path).is_err(), "{method} {path}");
+        }
     }
 }

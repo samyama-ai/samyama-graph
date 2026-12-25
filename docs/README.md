@@ -37,6 +37,7 @@ eight of eighteen documents (#1450).
 - **[KG-CATALOG.md](./KG-CATALOG.md)** — every public knowledge graph built for Samyama: what it holds, its scale, schema and data licence, where to download it, and a query to start with.
 - **[EVALUATION-SETS.md](./EVALUATION-SETS.md)** — `samyama eval-gen`: a question set with gold answers, difficulty labels and unanswerable items generated from any knowledge graph snapshot, re-checkable with `samyama verify` (ML-14).
 - **[MOVING-DATA.md](./MOVING-DATA.md)** — `samyama convert`: which formats convert to and from `.sgsnap`, the RDF mapping file and presets, loss reports and exit codes.
+- **[CRATES.md](./CRATES.md)** — the eight workspace crates, what each is, the dependency graph between them (no cycles, dev-dependencies included), where SDK-driven examples live, and the measured minimum Rust version.
 - **[OBSERVABILITY-INGEST.md](./OBSERVABILITY-INGEST.md)** — OpenTelemetry traces, Prometheus/OpenMetrics samples, Kubernetes objects and alerts loaded as one graph, how entities are named across them, and what is counted when something cannot be placed (INT-13).
 
 ### The query language
@@ -57,6 +58,7 @@ eight of eighteen documents (#1450).
 - **[FAULT-INJECTION.md](./FAULT-INJECTION.md)** — the fault suites: failpoints at the WAL, RocksDB and snapshot boundaries, corrupted files, a seeded network simulation of the HTTP write path and LazyFS power loss; what runs on a PR and what nightly, and how to replay a seed.
 - **[CHANGE-DATA-CAPTURE.md](./CHANGE-DATA-CAPTURE.md)** — the durable per-tenant change feed: turning it on, reading `GET /api/cdc/events`, the event shapes, and what is guaranteed about order, commits, restarts and retention.
 - **[RESOURCE-PROFILES.md](./RESOURCE-PROFILES.md)** — `--profile server|workstation|edge|micro`: RocksDB write buffer, block cache and background-job budgets per class of host, the override flags, and what a profile does not bound yet.
+- **[FUZZING.md](./FUZZING.md)** — the property tests, cargo-fuzz targets, Cypher TLP/NoREC oracles and the Miri/ASAN/TSAN lane: how to run each, reproduce a failure from its seed, and the defects they have found that are still open.
 - **[QUERY-MEMORY.md](./QUERY-MEMORY.md)** — heap a Cypher query uses while it runs: peak per workload, what is released after success, failure and timeout, behaviour under concurrency, and the CI regression gate.
 - **[SOC2-CONTROL-SET.md](./SOC2-CONTROL-SET.md)** — SOC 2 gap analysis (documented, not certified): access control, audit, change management, backup and incident response, each control with its evidence and its gap.
 - **[BI-CONNECTIVITY.md](./BI-CONNECTIVITY.md)** — connecting BI tools.
@@ -67,6 +69,7 @@ eight of eighteen documents (#1450).
 ### Data, provenance and privacy
 
 - **[DATA-HANDLING.md](./DATA-HANDLING.md)** — what leaves the machine and when; the authentication, TLS, audit and at-rest-encryption surfaces.
+- **[CRYPTOGRAPHY.md](./CRYPTOGRAPHY.md)** — the primitives in use (TLS 1.3 with hybrid X25519MLKEM768, ChaCha20-Poly1305 snapshots, Argon2id, SHA-256, Ed25519), the test behind each, and what is not claimed.
 - **[DATA-PROVENANCE.md](./DATA-PROVENANCE.md)** — how model-generated and ingested data are kept apart.
 - **[SUPPLY-CHAIN.md](./SUPPLY-CHAIN.md)** — verifying a downloaded release: which artifacts carry signed build provenance and SBOMs, the `gh attestation verify` command and policy for each, and what provenance does not prove.
 - **[REPRODUCIBLE-DATASETS.md](./REPRODUCIBLE-DATASETS.md)** — exports addressable by (snapshot hash, query, seed), and rebuilding them byte for byte.
@@ -82,6 +85,7 @@ eight of eighteen documents (#1450).
 - **[CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md)** — which CI jobs block a merge and which only report: the nextest runner and its no-retry policy, the semver and OpenAPI breaking-change gates, diff coverage, mutation testing, SonarQube on the organisation's own server, and why a Community Build cannot gate a pull request.
 - **[deprecations.json](./deprecations.json)** — every deprecation: when it was announced, what replaces it, and when it was removed; checked by `tests/deprecations_follow_the_policy.rs`.
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
+- **[BINARY-SIZE.md](./BINARY-SIZE.md)** — the server and Edge build profiles, their measured sizes against HW-05's budgets (the Edge build misses its 15 MB), what the Edge build leaves out and refuses by name, and the size and growth check in `scripts/binary_size.py`.
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
@@ -92,7 +96,7 @@ eight of eighteen documents (#1450).
 - **[ADR/](./ADR/)** — Architecture Decision Records. A record of why a decision was made *when it was made*; they are not refreshed, and old ones are not stale.
 - **[release-notes/](./release-notes/)** — per-release notes, current back to [1.7.0](./release-notes/1.7.0.md). Earlier tags (1.0.x, 1.1.0, 1.7.1) have none and are not back-filled.
 - **[demos/](./demos/)** — recordings used by the top-level README.
-- **[optimization/](./optimization/)** — [CEC2017.md](./optimization/CEC2017.md): every single-objective solver on CEC2017 at D10/D30/D50 with 30 seeds, the port's check against the organisers' code, and the generated results tables.
+- **[optimization/](./optimization/)** — [CEC2017.md](./optimization/CEC2017.md): every single-objective solver on CEC2017 at D10/D30/D50 with 30 seeds, the port's check against the organisers' code, and the generated results tables; [ALGORITHM-SELECTION.md](./optimization/ALGORITHM-SELECTION.md): which solver to try first by problem shape and dimension, derived from those results (OPT-12).
 
 ### Retired
 

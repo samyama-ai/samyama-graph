@@ -95,10 +95,14 @@ curl -X POST http://localhost:8080/api/query \
 ```
 
 **4 — Explore it visually (optional).** Open <https://graph.samyama.cloud/>,
-click **Home**, enter `http://localhost:8080` and **Connect**. Without the
-`SAMYAMA_CORS_ORIGINS` line above the browser refuses the call — deliberately,
-because `/api/query` runs arbitrary Cypher including `DELETE`
-([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)).
+click **Home**, enter `http://localhost:8080` and **Connect**. Chrome asks to
+allow local network access for the site; allow it. The Docker image allows
+graph.samyama.cloud by default, and the `SAMYAMA_CORS_ORIGINS` line above makes
+that explicit. No other site is allowed, because `/api/query` runs arbitrary
+Cypher including `DELETE`
+([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)). To turn it
+off, set `SAMYAMA_CORS_ORIGINS` to an empty value; `--cors-origin` adds to the
+list and does not remove graph.samyama.cloud from it.
 
 **5 — Stop or reset.** `docker compose down` stops it; `docker compose down -v`
 also deletes the graph data in the volume.
@@ -150,6 +154,33 @@ Any Redis client also works over RESP on port 6379. Details:
 [data scientist](docs/getting-started/data-scientist.md) ·
 [AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
 [DBA](docs/getting-started/dba.md).
+
+### Verify what you downloaded
+
+From v1.20.0, every release tarball, `.deb`, `.rpm` and Docker image carries a
+signed build provenance: which workflow in this repository built it, from which
+commit. Check it with the [GitHub CLI](https://cli.github.com/) before you run it:
+
+```bash
+V=1.20.0
+COMMIT=$(gh api repos/samyama-ai/samyama-graph/commits/v$V --jq .sha)
+
+# a tarball, .deb or .rpm from the GitHub Release
+gh attestation verify samyama-v$V-x86_64-unknown-linux-gnu.tar.gz \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/tag-release.yml \
+  --source-digest "$COMMIT" --deny-self-hosted-runners
+
+# the Docker image
+gh attestation verify oci://ghcr.io/samyama-ai/samyama-graph:$V \
+  --repo samyama-ai/samyama-graph \
+  --signer-workflow samyama-ai/samyama-graph/.github/workflows/publish-docker.yml \
+  --source-digest "$COMMIT" --deny-self-hosted-runners
+```
+
+No output and exit code 0 means it verified. The crates, SBOMs, the record of
+the checks a release passed, and what provenance does not prove are in
+[docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
 
 ## Two demos
 
@@ -381,6 +412,7 @@ and disaster recovery, ADMIN commands, and Ed25519 signed license tokens.
 | Quality card — tests, coverage, CI gates, QA results | [docs/QUALITY.md](docs/QUALITY.md) |
 | Knowledge graph catalog | [docs/KG-CATALOG.md](docs/KG-CATALOG.md) |
 | Security, auth, TLS and data handling | [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md) |
+| Verifying a release — signed provenance, SBOMs, release gate | [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md) |
 | Migrating from Neo4j | [docs/MIGRATING-FROM-NEO4J.md](docs/MIGRATING-FROM-NEO4J.md) |
 | Migrating from FalkorDB or RedisGraph | [docs/MIGRATING-FROM-FALKORDB.md](docs/MIGRATING-FROM-FALKORDB.md) |
 | Failure modes | [docs/FAILURE-MODES.md](docs/FAILURE-MODES.md) |

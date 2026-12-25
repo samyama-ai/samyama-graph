@@ -360,7 +360,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.parquet", "result.parquet"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -371,7 +371,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.arrow.stream", "result.arrows"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -521,11 +521,27 @@ pub async fn import_parquet_handler(
             Json(json!({ "error": e.to_string(), "stats": null })),
         )
             .into_response(),
+        // A build without the `arrow` feature (the Edge build, #1623).
+        Err(e @ crate::export::ExportError::NotInThisBuild(_)) => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": e.to_string(), "stats": null })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// The status for an export that could not be produced: 501 when this build
+/// has no code for the format (built without the `arrow` feature, #1623), 500
+/// for a failure in the encoder itself.
+fn export_error_status(e: &crate::export::ExportError) -> StatusCode {
+    match e {
+        crate::export::ExportError::NotInThisBuild(_) => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -736,6 +752,16 @@ async fn run_query(
     Json(payload): Json<QueryRequest>,
     audit_log: Option<std::sync::Arc<crate::http::server::AuditLog>>,
 ) -> impl IntoResponse {
+    // A capability grant's caveats (#2216), before anything else looks at the
+    // statement: a subgraph is a graph name like any other to a grant, and a
+    // refused statement must not reach the subgraph path either. Checking also
+    // charges the grant's budgets, so this runs once per request.
+    if let Some(Extension(Subject(user))) = &subject {
+        if let Err(e) = user.authorize_grant_query(&payload.graph, &payload.query) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": e }))).into_response();
+        }
+    }
+
     // A named subgraph of the tenant graph is addressed by `graph` (#337).
     if payload.graph != default_graph() {
         let scope = crate::store_lock::read(&state.store).await.subgraph(&payload.graph);
@@ -795,6 +821,11 @@ async fn run_query(
         }
     };
 
+    let idempotency_key = match idempotency_key(&headers) {
+        Ok(k) => k,
+        Err(refusal) => return refusal,
+    };
+
     // Streaming is opt-in by content negotiation (API-07, #1393): a client
     // that does not send `Accept: application/x-ndjson` gets the buffered JSON
     // envelope it always got. See `stream_query` for what the stream promises.
@@ -803,6 +834,9 @@ async fn run_query(
     }
 
     if let Some(tx) = payload.tx.as_deref() {
+        if idempotency_key.is_some() {
+            return key_not_supported("inside a transaction");
+        }
         return query_in_transaction(&state, tx, &payload, &params, rag).await;
     }
 
@@ -822,6 +856,13 @@ async fn run_query(
     let use_cache = !is_write && payload.cache.unwrap_or_else(result_cache_default);
     let time_limit = state.query_time_limit(&payload.graph);
     let mut served_from_cache = false;
+
+    // A key on a read changes nothing: running a read twice is already safe.
+    if is_write {
+        if let Some(key) = idempotency_key.as_deref() {
+            return keyed_write(&state, key, &payload, &params, time_limit).await;
+        }
+    }
 
     // A write refused because an earlier one did not reach disk (#1274). Asked
     // before the write rather than after, so the client gets 503 and the store
@@ -1513,6 +1554,48 @@ pub(crate) fn render_query_result(
     snapshot_hash: Option<String>,
     stats: QueryStats,
 ) -> axum::response::Response {
+    let (status, body) = query_result_body(
+        result,
+        full_props,
+        served_from_cache,
+        snapshot_version,
+        snapshot_hash,
+        stats,
+    );
+    json_bytes(status, body)
+}
+
+/// A JSON reply from a body already serialised.
+fn json_bytes(status: StatusCode, body: Vec<u8>) -> axum::response::Response {
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// The status and serialised body of a query's reply.
+///
+/// Bytes rather than a `Response` so a keyed write can keep exactly what it
+/// sent and send it again (#2176).
+fn query_result_body(
+    result: Result<crate::query::RecordBatch, Box<dyn std::error::Error>>,
+    full_props: &HashMap<u64, HashMap<String, PropertyValue>>,
+    served_from_cache: bool,
+    snapshot_version: u64,
+    snapshot_hash: Option<String>,
+    stats: QueryStats,
+) -> (StatusCode, Vec<u8>) {
+    let serialised = |status: StatusCode, body: Result<Vec<u8>, serde_json::Error>| match body {
+        Ok(b) => (status, b),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": format!("could not serialise the result: {e}") })
+                .to_string()
+                .into_bytes(),
+        ),
+    };
     match result {
         Ok(batch) => {
             let stats = QueryStats { rows: batch.records.len(), ..stats };
@@ -1541,7 +1624,7 @@ pub(crate) fn render_query_result(
             let mut edge_list: Vec<_> = edges.into_iter().collect();
             edge_list.sort_by_key(|(k, _)| k.parse::<u64>().unwrap_or(u64::MAX));
 
-            Json(QueryResponse {
+            let body = serde_json::to_vec(&QueryResponse {
                 nodes: node_list.into_iter().map(|(_, v)| v).collect(),
                 edges: edge_list.into_iter().map(|(_, v)| v).collect(),
                 columns: batch.columns,
@@ -1553,12 +1636,219 @@ pub(crate) fn render_query_result(
                 plan_hash: batch.plan_hash.map(|h| format!("{h:016x}")),
                 snapshot_hash,
                 stats,
-            })
-            .into_response()
+            });
+            serialised(StatusCode::OK, body)
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
+        Err(e) => serialised(
+            StatusCode::BAD_REQUEST,
+            serde_json::to_vec(&json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// The `Idempotency-Key` header, if the request has one (#2176). A malformed
+/// key is refused rather than ignored: ignoring it is what made a retried
+/// write a duplicate.
+#[allow(clippy::result_large_err)]
+pub(crate) fn idempotency_key(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, axum::response::Response> {
+    let refuse = |e: String| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+    let mut values = headers.get_all(crate::idempotency::HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(refuse("more than one Idempotency-Key header".to_string()));
+    }
+    let key = value
+        .to_str()
+        .map_err(|_| refuse("the Idempotency-Key header is not visible ASCII".to_string()))?;
+    crate::idempotency::validate_key(key).map_err(refuse)?;
+    Ok(Some(key.to_string()))
+}
+
+/// An `Idempotency-Key` where it is not implemented yet. Refused, not
+/// ignored: a client that sent one is relying on it.
+pub(crate) fn key_not_supported(where_: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": format!(
+                "Idempotency-Key is not supported {where_}; the request was not run. \
+                 Send the key on an autocommit write to /api/query or on the transaction's \
+                 COMMIT, or drop the header."
+            ),
+        })),
+    )
+        .into_response()
+}
+
+/// The reply to a key that has already been used: the first reply again, or a
+/// refusal if the key was used for a different request. `None` for a miss.
+pub(crate) fn answer_seen(seen: crate::idempotency::Lookup) -> Option<axum::response::Response> {
+    use crate::idempotency::Lookup;
+    match seen {
+        Lookup::Miss => None,
+        Lookup::Replay(r) => {
+            let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::OK);
+            let mut res = json_bytes(status, r.body);
+            res.headers_mut().insert(
+                crate::idempotency::REPLAYED_HEADER,
+                axum::http::HeaderValue::from_static("true"),
+            );
+            Some(res)
+        }
+        Lookup::Conflict => Some(
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "this Idempotency-Key was already used for a different request; \
+                              it was not run. Use a new key for each distinct write.",
+                    "code": crate::query::error_code::IDEMPOTENCY_KEY_REUSED,
+                })),
+            )
+                .into_response(),
+        ),
+    }
+}
+
+/// An autocommit write sent with an `Idempotency-Key` (#2176).
+///
+/// The key is looked up and recorded under the store's write lock, in the same
+/// critical section as the write, so two requests with one key cannot both
+/// run: the second waits for the lock, finds the first's record and gets its
+/// reply. A first look under the read lock answers a retry without queueing
+/// behind writers, and without being refused when writes are.
+///
+/// Only a write that succeeded is recorded. A failed statement is undone, so
+/// running it again on a retry is right.
+async fn keyed_write(
+    state: &AppState,
+    key: &str,
+    payload: &QueryRequest,
+    params: &HashMap<String, PropertyValue>,
+    time_limit: Option<std::time::Duration>,
+) -> axum::response::Response {
+    use crate::idempotency as idem;
+    let fingerprint = idem::fingerprint(
+        &payload.query,
+        &payload.graph,
+        payload.dialect.as_deref(),
+        &payload.params,
+    );
+    let ttl = idem::ttl();
+    let seen = crate::store_lock::read(&state.store).await.idempotency().lookup(
+        &payload.graph,
+        key,
+        &fingerprint,
+        idem::now_ms(),
+        ttl,
+    );
+    if let Some(answer) = answer_seen(seen) {
+        return answer;
+    }
+
+    if let Some(refusal) = state.writes_refused() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": refusal })),
+        )
+            .into_response();
+    }
+
+    // Measured as an unkeyed write measures them (#2079), and the hash taken
+    // under the same lock (#1706). A replay sends back the first reply's.
+    let mut stats = QueryStats { is_write: true, ..QueryStats::default() };
+    let want_hash = payload.include_snapshot_hash;
+    let asked = std::time::Instant::now();
+    let outcome = state
+        .mutate(&payload.graph, |store| {
+            stats.lock_wait_ms = ms(asked.elapsed());
+            let seen =
+                store
+                    .idempotency()
+                    .lookup(&payload.graph, key, &fingerprint, idem::now_ms(), ttl);
+            if let Some(reply) = answer_seen(seen) {
+                return Err(Box::new(reply));
+            }
+            let started = std::time::Instant::now();
+            let result = state.engine.execute_mut_with_params_within(
+                &payload.query,
+                store,
+                &payload.graph,
+                params,
+                time_limit,
+            );
+            stats.elapsed_ms = ms(started.elapsed());
+            let props = result
+                .as_ref()
+                .map(|b| merged_node_properties(&b.records, store))
+                .unwrap_or_default();
+            let version = store.current_version;
+            let hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(store));
+            let (status, body) = query_result_body(result, &props, false, version, hash, stats);
+            if status.is_success() {
+                let record = idem::Record {
+                    fingerprint: fingerprint.clone(),
+                    status: status.as_u16(),
+                    body: body.clone(),
+                    version,
+                    created_ms: idem::now_ms(),
+                };
+                store
+                    .idempotency_mut()
+                    .record(&payload.graph, key, record, ttl);
+            }
+            Ok((status, body))
+        })
+        .await;
+    match outcome {
+        Ok((status, body)) => json_bytes(status, body),
+        Err(reply) => *reply,
+    }
+}
+
+/// `GET /api/requests/:key`: did a write sent with this `Idempotency-Key`
+/// commit? (#2176)
+///
+/// Taken under the read lock, so a keyed write still running is waited for
+/// rather than reported as unknown. A 404 means no write with this key
+/// committed within the retention period: it was never sent, it failed, it
+/// had not reached the server, or its record has expired.
+pub async fn request_status_handler(
+    State(state): State<AppState>,
+    subject: Option<Extension<Subject>>,
+    Path(key): Path<String>,
+) -> axum::response::Response {
+    use crate::idempotency as idem;
+    let graph = default_graph();
+    if let Some(Extension(Subject(user))) = &subject {
+        if let Err(e) = user.authorize_graph(&graph) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();
+        }
+    }
+    let ttl = idem::ttl();
+    let store = crate::store_lock::read(&state.store).await;
+    match store.idempotency().get(&graph, &key, idem::now_ms(), ttl) {
+        Some(r) => Json(json!({
+            "key": key,
+            "committed": true,
+            "version": r.version,
+            "status": r.status,
+            "committed_at_ms": r.created_ms,
+        }))
+        .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "key": key,
+                "committed": false,
+                "retention_secs": ttl.as_secs(),
+                "error": "no write with this Idempotency-Key committed within the retention \
+                          period: it was not sent, it failed, it never reached the server, or \
+                          its record expired",
+            })),
         )
             .into_response(),
     }
@@ -1790,6 +2080,17 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         "Cacheable reads the result cache could not answer since start.",
         result_stats.misses().to_string(),
     );
+
+    // Agent memory per label, from the one memory label list (#2242), so the
+    // share of the graph that is memory -- left out of exports by default --
+    // is visible. Only labels with nodes are listed.
+    out.push_str(
+        "# HELP samyama_agent_memory_nodes Nodes of one agent-memory label.\n\
+         # TYPE samyama_agent_memory_nodes gauge\n",
+    );
+    for (label, count) in crate::agent::memory_labels::memory_node_counts(&store_guard) {
+        out.push_str(&format!("samyama_agent_memory_nodes{{label=\"{label}\"}} {count}\n"));
+    }
 
     // Per-index, because "indexes cost 4 GB" and "this one index costs 4 GB"
     // lead to different actions.
@@ -2119,7 +2420,7 @@ pub async fn schema_handler(
 
         let sample_ids: Vec<_> = store_guard
             .label_index_ids(label)
-            .map(|ids| ids.iter().take(SCHEMA_PROPERTY_SAMPLE).copied().collect())
+            .map(|ids| ids.iter().take(SCHEMA_PROPERTY_SAMPLE).collect())
             .unwrap_or_default();
         let sampled = sample_ids.len();
         for sample_id in sample_ids {
@@ -3865,28 +4166,58 @@ pub async fn import_json_handler(
 
 // ==================== Snapshot Handlers ====================
 
-/// POST /api/snapshot/export — export a .sgsnap snapshot
-/// Query parameters for snapshot export.
-#[derive(Deserialize, Default)]
+/// Query parameters of `POST /api/snapshot/export`.
+#[derive(Debug, Default, Deserialize)]
 pub struct SnapshotExportParams {
     /// The `.sgsnap` version to write: 2 (gzip JSON lines, the default) or 3
     /// (Parquet, #1099).
     #[serde(default)]
     pub version: Option<u32>,
+    /// Write agent memory too, for a full backup (#2242). Off by default:
+    /// memory can hold personal data and is left out of an ordinary export.
+    #[serde(default)]
+    pub include_agent_memory: bool,
 }
 
+/// POST /api/snapshot/export — export a .sgsnap snapshot
+///
+/// Agent memory is left out unless `?include_agent_memory=true` (#2242); the
+/// loss header and the file's own `dropped` list say how much was left out.
 pub async fn export_snapshot_handler(
     State(state): State<AppState>,
-    Query(params): Query<SnapshotExportParams>,
+    params: Result<Query<SnapshotExportParams>, axum::extract::rejection::QueryRejection>,
 ) -> impl IntoResponse {
+    // A value that is not a boolean is refused by name, as JSON, rather than
+    // read as "no" and handed back an export that silently lacks the memory.
+    let params = match params {
+        Ok(Query(p)) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid export parameters: {}", e.body_text()) })),
+            )
+                .into_response()
+        }
+    };
     let opts = crate::snapshot::WriteOptions {
         version: params.version.unwrap_or(crate::snapshot::format::SNAPSHOT_VERSION),
+        include_agent_memory: params.include_agent_memory,
         ..Default::default()
     };
     if !crate::snapshot::WRITABLE_VERSIONS.contains(&opts.version) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({ "error": format!("version is 2 or 3, not {}", opts.version) })),
+        )
+            .into_response();
+    }
+    // v3 is Parquet; a build without `arrow` (the Edge build, #1623) refuses
+    // it by name, as it does Parquet export and import.
+    #[cfg(not(feature = "arrow"))]
+    if opts.version == crate::snapshot::v3::VERSION {
+        return (
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "snapshot version 3 (Parquet) is not in this build: it was built without the `arrow` feature, as the Edge build is; export version 2, or use a build with default features" })),
         )
             .into_response();
     }
@@ -3951,6 +4282,95 @@ pub struct SnapshotImportParams {
     pub dedup_allow_conflicts: bool,
     #[serde(default)]
     pub merge_edges: crate::snapshot::MergeEdges,
+    /// Replace the graph's reference data with this snapshot instead of adding
+    /// it, matching nodes on this property (#2217). Nodes with none of the
+    /// snapshot's labels are local data and are left alone.
+    #[serde(default)]
+    pub replace_key: Option<String>,
+}
+
+/// `POST /api/snapshot/import?replace_key=<key>`: swap the graph's reference
+/// data for the uploaded snapshot's (#2217).
+///
+/// The file is read whole into a scratch store first, with no lock held, so a
+/// truncated, corrupt or wrongly keyed upload is refused while queries keep
+/// running and the graph is untouched. Only the swap itself takes the write
+/// lock, and it lands whole or not at all.
+async fn replace_reference_from_upload(
+    state: &AppState,
+    data: &[u8],
+    key: &str,
+) -> axum::response::Response {
+    let mut incoming = crate::graph::GraphStore::new();
+    if let Err(e) = crate::snapshot::import_tenant_maybe_encrypted(
+        &mut incoming,
+        std::io::Cursor::new(data),
+        state.snapshot_key.as_deref(),
+    ) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("the snapshot could not be read, nothing was replaced: {e}") })),
+        )
+            .into_response();
+    }
+
+    let mut store_guard = crate::store_lock::write(&state.store).await;
+    if state.persistence.is_some() {
+        store_guard.enable_write_log();
+    }
+    let admission = state
+        .persistence
+        .as_ref()
+        .and_then(|pm| pm.write_admission(&default_graph()))
+        .map(|mut a| {
+            a.nodes_used = a.nodes_used.max(store_guard.node_count() as u64);
+            a.edges_used = a.edges_used.max(store_guard.edge_count() as u64);
+            a
+        });
+    let replaced = store_guard.with_write_admission(admission, |store| {
+        crate::snapshot::replace::replace_reference(store, &incoming, key)
+    });
+    let journal = if state.persistence.is_some() {
+        store_guard.take_write_log()
+    } else {
+        Vec::new()
+    };
+    let stats = match replaced {
+        Ok(stats) => stats,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("nothing was replaced: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    if let Some(pm) = &state.persistence {
+        if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
+            crate::persistence::health::mark_degraded(e.to_string());
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": format!(
+                        "the reference data was replaced but could not be saved, \
+                         so it will not survive a restart: {e}"
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
+    Json(json!({
+        "status": "ok",
+        "replaced_on": key,
+        "nodes_updated": stats.nodes_updated,
+        "nodes_added": stats.nodes_added,
+        "nodes_removed": stats.nodes_removed,
+        "edges_removed": stats.edges_removed,
+        "edges_added": stats.edges_added,
+        "local_edges_cut": stats.local_edges_cut,
+    }))
+    .into_response()
 }
 
 /// POST /api/snapshot/import — import a .sgsnap snapshot
@@ -3997,6 +4417,17 @@ pub async fn restore_snapshot_handler(
                 .into_response()
         }
     };
+
+    if let Some(key) = params.replace_key.as_deref() {
+        if params.dedup_key.is_some() {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "replace_key and dedup_key cannot be combined: a replace matches on its own key" })),
+            )
+                .into_response();
+        }
+        return replace_reference_from_upload(&state, &data, key).await;
+    }
 
     // #1495: a file whose header declares more than the quota allows is
     // refused whole, before any of it is written. This is only the early
@@ -4319,6 +4750,7 @@ fn sorted_index_catalog(mut catalog: crate::index::catalog::IndexCatalog) -> cra
         IndexDefinition::Hierarchy { name, .. } => (9u8, name.clone(), String::new(), String::new()),
         IndexDefinition::Projection { name, .. } => (10u8, name.clone(), String::new(), String::new()),
         IndexDefinition::Structure { convention } => (11u8, convention.name.clone(), String::new(), String::new()),
+        IndexDefinition::UniqueConstraintUpsert { label, property } => (12u8, label.clone(), property.clone(), String::new()),
     });
     catalog
 }
