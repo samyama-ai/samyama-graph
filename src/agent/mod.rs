@@ -26,7 +26,11 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-pub use executor::PlanExecutor;
+pub use executor::{
+    detect_monotonicity_violation, LatticeCompletenessAnnotation, MonotonicLoopConfig,
+    MonotonicLoopOutcome, MonotonicStepProposal, MonotonicityViolation, PlanExecutor,
+    SubgraphCoverage, TerminationReason,
+};
 pub use planner::{PlanRunResult, ToolCall, ToolCallRecord, ToolPlan};
 
 #[derive(Error, Debug)]

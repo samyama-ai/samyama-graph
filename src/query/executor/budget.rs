@@ -470,6 +470,99 @@ pub fn meter(root: &mut OperatorBox, meter: &std::sync::Arc<WorkMeter>) {
     });
 }
 
+/// Structured witness emitted when a query aborts on a row-budget or
+/// work-ceiling cliff (#2588).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BudgetCliffWitness {
+    /// Physical operator that tripped the row budget (e.g. `"CartesianProduct"`).
+    pub operator: String,
+    /// Rows produced when the budget was crossed.
+    pub produced_rows: u64,
+    /// Configured budget ceiling that was exceeded.
+    pub budget_limit: u64,
+    /// `true` when the per-query multi-pass bound tripped; `false` when a
+    /// single operator pass tripped `per-operator row budget`.
+    pub per_query_total: bool,
+}
+
+/// Extract a [`BudgetCliffWitness`] from an [`ExecutionError`] if the error is
+/// a row-budget or work-ceiling refusal (#2588).
+pub fn extract_budget_cliff(err: &ExecutionError) -> Option<BudgetCliffWitness> {
+    match err {
+        ExecutionError::Coded { code, message }
+            if *code == error_code::ROW_BUDGET_EXCEEDED
+                || *code == error_code::TEMPLATE_COST_EXCEEDED =>
+        {
+            extract_budget_cliff_from_message(message)
+        }
+        _ => None,
+    }
+}
+
+/// Parse a [`BudgetCliffWitness`] from a budget refusal message (with or
+/// without its leading `[Samyama....]` code or trailing source span).
+pub fn extract_budget_cliff_from_message(message: &str) -> Option<BudgetCliffWitness> {
+    let body = message.split("-->").next().unwrap_or(message);
+    let body = match (body.starts_with("[Samyama."), body.find("] ")) {
+        (true, Some(i)) => &body[i + 2..],
+        _ => body.trim(),
+    };
+
+    // Case 1: per-operator row budget:
+    // "operator <Name> produced more than <B> rows (the per-operator row budget)..."
+    if let Some(rest) = body.strip_prefix("operator ") {
+        let (op, after_op) = rest.split_once(" produced more than ")?;
+        let (limit_str, _) = after_op.split_once(" rows")?;
+        let limit = limit_str.trim().parse::<u64>().ok()?;
+        return Some(BudgetCliffWitness {
+            operator: op.trim().to_string(),
+            produced_rows: limit.saturating_add(1),
+            budget_limit: limit,
+            per_query_total: false,
+        });
+    }
+
+    // Case 2: per-query total row budget:
+    // "the plan produced <T> rows in total (the per-query row budget is <B>) ... Operator <Name> was the one that crossed the total."
+    if let Some(rest) = body.strip_prefix("the plan produced ") {
+        let (prod_str, after_prod) = rest.split_once(" rows in total (the per-query row budget is ")?;
+        let produced = prod_str.trim().parse::<u64>().ok()?;
+        let (limit_str, after_limit) = after_prod.split_once(')')?;
+        let limit = limit_str.trim().parse::<u64>().ok()?;
+        let op = after_limit
+            .split_once("Operator ")
+            .and_then(|(_, tail)| tail.split_once(" was the one"))
+            .map(|(name, _)| name.trim().to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+        return Some(BudgetCliffWitness {
+            operator: op,
+            produced_rows: produced,
+            budget_limit: limit,
+            per_query_total: true,
+        });
+    }
+
+    // Case 3: WorkMeter ceiling:
+    // "the query produced more than <C> rows across its operators (the work ceiling) ...; operator <Name> crossed it"
+    if let Some(rest) = body.strip_prefix("the query produced more than ") {
+        let (limit_str, after_limit) = rest.split_once(" rows across its operators")?;
+        let limit = limit_str.trim().parse::<u64>().ok()?;
+        let op = after_limit
+            .split_once("operator ")
+            .and_then(|(_, tail)| tail.split_once(" crossed it"))
+            .map(|(name, _)| name.trim().to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+        return Some(BudgetCliffWitness {
+            operator: op,
+            produced_rows: limit.saturating_add(1),
+            budget_limit: limit,
+            per_query_total: true,
+        });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

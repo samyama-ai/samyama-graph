@@ -212,6 +212,28 @@ pub(super) fn profile(
         Some(_) => build(0, nodes, &children, &cost),
         None => PropertyValue::Null,
     };
+    let zero_row_cliff = super::profile::find_first_zero_row_cliff(nodes)
+        .map(|idx| {
+            let cliff = &nodes[idx];
+            let child_rows: Vec<PropertyValue> = children[idx]
+                .iter()
+                .map(|&c| {
+                    map(vec![
+                        ("id", PropertyValue::Integer(c as i64)),
+                        ("operator", text(&nodes[c].name)),
+                        ("actual_rows", PropertyValue::Integer(nodes[c].rows() as i64)),
+                    ])
+                })
+                .collect();
+            map(vec![
+                ("id", PropertyValue::Integer(idx as i64)),
+                ("operator", text(&cliff.name)),
+                ("details", text(&cliff.details)),
+                ("kind", text(if children[idx].is_empty() { "zero_row_leaf" } else { "zero_row_cliff" })),
+                ("children", PropertyValue::Array(child_rows)),
+            ])
+        })
+        .unwrap_or(PropertyValue::Null);
     let mut fields = vec![
         ("format_version", PropertyValue::Integer(FORMAT_VERSION)),
         ("kind", text("profile")),
@@ -223,6 +245,7 @@ pub(super) fn profile(
         ("instrumented_time_ms", millis(measured.instrumented)),
         ("root", root),
         ("row_budget", budget(row_budget)),
+        ("zero_row_cliff", zero_row_cliff),
     ];
     fields.extend(candidates(diag));
     map(fields)
