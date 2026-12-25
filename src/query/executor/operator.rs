@@ -10104,16 +10104,16 @@ pub struct VarLengthExpandOperator {
     restrictor_explicit: bool,
     input: OperatorBox,
     source_var: String,
-    target_var: String,
+    target_var: std::sync::Arc<str>,
     edge_types: Vec<String>,
     target_labels: Vec<Label>,
     direction: Direction,
     min_hops: usize,
     max_hops: usize,
-    path_variable: Option<String>,
+    path_variable: Option<std::sync::Arc<str>>,
     /// The pattern's own name for the relationships traversed, bound to a
     /// list of them (#652).
-    rel_variable: Option<String>,
+    rel_variable: Option<std::sync::Arc<str>>,
     /// This segment is being walked against the direction it was written in.
     ///
     /// The planner may anchor a variable-length segment at whichever end is
@@ -10238,7 +10238,7 @@ pub struct VarLengthExpandOperator {
     /// Preferred over `target_props`, which costs a `get_node` and a property
     /// compare per emitted candidate; membership is a hash lookup. Same
     /// resolution the plain expand uses (#665).
-    target_ids: Option<std::collections::HashSet<NodeId>>,
+    target_ids: Option<std::sync::Arc<std::collections::HashSet<NodeId>>>,
     /// The per-type index each direction reads instead of the adjacency, with
     /// the store epoch it was taken at. See `type_index`.
     out_index: std::cell::RefCell<Option<(u64, Option<std::sync::Arc<crate::graph::TypeAdjacency>>)>>,
@@ -10247,6 +10247,12 @@ pub struct VarLengthExpandOperator {
     type_walks: std::cell::Cell<usize>,
     /// The named subgraph this walk is confined to (#337).
     subgraph: Option<SubgraphScopeRef>,
+    /// `expand_trails` saw the implicit path mode change the answer (#1149).
+    /// A flag rather than an `emit` there, because notifications are kept per
+    /// thread and the walk may be on a rayon worker.
+    mode_mattered: bool,
+    /// Walking several sources at once (HW-13, #1690). See `expand_morsel`.
+    morsels: SourceMorsels,
 }
 
 impl VarLengthExpandOperator {
@@ -10265,7 +10271,7 @@ impl VarLengthExpandOperator {
         Self {
             input,
             source_var,
-            target_var,
+            target_var: target_var.into(),
             edge_types,
             target_labels: Vec::new(),
             direction,
@@ -10293,7 +10299,157 @@ impl VarLengthExpandOperator {
             in_index: std::cell::RefCell::new(None),
             type_walks: std::cell::Cell::new(0),
             subgraph: None,
+            mode_mattered: false,
+            morsels: SourceMorsels::default(),
         }
+    }
+
+    /// A copy of this operator's settings with no input, for one rayon worker
+    /// to walk sources with. The walk itself is then the same code on every
+    /// thread. The type index is lent per morsel, by `expand_morsel`.
+    fn worker(&self) -> Self {
+        Self {
+            input: Box::new(NoInput),
+            source_var: self.source_var.clone(),
+            target_var: self.target_var.clone(),
+            edge_types: self.edge_types.clone(),
+            target_labels: self.target_labels.clone(),
+            direction: self.direction.clone(),
+            min_hops: self.min_hops,
+            max_hops: self.max_hops,
+            restrictor: self.restrictor,
+            restrictor_explicit: self.restrictor_explicit,
+            path_variable: self.path_variable.clone(),
+            rel_variable: self.rel_variable.clone(),
+            reversed_walk: self.reversed_walk,
+            edge_properties: self.edge_properties.clone(),
+            pending: std::collections::VecDeque::new(),
+            pending_ends: std::collections::VecDeque::new(),
+            selector: self.selector,
+            type_ids: self.type_ids.clone(),
+            pinned_target: None,
+            bound_end: None,
+            target_reach: None,
+            enumerate_trails: self.enumerate_trails,
+            target_props: self.target_props.clone(),
+            target_ids: self.target_ids.clone(),
+            track_edges: self.track_edges,
+            starts_clause: self.starts_clause,
+            out_index: std::cell::RefCell::new(None),
+            in_index: std::cell::RefCell::new(None),
+            type_walks: std::cell::Cell::new(0),
+            subgraph: self.subgraph.clone(),
+            mode_mattered: false,
+            morsels: SourceMorsels::default(),
+        }
+    }
+
+    /// Walk the next `size` input rows across the rayon pool (HW-13, #1690).
+    ///
+    /// One walk is a chain of dependent reads and splits badly; a query with
+    /// many sources has as many independent walks. Each worker takes a run of
+    /// consecutive sources, and the runs are queued in input order, so the rows
+    /// come out exactly as the serial loop produces them.
+    ///
+    /// What a worker could not finish stays in its run: `todo` when the morsel
+    /// reached `MORSEL_MAX_ROWS`, `error` when a walk failed. `next` takes them
+    /// up in place, after the rows that come before them.
+    fn expand_morsel(&mut self, size: usize, store: &GraphStore) {
+        let mut sources = Vec::with_capacity(size);
+        let mut input_error = None;
+        while sources.len() < size {
+            match self.input.next(store) {
+                Ok(Some(record)) => sources.push(record),
+                Ok(None) => break,
+                Err(e) => {
+                    input_error = Some(e);
+                    break;
+                }
+            }
+        }
+        if !sources.is_empty() {
+            self.ensure_type_ids(store);
+            let type_ids = self.type_ids.clone();
+            let indexes = self.level_indexes(type_ids.as_deref(), sources.len(), store);
+            let epoch = store.epoch();
+
+            let chunk = sources
+                .len()
+                .div_ceil(rayon::current_num_threads() * 4)
+                .max(self.morsels.least_run())
+                .max(1);
+            let mut runs: Vec<std::collections::VecDeque<Record>> = Vec::new();
+            let mut left = sources.into_iter();
+            loop {
+                let run: std::collections::VecDeque<Record> = left.by_ref().take(chunk).collect();
+                if run.is_empty() {
+                    break;
+                }
+                runs.push(run);
+            }
+            while self.morsels.workers.len() < runs.len() {
+                let worker = self.worker();
+                self.morsels.workers.push(worker);
+            }
+
+            let buffered = std::sync::atomic::AtomicUsize::new(0);
+            let done: Vec<SourceRun> = self.morsels.workers[..runs.len()]
+                .par_iter_mut()
+                .zip(runs)
+                .map(|(worker, mut todo)| {
+                    worker.type_ids = type_ids.clone();
+                    *worker.out_index.borrow_mut() = Some((epoch, indexes.0.clone()));
+                    *worker.in_index.borrow_mut() = Some((epoch, indexes.1.clone()));
+                    let (mut rows, mut error) = (std::collections::VecDeque::new(), None);
+                    // Every worker is busy already, so a wide level inside one
+                    // walk is not split again.
+                    with_varlen_parallel_frontier(None, || {
+                        while buffered.load(std::sync::atomic::Ordering::Relaxed) < MORSEL_MAX_ROWS {
+                            let Some(record) = todo.pop_front() else { break };
+                            let walked = worker.expand_from(&record, store);
+                            buffered.fetch_add(worker.pending.len(), std::sync::atomic::Ordering::Relaxed);
+                            rows.append(&mut worker.pending);
+                            worker.pending_ends.clear();
+                            if let Err(e) = walked {
+                                error = Some(e);
+                                todo.clear();
+                                break;
+                            }
+                        }
+                    });
+                    let mode_mattered = std::mem::take(&mut worker.mode_mattered);
+                    SourceRun { rows, todo, error, mode_mattered }
+                })
+                .collect();
+            self.morsels.ready.extend(done);
+            VARLEN_SOURCE_MORSELS.with(|c| c.set(c.get() + 1));
+        }
+        if let Some(e) = input_error {
+            self.morsels.ready.push_back(SourceRun { error: Some(e), ..SourceRun::default() });
+        }
+    }
+
+    /// How many sources to walk together next, or `None` to walk one here.
+    fn morsel_size(&self) -> Option<usize> {
+        // A pinned target is one shared reachability set and a lookup per row.
+        if self.morsels.writes_beneath || self.pinned_target.is_some() {
+            return None;
+        }
+        match varlen_sources() {
+            VarlenSources::Serial => None,
+            VarlenSources::Every(n) => Some(n.max(1)),
+            VarlenSources::Auto if rayon::current_num_threads() < 2 => None,
+            VarlenSources::Auto => self.morsels.size(),
+        }
+    }
+
+    /// `expand_from` on this thread, reporting what a worker's run reports.
+    fn expand_here(&mut self, record: &Record, store: &GraphStore) -> ExecutionResult<()> {
+        let result = self.expand_from(record, store);
+        if std::mem::take(&mut self.mode_mattered) {
+            notify_mode_mattered();
+        }
+        result
     }
 
     /// Set target node labels to filter the emitted endpoint.
@@ -10304,7 +10460,7 @@ impl VarLengthExpandOperator {
 
     /// Set path variable for named-path materialization.
     pub fn with_path_variable(mut self, var: String) -> Self {
-        self.path_variable = Some(var);
+        self.path_variable = Some(var.into());
         self
     }
 
@@ -10485,7 +10641,7 @@ impl VarLengthExpandOperator {
     }
 
     pub fn with_rel_variable(mut self, var: String) -> Self {
-        self.rel_variable = Some(var);
+        self.rel_variable = Some(var.into());
         self
     }
 
@@ -10778,7 +10934,7 @@ impl VarLengthExpandOperator {
 
     /// The resolved set of nodes the target may be. See `target_ids`.
     pub fn with_target_ids(mut self, ids: std::collections::HashSet<NodeId>) -> Self {
-        self.target_ids = Some(ids);
+        self.target_ids = Some(std::sync::Arc::new(ids));
         self
     }
 
@@ -11076,18 +11232,7 @@ impl VarLengthExpandOperator {
             }
         }
         if mode_mattered {
-            notifications::emit(notifications::Notification {
-                code: notifications::PATH_MODE_AFFECTS_RESULT,
-                severity: "INFORMATION",
-                title: "The path mode changed this answer",
-                description:
-                    "A quantified pattern was evaluated under TRAIL, openCypher's \
-                     relationship uniqueness, because the query did not name a path \
-                     mode. Under the unrestricted reading in ISO/IEC 39075:2024 \
-                     (WALK) it matches additional paths. Write WALK or TRAIL to say \
-                     which you mean."
-                        .to_string(),
-            });
+            self.mode_mattered = true;
         }
         Ok(())
     }
@@ -11516,9 +11661,6 @@ impl VarLengthExpandOperator {
         source: NodeId,
         store: &GraphStore,
     ) {
-        let mut rec = base.clone();
-        rec.bind(self.target_var.clone(), Value::NodeRef(target));
-
         // Record what this segment walked, so a later segment of the same
         // clause cannot retake it (#710). Reconstructed from `parent` rather
         // than from the path variable, because isolation applies whether or not
@@ -11540,15 +11682,15 @@ impl VarLengthExpandOperator {
         // Length is the edge count, which is the definition a selector orders by
         // and is right for a zero-length match too.
         self.pending_ends.push_back((target, edges.len()));
-        let mut rec = base.clone();
+        let binds = 1 + usize::from(self.path_variable.is_some()) + usize::from(self.rel_variable.is_some());
+        let mut rec = base.clone_with_capacity(binds);
         rec.bind(self.target_var.clone(), Value::NodeRef(target));
 
         if self.track_edges {
             if self.starts_clause {
                 rec.clear_used_edges();
             }
-            let walked = edges.clone();
-            for e in walked {
+            for &e in &edges {
                 rec.mark_edge_used(e);
             }
         }
@@ -11759,6 +11901,189 @@ where
         .collect()
 }
 
+/// How `VarLengthExpandOperator` divides its input rows, its sources, among
+/// threads (HW-13, #1690).
+///
+/// `SAMYAMA_VARLEN_PARALLEL_SOURCES=0` or `off` makes `Serial` the process
+/// default, read once; otherwise it is `Auto`.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarlenSources {
+    /// One source at a time, on the query's thread.
+    Serial,
+    /// Start serially, then go parallel in morsels sized from the cost seen.
+    Auto,
+    /// Parallel from the first row, this many sources at a time. For tests.
+    Every(usize),
+}
+
+thread_local! {
+    static VARLEN_SOURCES_OVERRIDE: std::cell::Cell<Option<VarlenSources>> =
+        const { std::cell::Cell::new(None) };
+    static VARLEN_SOURCE_MORSELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn varlen_sources() -> VarlenSources {
+    if let Some(local) = VARLEN_SOURCES_OVERRIDE.with(|c| c.get()) {
+        return local;
+    }
+    static FROM_ENV: std::sync::OnceLock<VarlenSources> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| match std::env::var("SAMYAMA_VARLEN_PARALLEL_SOURCES") {
+        Ok(v) if matches!(v.trim(), "0" | "off") => VarlenSources::Serial,
+        _ => VarlenSources::Auto,
+    })
+}
+
+/// Run `f` with [`VarlenSources`] set for this thread, for the benchmark and
+/// the tests that compare the two paths in one process.
+#[doc(hidden)]
+pub fn with_varlen_sources<R>(mode: VarlenSources, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<VarlenSources>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VARLEN_SOURCES_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(VARLEN_SOURCES_OVERRIDE.with(|c| c.replace(Some(mode))));
+    f()
+}
+
+/// Morsels this thread's queries have run so far, so a test can tell that the
+/// parallel path was taken.
+#[doc(hidden)]
+pub fn varlen_source_morsels() -> u64 {
+    VARLEN_SOURCE_MORSELS.with(|c| c.get())
+}
+
+/// Time spent walking sources serially before any morsel. A query that is cheap
+/// or stops early (`LIMIT`, `EXISTS`) never leaves this.
+const MORSEL_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
+/// Serial work one worker's run should hold at least.
+const MORSEL_RUN: std::time::Duration = std::time::Duration::from_micros(50);
+/// Serial work a full-sized morsel should hold. Well above what waking the
+/// pool costs, which is what #1460 lost to.
+const MORSEL_WORK: std::time::Duration = std::time::Duration::from_millis(40);
+const MORSEL_MAX_SOURCES: usize = 8192;
+/// Rows a morsel may buffer before its workers stop taking new sources. Checked
+/// between sources, so each worker can pass it by one source's rows.
+const MORSEL_MAX_ROWS: usize = 256 * 1024;
+
+/// One worker's consecutive sources, in the order `next` must return them:
+/// `rows`, then whatever `todo` expands to, then `error`.
+#[derive(Default)]
+struct SourceRun {
+    rows: std::collections::VecDeque<Record>,
+    todo: std::collections::VecDeque<Record>,
+    error: Option<ExecutionError>,
+    mode_mattered: bool,
+}
+
+#[derive(Default)]
+struct SourceMorsels {
+    workers: Vec<VarLengthExpandOperator>,
+    ready: std::collections::VecDeque<SourceRun>,
+    /// The run being returned; its rows are in the operator's `pending`.
+    current: SourceRun,
+    /// The serial start: sources walked, and how long they took.
+    walked: usize,
+    spent: std::time::Duration,
+    /// Size of the last morsel. The next may be at most twice it, so a query
+    /// that stops early has not walked far past what it read.
+    last: usize,
+    /// The query writes. A row's walk must then see the writes made for the
+    /// rows before it, so nothing may be walked ahead.
+    writes_beneath: bool,
+}
+
+impl SourceMorsels {
+    fn size(&self) -> Option<usize> {
+        if self.spent < MORSEL_AFTER {
+            return None;
+        }
+        let grown = self.walked.max(self.last) * 2;
+        Some(self.sources_in(MORSEL_WORK).min(grown).clamp(rayon::current_num_threads(), MORSEL_MAX_SOURCES))
+    }
+
+    /// How many sources hold `work`, going by the serial start.
+    fn sources_in(&self, work: std::time::Duration) -> usize {
+        (work.as_nanos() * self.walked as u128 / self.spent.as_nanos().max(1)) as usize
+    }
+
+    /// Fewest sources worth handing to one worker.
+    fn least_run(&self) -> usize {
+        self.sources_in(MORSEL_RUN)
+    }
+
+    fn reset(&mut self) {
+        // The workers keep only settings and an index they are re-lent.
+        *self = Self {
+            workers: std::mem::take(&mut self.workers),
+            writes_beneath: self.writes_beneath,
+            ..Self::default()
+        };
+    }
+}
+
+/// The input of a worker's operator, which is handed its sources instead.
+struct NoInput;
+
+impl PhysicalOperator for NoInput {
+    fn next(&mut self, _store: &GraphStore) -> ExecutionResult<Option<Record>> {
+        Ok(None)
+    }
+
+    fn reset(&mut self) {}
+
+    fn describe(&self) -> OperatorDescription {
+        OperatorDescription { name: "NoInput".to_string(), details: String::new(), children: vec![] }
+    }
+}
+
+#[cfg(test)]
+mod varlen_sources_tests {
+    use super::*;
+
+    /// Notifications are kept per thread, so one raised by a worker's walk has
+    /// to be handed back to the query's thread or it is lost (#1149).
+    #[test]
+    fn a_notification_raised_on_a_worker_reaches_the_query() {
+        let mut store = GraphStore::new();
+        let ids: Vec<NodeId> = (0..64).map(|_| store.create_node("N")).collect();
+        for w in ids.windows(2) {
+            store.create_edge(w[0], w[1], "E").expect("edge");
+        }
+        let notified = |mode, cypher: &str| {
+            let q = crate::query::parser::parse_query(cypher).expect("parse");
+            let before = varlen_source_morsels();
+            with_varlen_sources(mode, || {
+                crate::query::executor::QueryExecutor::new(&store).execute(&q).expect("runs")
+            });
+            (notifications::take().len(), varlen_source_morsels() - before)
+        };
+        // Undirected, so a walk could turn back along the edge it came by.
+        let implicit = "MATCH (a:N)-[:E*2..3]-(b) RETURN count(b)";
+        let named = "MATCH TRAIL (a:N)-[:E*2..3]-(b) RETURN count(b)";
+        assert_eq!(notified(VarlenSources::Serial, implicit), (1, 0));
+        assert_eq!(notified(VarlenSources::Every(8), implicit), (1, 8));
+        assert_eq!(notified(VarlenSources::Every(8), named), (0, 8));
+    }
+}
+
+fn notify_mode_mattered() {
+    notifications::emit(notifications::Notification {
+        code: notifications::PATH_MODE_AFFECTS_RESULT,
+        severity: "INFORMATION",
+        title: "The path mode changed this answer",
+        description:
+            "A quantified pattern was evaluated under TRAIL, openCypher's \
+             relationship uniqueness, because the query did not name a path \
+             mode. Under the unrestricted reading in ISO/IEC 39075:2024 \
+             (WALK) it matches additional paths. Write WALK or TRAIL to say \
+             which you mean."
+                .to_string(),
+    });
+}
+
 /// Reconstruct the BFS path source→target from a parent map.
 fn reconstruct_path(
     parent: &std::collections::HashMap<NodeId, (NodeId, crate::graph::EdgeId)>,
@@ -11787,6 +12112,7 @@ impl PhysicalOperator for VarLengthExpandOperator {
         scoped_edge_types(&mut self.edge_types, scope);
         self.type_ids = None;
         self.subgraph = Some(std::sync::Arc::clone(scope));
+        self.morsels.workers.clear();
         true
     }
 
@@ -11795,6 +12121,7 @@ impl PhysicalOperator for VarLengthExpandOperator {
     // reads its input read-only. Shared body rather than a second, mutable copy
     // of this operator's own logic -- see `drain_input_for_write` (#870).
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
+        self.morsels.writes_beneath = true;
         drain_input_for_write(&mut self.input, store, tenant_id)?;
         self.next(store)
     }
@@ -11817,8 +12144,39 @@ impl PhysicalOperator for VarLengthExpandOperator {
                 self.pending_ends.pop_front();
                 return Ok(Some(rec));
             }
+            // What is left of a morsel comes before any more input.
+            if let Some(record) = self.morsels.current.todo.pop_front() {
+                self.expand_here(&record, store)?;
+                continue;
+            }
+            if let Some(e) = self.morsels.current.error.take() {
+                self.morsels.ready.clear();
+                return Err(e);
+            }
+            if let Some(mut run) = self.morsels.ready.pop_front() {
+                if run.mode_mattered {
+                    notify_mode_mattered();
+                }
+                self.pending = std::mem::take(&mut run.rows);
+                self.pending_ends.clear();
+                self.morsels.current = run;
+                continue;
+            }
+            if let Some(size) = self.morsel_size() {
+                self.expand_morsel(size, store);
+                if self.morsels.ready.is_empty() {
+                    return Ok(None);
+                }
+                self.morsels.last = size;
+                continue;
+            }
             match self.input.next(store)? {
-                Some(record) => self.expand_from(&record, store)?,
+                Some(record) => {
+                    let started = std::time::Instant::now();
+                    self.expand_here(&record, store)?;
+                    self.morsels.walked += 1;
+                    self.morsels.spent += started.elapsed();
+                }
                 None => return Ok(None),
             }
         }
@@ -11828,6 +12186,7 @@ impl PhysicalOperator for VarLengthExpandOperator {
         self.input.reset();
         self.pending.clear();
         self.pending_ends.clear();
+        self.morsels.reset();
     }
 
     fn describe(&self) -> OperatorDescription {
@@ -13080,6 +13439,22 @@ impl RowReader {
             RowReader::General(expr) => AggregateOperator::evaluate_expression(expr, record, store),
         }
     }
+
+    /// Feed this row's value to `state`.
+    ///
+    /// `count(v)` asks only whether `v` is null, so it looks at the binding in
+    /// place. Reading it clones it, and for `count(p)` over paths that copied
+    /// every node and relationship of every path.
+    fn update(&mut self, state: &mut AggregatorState, record: &Record, store: &GraphStore) -> ExecutionResult<()> {
+        if let (AggregatorState::Count(_), RowReader::General(Expression::Variable(var))) = (&*state, &*self) {
+            if let Some(value) = record.get(var) {
+                state.update(value);
+                return Ok(());
+            }
+        }
+        state.update(&self.read(record, store)?);
+        Ok(())
+    }
 }
 
 /// The group key of a row, before the key expressions are evaluated.
@@ -13221,8 +13596,7 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        reader.update(&mut states[i], &record, store)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -13328,8 +13702,7 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        reader.update(&mut states[i], &record, store)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -13383,8 +13756,7 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        reader.update(&mut states[i], &record, store)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -13433,8 +13805,7 @@ impl AggregateOperator {
             } else {
                 for record in batch.records {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update(&val);
+                        reader.update(&mut states[i], &record, store)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
