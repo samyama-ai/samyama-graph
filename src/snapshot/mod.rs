@@ -876,13 +876,13 @@ pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 /// The line is refused as soon as it passes `max`, before the rest of it is
 /// read. Line endings are stripped as `lines` strips them: `\n`, and a `\r`
 /// before it.
-struct BoundedLines<R> {
+pub(crate) struct BoundedLines<R> {
     reader: R,
     max: usize,
 }
 
 impl<R: BufRead> BoundedLines<R> {
-    fn new(reader: R, max: usize) -> Self {
+    pub(crate) fn new(reader: R, max: usize) -> Self {
         Self { reader, max }
     }
 

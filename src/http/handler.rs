@@ -2247,6 +2247,141 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
     }))
 }
 
+/// Query parameters for `GET /api/memory/estimate` (#2524).
+#[derive(Debug, Default, Deserialize)]
+pub struct MemoryEstimateQueryParams {
+    pub nodes: Option<u64>,
+    pub edges: Option<u64>,
+    pub avg_props_per_node: Option<f64>,
+    pub avg_string_bytes: Option<f64>,
+    pub string_prop_ratio: Option<f64>,
+    pub vector_count: Option<u64>,
+    pub vector_dim: Option<u32>,
+    pub vector_dtype: Option<String>,
+    pub vector_stored_as_property: Option<bool>,
+    pub btree_indexed_props: Option<u32>,
+    pub hierarchy_count: Option<u32>,
+    pub edge_types_count: Option<u32>,
+    pub profile: Option<String>,
+    pub include_rocksdb_budget: Option<bool>,
+    pub reserved_capacity: Option<bool>,
+}
+
+/// `GET /api/memory/estimate` — version-pinned graph memory sizing estimator (#2524).
+///
+/// Accepts parametric graph shape query parameters; any omitted count defaults to
+/// the server's currently loaded graph when both `nodes` and `edges` are omitted.
+pub async fn memory_estimate_handler(
+    State(state): State<AppState>,
+    params: Result<Query<MemoryEstimateQueryParams>, axum::extract::rejection::QueryRejection>,
+) -> impl IntoResponse {
+    use crate::memory_estimator::{estimate, MemoryEstimateInput, VectorDtype};
+    use crate::persistence::budget::RuntimeProfile;
+    use std::str::FromStr;
+
+    let Query(p) = match params {
+        Ok(q) => q,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid estimate query parameters: {}", e.body_text()) })),
+            )
+                .into_response()
+        }
+    };
+
+    let mut input = MemoryEstimateInput::default();
+    if p.nodes.is_none() && p.edges.is_none() {
+        let store_guard = crate::store_lock::read(&state.store).await;
+        input.nodes = store_guard.node_count() as u64;
+        input.edges = store_guard.edge_count() as u64;
+        input.include_rocksdb_budget = state.persistence.is_some();
+    } else {
+        input.nodes = p.nodes.unwrap_or(0);
+        input.edges = p.edges.unwrap_or(0);
+    }
+
+    if let Some(v) = p.avg_props_per_node {
+        if !v.is_finite() || v < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "avg_props_per_node must be >= 0" })),
+            )
+                .into_response();
+        }
+        input.avg_props_per_node = v;
+    }
+    if let Some(v) = p.avg_string_bytes {
+        if !v.is_finite() || v < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "avg_string_bytes must be >= 0" })),
+            )
+                .into_response();
+        }
+        input.avg_string_bytes = v;
+    }
+    if let Some(v) = p.string_prop_ratio {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "string_prop_ratio must be in 0.0..=1.0" })),
+            )
+                .into_response();
+        }
+        input.string_prop_ratio = v;
+    }
+    if let Some(v) = p.vector_count {
+        input.vector_count = v;
+    }
+    if let Some(v) = p.vector_dim {
+        input.vector_dim = v;
+    }
+    if let Some(raw) = p.vector_dtype.as_deref() {
+        match VectorDtype::from_str(raw) {
+            Ok(dt) => input.vector_dtype = dt,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+            }
+        }
+    }
+    if let Some(v) = p.vector_stored_as_property {
+        input.vector_stored_as_property = v;
+    }
+    if let Some(v) = p.btree_indexed_props {
+        input.btree_indexed_props = v;
+    }
+    if let Some(v) = p.hierarchy_count {
+        input.hierarchy_count = v;
+    }
+    if let Some(v) = p.edge_types_count {
+        if v == 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "edge_types_count must be >= 1" })),
+            )
+                .into_response();
+        }
+        input.edge_types_count = v;
+    }
+    if let Some(raw) = p.profile.as_deref() {
+        match RuntimeProfile::from_str(raw) {
+            Ok(prof) => input.profile = prof,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response()
+            }
+        }
+    }
+    if let Some(v) = p.include_rocksdb_budget {
+        input.include_rocksdb_budget = v;
+    }
+    if let Some(v) = p.reserved_capacity {
+        input.reserved_capacity = v;
+    }
+
+    Json(estimate(&input)).into_response()
+}
+
 /// The server process's resident set size in bytes, from `/proc/self/status`.
 ///
 /// `None` where there is no procfs (macOS, Windows), so callers report the

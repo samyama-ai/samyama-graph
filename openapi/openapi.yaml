@@ -1106,6 +1106,117 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/memory/estimate:
+    get:
+      operationId: estimateMemory
+      summary: Estimate steady and bulk-load peak RAM for a graph shape
+      description: >
+        Version-pinned analytical memory sizing estimator (#2524). Computes
+        `steady_rss_bytes`, `peak_load_rss_bytes` (including the
+        `finish_bulk_load` CSR compaction high-water mark), component breakdowns
+        (`topology_bytes`, `property_columns_bytes`, `vector_index_bytes`,
+        `oeh_btree_index_bytes`), and `recommended_ram_gib`.
+      parameters:
+        - name: nodes
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: edges
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: avg_props_per_node
+          in: query
+          required: false
+          schema: {type: number, minimum: 0}
+        - name: avg_string_bytes
+          in: query
+          required: false
+          schema: {type: number, minimum: 0}
+        - name: string_prop_ratio
+          in: query
+          required: false
+          schema: {type: number, minimum: 0, maximum: 1}
+        - name: vector_count
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: vector_dim
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: vector_dtype
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [f32, fp16, int8]
+        - name: vector_stored_as_property
+          in: query
+          required: false
+          schema: {type: boolean}
+        - name: btree_indexed_props
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: hierarchy_count
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: edge_types_count
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1}
+        - name: profile
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [server, workstation, edge, micro]
+        - name: include_rocksdb_budget
+          in: query
+          required: false
+          schema: {type: boolean}
+        - name: reserved_capacity
+          in: query
+          required: false
+          schema: {type: boolean}
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '200':
+          description: Memory sizing breakdown
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - engine_version
+                  - steady_rss_bytes
+                  - peak_load_rss_bytes
+                  - topology_bytes
+                  - property_columns_bytes
+                  - vector_index_bytes
+                  - oeh_btree_index_bytes
+                  - recommended_ram_gib
+                properties:
+                  engine_version: {type: string}
+                  profile: {type: string}
+                  nodes: {type: integer}
+                  edges: {type: integer}
+                  steady_rss_bytes: {type: integer}
+                  peak_load_rss_bytes: {type: integer}
+                  steady_heap_bytes: {type: integer}
+                  peak_load_heap_bytes: {type: integer}
+                  topology_bytes: {type: integer}
+                  property_columns_bytes: {type: integer}
+                  vector_index_bytes: {type: integer}
+                  oeh_btree_index_bytes: {type: integer}
+                  rocksdb_budget_bytes: {type: integer}
+                  allocator_overhead_bytes: {type: integer}
+                  steady_bytes_per_edge: {type: [number, 'null']}
+                  peak_bytes_per_edge: {type: [number, 'null']}
+                  recommended_ram_gib: {type: number}
   /metrics:
     get:
       operationId: getMetrics

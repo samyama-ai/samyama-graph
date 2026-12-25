@@ -30,6 +30,261 @@ usage: samyama healthcheck [--url <url>] [--timeout <seconds>] [--token <token>]
     code
 }
 
+/// `samyama estimate-memory` — version-pinned graph memory sizing estimator (#2524).
+///
+/// Accepts parametric graph shape flags (`--nodes N --edges E ...`) or probes an
+/// unloaded `.sgsnap` header and sample stream (`--snapshot path.sgsnap`).
+fn cmd_estimate_memory(argv: &[String]) -> i32 {
+    use samyama::memory_estimator::{
+        estimate, probe_snapshot_file, MemoryEstimateInput, VectorDtype,
+    };
+    use samyama::persistence::budget::RuntimeProfile;
+    use std::str::FromStr;
+
+    const USAGE: &str = "\
+usage: samyama estimate-memory --nodes <N> --edges <E> [options]\n       \
+       samyama estimate-memory --snapshot <path.sgsnap> [options]\n\
+options:\n  \
+  --avg-props-per-node <F>   average non-vector properties per node (default: 2.0)\n  \
+  --avg-string-bytes <F>     average UTF-8 bytes per string property (default: 24.0)\n  \
+  --string-prop-ratio <F>    fraction of properties that are strings 0..1 (default: 0.5)\n  \
+  --vector-count <N>         vectors indexed in HNSW (default: 0)\n  \
+  --vector-dim <D>           vector dimensions (default: 0)\n  \
+  --vector-dtype <T>         f32 | fp16 | int8 (default: f32)\n  \
+  --vector-property          also count PropertyValue::Vector stored on nodes\n  \
+  --btree-indexes <K>        B-tree / unique-constraint indexed properties (default: 0)\n  \
+  --hierarchies <H>          OEH hierarchy index count (default: 0)\n  \
+  --edge-types <T>           distinct relationship types (default: 4)\n  \
+  --profile <P>              server | workstation | edge | micro (default: server)\n  \
+  --include-rocksdb          include RocksDB memtable + block-cache ceiling\n  \
+  --reserved                 assume reserve_nodes/reserve_edges pre-allocation\n  \
+  --sample-nodes <S>         records to sample with --snapshot (default: 4096)\n  \
+  --json                     emit JSON only";
+
+    let mut input = MemoryEstimateInput::default();
+    let mut nodes_set = false;
+    let mut edges_set = false;
+    let mut snapshot_path: Option<String> = None;
+    let mut sample_nodes: usize = 4096;
+    let mut json_only = false;
+
+    let mut i = 2usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        let next_val = |i: &mut usize, flag: &str| -> Result<String, i32> {
+            *i += 1;
+            match argv.get(*i) {
+                Some(v) => Ok(v.clone()),
+                None => {
+                    eprintln!("estimate-memory: {flag} requires a value\n{USAGE}");
+                    Err(64)
+                }
+            }
+        };
+        match arg {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return 0;
+            }
+            "--json" => json_only = true,
+            "--include-rocksdb" => input.include_rocksdb_budget = true,
+            "--reserved" => input.reserved_capacity = true,
+            "--vector-property" => input.vector_stored_as_property = true,
+            "--snapshot" => match next_val(&mut i, arg) {
+                Ok(v) => snapshot_path = Some(v),
+                Err(c) => return c,
+            },
+            "--sample-nodes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => sample_nodes = n,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --sample-nodes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--nodes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.replace('_', "").parse::<u64>() {
+                    Ok(n) => {
+                        input.nodes = n;
+                        nodes_set = true;
+                    }
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --nodes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--edges" => match next_val(&mut i, arg) {
+                Ok(v) => match v.replace('_', "").parse::<u64>() {
+                    Ok(n) => {
+                        input.edges = n;
+                        edges_set = true;
+                    }
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --edges {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--avg-props-per-node" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(x) if x.is_finite() && x >= 0.0 => input.avg_props_per_node = x,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --avg-props-per-node {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--avg-string-bytes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(x) if x.is_finite() && x >= 0.0 => input.avg_string_bytes = x,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --avg-string-bytes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--string-prop-ratio" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(x) if x.is_finite() && (0.0..=1.0).contains(&x) => {
+                        input.string_prop_ratio = x
+                    }
+                    _ => {
+                        eprintln!("estimate-memory: --string-prop-ratio must be in 0.0..=1.0");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--vector-count" => match next_val(&mut i, arg) {
+                Ok(v) => match v.replace('_', "").parse::<u64>() {
+                    Ok(n) => input.vector_count = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --vector-count {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--vector-dim" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => input.vector_dim = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --vector-dim {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--vector-dtype" => match next_val(&mut i, arg) {
+                Ok(v) => match VectorDtype::from_str(&v) {
+                    Ok(dt) => input.vector_dtype = dt,
+                    Err(e) => {
+                        eprintln!("estimate-memory: {e}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--btree-indexes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => input.btree_indexed_props = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --btree-indexes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--hierarchies" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => input.hierarchy_count = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --hierarchies {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--edge-types" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => input.edge_types_count = n,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --edge-types {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--profile" => match next_val(&mut i, arg) {
+                Ok(v) => match RuntimeProfile::from_str(&v) {
+                    Ok(p) => input.profile = p,
+                    Err(e) => {
+                        eprintln!("estimate-memory: {e}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            other => {
+                eprintln!("estimate-memory: unknown option {other:?}\n{USAGE}");
+                return 64;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(path) = snapshot_path {
+        if nodes_set || edges_set {
+            eprintln!("estimate-memory: --snapshot cannot be combined with --nodes/--edges");
+            return 64;
+        }
+        let summary = match probe_snapshot_file(
+            &path,
+            sample_nodes,
+            input.profile,
+            input.include_rocksdb_budget,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("estimate-memory: could not probe {path}: {e}");
+                return 66;
+            }
+        };
+        if json_only {
+            println!("{}", serde_json::to_string_pretty(&summary.estimate).unwrap());
+        } else {
+            print!("{}", summary.estimate.render_text());
+            println!(
+                "  Probed snapshot:        {path} (v{}, sampled {} nodes, {} edges)",
+                summary.version, summary.sampled_nodes, summary.sampled_edges
+            );
+            println!("{}", serde_json::to_string(&summary.estimate).unwrap());
+        }
+        return 0;
+    }
+
+    if !nodes_set && !edges_set {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+
+    let est = estimate(&input);
+    if json_only {
+        println!("{}", serde_json::to_string_pretty(&est).unwrap());
+    } else {
+        print!("{}", est.render_text());
+        println!("{}", serde_json::to_string(&est).unwrap());
+    }
+    0
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     // `--sandbox` (#2218) confines the process before the async runtime
@@ -97,6 +352,7 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
+        Some("estimate-memory") => std::process::exit(cmd_estimate_memory(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
         _ => {}
     }
