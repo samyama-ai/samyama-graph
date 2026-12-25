@@ -2852,7 +2852,7 @@ mod tests {
                 .await;
             assert_eq!(err_text(&r), "ERR NLQ_PROVIDER is not set.");
             let r = handler
-                .translate_nlq("q", &store(), nlq_config(LLMProvider::Anthropic, None))
+                .translate_nlq("q", &store(), nlq_config(LLMProvider::AzureOpenAI, None))
                 .await;
             assert!(err_text(&r).contains("not implemented"), "{r:?}");
         }

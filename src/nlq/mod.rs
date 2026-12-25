@@ -677,11 +677,15 @@ mod tests {
 
     #[test]
     fn config_for_refuses_a_saved_provider_that_is_not_implemented() {
-        // A tenant row can hold Anthropic or AzureOpenAI -- the enum has them --
-        // and the request path must refuse it rather than build a client for it.
-        let err = config_for(Some(saved(LLMProvider::Anthropic, Some("k"))), no_env)
-            .expect_err("anthropic is not implemented");
+        // A tenant row can hold AzureOpenAI -- the enum has it -- and the request
+        // path must refuse it rather than build a client for it, whereas Anthropic
+        // is now implemented (#2693).
+        let err = config_for(Some(saved(LLMProvider::AzureOpenAI, Some("k"))), no_env)
+            .expect_err("azure is not implemented");
         assert!(err.contains("not implemented"), "unexpected error: {err}");
+        let ok = config_for(Some(saved(LLMProvider::Anthropic, Some("k"))), no_env)
+            .expect("anthropic is implemented");
+        assert_eq!(ok.provider, LLMProvider::Anthropic);
     }
 
     #[test]
@@ -1120,11 +1124,20 @@ mod tests {
 
     #[test]
     fn an_unimplemented_provider_is_refused_before_its_key_is_asked_for() {
-        for name in ["anthropic", "azure"] {
+        for name in ["azure"] {
             let err = config_from(env(&[("NLQ_PROVIDER", name)])).unwrap_err();
             assert!(err.contains("not implemented"), "{name}: {err}");
             assert!(!err.contains("API_KEY"), "{name}: {err}");
         }
+        // Anthropic is now implemented (#2693) and requires ANTHROPIC_API_KEY.
+        let err = config_from(env(&[("NLQ_PROVIDER", "anthropic")])).unwrap_err();
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        let ok = config_from(env(&[
+            ("NLQ_PROVIDER", "anthropic"),
+            ("ANTHROPIC_API_KEY", "test-placeholder"),
+        ]))
+        .expect("anthropic config resolves with ANTHROPIC_API_KEY");
+        assert_eq!(ok.provider, LLMProvider::Anthropic);
     }
 }
 

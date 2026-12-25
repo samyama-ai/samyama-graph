@@ -698,13 +698,14 @@ async fn a_provider_that_cannot_take_a_schema_answers_anyway_and_says_so() {
 #[test]
 fn only_the_http_providers_can_be_asked_for_a_schema() {
     assert!(supports_response_schema(&LLMProvider::OpenAI));
+    assert!(supports_response_schema(&LLMProvider::Anthropic));
     assert!(supports_response_schema(&LLMProvider::Ollama));
     assert!(supports_response_schema(&LLMProvider::Gemini));
     assert!(!supports_response_schema(&LLMProvider::ClaudeCode));
     assert!(!supports_response_schema(&LLMProvider::Mock));
 }
 
-// ------------------------------------------------------------ Claude Code JSON (#1732)
+// ------------------------------------------------------------ Claude Code JSON (#1732, #2693)
 
 #[test]
 fn claude_code_json_carries_the_answer_and_its_tokens() {
@@ -732,5 +733,160 @@ fn claude_code_error_result_is_an_error() {
     let out = r#"{"type":"result","is_error":true,"result":"Credit balance is too low"}"#;
     let e = parse_claude_code_output(out).unwrap_err().to_string();
     assert!(e.contains("Credit balance is too low"), "{e}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_code_subprocess_reports_stdout_and_exit_status_on_failure_and_kills_on_timeout() {
+    // 1) stdout-only diagnostic on non-zero exit (plain text + JSON envelope)
+    let err = run_claude_code_subprocess(
+        "sh",
+        &["-c", "printf 'Not logged in · Please run /login\\n'; exit 1"],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("exit status 1"), "{err}");
+    assert!(err.contains("Not logged in"), "{err}");
+
+    let err_json = run_claude_code_subprocess(
+        "sh",
+        &[
+            "-c",
+            r#"printf '{"type":"result","is_error":true,"result":"OAuth token has expired"}'; exit 2"#,
+        ],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_json.contains("exit status 2"), "{err_json}");
+    assert!(err_json.contains("OAuth token has expired"), "{err_json}");
+
+    // 2) Both stderr and stdout non-empty
+    let err_both = run_claude_code_subprocess(
+        "sh",
+        &[
+            "-c",
+            "printf 'auth stdout' ; printf 'cli stderr' >&2 ; exit 3",
+        ],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_both.contains("exit status 3"), "{err_both}");
+    assert!(err_both.contains("stderr: cli stderr"), "{err_both}");
+    assert!(err_both.contains("stdout: auth stdout"), "{err_both}");
+
+    // 3) Hung subprocess is bounded by timeout and killed via kill_on_drop(true)
+    let err_timeout = run_claude_code_subprocess(
+        "sh",
+        &["-c", "sleep 10"],
+        Duration::from_millis(80),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err_timeout.contains("timed out"), "{err_timeout}");
+}
+
+// ------------------------------------------------------------ Anthropic Messages API (#2693)
+
+#[tokio::test]
+async fn anthropic_messages_builds_request_extracts_usage_and_supports_tool_schema() {
+    let text_reply = serde_json::json!({
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "MATCH (p:Person) RETURN p.name" }],
+        "usage": {
+            "input_tokens": 210,
+            "cache_creation_input_tokens": 40,
+            "cache_read_input_tokens": 150,
+            "output_tokens": 22
+        }
+    })
+    .to_string();
+    let structured_reply = serde_json::json!({
+        "id": "msg_02",
+        "type": "message",
+        "role": "assistant",
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_01",
+            "name": "cypher_answer",
+            "input": { "cypher": "MATCH (n) RETURN count(n)" }
+        }],
+        "usage": { "input_tokens": 120, "output_tokens": 14 }
+    })
+    .to_string();
+
+    let srv = MockHttp::serve(vec![
+        (200, text_reply),
+        (200, structured_reply),
+        (401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#.to_string()),
+    ]);
+    let client = NLQClient::new(&cfg(
+        LLMProvider::Anthropic,
+        &srv.base_url,
+        Some("ant-test-placeholder"),
+        Some("Graph specialist."),
+    ))
+    .unwrap();
+
+    // 1) Plain completion
+    let c1 = client.complete("who are the people?").await.unwrap();
+    assert_eq!(c1.text, "MATCH (p:Person) RETURN p.name");
+    assert!(!c1.schema_enforced);
+    assert_eq!(c1.usage.prompt_tokens, Some(400));
+    assert_eq!(c1.usage.completion_tokens, Some(22));
+    assert_eq!(c1.usage.total_tokens, Some(422));
+
+    // 2) Structured schema completion via forced tool_choice
+    let c2 = client
+        .complete_structured("count nodes", Some(&schema()))
+        .await
+        .unwrap();
+    assert!(c2.schema_enforced);
+    let parsed: serde_json::Value = serde_json::from_str(&c2.text).unwrap();
+    assert_eq!(parsed["cypher"], "MATCH (n) RETURN count(n)");
+    assert_eq!(c2.usage.prompt_tokens, Some(120));
+    assert_eq!(c2.usage.completion_tokens, Some(14));
+
+    // 3) Upstream non-200 error includes status and body excerpt
+    let err = client.complete("fail").await.unwrap_err();
+    assert!(
+        matches!(err, NLQError::ApiError(ref m) if m.contains("401") && m.contains("invalid x-api-key")),
+        "{err:?}"
+    );
+
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].path, "/messages");
+    assert_eq!(reqs[0].header("x-api-key"), Some("ant-test-placeholder"));
+    assert_eq!(reqs[0].header("anthropic-version"), Some("2023-06-01"));
+    let b0 = reqs[0].json();
+    assert_eq!(b0["model"], "test-model");
+    assert_eq!(b0["system"], "Graph specialist.");
+    assert_eq!(b0["messages"][0]["role"], "user");
+    assert!(b0.get("tools").is_none());
+
+    let b1 = reqs[1].json();
+    assert_eq!(b1["tools"][0]["name"], "cypher_answer");
+    assert_eq!(b1["tool_choice"]["type"], "tool");
+    assert_eq!(b1["tool_choice"]["name"], "cypher_answer");
+}
+
+#[tokio::test]
+async fn anthropic_without_api_key_is_a_config_error_and_sends_nothing() {
+    let client =
+        NLQClient::new(&cfg(LLMProvider::Anthropic, &dead_base_url(), None, None)).unwrap();
+    let err = client.generate_cypher("q").await.unwrap_err();
+    assert!(
+        matches!(err, NLQError::ConfigError(ref m) if m.contains("Anthropic requires API key")),
+        "{err:?}"
+    );
 }
 
