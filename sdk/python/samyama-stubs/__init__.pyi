@@ -122,6 +122,10 @@ class SamyamaClient:
     def embedded() -> SamyamaClient:
         """An in-process store. No server, no socket."""
         ...
+    @property
+    def is_embedded(self) -> bool:
+        """True when backed by an in-process store, false for `connect(url)`."""
+        ...
     @staticmethod
     def connect(
         url: str,
@@ -132,6 +136,7 @@ class SamyamaClient:
         pool_max_idle_per_host: int = 8,
         pool_idle_timeout_seconds: float | None = 90.0,
         idempotency_keys: bool = True,
+        token: str | None = None,
     ) -> SamyamaClient:
         """A client for a server already running at `url`.
 
@@ -146,7 +151,11 @@ class SamyamaClient:
         ...
 
     def query(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: dict | None = None,
     ) -> QueryResult: ...
     def query_with_idempotency_key(
         self, cypher: str, key: str, graph: str = "default"
@@ -154,7 +163,11 @@ class SamyamaClient:
         """Run a write that is safe to send again under the same key (#2176)."""
         ...
     def query_readonly(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: dict | None = None,
     ) -> QueryResult:
         """Refuses a write rather than performing one."""
         ...

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import warnings
 
@@ -113,9 +114,19 @@ def main(argv: list[str] | None = None) -> None:
         help="Graph name to serve (default: 'default').",
     )
     parser.add_argument(
+        "--graphs",
+        default=None,
+        help="Comma-separated list of graph names to serve from one MCP process (#2292).",
+    )
+    parser.add_argument(
         "--url",
         default=None,
         help="Connect to a running Samyama server at this URL.",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="Bearer token for authenticating to a remote Samyama server (defaults to SAMYAMA_TOKEN).",
     )
     parser.add_argument(
         "--config",
@@ -144,14 +155,26 @@ def main(argv: list[str] | None = None) -> None:
     # --- Client ---
     from samyama import SamyamaClient
 
+    token = args.token if args.token is not None else os.environ.get("SAMYAMA_TOKEN")
     if args.url:
-        client = SamyamaClient.connect(args.url)
+        client = (
+            SamyamaClient.connect(args.url, token=token)
+            if token
+            else SamyamaClient.connect(args.url)
+        )
     else:
         client = SamyamaClient.embedded()
 
+    graphs = (
+        [g.strip() for g in args.graphs.split(",") if g.strip()]
+        if args.graphs
+        else None
+    )
+
     # --- Demo data ---
     if args.demo == "social":
-        _build_social_demo(client, args.graph)
+        target_graph = graphs[0] if graphs else args.graph
+        _build_social_demo(client, target_graph)
 
     # --- Config ---
     from samyama_mcp.config import ToolConfig
@@ -168,6 +191,7 @@ def main(argv: list[str] | None = None) -> None:
         graph=args.graph,
         server_name=args.name,
         config=config,
+        graphs=graphs,
     )
 
     if args.list_tools:

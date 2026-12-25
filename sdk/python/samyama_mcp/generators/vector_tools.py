@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 
 from samyama_mcp.escape import validate_identifier
-from samyama_mcp.generators.base import ToolGenerator, to_dicts
+from samyama_mcp.generators.base import ToolGenerator, is_embedded_client, to_dicts
 
 #: Provenance keys ``ai.rag.retrieve`` reports, and the names the envelope
 #: gives them (the reserved ``__`` prefix dropped).
@@ -66,7 +66,7 @@ class VectorToolGenerator(ToolGenerator):
         names: list[str] = []
         for vi in self.schema.vector_indexes:
             makers = [self._make_retrieve_evidence]
-            if hasattr(self.client, "vector_search"):
+            if is_embedded_client(self.client, "vector_search"):
                 makers.insert(0, self._make_find_similar)
             for make in makers:
                 fn = make(vi.label, vi.property)

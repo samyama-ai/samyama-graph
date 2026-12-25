@@ -651,6 +651,36 @@ impl SamyamaClient {
     }
 }
 
+/// Convert an optional Python `dict` of query parameters into a `serde_json::Value::Object`.
+fn py_params_to_json(
+    py: Python<'_>,
+    params: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<serde_json::Value>> {
+    let Some(p) = params else {
+        return Ok(None);
+    };
+    if p.is_none() {
+        return Ok(None);
+    }
+    if !p.is_instance_of::<PyDict>() {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "params must be a dict mapping parameter names to JSON-serialisable values",
+        ));
+    }
+    let text: String = py
+        .import("json")?
+        .call_method1("dumps", (p,))
+        .map_err(|e| {
+            pyo3::exceptions::PyTypeError::new_err(format!(
+                "params must be JSON-serialisable (str, int, float, bool, list, dict, None): {e}"
+            ))
+        })?
+        .extract()?;
+    let json_val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Some(json_val))
+}
+
 /// This build serves one graph. The embedded client's snapshot methods have no
 /// graph of their own to select, so another name is refused rather than
 /// accepted and ignored -- the same rule `query` follows (#366).
@@ -672,6 +702,12 @@ impl SamyamaClient {
         Ok(SamyamaClient {
             inner: Arc::new(ClientInner::Embedded(EmbeddedClient::new())),
         })
+    }
+
+    /// True when backed by an in-process `EmbeddedClient`, false for `connect(url)` (#2292).
+    #[getter]
+    fn is_embedded(&self) -> bool {
+        matches!(&*self.inner, ClientInner::Embedded(_))
     }
 
     /// Connect to a running Samyama server via HTTP.
@@ -700,10 +736,7 @@ impl SamyamaClient {
     /// applied once. Turn it off for a server older than #2176, which ignores
     /// the header: writes then carry no key, and a write that times out is
     /// sent once and raises `RequestTimeoutError` (#2175).
-    #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0,
-                        max_retries=2, retry_base_delay_ms=100,
-                        pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0,
-                        idempotency_keys=true))]
+    #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0, max_retries=2, retry_base_delay_ms=100, pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0, idempotency_keys=true, token=None))]
     #[allow(clippy::too_many_arguments)]
     fn connect(
         url: &str,
@@ -714,6 +747,7 @@ impl SamyamaClient {
         pool_max_idle_per_host: usize,
         pool_idle_timeout_seconds: Option<f64>,
         idempotency_keys: bool,
+        token: Option<String>,
     ) -> PyResult<Self> {
         let secs = |v: Option<f64>| -> PyResult<Option<std::time::Duration>> {
             match v {
@@ -736,7 +770,13 @@ impl SamyamaClient {
             pool_idle_timeout: secs(pool_idle_timeout_seconds)?,
             ..Default::default()
         };
-        let client = RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
+        let mut client =
+            RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
+        if let Some(tok) = token {
+            if !tok.is_empty() {
+                client = client.with_bearer_token(tok);
+            }
+        }
         Ok(SamyamaClient {
             inner: Arc::new(ClientInner::Remote(client)),
         })
@@ -748,17 +788,25 @@ impl SamyamaClient {
     /// and the server rejects any other name. It previously accepted and ignored the
     /// argument, so datasets written under different graph names silently merged into one
     /// (#366). To keep datasets apart here, run a separate instance per dataset.
-    #[pyo3(signature = (cypher, graph="default", cancel=None))]
+    #[pyo3(signature = (cypher, graph="default", cancel=None, params=None))]
     fn query(
         &self,
         py: Python<'_>,
         cypher: &str,
         graph: &str,
         cancel: Option<CancelToken>,
+        params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<QueryResult> {
-        let result = match &*self.inner {
-            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
-            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
+        let params_json = py_params_to_json(py, params)?;
+        let result = match (&*self.inner, params_json) {
+            (ClientInner::Embedded(c), None) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
+            (ClientInner::Embedded(c), Some(p)) => {
+                wait(py, cancel.as_ref(), c.query_with_params(graph, cypher, p))?
+            }
+            (ClientInner::Remote(c), None) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
+            (ClientInner::Remote(c), Some(p)) => {
+                wait(py, cancel.as_ref(), c.query_with_params(graph, cypher, p))?
+            }
         };
         match result {
             Ok(r) => convert_query_result(r),
@@ -810,17 +858,33 @@ impl SamyamaClient {
     /// Execute a read-only Cypher query.
     ///
     /// See `query` for what `graph` does -- and does not -- select.
-    #[pyo3(signature = (cypher, graph="default", cancel=None))]
+    #[pyo3(signature = (cypher, graph="default", cancel=None, params=None))]
     fn query_readonly(
         &self,
         py: Python<'_>,
         cypher: &str,
         graph: &str,
         cancel: Option<CancelToken>,
+        params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<QueryResult> {
-        let result = match &*self.inner {
-            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?,
-            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?,
+        let params_json = py_params_to_json(py, params)?;
+        let result = match (&*self.inner, params_json) {
+            (ClientInner::Embedded(c), None) => {
+                wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?
+            }
+            (ClientInner::Embedded(c), Some(p)) => wait(
+                py,
+                cancel.as_ref(),
+                c.query_readonly_with_params(graph, cypher, p),
+            )?,
+            (ClientInner::Remote(c), None) => {
+                wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?
+            }
+            (ClientInner::Remote(c), Some(p)) => wait(
+                py,
+                cancel.as_ref(),
+                c.query_readonly_with_params(graph, cypher, p),
+            )?,
         };
         match result {
             Ok(r) => convert_query_result(r),

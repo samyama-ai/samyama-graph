@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from samyama_mcp.escape import escape_string, validate_identifier
-from samyama_mcp.generators.base import ToolGenerator, to_dicts
+from samyama_mcp.escape import validate_identifier
+from samyama_mcp.generators.base import (
+    ToolGenerator,
+    coerce_property_value,
+    lookup_property_type,
+    query_readonly_with_param,
+    to_dicts,
+)
 
 
 class EdgeToolGenerator(ToolGenerator):
@@ -36,6 +42,7 @@ class EdgeToolGenerator(ToolGenerator):
     def _make_find_connections(self, etype, etype_lower, et):
         client = self.client
         graph = self.graph
+        schema = self.schema
         sources = ", ".join(et.source_labels) or "any"
         targets = ", ".join(et.target_labels) or "any"
 
@@ -52,23 +59,27 @@ class EdgeToolGenerator(ToolGenerator):
             except ValueError as exc:
                 return self._json({"error": str(exc)})
 
-            safe_v = escape_string(node_value)
+            prop_type = lookup_property_type(schema, node_label, node_property)
+            try:
+                coerced = coerce_property_value(node_value, prop_type)
+            except ValueError:
+                coerced = str(node_value)
             safe_limit = min(int(limit), 100)
             d = direction.lower()
 
             if d == "outgoing":
                 pattern = (
-                    f'MATCH (a:{node_label} {{{node_property}: "{safe_v}"}})'
+                    f"MATCH (a:{node_label} {{{node_property}: $value}})"
                     f"-[r:{etype}]->(b)"
                 )
             elif d == "incoming":
                 pattern = (
                     f"MATCH (b)-[r:{etype}]->"
-                    f'(a:{node_label} {{{node_property}: "{safe_v}"}})'
+                    f"(a:{node_label} {{{node_property}: $value}})"
                 )
             else:
                 pattern = (
-                    f'MATCH (a:{node_label} {{{node_property}: "{safe_v}"}})'
+                    f"MATCH (a:{node_label} {{{node_property}: $value}})"
                     f"-[r:{etype}]-(b)"
                 )
 
@@ -80,7 +91,9 @@ class EdgeToolGenerator(ToolGenerator):
                 f"LIMIT {safe_limit}"
             )
             try:
-                result = client.query_readonly(cypher, graph)
+                result = query_readonly_with_param(
+                    client, graph, cypher, "value", coerced
+                )
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
@@ -101,6 +114,7 @@ class EdgeToolGenerator(ToolGenerator):
     def _make_traverse(self, etype, etype_lower, et):
         client = self.client
         graph = self.graph
+        schema = self.schema
 
         def traverse(
             start_label: str,
@@ -115,18 +129,24 @@ class EdgeToolGenerator(ToolGenerator):
             except ValueError as exc:
                 return self._json({"error": str(exc)})
 
-            safe_v = escape_string(start_value)
+            prop_type = lookup_property_type(schema, start_label, start_property)
+            try:
+                coerced = coerce_property_value(start_value, prop_type)
+            except ValueError:
+                coerced = str(start_value)
             safe_hops = min(int(max_hops), 5)
             safe_limit = min(int(limit), 100)
 
             cypher = (
-                f'MATCH (s:{start_label} {{{start_property}: "{safe_v}"}})'
+                f"MATCH (s:{start_label} {{{start_property}: $value}})"
                 f"-[:{etype}*1..{safe_hops}]->(t) "
                 f"RETURN DISTINCT id(t) AS node_id, labels(t) AS labels "
                 f"LIMIT {safe_limit}"
             )
             try:
-                result = client.query_readonly(cypher, graph)
+                result = query_readonly_with_param(
+                    client, graph, cypher, "value", coerced
+                )
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
