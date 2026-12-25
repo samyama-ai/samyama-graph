@@ -331,3 +331,33 @@ fn a_match_not_starting_from_the_yielded_node_is_unchanged() {
     // Five hits crossed with the ten `:Other` citations.
     assert_eq!(rows(&s, &q, &["c"]), vec![vec![50]]);
 }
+
+/// An anchor MATCH linked to the yielded node through a WHERE conjunct (the
+/// HIER H9 baseline shape: `MATCH (r:Term {code: 'T0'}) WHERE EXISTS {
+/// (node)-[:IS_A*0..]->(r) }`) restricts which nodes count towards k, just as
+/// the hierarchy-indexed `WHERE subsumes(node, r)` arm does (#2187, #2256).
+#[test]
+fn an_anchor_match_linked_through_where_counts_towards_k() {
+    let s = store();
+    // 10 `:Other` nodes cite `0, 11, 22, ..., 99` (10 `:Doc` nodes total).
+    // With k = 8, an unfiltered search over 300 `:Doc` nodes rarely lands on 8
+    // of those 10, whereas pushing the anchor-MATCH + WHERE existence test into
+    // VectorSearch finds all 8 nearest cited `:Doc` nodes.
+    let q = format!(
+        "CALL db.index.vector.queryNodes('Doc', 'v', {QUERY_VEC}, 8) YIELD node, score \
+         MATCH (o:Other) WHERE EXISTS {{ (o)-[:CITES]->(node) }} \
+         RETURN node.id AS id"
+    );
+    let p = plan(&s, &q);
+    assert!(
+        p.lines().any(|l| l.contains("VectorSearch") && l.contains("filter:")),
+        "anchor MATCH + WHERE EXISTS linking yielded node should push into VectorSearch:\n{p}"
+    );
+    let expected = format!(
+        "MATCH (node:Doc) WHERE node.id IN {} RETURN node.id AS id",
+        nearest(&s, 8, "EXISTS { MATCH (o:Other)-[:CITES]->(node) }")
+    );
+    let got = rows(&s, &q, &["id"]);
+    assert_eq!(got.len(), 8, "{got:?}");
+    assert_eq!(got, rows(&s, &expected, &["id"]));
+}

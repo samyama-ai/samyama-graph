@@ -36,10 +36,18 @@ async fn main() -> Result<(), Error> {
         std::process::exit(0);
     }
 
+    let explicit_dir = args.iter().any(|a| a == "--data-dir");
     let data_dir = args.iter().position(|a| a == "--data-dir")
         .and_then(|i| args.get(i + 1))
         .map(|s| s.to_string())
         .unwrap_or_else(|| "data/pubmed-parsed".to_string());
+    if !std::path::Path::new(&data_dir).exists() {
+        if !explicit_dir {
+            eprintln!("SKIP: pubmed_loader needs parsed PubMed directory at {data_dir} (or pass --data-dir DIR)");
+            return Ok(());
+        }
+        return Err(format!("data directory not found: {data_dir}").into());
+    }
 
     let snapshot_path = args.iter().position(|a| a == "--snapshot")
         .map(|pos| PathBuf::from(args.get(pos + 1).expect("--snapshot requires PATH")));

@@ -1444,6 +1444,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: tck_runner needs --features <path to openCypher tck/features>");
+        return;
+    }
     let arg = |flag: &str| -> Option<String> {
         args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
     };

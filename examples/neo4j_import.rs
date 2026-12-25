@@ -41,6 +41,10 @@ use samyama::query::QueryEngine;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: neo4j_import needs --file <apoc.export.json>");
+        return;
+    }
     let flag = |name: &str| -> Option<String> {
         args.iter()
             .position(|a| a == name)

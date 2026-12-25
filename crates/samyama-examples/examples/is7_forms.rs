@@ -35,6 +35,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().len() == 1 {
+        eprintln!("SKIP: is7_forms needs --data-dir <LDBC SF1> and --post-id <id>");
+        return Ok(());
+    }
     bench_setup::init();
     let _c = bench_setup::report_calibration();
 

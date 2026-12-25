@@ -62,6 +62,10 @@ const INDEXES: &[(&str, &str)] = &[
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: ldbc_http_serve needs --data-dir <LDBC extract>");
+        return Ok(());
+    }
     let data_dir = PathBuf::from(
         args.iter()
             .position(|a| a == "--data-dir")

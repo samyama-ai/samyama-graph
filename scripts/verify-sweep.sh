@@ -61,7 +61,7 @@ mkdir -p "$LOGS" "$RESULTS" "$MARKS"
 # also counts mimalloc's reserved-but-unused ranges and would fire falsely.
 EXAMPLE_MEM_MB="${EXAMPLE_MEM_MB:-6144}"
 run_capped() {
-  timeout 300 "$1" >"$2" 2>&1 &
+  timeout 300 "$1" </dev/null >"$2" 2>&1 &
   local pid=$! child rss
   while kill -0 "$pid" 2>/dev/null; do
     child=$(pgrep -P "$pid" | head -1)
@@ -136,9 +136,10 @@ fi
 
 # ---------------------------------------------------------------- examples
 #
-# An example that exits non-zero because it needs a dataset or a flag is a
-# pass here -- it said so. An example that panics is not: the distinction is
-# the whole point of this stage.
+# An example that needs external data, a server, or CLI arguments prints
+# `SKIP: <what it needs>` and exits 0 (#2187). Any non-zero exit is a failure
+# whatever it printed — `rc -ne 0` is checked before the `SKIP:` marker,
+# mirroring the benches and case-studies stages.
 if ! step examples; then
   echo "==> examples"
   cargo build --release --examples -j "$JOBS" >"${LOGS}/build-examples.log" 2>&1
@@ -154,14 +155,16 @@ if ! step examples; then
     esac
     run_capped "./target/release/examples/${ex}" "${LOGS}/example-${ex}.log"
     rc=$?
-    if [ $rc -eq 0 ]; then
-      r="OK"
-    elif [ $rc -eq 251 ]; then
+    if [ $rc -eq 251 ]; then
       r="OOM"
     elif grep -q "panicked at" "${LOGS}/example-${ex}.log"; then
       r="PANIC${rc}"
+    elif [ $rc -ne 0 ]; then
+      r="FAIL${rc}"
+    elif grep -q "^SKIP:" "${LOGS}/example-${ex}.log"; then
+      r="SKIP"
     else
-      r="NEEDS-INPUT${rc}"
+      r="OK"
     fi
     printf "%-14s %s\n" "$r" "$ex" >> "${RESULTS}/examples.txt"
   done
@@ -276,18 +279,18 @@ E="$R/examples.txt";     judged examples    || E=/nonexistent
 B="$R/benches.txt";      judged benches     || B=/nonexistent
 C="$R/case-studies.txt"; judged casestudies || C=/nonexistent
 [ -f "$T" ] && echo "tests:        $(sed -n 2p "$T")"
-[ -f "$E" ] && echo "examples:     OK=$(c '^OK' "$E") PANIC=$(c '^PANIC' "$E") OOM=$(c '^OOM' "$E") other=$(grep -cE '^(NEEDS-INPUT|SKIP)' "$E")"
+[ -f "$E" ] && echo "examples:     OK=$(c '^OK' "$E") SKIP=$(c '^SKIP' "$E") FAIL=$(c '^FAIL' "$E") PANIC=$(c '^PANIC' "$E") OOM=$(c '^OOM' "$E")"
 [ -f "$B" ] && echo "benches:      OK=$(c '^OK' "$B") SKIP=$(c '^SKIP' "$B") FAIL=$(c '^FAIL' "$B")"
 [ -f "$C" ] && echo "case studies: OK=$(c '^OK' "$C") SKIP=$(c '^SKIP' "$C") FAIL=$(c '^FAIL' "$C")"
 echo
 echo "results in ${RESULTS}"
 
-# Fail the run if anything actually broke. A NEEDS-INPUT example and a SKIP
-# case study are not breakage; a panic, a failed bench, or a failed test is.
+# Fail the run if anything actually broke. A self-declared SKIP (rc=0 + ^SKIP:)
+# is not breakage; any non-zero exit, panic, OOM, failed bench, or failed test is.
 fails=0
 [ ! -f "$T" ] || grep -q "failed=0" "$T" || fails=1
 [ ! -f "$T" ] || grep -q "^exit=0" "$T" || fails=1
-[ ! -f "$E" ] || [ "$(grep -cE '^(PANIC|OOM)' "$E")" -eq 0 ] || fails=1
+[ ! -f "$E" ] || [ "$(grep -cE '^(FAIL|PANIC|OOM)' "$E")" -eq 0 ] || fails=1
 [ ! -f "$E" ] || grep -q "^build=0" "$E" || fails=1
 [ ! -f "$B" ] || [ "$(c '^FAIL' "$B")" -eq 0 ] || fails=1
 [ ! -f "$C" ] || [ "$(c '^FAIL' "$C")" -eq 0 ] || fails=1

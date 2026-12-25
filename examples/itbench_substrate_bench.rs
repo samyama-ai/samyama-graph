@@ -314,6 +314,7 @@ fn main() {
     let arg = |name: &str| -> Option<String> {
         args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
     };
+    let explicit_dir = arg("--graph-dir").is_some();
     let graph_dir = PathBuf::from(
         arg("--graph-dir").unwrap_or_else(|| "../itbench-kg/graph".to_string()),
     );
@@ -327,6 +328,13 @@ fn main() {
             .filter(|p| p.join("nodes.jsonl").exists() && p.join("edges.jsonl").exists())
             .collect(),
         Err(e) => {
+            if !explicit_dir {
+                eprintln!(
+                    "SKIP: itbench_substrate_bench needs scenario graphs at {} (pass --graph-dir PATH): {e}",
+                    graph_dir.display()
+                );
+                return;
+            }
             eprintln!("cannot read {}: {e}", graph_dir.display());
             eprintln!("expected itbench-kg/graph with Scenario-*/{{nodes,edges}}.jsonl");
             std::process::exit(66);
@@ -335,6 +343,13 @@ fn main() {
     scenarios.sort();
     scenarios.truncate(limit);
     if scenarios.is_empty() {
+        if !explicit_dir {
+            eprintln!(
+                "SKIP: itbench_substrate_bench found no scenario graphs under {} (pass --graph-dir PATH)",
+                graph_dir.display()
+            );
+            return;
+        }
         eprintln!("no scenario graphs under {}", graph_dir.display());
         std::process::exit(66);
     }

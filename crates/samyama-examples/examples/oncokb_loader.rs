@@ -60,6 +60,10 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: oncokb_loader needs --curated-genes <allCuratedGenes.json>");
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!("Usage: cargo run --release --example oncokb_loader [OPTIONS]");

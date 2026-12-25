@@ -39,9 +39,17 @@ async fn main() -> Result<(), Error> {
         PathBuf::from(default_dir)
     };
 
+    let explicit_dir = args.iter().any(|a| a == "--data-dir");
     let query_mode = args.iter().any(|a| a == "--query");
 
     if !data_dir.exists() {
+        if !explicit_dir {
+            eprintln!(
+                "SKIP: ldbc_loader needs LDBC SF1 dataset at {} (or pass --data-dir PATH)",
+                data_dir.display()
+            );
+            return Ok(());
+        }
         eprintln!("ERROR: Data directory not found: {}", data_dir.display());
         eprintln!("Download LDBC SF1 data and extract to: {}", default_dir);
         std::process::exit(1);

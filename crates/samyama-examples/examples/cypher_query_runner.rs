@@ -39,6 +39,10 @@ fn arg(args: &[String], name: &str) -> Option<PathBuf> {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: cypher_query_runner needs --snapshot <PATH> and --queries-dir <PATH>");
+        return Ok(());
+    }
     let snapshots: Vec<PathBuf> = args
         .iter()
         .enumerate()
