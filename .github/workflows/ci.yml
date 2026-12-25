@@ -1001,6 +1001,24 @@ jobs:
           cargo build --release --bin samyama
           python3 scripts/usdt_abi_check.py --bin target/release/samyama
 
+      - name: CH-HW-SIZE — the release server binary has not grown more than 10%
+        id: ch_hw_size
+        continue-on-error: true
+        # HW-05 (#1623), spec 05 §5: "CI records binary size per feature-flag
+        # profile and fails on >10% growth without a written justification".
+        # The server profile is the binary the steps above already built, so
+        # weighing it costs nothing; the growth is against
+        # scripts/binary_size_baseline.json for this target triple, re-recorded
+        # with `--record --reason` when a growth is meant. The edge profile needs
+        # a second full build with other features, so it is weighed by
+        # binary-size.yml (weekly and on demand), not on every PR.
+        run: |
+          set -euo pipefail
+          cargo build --release --bin samyama
+          python3 scripts/binary_size.py --binary server=target/release/samyama --json-out "$RUNNER_TEMP/hw-size.json"
+          # The exact bytes, for re-recording a baseline with --record --reason.
+          cat "$RUNNER_TEMP/hw-size.json"
+
       - name: GATES — every gate this architecture runs ran, and every one passed
         # Each gate is `continue-on-error` so that one red does not skip the
         # rest. This step is what makes the job fail, and it is the only place
@@ -1035,6 +1053,7 @@ jobs:
           CH_ALGO_PARITY_OUTCOME: ${{ steps.ch_algo_parity.outcome }}
           CH_API_STABILITY_OUTCOME: ${{ steps.ch_api_stability.outcome }}
           CH_USDT_ABI_OUTCOME: ${{ steps.ch_usdt_abi.outcome }}
+          CH_HW_SIZE_OUTCOME: ${{ steps.ch_hw_size.outcome }}
           IS_X86: ${{ matrix.os == 'ubuntu-24.04' }}
         run: |
           failed=""
@@ -1051,7 +1070,8 @@ jobs:
           # Gates whose verdict can differ by architecture. Both legs run these:
           # CH-DETERM-THREADS reads atomics ordering, CH-ALGO-PARITY reads FMA
           # contraction, CH-API-STABILITY and CH-IMPORT compare recorded bytes
-          # and numbers, and CH-META-PATH and CH-TCK are the engine answering.
+          # and numbers, CH-META-PATH and CH-TCK are the engine answering, and
+          # CH-HW-SIZE weighs a binary whose size is per architecture.
           check ch_meta_path "CH-META-PATH"
           check ch_import "CH-IMPORT"
           check ch_tck "CH-TCK"
@@ -1059,6 +1079,7 @@ jobs:
           check ch_algo_parity "CH-ALGO-PARITY"
           check ch_api_stability "CH-API-STABILITY"
           check ch_usdt_abi "CH-USDT-ABI"
+          check ch_hw_size "CH-HW-SIZE"
           # Architecture-independent, so x86 only -- and asserted to be absent
           # on ARM rather than merely left out.
           if [ "$IS_X86" = "true" ]; then

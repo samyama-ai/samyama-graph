@@ -1,0 +1,68 @@
+# HW-05 (#1623): the release binary's size per build profile, on Linux x86_64
+# and aarch64.
+#
+# ci.yml's `gates` weighs the server profile on every pull request, because it
+# has already built that binary. This weighs both profiles -- server, and edge
+# (`--no-default-features --features edge`) -- each a full build with the
+# repository's own release profile (lto, one codegen unit), and starts each
+# binary to check what it serves (`scripts/binary_size.py --build --smoke`).
+# Weekly and on demand, because the edge build is a second full build with other
+# features. Not in nightly.yml, which turns LTO off for speed and would weigh a
+# binary nobody ships.
+#
+# Budgets (server 50, edge 15 MiB) are reported, not enforced: the edge build
+# misses its budget today, and docs/BINARY-SIZE.md says what reaching it would
+# take. Growth past 10% over scripts/binary_size_baseline.json fails.
+name: Binary size
+
+on:
+  schedule:
+    # Mondays 04:41 UTC, off the hour.
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  weigh:
+    name: weigh (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Two cold release builds with LTO; ci.yml's gates measures one at ~12
+    # minutes on ARM.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        # The same as ci.yml's gates: libclang for zstd-sys's bindgen.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Build both profiles, weigh them, and start each
+        run: python3 scripts/binary_size.py --build --smoke --json-out "$RUNNER_TEMP/binary-size.json"
+
+      - name: Keep the measurements
+        # Always: the numbers matter most when the step above failed.
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: binary-size-${{ matrix.os }}
+          path: ${{ runner.temp }}/binary-size.json
+          retention-days: 90
+          if-no-files-found: warn
