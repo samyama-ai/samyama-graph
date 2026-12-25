@@ -87,6 +87,7 @@ pub mod retention_ops;
 pub mod memory_ops;
 pub mod projection_ops;
 pub mod structure_ops;
+pub mod network_cost;
 pub mod point_ops;
 pub mod shacl_call;
 pub mod rag_ops;
@@ -769,6 +770,13 @@ impl<'a> QueryExecutor<'a> {
                  more is refused with {}\n",
                 crate::query::error_code::ROW_BUDGET_EXCEEDED
             ));
+        }
+
+        if let Some(dist_section) =
+            crate::query::executor::network_cost::DISTRIBUTED_EXPLAIN_SECTION
+                .with(|s| s.borrow_mut().take())
+        {
+            plan_text.push_str(&dist_section);
         }
 
         // Append statistics summary if store is available
