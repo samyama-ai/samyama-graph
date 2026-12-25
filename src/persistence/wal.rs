@@ -246,12 +246,30 @@ fn decode_body(versioned: bool, body: &[u8]) -> Result<(u64, WalEntry), DecodeEr
     Ok((sequence, entry))
 }
 
+/// Default WAL segment rotation threshold (16 MiB).
+pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default ceiling on retained closed WAL segments on disk (32 MiB).
+///
+/// RocksDB's own WAL and SSTs are the recovery source (#1592); Samyama's
+/// logical `wal/` exists for audit/inspection, so keeping a bounded rolling
+/// window prevents unbounded disk growth under continuous churn (#2506).
+pub const DEFAULT_WAL_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Write-Ahead Log manager
 pub struct Wal {
     /// Path to WAL directory
     path: PathBuf,
     /// Current WAL file
     current_file: Option<BufWriter<File>>,
+    /// Path of the currently open WAL segment file
+    current_file_path: Option<PathBuf>,
+    /// Bytes written to `current_file` so far
+    current_file_bytes: u64,
+    /// Rotate `current_file` once it reaches this many bytes (`0` disables rotation)
+    max_segment_bytes: u64,
+    /// Maximum total bytes of closed WAL segments retained on disk (`None` keeps all until `checkpoint`)
+    max_retained_bytes: Option<u64>,
     /// Current sequence number
     sequence: u64,
     /// Sync mode (flush after every write)
@@ -270,16 +288,66 @@ impl Wal {
 
         // Find the latest sequence number from existing WAL files
         let sequence = Self::find_latest_sequence(&path)?;
+        let max_segment_bytes = Self::segment_bytes_from_env();
+        let max_retained_bytes = Self::max_retained_bytes_from_env();
 
         info!("Initializing WAL at {:?}, sequence: {}", path, sequence);
 
-        Ok(Self {
+        let mut wal = Self {
             path,
             current_file: None,
+            current_file_path: None,
+            current_file_bytes: 0,
+            max_segment_bytes,
+            max_retained_bytes,
             sequence,
             sync_mode: Self::sync_mode_from_env(),
             unsynced_bytes: 0,
-        })
+        };
+        // Enforce retention ceiling on any segments left over from prior runs.
+        wal.prune_closed_segments()?;
+        Ok(wal)
+    }
+
+    fn segment_bytes_from_env() -> u64 {
+        std::env::var("SAMYAMA_WAL_SEGMENT_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WAL_SEGMENT_BYTES)
+    }
+
+    fn max_retained_bytes_from_env() -> Option<u64> {
+        match std::env::var("SAMYAMA_WAL_MAX_BYTES") {
+            Ok(v) => match v.trim().parse::<u64>() {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(_) => Some(DEFAULT_WAL_MAX_BYTES),
+            },
+            Err(_) => Some(DEFAULT_WAL_MAX_BYTES),
+        }
+    }
+
+    /// Configure the segment rotation threshold in bytes (`0` disables size-based rotation).
+    pub fn set_max_segment_bytes(&mut self, bytes: u64) {
+        self.max_segment_bytes = bytes;
+    }
+
+    /// Configure the maximum bytes of closed WAL segments kept on disk (`None` keeps all until `checkpoint`).
+    pub fn set_max_retained_bytes(&mut self, max_bytes: Option<u64>) {
+        self.max_retained_bytes = max_bytes;
+    }
+
+    /// Total bytes across all WAL segment files currently in `wal/`.
+    pub fn total_disk_bytes(&self) -> WalResult<u64> {
+        let mut total = 0u64;
+        for file in self.get_wal_files()? {
+            if self.current_file_path.as_deref() == Some(file.as_path()) {
+                total += self.current_file_bytes;
+            } else if let Ok(meta) = std::fs::metadata(&file) {
+                total += meta.len();
+            }
+        }
+        Ok(total)
     }
 
     /// Whether an acknowledged write has been forced to the platter.
@@ -382,7 +450,9 @@ impl Wal {
             file.write_all(&(data.len() as u32 | FORMAT_FLAG).to_le_bytes())?;
             // Write data
             file.write_all(&data)?;
-            self.unsynced_bytes += 4 + data.len() as u64;
+            let written = 4 + data.len() as u64;
+            self.unsynced_bytes += written;
+            self.current_file_bytes += written;
         }
 
         Ok(sequence)
@@ -530,27 +600,116 @@ impl Wal {
         Ok(last_sequence)
     }
 
-    /// Create a checkpoint and truncate old WAL entries
+    /// Create a checkpoint and truncate all older WAL segment files (#2506).
+    ///
+    /// Flushes and closes the active segment, writes the checkpoint marker as
+    /// the first record of a fresh segment file, flushes (and syncs when sync
+    /// mode is on), and deletes every prior segment file. Writing the new
+    /// segment before unlinking old ones ensures `wal/` is never empty and
+    /// preserves the monotonic sequence watermark across restarts.
     pub fn checkpoint(&mut self, sequence: u64) -> WalResult<()> {
         info!("Creating WAL checkpoint at sequence {}", sequence);
 
-        // Append checkpoint marker
+        // Flush and sync any pending records before closing the active segment.
+        self.sync()?;
+        self.flush()?;
+        self.current_file = None;
+        self.current_file_path = None;
+        self.current_file_bytes = 0;
+
+        let prior_files = self.get_wal_files()?;
+
+        // Append checkpoint marker into a brand-new segment file.
         let timestamp = chrono::Utc::now().timestamp();
         self.append(WalEntry::Checkpoint {
             sequence,
             timestamp,
         })?;
-
-        // Flush current file
         self.flush()?;
 
-        // Close current file
+        // Delete all pre-checkpoint WAL segment files.
+        for old_path in prior_files {
+            if self.current_file_path.as_deref() != Some(old_path.as_path()) {
+                if let Err(e) = std::fs::remove_file(&old_path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rotate the active WAL segment when it reaches the segment threshold and
+    /// prune oldest closed segments to stay within `max_retained_bytes` (#2506).
+    ///
+    /// Call only after the corresponding records have been synced (`Wal::sync`)
+    /// and committed to RocksDB, so no unpersisted record is ever rotated or
+    /// trimmed. On the common path (`current_file_bytes < threshold`), this is
+    /// a single integer check with zero syscalls.
+    pub fn rotate_and_prune_committed(&mut self) -> WalResult<()> {
+        let effective_segment_limit = match (self.max_segment_bytes, self.max_retained_bytes) {
+            (0, None) => return Ok(()),
+            (0, Some(max_ret)) => (max_ret / 2).max(1),
+            (seg, None) => seg,
+            (seg, Some(max_ret)) => seg.min((max_ret / 2).max(1)),
+        };
+
+        if self.current_file_bytes < effective_segment_limit {
+            return Ok(());
+        }
+
+        self.flush()?;
         self.current_file = None;
+        self.current_file_path = None;
+        self.current_file_bytes = 0;
 
-        // Delete old WAL files (implementation depends on file naming strategy)
-        // For now, we keep all files for safety
-        // TODO: Implement safe WAL truncation after checkpoint
+        self.prune_closed_segments()
+    }
 
+    /// Remove oldest closed WAL segments until total closed bytes fit within
+    /// `max_retained_bytes`, always keeping at least the newest closed segment
+    /// so `wal/` retains its sequence watermark and is never empty.
+    fn prune_closed_segments(&mut self) -> WalResult<()> {
+        let Some(max_bytes) = self.max_retained_bytes else {
+            return Ok(());
+        };
+
+        let files = self.get_wal_files()?;
+        let mut closed: Vec<(PathBuf, u64)> = Vec::with_capacity(files.len());
+        let mut total_bytes = self.current_file_bytes;
+
+        for path in files {
+            if self.current_file_path.as_deref() == Some(path.as_path()) {
+                continue;
+            }
+            let len = match std::fs::metadata(&path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            total_bytes += len;
+            closed.push((path, len));
+        }
+
+        // Keep at least one segment on disk when no active file is currently open.
+        let min_keep = usize::from(self.current_file.is_none());
+        let mut idx = 0usize;
+        while total_bytes > max_bytes && closed.len().saturating_sub(idx) > min_keep {
+            let (ref victim, len) = closed[idx];
+            match std::fs::remove_file(victim) {
+                Ok(()) => {
+                    debug!("Pruned old WAL segment {:?} ({} bytes)", victim, len);
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(e) => return Err(e.into()),
+            }
+            idx += 1;
+        }
         Ok(())
     }
 
@@ -561,12 +720,15 @@ impl Wal {
 
         debug!("Opening new WAL file: {:?}", file_path);
 
+        let existing_len = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
         let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(file_path)?;
+            .open(&file_path)?;
 
         self.current_file = Some(BufWriter::new(file));
+        self.current_file_path = Some(file_path);
+        self.current_file_bytes = existing_len;
         Ok(())
     }
 
@@ -578,6 +740,7 @@ impl Wal {
         };
 
         let mut max_sequence = 0u64;
+        let mut newest_file: Option<(u64, PathBuf)> = None;
 
         for entry in files.flatten() {
             if let Some(filename) = entry.file_name().to_str() {
@@ -586,7 +749,41 @@ impl Wal {
                     if let Some(seq_str) = filename.strip_prefix("wal-").and_then(|s| s.strip_suffix(".log")) {
                         if let Ok(seq) = u64::from_str_radix(seq_str, 16) {
                             max_sequence = max_sequence.max(seq);
+                            if newest_file.as_ref().is_none_or(|(best, _)| seq >= *best) {
+                                newest_file = Some((seq, entry.path()));
+                            }
                         }
+                    }
+                }
+            }
+        }
+
+        // Best-effort scan of the newest valid segment so sequence numbers stay
+        // strictly monotonic across restarts instead of rewinding to the
+        // segment's first sequence. Any EOF or decode error stops cleanly so
+        // corrupt-tail fixtures still open and report errors through `replay`.
+        if let Some((_, ref newest_path)) = newest_file {
+            if let Ok(file) = File::open(newest_path) {
+                let mut reader = BufReader::new(file);
+                let mut buf = Vec::new();
+                loop {
+                    let mut len_bytes = [0u8; 4];
+                    if reader.read_exact(&mut len_bytes).is_err() {
+                        break;
+                    }
+                    let word = u32::from_le_bytes(len_bytes);
+                    let versioned = word & FORMAT_FLAG != 0;
+                    let len = (word & !FORMAT_FLAG) as usize;
+                    if len > 64 * 1024 * 1024 {
+                        break;
+                    }
+                    buf.resize(len, 0);
+                    if reader.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    match decode_body(versioned, &buf) {
+                        Ok((seq, _)) => max_sequence = max_sequence.max(seq),
+                        Err(_) => break,
                     }
                 }
             }
