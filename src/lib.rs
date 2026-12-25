@@ -176,6 +176,7 @@ pub mod convert;
 pub use auth::{Credential, Secret, Role, read_credentials};
 pub mod optimization;
 pub mod udf;
+pub mod cellgemma;
 
 // Re-export main types for convenience
 pub use graph::{
