@@ -388,6 +388,10 @@ async fn respond_unaudited(
             let args = value.as_array().unwrap_or(&[]);
             handler.query_in_transaction(args, &mut open.guard, true, txn.authenticated_as.as_ref())
         }
+        (Some("GRAPH.SQL"), Some(open)) => {
+            let args = value.as_array().unwrap_or(&[]);
+            handler.sql_on_store(args, &open.guard, txn.authenticated_as.as_ref())
+        }
         // Reads the store through the lock this connection holds: asking for it
         // again would wait out the transaction.
         (Some("INFO"), Some(open)) => handler.info_on(Some(&open.guard)),
