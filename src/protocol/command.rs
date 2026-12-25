@@ -37,6 +37,8 @@ pub struct CommandHandler {
     /// The log `--audit-log` opened, shared with the HTTP server (#2081). Set
     /// once, before the first connection.
     audit: OnceLock<Arc<crate::http::server::AuditLog>>,
+    /// Optional TCP Raft runtime when running in HA cluster mode (`#1625`).
+    raft_runtime: OnceLock<Arc<crate::raft::runtime::TcpRaftRuntime>>,
 }
 
 impl CommandHandler {
@@ -55,6 +57,7 @@ impl CommandHandler {
             persistence,
             tenant_manager,
             audit: OnceLock::new(),
+            raft_runtime: OnceLock::new(),
         }
     }
 
@@ -70,12 +73,18 @@ impl CommandHandler {
             persistence,
             tenant_manager,
             audit: OnceLock::new(),
+            raft_runtime: OnceLock::new(),
         }
     }
 
     /// Record this server's writes in `log`.
     pub fn set_audit_log(&self, log: Arc<crate::http::server::AuditLog>) {
         let _ = self.audit.set(log);
+    }
+
+    /// Route autocommit RESP writes through Raft consensus (`#1625`).
+    pub fn set_raft_runtime(&self, rt: Arc<crate::raft::runtime::TcpRaftRuntime>) {
+        let _ = self.raft_runtime.set(rt);
     }
 
     /// The audit entry `value` calls for, or `None` if it changes nothing.
@@ -652,6 +661,22 @@ impl CommandHandler {
                     crate::persistence::health::refusal()
                 ));
             }
+            if idem.is_none() {
+                if let Some(raft) = self
+                    .raft_runtime
+                    .get()
+                    .cloned()
+                    .or_else(crate::raft::runtime::active_runtime)
+                {
+                    return match raft
+                        .propose_cypher_write(&graph_name, &query_str, &params)
+                        .await
+                    {
+                        Ok(batch) => self.format_query_result(batch),
+                        Err(e) => RespValue::Error(format!("ERR {e}")),
+                    };
+                }
+            }
         // Stages of the command's trace (#2077), as on HTTP.
         let mut store_guard = {
             use tracing::Instrument;
@@ -762,7 +787,7 @@ impl CommandHandler {
                 use tracing::Instrument;
                 crate::store_lock::read(store).instrument(tracing::debug_span!("samyama.lock.acquire", mode = "read")).await
             };
-            let res =
+            let res = crate::raft::runtime::with_scoped_runtime(self.raft_runtime.get(), || {
                 crate::query::executor::rag_policy::with(crate::auth::rag_policy_of(auth), || {
                     self.query_engine.execute_with_params_within(
                         &query_str,
@@ -771,7 +796,8 @@ impl CommandHandler {
                         time_limit,
                     )
                 })
-                .map(|batch| self.format_query_result(batch));
+            })
+            .map(|batch| self.format_query_result(batch));
             drop(store_guard);
             res
         };

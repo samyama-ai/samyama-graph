@@ -2216,8 +2216,18 @@ impl QueryPlanner {
             }
             
             if let Some(call_clause) = &query.call_clause {
-                for item in &call_clause.yield_items {
-                    output_columns.push(item.alias.clone().unwrap_or_else(|| item.name.clone()));
+                if call_clause.yield_items.is_empty()
+                    && call_clause
+                        .procedure_name
+                        .eq_ignore_ascii_case("dbms.cluster.overview")
+                {
+                    output_columns.extend(
+                        crate::query::executor::cluster_call::ClusterOverviewOperator::default_columns(),
+                    );
+                } else {
+                    for item in &call_clause.yield_items {
+                        output_columns.push(item.alias.clone().unwrap_or_else(|| item.name.clone()));
+                    }
                 }
             }
         }
