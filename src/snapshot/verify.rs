@@ -135,7 +135,7 @@ pub fn referenced_params(cypher: &str) -> Vec<String> {
 }
 
 /// One catalog entry: a query and what it produced when the snapshot was built.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogEntry {
     pub id: String,
     /// The natural-language question, which is what KG-08 and DX-08 are about.
@@ -205,7 +205,7 @@ pub fn work_ceiling(recorded: u64) -> u64 {
 }
 
 /// A shipped query catalog.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueryCatalog {
     pub format: String,
     pub generated_by: String,
@@ -987,6 +987,40 @@ pub fn check_queries_ref(
          say nothing about this restore. Use the catalog the header names, or rebuild \
          the pair with `samyama catalog-build ... --link`.",
         link.sha256, link.file
+    ))
+}
+
+/// Canonical JSON bytes of an embedded [`QueryCatalog`], matching the pretty
+/// representation `samyama catalog-build` and `samyama eval-gen` write to disk
+/// (#2680) so `queries_sha256` agrees with `sha256sum` on that file.
+pub fn embedded_catalog_bytes(catalog: &QueryCatalog) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(catalog)
+        .map_err(|e| format!("could not serialise embedded catalog: {e}"))
+}
+
+/// Check a catalog byte slice against the catalog embedded in a snapshot's
+/// header (#2680). Returns `(expected_sha256, got_sha256)` on mismatch.
+pub fn check_embedded_catalog(
+    embedded: &QueryCatalog,
+    bytes: &[u8],
+) -> Result<String, (String, String, String)> {
+    let embedded_bytes = match embedded_catalog_bytes(embedded) {
+        Ok(b) => b,
+        Err(e) => return Err((String::new(), queries_sha256(bytes), e)),
+    };
+    let expected = queries_sha256(&embedded_bytes);
+    let actual = queries_sha256(bytes);
+    if actual.eq_ignore_ascii_case(&expected) {
+        return Ok(expected);
+    }
+    Err((
+        expected.clone(),
+        actual.clone(),
+        format!(
+            "the uploaded catalog's sha256 is {actual}, but the snapshot's embedded \
+             catalog hashes to {expected}. Omit the `queries` part to use the embedded \
+             catalog, or update the header with `samyama snapshot-catalog`."
+        ),
     ))
 }
 

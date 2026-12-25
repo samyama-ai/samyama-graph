@@ -4222,14 +4222,33 @@ pub async fn export_snapshot_handler(
             .into_response();
     }
     let store_guard = crate::store_lock::read(&state.store).await;
+    let loaded_catalog = state
+        .query_catalogs
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&default_graph())
+        .map(|c| c.catalog.clone());
 
     let mut buf = Vec::new();
     // Encrypted when a key is configured (REL-09). The filename below says so
     // too, because a `.sgsnap` an operator cannot open without a key should not
-    // be indistinguishable from one they can.
+    // be indistinguishable from one they can. When the graph has a loaded query
+    // catalog, it is embedded in `header.catalog` (#2680) so export -> import
+    // preserves data, icons and queries in one file.
     let exported = match &state.snapshot_key {
-        None => crate::snapshot::export_tenant_with_options(&store_guard, &mut buf, &opts),
-        Some(k) => crate::snapshot::export_tenant_encrypted_with_options(&store_guard, &mut buf, k, &opts),
+        None => crate::snapshot::export_tenant_with_options_and_catalog(
+            &store_guard,
+            &mut buf,
+            &opts,
+            loaded_catalog.as_ref(),
+        ),
+        Some(k) => crate::snapshot::export_tenant_encrypted_with_options_and_catalog(
+            &store_guard,
+            &mut buf,
+            k,
+            &opts,
+            loaded_catalog.as_ref(),
+        ),
     };
     match exported {
         Ok(stats) => {
@@ -4445,44 +4464,30 @@ pub async fn restore_snapshot_handler(
     )
     .ok();
     let queries_link = peeked.as_ref().and_then(|h| h.queries.clone());
+    let embedded_raw = peeked.as_ref().and_then(|h| h.catalog.clone());
 
-    // A sidecar is checked, and parsed, before anything is written: a catalog
-    // that is not the one the header names answers questions about some other
-    // graph, and refusing it after the import would leave the data replaced
-    // and the catalog gone.
-    let sidecar = match (&queries_data, &queries_link) {
-        (None, _) => None,
-        (Some(_), None) => {
-            return super::queries::refusal(
-                axum::http::StatusCode::CONFLICT,
-                "catalog_mismatch",
-                "a `queries` part was sent, but this snapshot's header links no catalog, \
-                 so there is nothing to check it against"
-                    .into(),
-                [("expected".to_string(), serde_json::Value::Null)]
-                    .into_iter()
-                    .collect(),
-            )
-        }
-        (Some(bytes), Some(link)) => {
-            if let Err(e) = crate::snapshot::verify::check_queries_ref(link, bytes) {
-                return super::queries::refusal(
-                    axum::http::StatusCode::CONFLICT,
-                    "catalog_mismatch",
-                    e,
-                    [
-                        ("expected".to_string(), json!(link.sha256)),
-                        (
-                            "got".to_string(),
-                            json!(crate::snapshot::verify::queries_sha256(bytes)),
+    // An embedded catalog (#2680) is validated with the exact same checks and
+    // 8 MiB ceiling as `POST /api/queries/import` before anything is written to
+    // the graph. If a `queries` multipart part is also uploaded alongside an
+    // embedded catalog and differs from it, refuse with 409 `catalog_mismatch`
+    // and write nothing, just as for a linked sidecar.
+    let embedded_catalog = match embedded_raw {
+        None => None,
+        Some(cat) => {
+            let bytes = match crate::snapshot::verify::embedded_catalog_bytes(&cat) {
+                Ok(b) if b.len() <= super::queries::MAX_CATALOG_BYTES => b,
+                Ok(b) => {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "invalid_catalog",
+                        format!(
+                            "embedded catalog in snapshot header is {} bytes; at most {} are allowed",
+                            b.len(),
+                            super::queries::MAX_CATALOG_BYTES
                         ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                );
-            }
-            match super::queries::parse_catalog(bytes) {
-                Ok(c) => Some((bytes, c)),
+                        Default::default(),
+                    )
+                }
                 Err(e) => {
                     return super::queries::refusal(
                         axum::http::StatusCode::BAD_REQUEST,
@@ -4490,6 +4495,88 @@ pub async fn restore_snapshot_handler(
                         e,
                         Default::default(),
                     )
+                }
+            };
+            let validated = match super::queries::parse_catalog(&bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "invalid_catalog",
+                        e,
+                        Default::default(),
+                    )
+                }
+            };
+            if let Some(uploaded) = &queries_data {
+                if let Err((expected, got, msg)) =
+                    crate::snapshot::verify::check_embedded_catalog(&validated, uploaded)
+                {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::CONFLICT,
+                        "catalog_mismatch",
+                        msg,
+                        [
+                            ("expected".to_string(), json!(expected)),
+                            ("got".to_string(), json!(got)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                }
+            }
+            Some((bytes, validated))
+        }
+    };
+
+    // A sidecar is checked, and parsed, before anything is written: a catalog
+    // that is not the one the header names answers questions about some other
+    // graph, and refusing it after the import would leave the data replaced
+    // and the catalog gone.
+    let sidecar = if embedded_catalog.is_some() {
+        None
+    } else {
+        match (&queries_data, &queries_link) {
+            (None, _) => None,
+            (Some(_), None) => {
+                return super::queries::refusal(
+                    axum::http::StatusCode::CONFLICT,
+                    "catalog_mismatch",
+                    "a `queries` part was sent, but this snapshot's header links no catalog, \
+                     so there is nothing to check it against"
+                        .into(),
+                    [("expected".to_string(), serde_json::Value::Null)]
+                        .into_iter()
+                        .collect(),
+                )
+            }
+            (Some(bytes), Some(link)) => {
+                if let Err(e) = crate::snapshot::verify::check_queries_ref(link, bytes) {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::CONFLICT,
+                        "catalog_mismatch",
+                        e,
+                        [
+                            ("expected".to_string(), json!(link.sha256)),
+                            (
+                                "got".to_string(),
+                                json!(crate::snapshot::verify::queries_sha256(bytes)),
+                            ),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                }
+                match super::queries::parse_catalog(bytes) {
+                    Ok(c) => Some((bytes, c)),
+                    Err(e) => {
+                        return super::queries::refusal(
+                            axum::http::StatusCode::BAD_REQUEST,
+                            "invalid_catalog",
+                            e,
+                            Default::default(),
+                        )
+                    }
                 }
             }
         }
@@ -4620,14 +4707,25 @@ pub async fn restore_snapshot_handler(
             // takes its place.
             let graph = default_graph();
             super::queries::drop_catalog(&state.query_catalogs, &graph);
-            let loaded = sidecar
-                .map(|(bytes, c)| super::queries::install(&state.query_catalogs, &graph, bytes, c));
-            let queries = json!({
-                "linked": queries_link.is_some(),
-                "expected_file": queries_link.as_ref().map(|l| &l.file),
-                "sha256": queries_link.as_ref().map(|l| &l.sha256),
-                "loaded": loaded.is_some(),
-            });
+            let queries = if let Some((bytes, c)) = embedded_catalog {
+                let summary =
+                    super::queries::install(&state.query_catalogs, &graph, &bytes, c);
+                json!({
+                    "embedded": true,
+                    "loaded": true,
+                    "sha256": summary["sha256"],
+                })
+            } else {
+                let loaded = sidecar.map(|(bytes, c)| {
+                    super::queries::install(&state.query_catalogs, &graph, bytes, c)
+                });
+                json!({
+                    "linked": queries_link.is_some(),
+                    "expected_file": queries_link.as_ref().map(|l| &l.file),
+                    "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                    "loaded": loaded.is_some(),
+                })
+            };
 
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {

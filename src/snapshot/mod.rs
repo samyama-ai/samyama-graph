@@ -214,11 +214,29 @@ pub fn export_tenant_with_options(
     writer: impl Write,
     opts: &WriteOptions,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_tenant_with_options_and_catalog(store, writer, opts, None)
+}
+
+/// [`export_tenant_with_options`], embedding `catalog` into the snapshot header
+/// when one is loaded for the graph (#2680).
+pub fn export_tenant_with_options_and_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    opts: &WriteOptions,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    if let Some(cat) = catalog {
+        check_embedded_catalog_limits(cat)?;
+    }
     match opts.version {
-        SNAPSHOT_VERSION => {
-            export_v2(store, writer, opts.compression_level, opts.include_agent_memory)
-        }
-        v3::VERSION => v3::export_with(store, writer, opts.include_agent_memory),
+        SNAPSHOT_VERSION => export_v2_with_catalog(
+            store,
+            writer,
+            opts.compression_level,
+            opts.include_agent_memory,
+            catalog,
+        ),
+        v3::VERSION => v3::export_with_catalog(store, writer, opts.include_agent_memory, catalog),
         other => Err(format!(
             "unsupported snapshot version {other} to write: expected {} or {}",
             SNAPSHOT_VERSION,
@@ -393,11 +411,22 @@ fn export_v2(
     compression_level: u32,
     include_agent_memory: bool,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_v2_with_catalog(store, writer, compression_level, include_agent_memory, None)
+}
+
+fn export_v2_with_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    compression_level: u32,
+    include_agent_memory: bool,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every v2 export passes here, encrypted ones too.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: writer, bytes: 0 };
     let memory = MemoryFilter::new(store, include_agent_memory);
-    let out = export_tenant_counted(store, &mut counted, compression_level, &memory);
+    let out =
+        export_tenant_counted(store, &mut counted, compression_level, &memory, catalog);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Export, counted.bytes, started);
     out
 }
@@ -432,6 +461,7 @@ fn export_tenant_counted(
     writer: impl Write,
     compression_level: u32,
     memory: &MemoryFilter,
+    catalog: Option<&verify::QueryCatalog>,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
     // Agent memory, unless asked for (#2242): these nodes are not written, and
     // neither is any relationship with one of them at either end.
@@ -532,6 +562,7 @@ fn export_tenant_counted(
         sources,
         structures: store.structure_registry.list(),
         icons: store.icon_style().cloned(),
+        catalog: catalog.cloned(),
     };
     let header_json = serde_json::to_string(&header)?;
     gz.write_all(header_json.as_bytes())?;
@@ -820,8 +851,20 @@ pub fn export_tenant_encrypted_with_options(
     key: &[u8; encryption::KEY_BYTES],
     opts: &WriteOptions,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_tenant_encrypted_with_options_and_catalog(store, writer, key, opts, None)
+}
+
+/// [`export_tenant_encrypted_with_options`], embedding `catalog` into the
+/// sealed snapshot header when present (#2680).
+pub fn export_tenant_encrypted_with_options_and_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    key: &[u8; encryption::KEY_BYTES],
+    opts: &WriteOptions,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
     let mut enc = encryption::EncryptingWriter::new(writer, key)?;
-    let stats = export_tenant_with_options(store, &mut enc, opts)?;
+    let stats = export_tenant_with_options_and_catalog(store, &mut enc, opts, catalog)?;
     enc.finish()?;
     Ok(stats)
 }
@@ -1099,6 +1142,7 @@ pub fn peek_header(reader: impl Read) -> Result<SnapshotHeader, Box<dyn std::err
         )
         .into());
     }
+    validate_header_catalog_fields(&header)?;
     Ok(header)
 }
 
@@ -1190,9 +1234,185 @@ pub fn relink_queries(
 ) -> Result<SnapshotHeader, Box<dyn std::error::Error>> {
     edit_header(reader, writer, |obj| {
         match &queries {
-            Some(q) => obj.insert("queries".to_string(), serde_json::to_value(q)?),
-            None => obj.remove("queries"),
+            Some(q) => {
+                if obj.get("catalog").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "snapshot header already embeds a `catalog`; clear it with \
+                         `samyama snapshot-catalog <snap> --clear` before linking a sidecar"
+                            .into(),
+                    );
+                }
+                obj.insert("queries".to_string(), serde_json::to_value(q)?);
+            }
+            None => {
+                obj.remove("queries");
+            }
         };
+        Ok(())
+    })
+}
+
+/// Validate that an embedded [`verify::QueryCatalog`] fits within
+/// [`crate::http::queries::MAX_CATALOG_BYTES`] and passes the same shape and
+/// read-only checks as `POST /api/queries/import` (#2680).
+pub fn check_embedded_catalog_limits(
+    catalog: &verify::QueryCatalog,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let bytes = verify::embedded_catalog_bytes(catalog)?;
+    let max = crate::http::queries::MAX_CATALOG_BYTES;
+    if bytes.len() > max {
+        return Err(format!(
+            "embedded catalog is {} bytes; at most {max} bytes are allowed",
+            bytes.len()
+        )
+        .into());
+    }
+    crate::http::queries::parse_catalog(&bytes)?;
+    Ok(bytes)
+}
+
+/// Validate that `header` does not carry both an embedded `catalog` and a
+/// linked `queries` sidecar (#2680), and that any embedded catalog fits within
+/// [`crate::http::queries::MAX_CATALOG_BYTES`].
+pub(crate) fn validate_header_catalog_fields(
+    header: &SnapshotHeader,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if header.queries.is_some() && header.catalog.is_some() {
+        return Err(
+            "snapshot header carries both `catalog` (embedded) and `queries` (linked sidecar); \
+             a snapshot may carry one or the other, not both"
+                .into(),
+        );
+    }
+    if let Some(cat) = &header.catalog {
+        let bytes = verify::embedded_catalog_bytes(cat)?;
+        let max = crate::http::queries::MAX_CATALOG_BYTES;
+        if bytes.len() > max {
+            return Err(format!(
+                "embedded catalog in snapshot header is {} bytes; at most {max} bytes are allowed",
+                bytes.len()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Canonical field declaration order of [`SnapshotHeader`], so [`edit_header`]
+/// emits keys in the exact order `serde_json::to_string(&SnapshotHeader)` does
+/// without re-serializing individual values through lossy reader sanitizers
+/// (such as `IconStyle`'s lenient `Deserialize`).
+const HEADER_KEY_ORDER: &[&str] = &[
+    "format",
+    "version",
+    "tenant",
+    "node_count",
+    "edge_count",
+    "labels",
+    "edge_types",
+    "created_at",
+    "samyama_version",
+    "dropped",
+    "queries",
+    "read_only",
+    "results",
+    "sources",
+    "structures",
+    "icons",
+    "catalog",
+];
+
+/// Serialize an edited header map in [`SnapshotHeader`]'s canonical struct
+/// field order (including nested structs such as [`format::Dropped`]) while
+/// preserving malformed raw `"icons"` payloads (#2029) and any unknown
+/// forward-compatible keys from newer builds (#1154, #2680).
+pub(crate) fn serialize_header_preserving_unknown(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(SnapshotHeader, String), Box<dyn std::error::Error>> {
+    let mut header: SnapshotHeader =
+        serde_json::from_value(serde_json::Value::Object(obj.clone()))?;
+    validate_header_catalog_fields(&header)?;
+
+    // Detect whether `obj["icons"]` had raw unparsed entries that `IconStyle`'s
+    // lenient reader sanitized during `from_value` (so import-time warning
+    // tests and raw header edits pass through untouched).
+    let raw_icons_override = match obj.get("icons") {
+        Some(raw) if !raw.is_null() => {
+            let round_tripped = match &header.icons {
+                Some(ic) => Some(serde_json::to_value(ic)?),
+                None => None,
+            };
+            if round_tripped.as_ref() != Some(raw) {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let saved_icons = if raw_icons_override.is_some() {
+        header.icons.take()
+    } else {
+        None
+    };
+    let mut canonical = serde_json::to_string(&header)?;
+    if saved_icons.is_some() {
+        header.icons = saved_icons;
+    }
+
+    let mut extras = String::new();
+    if let Some(raw_icons) = raw_icons_override {
+        extras.push_str(",\"icons\":");
+        extras.push_str(&serde_json::to_string(raw_icons)?);
+    }
+    for (k, v) in obj {
+        if !HEADER_KEY_ORDER.contains(&k.as_str()) {
+            extras.push(',');
+            extras.push_str(&serde_json::to_string(k)?);
+            extras.push(':');
+            extras.push_str(&serde_json::to_string(v)?);
+        }
+    }
+    if !extras.is_empty() && canonical.ends_with('}') {
+        canonical.pop();
+        canonical.push_str(&extras);
+        canonical.push('}');
+    }
+    Ok((header, canonical))
+}
+
+/// Rewrite a snapshot's header to embed `catalog`, or to remove an embedded
+/// catalog when `None` (#2680).
+///
+/// Refuses an encrypted snapshot, a catalog past
+/// [`crate::http::queries::MAX_CATALOG_BYTES`], a catalog with writing or
+/// non-parameterized entries, and a header that already links a sidecar via
+/// `queries`.
+pub fn embed_catalog(
+    reader: impl Read,
+    writer: impl Write,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<SnapshotHeader, Box<dyn std::error::Error>> {
+    if let Some(cat) = catalog {
+        check_embedded_catalog_limits(cat)?;
+    }
+    edit_header(reader, writer, |obj| {
+        match catalog {
+            Some(cat) => {
+                if obj.get("queries").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "snapshot header already links a `queries` sidecar; unlink it \
+                         before embedding a catalog"
+                            .into(),
+                    );
+                }
+                obj.insert("catalog".to_string(), serde_json::to_value(cat)?);
+            }
+            None => {
+                obj.remove("catalog");
+            }
+        }
         Ok(())
     })
 }
@@ -1236,15 +1456,22 @@ pub fn edit_header(
         return Err(format!("invalid snapshot format: expected \"sgsnap\", got {format}").into());
     }
     edit(&mut obj)?;
-    let header_json = serde_json::to_string(&obj)?;
-    let header: SnapshotHeader = serde_json::from_str(&header_json)?;
+    let (header, header_json) = serialize_header_preserving_unknown(&obj)?;
 
-    let mut gz = GzEncoder::new(writer, Compression::new(DEFAULT_SNAPSHOT_COMPRESSION));
+    // Use the exact same `EXPORT_BUFFER_BYTES` buffer in front of `GzEncoder`
+    // that `export_v2` uses (#314), so adding and then clearing an optional
+    // header field (`snapshot-catalog --clear`) produces a file byte-identical
+    // to the original export (#2680).
+    let mut gz = std::io::BufWriter::with_capacity(
+        EXPORT_BUFFER_BYTES,
+        GzEncoder::new(writer, Compression::new(DEFAULT_SNAPSHOT_COMPRESSION)),
+    );
     gz.write_all(header_json.as_bytes())?;
     gz.write_all(b"\n")?;
     // Reading to the end also checks the gzip trailer, so a truncated source
     // fails here instead of being relinked into a well-formed partial file.
     std::io::copy(&mut src, &mut gz)?;
+    let gz = gz.into_inner().map_err(|e| e.into_error())?;
     gz.finish()?;
     Ok(header)
 }
@@ -1580,6 +1807,7 @@ fn import_tenant_inner(
         )
         .into());
     }
+    validate_header_catalog_fields(&header)?;
     let use_stubs = header.version >= 2;
 
     let mut id_remap: HashMap<u64, NodeId> = HashMap::new();
@@ -3318,6 +3546,7 @@ mod tests {
             sources: Vec::new(),
             structures: Vec::new(),
             icons: None,
+            catalog: None,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();
@@ -3351,6 +3580,7 @@ mod tests {
             sources: Vec::new(),
             structures: Vec::new(),
             icons: None,
+            catalog: None,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();

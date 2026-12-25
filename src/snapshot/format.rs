@@ -33,13 +33,16 @@ pub struct SnapshotHeader {
     pub dropped: Vec<Dropped>,
     /// The query catalog published beside this snapshot (#1154).
     ///
-    /// The catalog is a sidecar, not a section: templates are edited far more
-    /// often than the data changes, and rebuilding a multi-GB artifact to fix
-    /// one Cypher string is not a trade worth making. The digest is what keeps
-    /// the pair honest anyway -- `samyama verify` refuses a catalog whose bytes
-    /// do not match it. Additive: absent means "no catalog is promised", and is
-    /// not written at all, so a snapshot without one is byte-for-byte what it
-    /// was before this field existed.
+    /// Kept as an option for multi-GB snapshots where templates are edited far
+    /// more often than the data changes, and rewriting a large artifact to fix
+    /// one Cypher string is not worth the pass; smaller knowledge graphs can
+    /// embed the catalog directly in [`Self::catalog`] (#2680) instead. A
+    /// snapshot carries either `queries` (sidecar pointer) or `catalog`
+    /// (embedded), never both. The digest keeps the pair honest -- `samyama
+    /// verify` refuses a catalog whose bytes do not match it. Additive: absent
+    /// means "no sidecar catalog is promised", and is not written at all, so a
+    /// snapshot without one is byte-for-byte what it was before this field
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queries: Option<QueriesRef>,
     /// The publisher's promise that this snapshot is served without writes
@@ -77,6 +80,15 @@ pub struct SnapshotHeader {
     /// Additive: a header without it serializes exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icons: Option<crate::snapshot::icons::IconStyle>,
+    /// The graph's query catalog (`samyama.queries/1`, #2680), embedded in the
+    /// header like [`Self::icons`] so a knowledge graph ships as a single file:
+    /// data, style and queries. Mutually exclusive with [`Self::queries`],
+    /// which keeps the separate sidecar option for multi-GB snapshots; capped
+    /// at [`crate::http::queries::MAX_CATALOG_BYTES`] (8 MiB). Additive: absent
+    /// when no catalog is embedded, so a header without it serializes
+    /// byte-for-byte as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<crate::snapshot::verify::QueryCatalog>,
 }
 
 /// Where a snapshot's sidecar -- its query catalog (#1154) or its materialized
