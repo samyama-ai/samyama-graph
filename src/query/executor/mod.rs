@@ -105,6 +105,7 @@ pub mod logical_plan;
 pub mod temporal;
 pub mod operator;
 pub mod budget;
+pub mod memory_budget;
 pub mod profile;
 pub mod operator_trace;
 mod plan_json;
@@ -253,6 +254,7 @@ pub struct QueryExecutor<'a> {
     /// Counts, and optionally caps, the rows every operator produces. See
     /// `with_work_meter`.
     work_meter: Option<std::sync::Arc<budget::WorkMeter>>,
+    memory_budget: usize,
 }
 
 impl<'a> QueryExecutor<'a> {
@@ -267,6 +269,7 @@ impl<'a> QueryExecutor<'a> {
             plan_hash: false,
             step_trace: false,
             work_meter: None,
+            memory_budget: 0,
         }
     }
 
@@ -281,6 +284,7 @@ impl<'a> QueryExecutor<'a> {
             plan_hash: false,
             step_trace: false,
             work_meter: None,
+            memory_budget: 0,
         }
     }
 
@@ -295,6 +299,11 @@ impl<'a> QueryExecutor<'a> {
     /// its work at build time and is run against a multiple of it.
     pub fn with_work_meter(mut self, meter: std::sync::Arc<budget::WorkMeter>) -> Self {
         self.work_meter = Some(meter);
+        self
+    }
+
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = bytes;
         self
     }
 
@@ -477,10 +486,25 @@ impl<'a> QueryExecutor<'a> {
     }
 
     pub fn execute(&self, query: &Query) -> ExecutionResult<RecordBatch> {
+        let _mem_scope =
+            memory_budget::MemoryScope::enter(self.memory_budget, None, 0, self.deadline)?;
+        let mut result_slot = memory_budget::MemorySlot::new("ResultCollector");
+        let track = result_slot.is_active();
+        let mut result_heap = 0usize;
         let mut records = Vec::new();
         let (columns, plan_hash) =
             self.execute_each(query, COLLECT_BATCH_ROWS, &mut |_, mut rows| {
+                if track {
+                    for r in &rows {
+                        result_heap = result_heap.saturating_add(r.approx_heap_bytes());
+                    }
+                }
                 records.append(&mut rows);
+                if track {
+                    result_slot.set_bytes(
+                        records.capacity() * std::mem::size_of::<Record>() + result_heap,
+                    )?;
+                }
                 Ok(())
             })?;
         Ok(RecordBatch { records, columns, plan_hash })
@@ -519,6 +543,8 @@ impl<'a> QueryExecutor<'a> {
         // "now" is fixed for the whole statement, so two `datetime()` calls in
         // one query return the same instant (#793). The guard clears it on the
         // way out, including on an early return.
+        let _mem_scope =
+            memory_budget::MemoryScope::enter(self.memory_budget, None, 0, self.deadline)?;
         let _clock = crate::query::executor::operator::statement_clock::begin();
         crate::query::executor::operator::notifications::begin();
         // Substitute parameters if any
@@ -789,9 +815,22 @@ impl<'a> QueryExecutor<'a> {
     }
 
     fn execute_plan(&self, plan: ExecutionPlan) -> ExecutionResult<RecordBatch> {
+        let mut result_slot = memory_budget::MemorySlot::new("ResultCollector");
+        let track = result_slot.is_active();
+        let mut result_heap = 0usize;
         let mut records = Vec::new();
         let columns = self.execute_plan_into(plan, COLLECT_BATCH_ROWS, &mut |_, mut rows| {
+            if track {
+                for r in &rows {
+                    result_heap = result_heap.saturating_add(r.approx_heap_bytes());
+                }
+            }
             records.append(&mut rows);
+            if track {
+                result_slot.set_bytes(
+                    records.capacity() * std::mem::size_of::<Record>() + result_heap,
+                )?;
+            }
             Ok(())
         })?;
         Ok(RecordBatch { records, columns, plan_hash: None })
@@ -879,6 +918,7 @@ pub struct MutQueryExecutor<'a> {
     /// See `QueryExecutor::with_deadline`. Writes had none, so a runaway
     /// `MATCH … SET` ran unbounded (#1593).
     deadline: Option<std::time::Instant>,
+    memory_budget: usize,
 }
 
 impl<'a> MutQueryExecutor<'a> {
@@ -893,6 +933,7 @@ impl<'a> MutQueryExecutor<'a> {
             plan_hash: false,
             step_trace: false,
             deadline: None,
+            memory_budget: 0,
         }
     }
 
@@ -902,6 +943,11 @@ impl<'a> MutQueryExecutor<'a> {
     /// `QueryEngine` runs every write in, does (#1593).
     pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = bytes;
         self
     }
 
@@ -942,6 +988,8 @@ impl<'a> MutQueryExecutor<'a> {
     /// For CREATE queries, nodes/edges are created in the graph store
     pub fn execute(&mut self, query: &Query) -> ExecutionResult<RecordBatch> {
         // See the read-only executor above: one clock per statement (#793).
+        let _mem_scope =
+            memory_budget::MemoryScope::enter(self.memory_budget, None, 0, self.deadline)?;
         let _clock = crate::query::executor::operator::statement_clock::begin();
         crate::query::executor::operator::notifications::begin();
         // Substitute parameters if any

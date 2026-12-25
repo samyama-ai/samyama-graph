@@ -45,10 +45,26 @@ impl CartesianProductOperator {
             return Ok(());
         }
         let mut count = 0u64;
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("CartesianProduct");
+        let track = slot.is_active();
+        let mut heap = 0usize;
         while let Some(record) = self.left.next(store)? {
+            if track {
+                heap = heap.saturating_add(record.approx_heap_bytes());
+            }
             self.left_records.push(record);
             count += 1;
+            if track && (count & 1023) == 0 {
+                slot.set_bytes(
+                    self.left_records.capacity() * std::mem::size_of::<Record>() + heap,
+                )?;
+            }
             if count % 10000 == 0 { check_deadline()?; }
+        }
+        if track {
+            slot.set_bytes(
+                self.left_records.capacity() * std::mem::size_of::<Record>() + heap,
+            )?;
         }
         self.left_materialized = true;
         Ok(())
@@ -292,21 +308,50 @@ impl JoinOperator {
         }
 
         // Materialize left into a hash map (with periodic timeout check)
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("HashJoin");
+        let track = slot.is_active();
+        let mut heap = 0usize;
+        let mut left_rows = 0usize;
         let mut count = 0u64;
         while let Some(record) = self.left.next(store)? {
             if let Some(key) = self.hash_key(&record, false, store)? {
+                if track {
+                    heap = heap.saturating_add(record.approx_heap_bytes());
+                    left_rows += 1;
+                }
                 self.left_records.entry(key).or_default().push(record);
             }
             count += 1;
+            if track && (count & 1023) == 0 {
+                let held = left_rows * std::mem::size_of::<Record>()
+                    + self.left_records.capacity() * 64
+                    + heap;
+                slot.set_bytes(held)?;
+            }
             if count % 10000 == 0 { check_deadline()?; }
         }
 
         // Materialize right into a list
         count = 0;
         while let Some(record) = self.right.next(store)? {
+            if track {
+                heap = heap.saturating_add(record.approx_heap_bytes());
+            }
             self.right_records.push(record);
             count += 1;
+            if track && (count & 1023) == 0 {
+                let held = (left_rows + self.right_records.capacity()) * std::mem::size_of::<Record>()
+                    + self.left_records.capacity() * 64
+                    + heap;
+                slot.set_bytes(held)?;
+            }
             if count % 10000 == 0 { check_deadline()?; }
+        }
+        if track {
+            let held = (left_rows + self.right_records.capacity()) * std::mem::size_of::<Record>()
+                + self.left_records.capacity() * 64
+                + heap;
+            slot.set_bytes(held)?;
         }
 
         self.materialized = true;
@@ -553,10 +598,22 @@ impl LeftOuterJoinOperator {
         }
 
         // Materialize left as flat list (with timeout check)
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("LeftOuterJoin");
+        let track = slot.is_active();
+        let mut heap = 0usize;
+        let mut right_rows = 0usize;
         let mut count = 0u64;
         while let Some(record) = self.left.next(store)? {
+            if track {
+                heap = heap.saturating_add(record.approx_heap_bytes());
+            }
             self.left_records.push(record);
             count += 1;
+            if track && (count & 1023) == 0 {
+                slot.set_bytes(
+                    self.left_records.capacity() * std::mem::size_of::<Record>() + heap,
+                )?;
+            }
             if count % 10000 == 0 { check_deadline()?; }
         }
 
@@ -564,10 +621,26 @@ impl LeftOuterJoinOperator {
         count = 0;
         while let Some(record) = self.right.next(store)? {
             if let Some(val) = JoinOperator::key_of(&record, &self.join_vars) {
+                if track {
+                    heap = heap.saturating_add(record.approx_heap_bytes());
+                    right_rows += 1;
+                }
                 self.right_hash.entry(val.clone()).or_default().push(record);
             }
             count += 1;
+            if track && (count & 1023) == 0 {
+                let held = (self.left_records.capacity() + right_rows) * std::mem::size_of::<Record>()
+                    + self.right_hash.capacity() * 64
+                    + heap;
+                slot.set_bytes(held)?;
+            }
             if count % 10000 == 0 { check_deadline()?; }
+        }
+        if track {
+            let held = (self.left_records.capacity() + right_rows) * std::mem::size_of::<Record>()
+                + self.right_hash.capacity() * 64
+                + heap;
+            slot.set_bytes(held)?;
         }
 
         self.materialized = true;

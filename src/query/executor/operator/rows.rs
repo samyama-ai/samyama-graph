@@ -66,8 +66,24 @@ impl PhysicalOperator for EagerOperator {
 
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if !self.drained {
+            let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Eager");
+            let track = slot.is_active();
+            let mut heap = 0usize;
             while let Some(r) = self.input.next(store)? {
+                if track {
+                    heap = heap.saturating_add(r.approx_heap_bytes());
+                }
                 self.buffered.push(r);
+                if track && (self.buffered.len() & 1023) == 0 {
+                    slot.set_bytes(
+                        self.buffered.capacity() * std::mem::size_of::<Record>() + heap,
+                    )?;
+                }
+            }
+            if track {
+                slot.set_bytes(
+                    self.buffered.capacity() * std::mem::size_of::<Record>() + heap,
+                )?;
             }
             self.drained = true;
         }
@@ -356,12 +372,15 @@ pub struct SortOperator {
     sorted_upto: usize,
     /// Most bytes buffered, once PROFILE asks for it (#2078).
     peak_bytes: Option<usize>,
+    /// Live memory reservation slot while `self.records` holds sorted rows (#2276).
+    mem_slot: crate::query::executor::memory_budget::MemorySlot,
 }
 
 impl SortOperator {
     pub fn new(input: OperatorBox, sort_items: Vec<(Expression, bool)>) -> Self {
         Self {
             peak_bytes: None,
+            mem_slot: crate::query::executor::memory_budget::MemorySlot::new("Sort"),
             input,
             sort_items,
             records: Vec::new(),
@@ -835,6 +854,8 @@ impl PhysicalOperator for SortOperator {
         }
 
         if self.current >= self.records.len() {
+            self.records = Vec::new();
+            self.mem_slot.clear();
             return Ok(None);
         }
 
@@ -843,6 +864,10 @@ impl PhysicalOperator for SortOperator {
         // every string the row carried (#750).
         let record = std::mem::take(&mut self.records[self.current]);
         self.current += 1;
+        if self.current >= self.records.len() {
+            self.records = Vec::new();
+            self.mem_slot.clear();
+        }
         Ok(Some(record))
     }
 
@@ -870,6 +895,8 @@ impl PhysicalOperator for SortOperator {
         }
 
         if self.current >= self.records.len() {
+            self.records = Vec::new();
+            self.mem_slot.clear();
             return Ok(None);
         }
 
@@ -878,6 +905,10 @@ impl PhysicalOperator for SortOperator {
         // every string the row carried (#750).
         let record = std::mem::take(&mut self.records[self.current]);
         self.current += 1;
+        if self.current >= self.records.len() {
+            self.records = Vec::new();
+            self.mem_slot.clear();
+        }
         Ok(Some(record))
     }
 
@@ -888,6 +919,8 @@ impl PhysicalOperator for SortOperator {
         }
 
         if self.current >= self.records.len() {
+            self.records = Vec::new();
+            self.mem_slot.clear();
             return Ok(None);
         }
 
@@ -897,6 +930,10 @@ impl PhysicalOperator for SortOperator {
         let end = (self.current + batch_size).min(self.records.len());
         let batch: Vec<Record> = self.records[self.current..end].iter_mut().map(std::mem::take).collect();
         self.current = end;
+        if self.current >= self.records.len() {
+            self.records = Vec::new();
+            self.mem_slot.clear();
+        }
 
         Ok(Some(RecordBatch { records: batch, columns: Vec::new(), plan_hash: None }))
     }
@@ -904,6 +941,7 @@ impl PhysicalOperator for SortOperator {
     fn reset(&mut self) {
         self.input.reset();
         self.records.clear();
+        self.mem_slot.clear();
         self.current = 0;
         self.sorted_upto = 0;
         self.executed = false;
@@ -980,6 +1018,11 @@ impl SortOperator {
         // (#750) a pair was ~130 bytes: LDBC IC9 fully sorts ~467k rows (its
         // LIMIT sits above a DISTINCT), and its sort went 131 -> 200 ms.
         if bound.is_none() {
+            self.mem_slot = crate::query::executor::memory_budget::MemorySlot::new("Sort");
+            let track = self.mem_slot.is_active();
+            let mut rows_heap = 0usize;
+            let mut keys_heap = 0usize;
+            let key_slot_bytes = std::mem::size_of::<SortKey<'static>>();
             let mut keys: Vec<SortKey<'_>> = Vec::new();
             let mut rows: Vec<Record> = Vec::new();
             while let Some(batch) = self.input.next_batch(store, batch_size)? {
@@ -989,13 +1032,39 @@ impl SortOperator {
                 let mut known = known_values(&mut self.input, batch.records.len());
                 for record in batch.records {
                     let k = retained_key.zip(known.next().flatten());
-                    keys.push(Self::key_of_cached(&mut readers, &self.sort_items, &record, store, k)?);
+                    let sk = Self::key_of_cached(&mut readers, &self.sort_items, &record, store, k)?;
+                    if track {
+                        rows_heap = rows_heap.saturating_add(record.approx_heap_bytes());
+                        for part in sk.as_slice() {
+                            if let KeyPart::Value(v) = part {
+                                keys_heap = keys_heap.saturating_add(v.approx_heap_bytes());
+                            }
+                        }
+                    }
+                    keys.push(sk);
                     rows.push(record);
+                }
+                if track {
+                    let held = rows.capacity() * std::mem::size_of::<Record>()
+                        + rows_heap
+                        + keys.capacity() * key_slot_bytes
+                        + keys_heap;
+                    self.mem_slot.set_bytes(held)?;
                 }
             }
             // Once more before ordering: the sort and the reordered copy of the
             // rows are the last allocations of this operator.
             check_deadline()?;
+            if track {
+                let scratch = keys.len()
+                    * (std::mem::size_of::<([&str; 2], u32)>() + std::mem::size_of::<u32>());
+                let held = rows.capacity() * std::mem::size_of::<Record>()
+                    + rows_heap
+                    + keys.capacity() * key_slot_bytes
+                    + keys_heap
+                    + scratch;
+                self.mem_slot.set_bytes(held)?;
+            }
             let sort_items = &self.sort_items;
             // With an early-stopping consumer above -- `DISTINCT ... ORDER BY ...
             // LIMIT k`, whose limit cannot pass the Distinct (#522) -- order only
@@ -1035,7 +1104,16 @@ impl SortOperator {
                     order
                 }
             };
+            // Drop `keys` before allocating `self.records` so the two buffers never overlap.
+            drop(keys);
             self.records = order.iter().map(|&i| std::mem::take(&mut rows[i as usize])).collect();
+            drop(rows);
+            drop(order);
+            if track {
+                self.mem_slot.set_bytes(
+                    self.records.capacity() * std::mem::size_of::<Record>() + rows_heap,
+                )?;
+            }
             self.sorted_upto = head.unwrap_or(self.records.len());
             self.executed = true;
             return Ok(());
@@ -1050,6 +1128,9 @@ impl SortOperator {
         let (Some(k), Some(trim_at)) = (bound, trim_at) else {
             unreachable!("the unbounded sort returned above")
         };
+        self.mem_slot = crate::query::executor::memory_budget::MemorySlot::new("Sort");
+        let track = self.mem_slot.is_active();
+        let entry_slot_bytes = std::mem::size_of::<(SortKey<'static>, usize, Record)>();
         let pull = trim_at.min(batch_size);
         let mut keyed: Vec<(SortKey<'_>, usize, Record)> = Vec::new();
         let mut seq = 0usize;
@@ -1067,6 +1148,11 @@ impl SortOperator {
                     Self::trim_to(&mut keyed, k, &self.sort_items);
                 }
             }
+            if track {
+                let heap: usize = keyed.iter().map(|(_, _, r)| r.approx_heap_bytes()).sum();
+                self.mem_slot
+                    .set_bytes(keyed.capacity() * entry_slot_bytes + heap)?;
+            }
         }
         Self::trim_to(&mut keyed, k, &self.sort_items);
 
@@ -1075,6 +1161,11 @@ impl SortOperator {
         keyed.sort_unstable_by(|a, b| Self::cmp_ranked(a, b, sort_items));
 
         self.records = keyed.into_iter().map(|(_, _, record)| record).collect();
+        if track {
+            let heap: usize = self.records.iter().map(Record::approx_heap_bytes).sum();
+            self.mem_slot
+                .set_bytes(self.records.capacity() * std::mem::size_of::<Record>() + heap)?;
+        }
         self.sorted_upto = self.records.len();
         self.executed = true;
         Ok(())
@@ -1138,6 +1229,8 @@ impl SortOperator {
 pub struct DistinctOperator {
     input: OperatorBox,
     seen: HashSet<Vec<(std::sync::Arc<str>, Value)>>,
+    seen_heap: usize,
+    mem_slot: crate::query::executor::memory_budget::MemorySlot,
 }
 
 impl DistinctOperator {
@@ -1146,6 +1239,8 @@ impl DistinctOperator {
         Self {
             input,
             seen: HashSet::new(),
+            seen_heap: 0,
+            mem_slot: crate::query::executor::memory_budget::MemorySlot::new("Distinct"),
         }
     }
 
@@ -1168,8 +1263,27 @@ impl PhysicalOperator for DistinctOperator {
     }
 
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
+        if self.seen.is_empty() {
+            self.mem_slot = crate::query::executor::memory_budget::MemorySlot::new("Distinct");
+        }
+        let track = self.mem_slot.is_active();
         while let Some(record) = self.input.next(store)? {
-            if self.seen.insert(Self::key(&record)) {
+            let key = Self::key(&record);
+            let key_bytes = if track {
+                key.capacity() * std::mem::size_of::<(std::sync::Arc<str>, Value)>()
+                    + key.iter().map(|(k, v)| k.len() + v.approx_heap_bytes()).sum::<usize>()
+            } else {
+                0
+            };
+            if self.seen.insert(key) {
+                if track {
+                    self.seen_heap = self.seen_heap.saturating_add(key_bytes);
+                    if (self.seen.len() & 511) == 0 {
+                        let table = self.seen.capacity()
+                            * std::mem::size_of::<Vec<(std::sync::Arc<str>, Value)>>();
+                        self.mem_slot.set_bytes(table + self.seen_heap)?;
+                    }
+                }
                 return Ok(Some(record));
             }
         }
@@ -1202,6 +1316,8 @@ impl PhysicalOperator for DistinctOperator {
 
     fn reset(&mut self) {
         self.seen.clear();
+        self.seen_heap = 0;
+        self.mem_slot.clear();
         self.input.reset();
     }
 
@@ -1701,9 +1817,12 @@ impl WithBarrierOperator {
     }
 
     fn execute_all(&mut self, store: &GraphStore) -> ExecutionResult<()> {
+        let mut with_slot = crate::query::executor::memory_budget::MemorySlot::new("WithBarrier");
+        let track = with_slot.is_active();
         let mut output_records = if self.has_aggregation {
             // Aggregation path: group by non-aggregate items
             let mut groups: HashMap<Vec<Value>, Vec<AggregatorState>> = HashMap::new();
+            let mut agg_heap = 0usize;
 
             while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
                 check_deadline()?;
@@ -1730,8 +1849,15 @@ impl WithBarrierOperator {
                                 .set_percentile(&Self::evaluate_expression(p, &record, store)?)?;
                         }
                         let val = Self::evaluate_expression(&agg.expr, &record, store)?;
+                        if track {
+                            agg_heap = agg_heap.saturating_add(val.approx_heap_bytes() + 24);
+                        }
                         states[i].update(&val);
                     }
+                }
+                if track {
+                    let table = groups.capacity() * 96;
+                    with_slot.set_bytes(table + agg_heap)?;
                 }
             }
             // No grouping keys means one group -- the whole input -- even when
@@ -1789,6 +1915,7 @@ impl WithBarrierOperator {
             };
 
             let mut records = Vec::new();
+            let mut rows_heap = 0usize;
             'outer: while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
                 check_deadline()?;
                 for record in batch.records {
@@ -1798,12 +1925,19 @@ impl WithBarrierOperator {
                         new_record.bind(alias.clone(), value);
                     }
                     self.carry_sort_scope(&record, &mut new_record);
+                    if track {
+                        rows_heap = rows_heap.saturating_add(new_record.approx_heap_bytes());
+                    }
                     records.push(new_record);
                     if let Some(c) = cap {
                         if records.len() >= c {
                             break 'outer;
                         }
                     }
+                }
+                if track {
+                    with_slot
+                        .set_bytes(records.capacity() * std::mem::size_of::<Record>() + rows_heap)?;
                 }
             }
             records

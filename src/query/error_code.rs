@@ -86,6 +86,10 @@ pub const PLANNING: &str = "Samyama.ClientError.Statement.PlanningFailed";
 /// branch on it and retry with a narrower pattern.
 pub const ROW_BUDGET_EXCEEDED: &str = "Samyama.ClientError.Statement.RowBudgetExceeded";
 
+/// A query refused because its intermediate or result buffers exceeded the
+/// configured per-query memory budget or server-wide in-flight query memory cap (#2276).
+pub const MEMORY_BUDGET_EXCEEDED: &str = "Samyama.ClientError.Statement.MemoryBudgetExceeded";
+
 /// A catalog template refused because a call's parameters made it do more work
 /// than the template is allowed (#1156).
 ///
