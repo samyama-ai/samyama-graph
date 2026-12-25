@@ -478,6 +478,16 @@ impl QueryEngine {
         Ok(self.cached_parse(query_str)?.is_write())
     }
 
+    /// Does the statement write more than graph data: a schema change, or a
+    /// procedure that writes ([`ast::Query::writes_beyond_data`])? Such a
+    /// write is not undone by a checkpoint's `rollback_to`.
+    pub fn statement_writes_beyond_data(
+        &self,
+        query_str: &str,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(self.cached_parse(query_str)?.writes_beyond_data())
+    }
+
     /// Parse and execute a read-only Cypher query (MATCH, RETURN, etc.)
     pub fn execute(
         &self,

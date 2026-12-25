@@ -327,6 +327,7 @@ class SamyamaEnv:
         seed: int = 0,
         turn_timeout_ms: int | None = None,
         max_steps: int | None = None,
+        schema_budget: int | None = None,
     ) -> None:
         """Open a snapshot and a JSON-lines tasks file.
 
@@ -336,21 +337,25 @@ class SamyamaEnv:
         ...
     def reset(self, task_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """`(observation, info)`. The observation has `task_id`, `prompt` and
-        `schema`; info has `snapshot_sha256` and `restores`. An unknown
-        `task_id` raises `KeyError`."""
+        `schema`; info has `snapshot_sha256`, `rollbacks` (resets that rolled
+        the last episode back) and `restores` (resets that re-imported the
+        snapshot). An unknown `task_id` raises `KeyError`."""
         ...
     def step(
         self, action: str | dict[str, Any]
     ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         """`(observation, reward, terminated, truncated, info)`.
 
-        `action` is a Cypher string, `{"query": "..."}` or `{"answer": [...]}`.
+        `action` is a Cypher string, `{"query": "..."}`, `{"answer": [...]}`
+        or `{"cited_answer": [{"value": ..., "node": id}, ...]}`.
         The observation's `kind` is `rows` (with `columns` and `rows`),
-        `error` (with `message`) or `done`.
+        `error` (with `message` and the error's `code`) or `done`. `info`
+        carries `latency_ms`, `observation_tokens` and `episode_tokens`.
         """
         ...
     def verify(self, prediction: list[Any]) -> dict[str, Any]:
-        """Score `prediction` without ending the episode."""
+        """Score `prediction` without ending the episode. A list of
+        `{"value": ..., "node": id}` dicts is scored as a cited answer."""
         ...
     @property
     def trajectory(self) -> list[dict[str, Any]]:
@@ -364,4 +369,6 @@ class SamyamaEnv:
     def seed(self) -> int: ...
     @property
     def restores(self) -> int: ...
+    @property
+    def rollbacks(self) -> int: ...
     def __repr__(self) -> str: ...

@@ -254,3 +254,50 @@ fn query_default_is_an_empty_read() {
     assert!(!q.is_write());
     assert_eq!(q.write_clause(), None);
 }
+
+#[test]
+fn writes_beyond_data_separates_schema_and_procedure_writes_from_data_writes() {
+    for data in [
+        "CREATE (:A {x: 1})",
+        "MATCH (n) SET n.x = 1, n:B",
+        "MATCH (n) REMOVE n.x",
+        "MATCH (n) DETACH DELETE n",
+        "MERGE (a:A {x: 1})-[:R]->(b:B)",
+        "MATCH (n) RETURN n",
+    ] {
+        let q = parse_query(data).unwrap();
+        assert!(!q.writes_beyond_data(), "{data}");
+        assert!(!q.is_schema_change(), "{data}");
+    }
+    for schema in [
+        "CREATE INDEX ON :A(x)",
+        "CREATE CONSTRAINT ON (a:A) ASSERT a.x IS UNIQUE",
+        "CREATE VECTOR INDEX v FOR (d:Doc) ON (d.emb) OPTIONS {dimensions: 4}",
+        "CREATE FULLTEXT INDEX t FOR (d:Doc) ON (d.body)",
+    ] {
+        let q = parse_query(schema).unwrap();
+        assert!(q.is_schema_change(), "{schema}");
+        assert!(q.writes_beyond_data(), "{schema}");
+        // The split did not change what counts as a write.
+        assert!(q.is_write(), "{schema}");
+    }    // A procedure that writes is beyond data without being a schema change:
+    // what it writes is not something a caller can see in the statement.
+    let call = parse_query("CALL algo.pageRank({graph: 'social', writeProperty: 'rank'})").unwrap();
+    assert!(call.is_write() && call.writes_beyond_data() && !call.is_schema_change());
+}
+
+#[test]
+fn every_schema_field_is_both_a_write_and_beyond_data() {
+    let mut q = Query::new();
+    assert!(!q.writes_beyond_data());
+    q.drop_structure_index = Some("s".into());
+    assert!(q.is_schema_change() && q.writes_beyond_data() && q.is_write());
+
+    // Reached through a UNION branch and a CALL subquery too.
+    let mut outer = Query::new();
+    outer.union_queries.push((q.clone(), false));
+    assert!(outer.writes_beyond_data());
+    let mut outer = Query::new();
+    outer.call_subquery = Some(Box::new(q));
+    assert!(outer.writes_beyond_data());
+}

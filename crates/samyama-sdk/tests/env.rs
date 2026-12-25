@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use samyama_sdk::env::{
-    parse_tasks, parse_trace, Action, AnswerKey, EnvError, Observation, Postcondition, SamyamaEnv,
-    Task, TraceEpisode,
+    parse_tasks, parse_trace, Action, AnswerKey, Citation, EnvError, Observation, Postcondition,
+    SamyamaEnv, Task, TraceEpisode,
 };
 use samyama_sdk::{GraphStore, QueryEngine};
 use serde_json::{json, Value};
@@ -37,6 +37,7 @@ fn read_task(id: &str, oracle: &str) -> Task {
         answer: Some(AnswerKey::Oracle(oracle.into())),
         postconditions: vec![],
         max_steps: None,
+        cite: false,
     }
 }
 
@@ -57,6 +58,7 @@ fn deactivate() -> Task {
             expect: vec![vec![json!(false)]],
         }],
         max_steps: None,
+        cite: false,
     }
 }
 
@@ -187,7 +189,7 @@ fn a_failed_statement_is_an_observation_and_changes_nothing() {
         ))
         .unwrap();
     match &half.observation {
-        Observation::Error { message } => {
+        Observation::Error { message, .. } => {
             assert!(message.contains("Division by zero"), "{message}")
         }
         other => panic!("{other:?}"),
@@ -320,7 +322,7 @@ fn a_statement_over_its_time_budget_is_stopped() {
         ))
         .unwrap();
     match r.observation {
-        Observation::Error { message } => {
+        Observation::Error { message, .. } => {
             assert!(message.to_lowercase().contains("time"), "{message}")
         }
         other => panic!("a 4M-row statement finished inside 1 ms: {other:?}"),
@@ -442,7 +444,7 @@ fn a_recorded_episode_replays_to_the_reward_it_earned() {
     }
     // The write was undone before the next replay, so replaying it twice works.
     assert_eq!(again.replay(&parsed[1].1).unwrap().reward, Some(1.0));
-    assert_eq!(again.restores(), 1);
+    assert_eq!((again.rollbacks(), again.restores()), (1, 0));
 }
 
 #[test]
@@ -508,4 +510,440 @@ fn a_replay_refuses_another_snapshot_an_unknown_task_and_actions_after_the_end()
 
     let err = parse_trace("{\"task_id\": \"x\"}\n").unwrap_err();
     assert!(err.starts_with("trace line 1:"), "{err}");
+}
+
+// -- reset by rollback (#2095, `rollback_to` from #2093) ---------------------
+
+/// Everything a query can see of the graph's data, in a fixed order.
+fn dump(e: &mut SamyamaEnv) -> (Value, Value) {
+    let nodes = e
+        .step(q(
+            "MATCH (n) RETURN id(n), labels(n), properties(n) ORDER BY id(n)",
+        ))
+        .unwrap();
+    let edges = e
+        .step(q(
+            "MATCH (a)-[r]->(b) RETURN id(r), id(a), type(r), id(b), properties(r) ORDER BY id(r)",
+        ))
+        .unwrap();
+    (
+        json!(rows(&nodes.observation)),
+        json!(rows(&edges.observation)),
+    )
+}
+
+/// What a query can see of the catalog.
+fn catalog_seen(e: &mut SamyamaEnv) -> Value {
+    json!([
+        "CALL db.labels()",
+        "CALL db.relationshipTypes()",
+        "SHOW INDEXES",
+        "SHOW CONSTRAINTS"
+    ]
+    .iter()
+    .map(|c| rows(&e.step(q(c)).unwrap().observation))
+    .collect::<Vec<_>>())
+}
+
+fn probe_env() -> SamyamaEnv {
+    env(vec![knows(), deactivate()], 3).with_max_steps(1000)
+}
+
+#[test]
+fn a_hundred_data_only_episodes_are_each_undone_by_rollback_without_a_reimport() {
+    let mut e = probe_env();
+    e.reset(Some("knows")).unwrap();
+    let pristine = (dump(&mut e), catalog_seen(&mut e));
+    let schema = e.reset(Some("knows")).unwrap().schema;
+    for i in 0..100 {
+        let obs = e.reset(None).unwrap();
+        assert_eq!(obs.schema, schema, "episode {i}");
+        assert_eq!(
+            (dump(&mut e), catalog_seen(&mut e)),
+            pristine,
+            "episode {i} began with leftovers"
+        );
+        // Every kind of data write, on labels and types the snapshot has.
+        for w in [
+            "MATCH (p:Person {name: 'Bob'}) SET p.active = false, p.note = 'x'",
+            "MATCH (p:Person {name: 'Carol'}) DETACH DELETE p",
+            "MATCH (p:Person {name: 'Alice'}) REMOVE p.active",
+            "MATCH (a:Person {name: 'Dan'}), (b:Person {name: 'Alice'}) CREATE (a)-[:KNOWS {since: 1}]->(b)",
+            "CREATE (:Person {name: 'Eve'})",
+            "MATCH (p:Person {name: 'Dan'}) SET p:Person",
+        ] {
+            let r = e.step(q(&format!("{w} // {i}"))).unwrap();
+            assert!(
+                matches!(r.observation, Observation::Rows { .. }),
+                "{w}: {:?}",
+                r.observation
+            );
+        }
+        e.step(answer(&["Bob", "Carol"])).unwrap();
+    }
+    e.reset(None).unwrap();
+    assert_eq!((dump(&mut e), catalog_seen(&mut e)), pristine);
+    assert_eq!(
+        e.restores(),
+        0,
+        "a data-only episode re-imported the snapshot"
+    );
+    assert_eq!(e.rollbacks(), 100, "one per writing episode");
+}
+
+#[test]
+fn what_a_rollback_cannot_undo_is_undone_by_a_reimport() {
+    for (what, statement) in [
+        ("a new label", "CREATE (:Junk {n: 1})"),
+        (
+            "a new relationship type",
+            "MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Dan'}) CREATE (a)-[:HATES]->(b)",
+        ),
+        ("an index", "CREATE INDEX ON :Person(name)"),
+        (
+            "a constraint",
+            "CREATE CONSTRAINT ON (p:Person) ASSERT p.name IS UNIQUE",
+        ),
+        // Not in `SHOW INDEXES`: only the statement check sees it.
+        (
+            "a full-text index",
+            "CREATE FULLTEXT INDEX people FOR (p:Person) ON (p.name)",
+        ),
+    ] {
+        let mut e = probe_env();
+        e.reset(Some("knows")).unwrap();
+        let pristine = (dump(&mut e), catalog_seen(&mut e));
+        e.reset(Some("knows")).unwrap();
+        let r = e.step(q(statement)).unwrap();
+        assert!(
+            !matches!(r.observation, Observation::Error { .. }),
+            "{what}: {:?}",
+            r.observation
+        );
+        e.reset(Some("knows")).unwrap();
+        assert_eq!((e.rollbacks(), e.restores()), (0, 1), "{what}");
+        assert_eq!(
+            (dump(&mut e), catalog_seen(&mut e)),
+            pristine,
+            "{what} leaked into the next episode"
+        );
+        // The re-imported store has a checkpoint of its own: the next data
+        // write is undone by rollback again.
+        e.step(q("MATCH (p:Person {name: 'Bob'}) SET p.active = false"))
+            .unwrap();
+        e.reset(Some("knows")).unwrap();
+        assert_eq!((e.rollbacks(), e.restores()), (1, 1), "{what}");
+        assert_eq!((dump(&mut e), catalog_seen(&mut e)), pristine, "{what}");
+    }
+}
+
+#[test]
+fn a_constraint_from_one_episode_cannot_refuse_the_next_ones_write() {
+    let mut e = probe_env();
+    e.reset(Some("knows")).unwrap();
+    e.step(q("CREATE CONSTRAINT ON (p:Person) ASSERT p.name IS UNIQUE"))
+        .unwrap();
+    e.reset(Some("knows")).unwrap();
+    let r = e.step(q("CREATE (:Person {name: 'Alice'})")).unwrap();
+    assert!(
+        matches!(r.observation, Observation::Rows { .. }),
+        "{:?}",
+        r.observation
+    );
+}
+
+#[test]
+fn a_failed_write_is_still_undone_by_the_next_reset() {
+    let mut e = probe_env();
+    e.reset(Some("knows")).unwrap();
+    let pristine = dump(&mut e);
+    e.reset(Some("knows")).unwrap();
+    // Fails part-way: the CREATE runs, then the division fails.
+    let r = e
+        .step(q(
+            "CREATE (:Person {name: 'Zed'}) WITH 1 AS one RETURN 1 / 0",
+        ))
+        .unwrap();
+    assert!(!r.info.wrote);
+    e.reset(Some("knows")).unwrap();
+    assert_eq!(dump(&mut e), pristine);
+    assert_eq!(e.restores(), 0);
+}
+
+// -- AI-05 schema, AI-06 errors, AI-15 tokens, AI-08 citations (#2095) -------
+
+#[test]
+fn reset_hands_out_the_token_budgeted_schema_and_says_whether_it_is_whole() {
+    let mut e = env(vec![knows()], 1);
+    let obs = e.reset(None).unwrap();
+    assert!(
+        obs.schema.starts_with("graph: 4 nodes, 3 edges"),
+        "{}",
+        obs.schema
+    );
+    assert!(
+        obs.schema.contains("(:Person)-[:KNOWS]->(:Person) 3"),
+        "{}",
+        obs.schema
+    );
+    assert!(obs.schema_complete);
+    assert_eq!(obs.schema_tokens, obs.schema.len().div_ceil(4));
+
+    // The same graph is described the same way by another environment.
+    let snap = snapshot();
+    let a = SamyamaEnv::new(snap.clone(), vec![knows()], 1)
+        .unwrap()
+        .reset(None)
+        .unwrap();
+    let b = SamyamaEnv::new(snap, vec![knows()], 2)
+        .unwrap()
+        .reset(None)
+        .unwrap();
+    assert_eq!(a.schema, b.schema);
+
+    // A small budget cuts it short and says so.
+    let mut small = env(vec![knows()], 1).with_schema_budget(1).unwrap();
+    let obs = small.reset(None).unwrap();
+    assert!(!obs.schema_complete);
+    assert!(
+        obs.schema.contains("truncated to fit a 50-token budget"),
+        "{}",
+        obs.schema
+    );
+}
+
+#[test]
+fn a_failed_statement_carries_its_code_a_caret_and_a_suggestion() {
+    let mut e = env(vec![knows()], 1);
+    e.reset(None).unwrap();
+    for (statement, want, hint) in [
+        // A misspelt keyword, not an unclosed bracket: since #2626 an unclosed
+        // bracket is refused before the grammar runs, with a line and column
+        // but no caret diagram.
+        (
+            "MATCH (p:Person) RETRN p",
+            "Samyama.ClientError.Statement.SyntaxError",
+            "^",
+        ),
+        (
+            "RETURN tolowr('A')",
+            "Samyama.ClientError.Statement.UnknownFunction",
+            "Did you mean `tolower()`?",
+        ),
+        (
+            "MATCH (p:Person) RETURN q.name",
+            "Samyama.ClientError.Statement.VariableNotBound",
+            "Did you mean `p`?",
+        ),
+        (
+            "CALL db.lables()",
+            "Samyama.ClientError.Procedure.NotFound",
+            "Did you mean `db.labels`?",
+        ),
+    ] {
+        match e.step(q(statement)).unwrap().observation {
+            Observation::Error { message, code } => {
+                assert_eq!(code.as_deref(), Some(want), "{statement}");
+                assert!(message.contains(hint), "{statement}: {message}");
+                assert!(
+                    message.contains(statement),
+                    "{statement}: no caret line: {message}"
+                );
+            }
+            other => panic!("{statement}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn every_step_reports_the_tokens_it_added_and_the_episode_total() {
+    let mut e = env(vec![knows()], 1);
+    let obs = e.reset(None).unwrap();
+    let mut total = obs.schema_tokens;
+    for action in [
+        q("MATCH (p:Person) RETURN p.name ORDER BY p.name"),
+        q("MATCH (p:Person RETURN p"),
+        answer(&["Bob", "Carol"]),
+    ] {
+        let r = e.step(action).unwrap();
+        let json = serde_json::to_string(&r.observation).unwrap();
+        assert_eq!(r.info.observation_tokens, json.len().div_ceil(4), "{json}");
+        total += r.info.observation_tokens;
+        assert_eq!(r.info.episode_tokens, total);
+    }
+    // A new episode starts again from the schema.
+    e.reset(None).unwrap();
+    let r = e.step(q("RETURN 1")).unwrap();
+    assert_eq!(
+        r.info.episode_tokens,
+        obs.schema_tokens + r.info.observation_tokens
+    );
+}
+
+fn cited_knows() -> Task {
+    Task {
+        cite: true,
+        ..read_task(
+            "cited",
+            "MATCH (:Person {name: 'Alice'})-[:KNOWS]->(p) RETURN p.name, id(p)",
+        )
+    }
+}
+
+fn id_of(e: &mut SamyamaEnv, name: &str) -> u64 {
+    let r = e
+        .step(q(&format!(
+            "MATCH (p:Person {{name: '{name}'}}) RETURN id(p)"
+        )))
+        .unwrap();
+    rows(&r.observation)[0][0].as_u64().unwrap()
+}
+
+fn cite(value: &str, node: u64) -> Citation {
+    Citation {
+        value: json!(value),
+        node,
+    }
+}
+
+#[test]
+fn a_cited_answer_is_scored_on_its_values_and_on_whether_each_citation_holds() {
+    let mut e = env(vec![cited_knows(), knows()], 1).with_max_steps(50);
+    e.reset(Some("cited")).unwrap();
+    let (bob, carol, dan) = (
+        id_of(&mut e, "Bob"),
+        id_of(&mut e, "Carol"),
+        id_of(&mut e, "Dan"),
+    );
+
+    // Right values, right nodes.
+    let s = e
+        .verify_cited(&[cite("Bob", bob), cite("Carol", carol)])
+        .unwrap();
+    assert_eq!(s.reward, 1.0);
+    let c = s.citations.unwrap();
+    assert_eq!((c.given, c.valid, c.precision), (2, 2, 1.0));
+
+    // Right values, one wrong node: the answer is right, half the citations hold.
+    let s = e
+        .verify_cited(&[cite("Bob", dan), cite("Carol", carol)])
+        .unwrap();
+    assert_eq!(s.answer.as_ref().unwrap().f1, 1.0);
+    assert_eq!(s.citations.as_ref().unwrap().precision, 0.5);
+    assert_eq!(
+        s.citations.as_ref().unwrap().invalid,
+        vec![cite("Bob", dan)]
+    );
+    assert_eq!(s.reward, 0.75);
+
+    // A value cited to a node the oracle did not find it on does not hold,
+    // even when the node is real and the value is right elsewhere.
+    let s = e.verify_cited(&[cite("Bob", carol)]).unwrap();
+    assert_eq!(s.citations.unwrap().valid, 0);
+
+    // An answer that cites nothing earns nothing for citations.
+    let s = e.verify(&[json!("Bob"), json!("Carol")]).unwrap();
+    assert_eq!(s.citations.unwrap().given, 0);
+    assert_eq!(s.reward, 0.5);
+
+    // Ending the episode with a cited answer scores the same way.
+    let r = e
+        .step(Action::CitedAnswer(vec![
+            cite("Bob", bob),
+            cite("Carol", carol),
+        ]))
+        .unwrap();
+    assert!(r.terminated);
+    assert_eq!(r.reward, 1.0);
+
+    // Citations are checked against the pristine copy, not the agent's graph.
+    e.reset(Some("cited")).unwrap();
+    e.step(q("MATCH (p:Person {name: 'Bob'}) DETACH DELETE p"))
+        .unwrap();
+    let s = e
+        .verify_cited(&[cite("Bob", bob), cite("Carol", carol)])
+        .unwrap();
+    assert_eq!(s.reward, 1.0);
+
+    // On a task without `cite`, citations are not scored.
+    e.reset(Some("knows")).unwrap();
+    let s = e
+        .verify_cited(&[cite("Bob", dan), cite("Carol", carol)])
+        .unwrap();
+    assert!(s.citations.is_none());
+    assert_eq!(s.reward, 1.0);
+}
+
+#[test]
+fn a_task_that_asks_for_citations_needs_an_oracle_that_names_the_node() {
+    let values = Task {
+        cite: true,
+        answer: Some(AnswerKey::Values(vec![json!("Bob")])),
+        ..knows()
+    };
+    let no_id = Task {
+        cite: true,
+        ..read_task("c", "MATCH (p:Person) RETURN p.name")
+    };
+    for (task, needle) in [(values, "no oracle"), (no_id, "second column")] {
+        match SamyamaEnv::new(snapshot(), vec![task], 1) {
+            Err(EnvError::Task { message, .. }) => assert!(message.contains(needle), "{message}"),
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("accepted a citing task it cannot check"),
+        }
+    }
+    // The tasks file spells it `"cite": true`.
+    let parsed = parse_tasks(
+        r#"{"id": "c", "prompt": "p", "cite": true, "answer": {"oracle": "MATCH (p:Person) RETURN p.name, id(p)"}}"#,
+    )
+    .unwrap();
+    assert!(parsed[0].cite);
+}
+
+#[test]
+fn a_cited_answer_records_and_replays() {
+    let snap = snapshot();
+    let mut e = SamyamaEnv::new(snap.clone(), vec![cited_knows()], 1).unwrap();
+    e.reset(None).unwrap();
+    let bob = id_of(&mut e, "Bob");
+    e.step(Action::CitedAnswer(vec![cite("Bob", bob)])).unwrap();
+    let trace = e.record().unwrap();
+    let line = serde_json::to_string(&trace).unwrap();
+    assert!(
+        line.contains(r#""cited_answer":[{"value":"Bob","node":"#),
+        "{line}"
+    );
+    let parsed = parse_trace(&line).unwrap();
+    let mut again = SamyamaEnv::new(snap, vec![cited_knows()], 9).unwrap();
+    assert_eq!(again.replay(&parsed[0].1).unwrap().reward, trace.reward);
+}
+
+#[test]
+fn a_graph_projection_is_seen_only_by_the_statement_check_and_still_undone() {
+    // A projection is not a label, a type, an index or a constraint, so the
+    // catalog comparison cannot see it; the statement is what marks the
+    // episode for a re-import.
+    let mut e = probe_env();
+    e.reset(Some("knows")).unwrap();
+    let none = rows(&e.step(q("SHOW GRAPH PROJECTIONS")).unwrap().observation);
+    let r = e
+        .step(q(
+            "CREATE GRAPH PROJECTION social NODES :Person RELATIONSHIPS :KNOWS",
+        ))
+        .unwrap();
+    assert!(
+        matches!(r.observation, Observation::Rows { .. }),
+        "{:?}",
+        r.observation
+    );
+    assert_ne!(
+        rows(&e.step(q("SHOW GRAPH PROJECTIONS")).unwrap().observation),
+        none
+    );
+    e.reset(Some("knows")).unwrap();
+    assert_eq!((e.rollbacks(), e.restores()), (0, 1));
+    assert_eq!(
+        rows(&e.step(q("SHOW GRAPH PROJECTIONS")).unwrap().observation),
+        none
+    );
 }
