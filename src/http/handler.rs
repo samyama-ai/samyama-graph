@@ -383,10 +383,9 @@ pub async fn export_handler(
         StatusCode::OK,
         {
             let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                axum::http::header::CONTENT_TYPE,
-                content_type.parse().expect("a static content type parses"),
-            );
+            if let Ok(ct) = content_type.parse() {
+                headers.insert(axum::http::header::CONTENT_TYPE, ct);
+            }
             if let Ok(v) = format!("attachment; filename=\"{filename}\"").parse() {
                 headers.insert(axum::http::header::CONTENT_DISPOSITION, v);
             }
@@ -883,11 +882,12 @@ async fn run_query(
     let mut stats = QueryStats { is_write, ..QueryStats::default() };
     let asked = std::time::Instant::now();
     let mut agent_change = None;
-    let (result, full_props) = if is_write {
-        // `mutate` records the changes and persists them: a write here used to reach
-        // memory only, and returned 200 all the same (#1094).
-        let (result, version, props) = state
-            .mutate(&payload.graph, |store| {
+    let ((result, version, props), persist_err) = if is_write {
+        // `try_mutate` records the changes and persists them: a write here used to reach
+        // memory only, and returned 200 all the same (#1094); if the disk write fails
+        // (`ENOSPC` / `EIO`), we refuse to answer 200 for an unpersisted write (#1655, #2208).
+        match state
+            .try_mutate(&payload.graph, |store| {
                 stats.lock_wait_ms = ms(asked.elapsed());
                 let started = std::time::Instant::now();
                 let agent_log_start = if audit_log.is_some() && payload.agent_id.is_some() {
@@ -945,9 +945,11 @@ async fn run_query(
                 let hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(store));
                 (result, (store.current_version, hash), props)
             })
-            .await;
-        (snapshot_version, snapshot_hash) = version;
-        (result, props)
+            .await
+        {
+            Ok(v) => (v, None),
+            Err((v, e)) => (v, Some(e)),
+        }
     } else {
         let store_guard = {
             use tracing::Instrument;
@@ -989,14 +991,28 @@ async fn run_query(
         // Read while the guard is still held: taken afterwards it could name a
         // version this result was not computed against, which is worse than
         // no provenance at all.
-        snapshot_version = store_guard.current_version;
-        snapshot_hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(&store_guard));
+        let sv = store_guard.current_version;
+        let sh = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(&store_guard));
         let props = result
             .as_ref()
             .map(|b| merged_node_properties(&b.records, &store_guard))
             .unwrap_or_default();
-        (result, props)
+        ((result, (sv, sh), props), None)
     };
+    (snapshot_version, snapshot_hash) = version;
+    let full_props = props;
+    if let (Ok(_), Some(e)) = (&result, persist_err) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": format!(
+                    "[Samyama.DatabaseError.Transaction.TransactionCommitFailed] \
+                     write could not be saved to disk and will not survive a restart: {e}"
+                )
+            })),
+        )
+            .into_response();
+    }
 
     let mut response = render_query_result(
         result,
@@ -1379,7 +1395,9 @@ async fn query_in_transaction(
         }
         return sessions.refused(tx);
     }
-    let txn = sessions.get_mut(tx).expect("checked above");
+    let Some(txn) = sessions.get_mut(tx) else {
+        return sessions.refused(tx);
+    };
     let store: &mut crate::graph::GraphStore = &mut txn.guard;
     let is_write = state
         .engine
@@ -5398,7 +5416,9 @@ fn apply_agent_revert(
 /// POST /api/enrich/policy — set the single-graph enrichment policy (`EnrichConfig`).
 pub async fn set_enrich_policy_handler(Json(cfg): Json<EnrichConfig>) -> impl IntoResponse {
     let declared: usize = cfg.policies.values().map(|m| m.len()).sum();
-    *enrich::global_config().write().unwrap() = cfg;
+    *enrich::global_config()
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = cfg;
     (
         StatusCode::OK,
         Json(json!({ "status": "ok", "declared_properties": declared })),
@@ -5420,7 +5440,10 @@ pub async fn enrich_handler(
         Err(response) => return response,
     };
     let statement = req.query;
-    let cfg = enrich::global_config().read().unwrap().clone();
+    let cfg = enrich::global_config()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
 
     // Read phase: nothing async is awaited while the store guard or the (non-Send) batch lives.
     let (gaps, ctxs) = {
@@ -5563,7 +5586,10 @@ pub async fn verify_handler(
         )
             .into_response();
     }
-    let cfg = enrich::global_config().read().unwrap().clone();
+    let cfg = enrich::global_config()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let statement = req.query;
     let engine = state.engine.clone();
     // Select, snapshot and promote under the same writer lock so the audit

@@ -1496,30 +1496,51 @@ fn import_with_undo(
     // truncated snapshot returned "unexpected end of file" *and* several million nodes,
     // so the caller saw an error and a partially-populated graph, with no way to tell how
     // much of it had landed (#199). Track what this import creates and undo it on failure.
+    let log_start = store.write_log_len();
     let mut created_nodes: Vec<crate::graph::NodeId> = Vec::new();
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
-    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
-        Ok(stats) => Ok(stats),
-        Err(e) => {
-            for undo in merged.into_iter().rev() {
-                match undo {
-                    MergeUndo::Label(id, label) => {
-                        let _ = store.remove_label_from_node(id, &label);
-                    }
-                    MergeUndo::Property(id, key) => {
-                        store.remove_node_property(id, &key);
-                    }
-                }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        import_tenant_inner(
+            store,
+            reader,
+            dedup_keys,
+            allow_conflicts,
+            merge_edges,
+            rewrite,
+            &mut created_nodes,
+            &mut merged,
+        )
+    }));
+    let err: Box<dyn std::error::Error> = match outcome {
+        Ok(Ok(stats)) => return Ok(stats),
+        Ok(Err(e)) => e,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_else(|| "internal snapshot import panic".to_string());
+            format!("snapshot import aborted unexpectedly: {msg}").into()
+        }
+    };
+    for undo in merged.into_iter().rev() {
+        match undo {
+            MergeUndo::Label(id, label) => {
+                let _ = store.remove_label_from_node(id, &label);
             }
-            // Reverse order so edges go with their endpoints.
-            for id in created_nodes.iter().rev() {
-                let _ = store.delete_node("default", *id);
+            MergeUndo::Property(id, key) => {
+                store.remove_node_property(id, &key);
             }
-            Err(e)
         }
     }
+    // Reverse order so edges go with their endpoints.
+    for id in created_nodes.iter().rev() {
+        let _ = store.delete_node("default", *id);
+    }
+    store.truncate_write_log(log_start);
+    Err(err)
 }
 
 /// One addition a dedup merge made to a node that existed before the import.

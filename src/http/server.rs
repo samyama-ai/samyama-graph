@@ -999,6 +999,21 @@ impl AppState {
         graph: &str,
         body: impl FnOnce(&mut GraphStore) -> T,
     ) -> T {
+        match self.try_mutate(graph, body).await {
+            Ok(out) | Err((out, _)) => out,
+        }
+    }
+
+    /// Run `body` under the store write lock and persist its mutations before
+    /// returning (`#1655`, `#2208`). Returns `Err((out, err))` when persistence
+    /// fails (`ENOSPC`, `EIO`), after marking persistence degraded so subsequent
+    /// writes are refused and the current handler can refuse to acknowledge the
+    /// unpersisted write.
+    pub async fn try_mutate<T>(
+        &self,
+        graph: &str,
+        body: impl FnOnce(&mut GraphStore) -> T,
+    ) -> Result<T, (T, crate::persistence::PersistenceError)> {
         use tracing::Instrument;
         // Stages of the request's trace (#2077): the wait for the writer's
         // lock is where contention shows.
@@ -1028,17 +1043,13 @@ impl AppState {
                     tracing::debug!("persisted {n} entities from {} mutations", mutations.len())
                 }
                 Err(e) => {
-                    // `mutate` returns the body's own value and has no channel
-                    // for an error, so the handler cannot be told here. What it
-                    // can do is refuse the *next* write, which is what
-                    // `is_degraded` below is for — and the handler that calls
-                    // this checks it before running (#1274).
                     tracing::warn!("failed to persist {} mutations: {e}", mutations.len());
                     crate::persistence::health::mark_degraded(e.to_string());
+                    return Err((out, e));
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 

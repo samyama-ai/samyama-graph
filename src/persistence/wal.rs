@@ -87,7 +87,7 @@ thread_local! {
 pub(crate) fn lock(wal: &std::sync::Mutex<Wal>) -> std::sync::MutexGuard<'_, Wal> {
     #[cfg(test)]
     WAL_LOCKS.with(|c| c.set(c.get() + 1));
-    wal.lock().unwrap()
+    wal.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// WAL errors
@@ -230,7 +230,7 @@ fn decode_body(versioned: bool, body: &[u8]) -> Result<(u64, WalEntry), DecodeEr
         return Err(DecodeError::Checksum);
     }
     let (covered, crc_bytes) = body.split_at(body.len() - V1_CRC_LEN);
-    let stored = u32::from_le_bytes(crc_bytes.try_into().expect("4 bytes"));
+    let stored = u32::from_le_bytes([crc_bytes[0], crc_bytes[1], crc_bytes[2], crc_bytes[3]]);
     if crc32fast::hash(covered) != stored {
         return Err(DecodeError::Checksum);
     }
@@ -240,7 +240,10 @@ fn decode_body(versioned: bool, body: &[u8]) -> Result<(u64, WalEntry), DecodeEr
             covered[0]
         ))));
     }
-    let sequence = u64::from_le_bytes(covered[1..V1_HEADER_LEN].try_into().expect("8 bytes"));
+    let sequence = u64::from_le_bytes([
+        covered[1], covered[2], covered[3], covered[4],
+        covered[5], covered[6], covered[7], covered[8],
+    ]);
     let entry: WalEntry = bincode::deserialize(&covered[V1_HEADER_LEN..])
         .map_err(|e| DecodeError::Other(e.into()))?;
     Ok((sequence, entry))
@@ -343,48 +346,63 @@ impl Wal {
     pub fn append_unsynced(&mut self, entry: WalEntry) -> WalResult<u64> {
         #[cfg(test)]
         WAL_APPENDS.with(|c| c.set(c.get() + 1));
-        // Increment sequence
-        self.sequence += 1;
-        let sequence = self.sequence;
+        let sequence = self.sequence + 1;
 
         // Encode as a format-1 record (see the module docs).
         let data = encode_v1(sequence, &entry)?;
         if data.len() as u64 >= FORMAT_FLAG as u64 {
-            self.sequence -= 1;
             return Err(WalError::InvalidEntry(format!(
                 "WAL record of {} bytes exceeds the 2 GiB record limit",
                 data.len()
             )));
         }
 
-        // Ensure we have an open file
+        // Ensure we have an open file and record the exact byte offset before
+        // this record so a failed or torn write (`ENOSPC` / `EIO`) can truncate
+        // any partial prefix instead of stranding later records (#1655, #2208).
         if self.current_file.is_none() {
-            self.open_new_file()?;
+            self.open_new_file_at(sequence)?;
         }
-
-        // A disk that fails this write (#2208). `short-*` leaves the bytes a
-        // write that ran out of space part-way leaves: a length word promising
-        // a body, and half of it.
-        failpoint!(crate::failpoints::WAL_APPEND, |arg: Option<String>| {
-            if let Some(kind) = crate::failpoints::short_write(arg.as_deref()) {
-                if let Some(ref mut file) = self.current_file {
-                    let _ = file.write_all(&(data.len() as u32 | FORMAT_FLAG).to_le_bytes());
-                    let _ = file.write_all(&data[..data.len() / 2]);
-                }
-                return Err(WalError::Io(crate::failpoints::io_error(Some(kind))));
+        let clean_len = match self.current_file.as_mut() {
+            Some(file) => {
+                file.flush()?;
+                file.get_ref().metadata()?.len()
             }
-            Err(WalError::Io(crate::failpoints::io_error(arg.as_deref())))
-        });
+            None => 0,
+        };
 
-        // Write to file
-        if let Some(ref mut file) = self.current_file {
-            // Write length prefix (4 bytes)
-            file.write_all(&(data.len() as u32 | FORMAT_FLAG).to_le_bytes())?;
-            // Write data
-            file.write_all(&data)?;
-            self.unsynced_bytes += 4 + data.len() as u64;
+        let write_res: WalResult<()> = (|| {
+            // A disk that fails this write (#2208). `short-*` leaves the bytes a
+            // write that ran out of space part-way leaves: a length word promising
+            // a body, and half of it.
+            failpoint!(crate::failpoints::WAL_APPEND, |arg: Option<String>| {
+                if let Some(kind) = crate::failpoints::short_write(arg.as_deref()) {
+                    if let Some(ref mut file) = self.current_file {
+                        let _ = file.write_all(&(data.len() as u32 | FORMAT_FLAG).to_le_bytes());
+                        let _ = file.write_all(&data[..data.len() / 2]);
+                    }
+                    return Err(WalError::Io(crate::failpoints::io_error(Some(kind))));
+                }
+                Err(WalError::Io(crate::failpoints::io_error(arg.as_deref())))
+            });
+
+            if let Some(ref mut file) = self.current_file {
+                file.write_all(&(data.len() as u32 | FORMAT_FLAG).to_le_bytes())?;
+                file.write_all(&data)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            if let Some(mut bw) = self.current_file.take() {
+                let _ = bw.flush();
+                let _ = bw.get_ref().set_len(clean_len);
+            }
+            return Err(err);
         }
 
+        self.sequence = sequence;
+        self.unsynced_bytes += 4 + data.len() as u64;
         Ok(sequence)
     }
 
@@ -555,8 +573,8 @@ impl Wal {
     }
 
     /// Open a new WAL file
-    fn open_new_file(&mut self) -> WalResult<()> {
-        let filename = format!("wal-{:016x}.log", self.sequence);
+    fn open_new_file_at(&mut self, seq: u64) -> WalResult<()> {
+        let filename = format!("wal-{:016x}.log", seq);
         let file_path = self.path.join(filename);
 
         debug!("Opening new WAL file: {:?}", file_path);

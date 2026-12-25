@@ -245,7 +245,10 @@ pub async fn commit_handler(
                 return reply;
             }
         }
-        sessions.remove(&id).expect("checked above")
+        match sessions.remove(&id) {
+            Some(txn) => txn,
+            None => return sessions.refused(&id),
+        }
     };
 
     // The reply is built before the commit so it can be written with it.

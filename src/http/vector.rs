@@ -18,7 +18,7 @@ pub async fn list_indexes_handler(State(state): State<AppState>) -> impl IntoRes
         .map(|k| {
             let (dimensions, metric) = match store.vector_index.get_index(&k.label, &k.property_key) {
                 Some(idx) => {
-                    let idx = idx.read().unwrap();
+                    let idx = idx.read().unwrap_or_else(|p| p.into_inner());
                     (Some(idx.dimensions()), Some(canonical_metric(&idx.metric())))
                 }
                 None => (None, None),
@@ -245,7 +245,10 @@ pub async fn search_handler(
                 // refusing: `search_all` and the no-label path still work, and
                 // an empty graph should not become an error.
                 0 => "embedding".to_string(),
-                1 => candidates.into_iter().next().unwrap(),
+                1 => candidates
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "embedding".to_string()),
                 _ => {
                     // Ambiguous, and a guess here is how the original defect
                     // read as an empty result. Name the choices instead.
@@ -430,7 +433,10 @@ fn incompatible_index(
     keys.sort();
     for (l, p) in keys {
         let Some(index) = manager.get_index(&l, &p) else { continue };
-        let index_dimensions = index.read().unwrap().dimensions();
+        let index_dimensions = index
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .dimensions();
         if label.is_none() && index_dimensions != query_dimensions {
             continue;
         }

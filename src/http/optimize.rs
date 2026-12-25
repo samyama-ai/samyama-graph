@@ -1378,19 +1378,25 @@ async fn stream_solve(
     };
 
     let stream = ReceiverStream::new(rx).map(|evt| {
+        let json_event = |name: &'static str, body: serde_json::Value| -> Event {
+            Event::default()
+                .event(name)
+                .json_data(body)
+                .unwrap_or_else(|_| Event::default().event(name).data("{}"))
+        };
         let ev = match evt {
             SseEvent::Iteration {
                 iter,
                 best_fitness,
                 pareto_front,
-            } => Event::default()
-                .event("iteration")
-                .json_data(serde_json::json!({
+            } => json_event(
+                "iteration",
+                serde_json::json!({
                     "iter": iter,
                     "best_fitness": best_fitness,
                     "pareto_front": pareto_front,
-                }))
-                .unwrap(),
+                }),
+            ),
             SseEvent::Done {
                 final_fitness,
                 iterations,
@@ -1403,9 +1409,9 @@ async fn stream_solve(
                 evaluations,
                 stopped_by,
                 budget,
-            } => Event::default()
-                .event("done")
-                .json_data(serde_json::json!({
+            } => json_event(
+                "done",
+                serde_json::json!({
                     "final_fitness": final_fitness,
                     "iterations": iterations,
                     "total_time_ms": total_time_ms,
@@ -1423,12 +1429,11 @@ async fn stream_solve(
                     "stopped_by": stopped_by,
                     "time_budget_ms": budget.time.map(|t| t.as_millis() as u64),
                     "max_evaluations": budget.evaluations,
-                }))
-                .unwrap(),
-            SseEvent::Error { message } => Event::default()
-                .event("error")
-                .json_data(serde_json::json!({ "message": message }))
-                .unwrap(),
+                }),
+            ),
+            SseEvent::Error { message } => {
+                json_event("error", serde_json::json!({ "message": message }))
+            }
         };
         Ok::<_, Infallible>(ev)
     });

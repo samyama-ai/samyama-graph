@@ -357,7 +357,9 @@ async fn respond_unaudited(
             reply
         }
         (Some("GRAPH.COMMIT"), Some(_)) => {
-            let mut open = txn.open.take().expect("matched Some");
+            let Some(mut open) = txn.open.take() else {
+                return RespValue::Error("ERR no transaction is open on this connection".to_string());
+            };
             let args = value.as_array().unwrap_or(&[]);
             match handler.commit_transaction_with_args_on(args, &mut open.guard) {
                 Ok(reply) => reply,
@@ -369,7 +371,9 @@ async fn respond_unaudited(
             }
         }
         (Some("GRAPH.ROLLBACK"), Some(_)) => {
-            let mut open = txn.open.take().expect("matched Some");
+            let Some(mut open) = txn.open.take() else {
+                return RespValue::Error("ERR no transaction is open on this connection".to_string());
+            };
             handler.rollback_transaction_on(&mut open.guard)
         }
         (Some("GRAPH.COMMIT") | Some("GRAPH.ROLLBACK"), None) => RespValue::Error(if txn.timed_out {

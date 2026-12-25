@@ -521,14 +521,14 @@ impl TenantManager {
     /// The `agent_memory/` folder a deleted tenant's files are removed from.
     /// The persistence manager sets it to the one under its data path.
     pub fn set_agent_memory_dir(&self, dir: Option<crate::agent::memory_dir::AgentMemoryDir>) {
-        *self.agent_memory.write().unwrap() = dir;
+        *self.agent_memory.write().unwrap_or_else(|p| p.into_inner()) = dir;
     }
 
     /// The tenant's memory lifetime: the one set, or the default (90 days).
     pub fn memory_lifetime(&self, id: &str) -> MemoryLifetime {
         self.memory_lifetimes
             .read()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .copied()
             .unwrap_or_default()
@@ -537,7 +537,7 @@ impl TenantManager {
     /// Set the tenant's memory lifetime. A retention of 0 days would delete
     /// every episode on the next pass, so it is refused.
     pub fn set_memory_lifetime(&self, id: &str, lifetime: MemoryLifetime) -> TenantResult<()> {
-        if !self.tenants.read().unwrap().contains_key(id) {
+        if !self.tenants.read().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
             return Err(TenantError::NotFound(id.to_string()));
         }
         if lifetime.retention_days == 0 {
@@ -548,15 +548,15 @@ impl TenantManager {
         }
         self.memory_lifetimes
             .write()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_string(), lifetime);
         Ok(())
     }
 
     /// Create a new tenant
     pub fn create_tenant(&self, id: String, name: String, quotas: Option<ResourceQuotas>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
-        let mut usage = self.usage.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         if tenants.contains_key(&id) {
             return Err(TenantError::AlreadyExists(id));
@@ -582,8 +582,8 @@ impl TenantManager {
             return Err(TenantError::PermissionDenied("Cannot delete default tenant".to_string()));
         }
 
-        let mut tenants = self.tenants.write().unwrap();
-        let mut usage = self.usage.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         if !tenants.contains_key(id) {
             return Err(TenantError::NotFound(id.to_string()));
@@ -592,7 +592,7 @@ impl TenantManager {
         // Its agent memory files go first (#2244): if they cannot be removed
         // the tenant stays, so the delete can be retried rather than leaving
         // its conversations on disk under a tenant that no longer exists.
-        if let Some(dir) = self.agent_memory.read().unwrap().as_ref() {
+        if let Some(dir) = self.agent_memory.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
             dir.remove_tenant(id).map_err(|e| TenantError::Storage {
                 tenant: id.to_string(),
                 message: format!("could not remove its agent_memory files: {e}"),
@@ -601,7 +601,7 @@ impl TenantManager {
 
         tenants.remove(id);
         usage.remove(id);
-        self.memory_lifetimes.write().unwrap().remove(id);
+        self.memory_lifetimes.write().unwrap_or_else(|p| p.into_inner()).remove(id);
 
         info!("Deleted tenant: {}", id);
 
@@ -610,7 +610,7 @@ impl TenantManager {
 
     /// Get tenant information
     pub fn get_tenant(&self, id: &str) -> TenantResult<Tenant> {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants.get(id)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(id.to_string()))
@@ -620,7 +620,7 @@ impl TenantManager {
     /// or `None` for no limit of its own or a tenant that does not exist. The
     /// query engine takes the shorter of this and the server's (#1593).
     pub fn query_time_limit(&self, id: &str) -> Option<std::time::Duration> {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants
             .get(id)?
             .quotas
@@ -630,13 +630,13 @@ impl TenantManager {
 
     /// List all tenants
     pub fn list_tenants(&self) -> Vec<Tenant> {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants.values().cloned().collect()
     }
 
     /// Check if a tenant exists and is enabled
     pub fn is_tenant_enabled(&self, id: &str) -> bool {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants.get(id)
             .map(|t| t.enabled)
             .unwrap_or(false)
@@ -646,8 +646,8 @@ impl TenantManager {
     pub fn check_quota(&self, tenant_id: &str, resource: &str) -> TenantResult<()> {
         #[cfg(test)]
         QUOTA_CHECKS.with(|c| c.set(c.get() + 1));
-        let tenants = self.tenants.read().unwrap();
-        let usage = self.usage.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
+        let usage = self.usage.read().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -686,8 +686,8 @@ impl TenantManager {
         if new_nodes == 0 && new_edges == 0 {
             return true;
         }
-        let tenants = self.tenants.read().unwrap();
-        let usage = self.usage.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
+        let usage = self.usage.read().unwrap_or_else(|p| p.into_inner());
         let (Some(tenant), Some(used)) = (tenants.get(tenant_id), usage.get(tenant_id)) else {
             return false;
         };
@@ -712,7 +712,7 @@ impl TenantManager {
     /// A tenant that does not exist has no quota to count against, and is
     /// admitted with a slot that counts nothing.
     pub fn admit_connection(&self, tenant_id: &str) -> TenantResult<ConnectionSlot> {
-        let max = match self.tenants.read().unwrap().get(tenant_id) {
+        let max = match self.tenants.read().unwrap_or_else(|p| p.into_inner()).get(tenant_id) {
             Some(t) => t.quotas.max_connections,
             None => {
                 return Ok(ConnectionSlot {
@@ -721,7 +721,7 @@ impl TenantManager {
                 })
             }
         };
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
         let tenant_usage = usage.entry(tenant_id.to_string()).or_default();
         if let Some(max) = max {
             if tenant_usage.active_connections >= max {
@@ -740,7 +740,7 @@ impl TenantManager {
 
     /// Increment resource usage
     pub fn increment_usage(&self, tenant_id: &str, resource: &str, amount: usize) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -773,7 +773,7 @@ impl TenantManager {
         net: i64,
         low: i64,
     ) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage
             .get_mut(tenant_id)
@@ -799,7 +799,7 @@ impl TenantManager {
 
     /// Decrement resource usage
     pub fn decrement_usage(&self, tenant_id: &str, resource: &str, amount: usize) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -828,7 +828,7 @@ impl TenantManager {
     /// A count read from storage is the truth, not a delta to apply to whatever the
     /// counter happens to hold, so it is assigned.
     pub fn set_usage(&self, tenant_id: &str, resource: &str, amount: usize) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage
             .get_mut(tenant_id)
@@ -850,7 +850,7 @@ impl TenantManager {
 
     /// Get resource usage for a tenant
     pub fn get_usage(&self, tenant_id: &str) -> TenantResult<ResourceUsage> {
-        let usage = self.usage.read().unwrap();
+        let usage = self.usage.read().unwrap_or_else(|p| p.into_inner());
         usage.get(tenant_id)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))
@@ -858,7 +858,7 @@ impl TenantManager {
 
     /// Update tenant quotas
     pub fn update_quotas(&self, tenant_id: &str, quotas: ResourceQuotas) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -872,7 +872,7 @@ impl TenantManager {
 
     /// Update Auto-Embed configuration for a tenant
     pub fn update_embed_config(&self, tenant_id: &str, config: Option<AutoEmbedConfig>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -892,7 +892,7 @@ impl TenantManager {
 
     /// Update NLQ configuration for a tenant
     pub fn update_nlq_config(&self, tenant_id: &str, config: Option<NLQConfig>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -906,7 +906,7 @@ impl TenantManager {
 
     /// Update Agent configuration for a tenant
     pub fn update_agent_config(&self, tenant_id: &str, config: Option<AgentConfig>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -924,7 +924,7 @@ impl TenantManager {
             return Err(TenantError::PermissionDenied("Cannot disable default tenant".to_string()));
         }
 
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;

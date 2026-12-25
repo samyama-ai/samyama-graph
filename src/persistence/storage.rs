@@ -214,7 +214,8 @@ impl PersistentStorage {
         path: impl AsRef<Path>,
         budget: &StorageBudgetConfig,
     ) -> StorageResult<Self> {
-        let path_str = path.as_ref().to_str().unwrap().to_string();
+        let path_ref = path.as_ref();
+        let path_str = path_ref.to_string_lossy().into_owned();
 
         info!("Opening persistent storage at: {}", path_str);
 
@@ -256,7 +257,7 @@ impl PersistentStorage {
         ];
 
         // Open database
-        let db = DB::open_cf_descriptors(&opts, &path_str, cf_descriptors)?;
+        let db = DB::open_cf_descriptors(&opts, path_ref, cf_descriptors)?;
 
         info!("Persistent storage opened successfully");
 
@@ -1068,7 +1069,9 @@ impl PersistentStorage {
     fn row_range(tenant: &str, kind: char) -> (Vec<u8>, Vec<u8>) {
         let from = format!("{}:{}:", tenant, kind).into_bytes();
         let mut to = from.clone();
-        *to.last_mut().expect("the prefix always ends in ':'") += 1;
+        if let Some(last) = to.last_mut() {
+            *last += 1;
+        }
         (from, to)
     }
 
