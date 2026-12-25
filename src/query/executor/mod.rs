@@ -102,6 +102,7 @@ pub mod semi_join_detector;
 pub mod leapfrog;
 pub mod logical_optimizer;
 pub mod logical_plan;
+pub mod mvcc_pipeline;
 pub mod temporal;
 pub mod operator;
 pub mod budget;

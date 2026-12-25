@@ -120,3 +120,4 @@ Retired 2026-10-14 because it no longer described anything in the repository (#1
 
 - **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn, checkpoint methodology and the [biomedical-scale protocol](./benchmarks/biomedical-vectors.md) (#1281); documents distinguish implemented scope from measurements still required.
 - **[benchmarks/retrieval-quality.md](./benchmarks/retrieval-quality.md)** — retrieval quality on BEIR / MS MARCO (nDCG@10, recall@100, latency) for BM25, dense and client-side RRF, and the competitor script for Elasticsearch, OpenSearch, Weaviate and Qdrant.
+- **[DUAL-CSR-CROSSOVER-REPORT.md](./DUAL-CSR-CROSSOVER-REPORT.md)** — memory-footprint, expand, and WCOJ throughput crossover across four adjacency layouts up to `10^8` edges (#2590).

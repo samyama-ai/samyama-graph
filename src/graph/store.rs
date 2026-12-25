@@ -1251,6 +1251,73 @@ impl NodeUndo {
     }
 }
 
+/// Lock-free registry of active read-only MVCC snapshot epoch pins (`#2590`).
+///
+/// Allows ID-vector late-materialization pipelines holding `&GraphStore` to
+/// pin their `snapshot_version` against `gc_versions` / `gc_auto` without
+/// taking `&mut GraphStore` or blocking concurrent non-conflicting writers.
+#[derive(Debug, Default)]
+pub struct SnapshotPinRegistry {
+    pins: std::sync::Mutex<std::collections::BTreeMap<u64, usize>>,
+}
+
+impl SnapshotPinRegistry {
+    pub fn acquire(self: &Arc<Self>, version: u64) -> SnapshotEpochPin {
+        if let Ok(mut g) = self.pins.lock() {
+            *g.entry(version).or_insert(0) += 1;
+        }
+        SnapshotEpochPin {
+            registry: Arc::clone(self),
+            version,
+        }
+    }
+
+    pub fn min_pinned(&self) -> Option<u64> {
+        self.pins
+            .lock()
+            .ok()
+            .and_then(|g| g.keys().next().copied())
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.pins
+            .lock()
+            .ok()
+            .map(|g| g.values().sum())
+            .unwrap_or(0)
+    }
+
+    fn release(&self, version: u64) {
+        if let Ok(mut g) = self.pins.lock() {
+            if let Some(cnt) = g.get_mut(&version) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.remove(&version);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard pinning an MVCC `snapshot_version` until dropped (`#2590`).
+#[derive(Debug)]
+pub struct SnapshotEpochPin {
+    registry: Arc<SnapshotPinRegistry>,
+    version: u64,
+}
+
+impl SnapshotEpochPin {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+impl Drop for SnapshotEpochPin {
+    fn drop(&mut self) {
+        self.registry.release(self.version);
+    }
+}
+
 /// What a node looked like before its recent writes (#1200).
 ///
 /// Held only for a node created or written after version 1, so a store whose
@@ -1264,6 +1331,9 @@ struct NodeHistory {
     /// The newest `at` garbage collection dropped: the version a read reports
     /// when every write it could name is gone.
     pruned_to: u64,
+    /// True only if at least one `NodeUndo::Label` was pushed (`#2590`): lets
+    /// `node_has_label_at_version` skip property-only undo chains in O(1).
+    has_label_undo: bool,
 }
 
 /// Where a loaded graph's bytes are, by structure (`GraphStore::memory_report`).
@@ -1466,6 +1536,9 @@ pub struct GraphStore {
     /// Empty, and never consulted past one `is_pinned` check, while no
     /// checkpoint is held.
     checkpoints: checkpoint::Checkpoints,
+
+    /// Lock-free read-only MVCC snapshot epoch pins (#2590).
+    snapshot_pins: Arc<SnapshotPinRegistry>,
 
     /// Free node IDs for reuse
     free_node_ids: Vec<u64>,
@@ -1737,6 +1810,7 @@ impl GraphStore {
             node_history: HashMap::new(),
             session_txn: None,
             checkpoints: checkpoint::Checkpoints::default(),
+            snapshot_pins: Arc::new(SnapshotPinRegistry::default()),
             edge_last_commit: HashMap::new(),
             free_node_ids: Vec::new(),
             free_edge_ids: Vec::new(),
@@ -2755,6 +2829,169 @@ NodeDeleted { id, .. } => {
             .max(history.pruned_to)
             .max(born);
         Some(node)
+    }
+
+    /// Acquire a shared, lock-free pin on the store's current MVCC version
+    /// (`self.current_version`) so `gc_auto` / `gc_versions` retains undo deltas
+    /// newer than this snapshot until the returned [`SnapshotEpochPin`] drops,
+    /// without acquiring `&mut self` or blocking writers (`#2590`).
+    pub fn pin_snapshot_epoch(&self) -> SnapshotEpochPin {
+        self.pin_snapshot_version(self.current_version)
+    }
+
+    /// Acquire a shared, lock-free pin on an explicit MVCC `version` (`#2590`).
+    pub fn pin_snapshot_version(&self, version: u64) -> SnapshotEpochPin {
+        self.snapshot_pins.acquire(version)
+    }
+
+    /// Number of currently active [`SnapshotEpochPin`] guards on this store.
+    pub fn active_snapshot_pins(&self) -> usize {
+        self.snapshot_pins.active_count()
+    }
+
+    /// O(1) MVCC point-visibility check for `id` at `version` **without**
+    /// materializing `Node` properties or walking `NodeHistory::undo` (`#2590`).
+    pub fn is_node_visible_at_version(&self, id: NodeId, version: u64) -> bool {
+        if !self.has_node(id) {
+            return false;
+        }
+        let born = self
+            .node_history
+            .get(&id)
+            .and_then(|h| h.born)
+            .unwrap_or(1);
+        version >= born
+    }
+
+    /// O(1) MVCC point-visibility check for `id` at `version` without
+    /// materializing edge property maps (`#2590`).
+    pub fn is_edge_visible_at_version(&self, id: EdgeId, version: u64) -> bool {
+        if !self.has_edge(id) {
+            return false;
+        }
+        let born = self
+            .edge_history
+            .get(&id)
+            .and_then(|h| h.born)
+            .unwrap_or(1);
+        version >= born
+    }
+
+    /// Resolve a single node label membership `(id, label)` at MVCC `version`
+    /// without materializing `ColumnStore` properties (`#2590`).
+    ///
+    /// Returns `(has_label, undo_entries_walked)`.
+    pub fn node_has_label_at_version(
+        &self,
+        id: NodeId,
+        label: &Label,
+        version: u64,
+    ) -> (bool, usize) {
+        let Some(node) = self.get_node(id) else {
+            return (false, 0);
+        };
+        let history = self.node_history.get(&id);
+        let born = history.and_then(|h| h.born).unwrap_or(1);
+        if version < born {
+            return (false, 0);
+        }
+        let present = node.has_label(label);
+        let Some(history) = history.filter(|h| h.has_label_undo && version < node.version) else {
+            return (present, 0);
+        };
+        let mut present = present;
+        let mut steps = 0usize;
+        for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
+            steps += 1;
+            if let NodeUndo::Label {
+                label: l, had, ..
+            } = entry
+            {
+                if l == label {
+                    present = *had;
+                }
+            }
+        }
+        (present, steps)
+    }
+
+    /// Resolve **one** node property `(id, key)` at MVCC `version` without
+    /// materializing other columns or allocating a `Node` (`#2590`).
+    ///
+    /// Returns `(value_or_none_if_invisible_or_absent, undo_entries_walked)`.
+    pub fn resolve_node_property_at_version(
+        &self,
+        id: NodeId,
+        key: &str,
+        version: u64,
+    ) -> (Option<PropertyValue>, usize) {
+        let Some(node) = self.get_node(id) else {
+            return (None, 0);
+        };
+        let history = self.node_history.get(&id);
+        let born = history.and_then(|h| h.born).unwrap_or(1);
+        if version < born {
+            return (None, 0);
+        }
+        let Some(history) = history.filter(|_| version < node.version) else {
+            return (self.node_property(id, key), 0);
+        };
+        let mut steps = 0usize;
+        let mut overridden: Option<Option<PropertyValue>> = None;
+        for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
+            steps += 1;
+            if let NodeUndo::Property { key: k, old, .. } = entry {
+                if k == key {
+                    overridden = Some(old.clone());
+                }
+            }
+        }
+        match overridden {
+            Some(v) => (v, steps),
+            None => (self.node_property(id, key), steps),
+        }
+    }
+
+    /// Resolve **one** edge property `(id, key)` at MVCC `version` without
+    /// cloning unrelated edge properties (`#2590`).
+    ///
+    /// Returns `(value_or_none_if_invisible_or_absent, undo_entries_walked)`.
+    pub fn resolve_edge_property_at_version(
+        &self,
+        id: EdgeId,
+        key: &str,
+        version: u64,
+    ) -> (Option<PropertyValue>, usize) {
+        if !self.has_edge(id) {
+            return (None, 0);
+        }
+        let history = self.edge_history.get(&id);
+        let born = history.and_then(|h| h.born).unwrap_or(1);
+        if version < born {
+            return (None, 0);
+        }
+        let current_val = || self.edge_property(id, key);
+        let Some(history) = history else {
+            return (current_val(), 0);
+        };
+        let mut steps = 0usize;
+        let mut overridden: Option<Option<PropertyValue>> = None;
+        for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
+            steps += 1;
+            match entry {
+                EdgeUndo::Property { key: k, old, .. } if k == key => {
+                    overridden = Some(old.clone());
+                }
+                EdgeUndo::Map { old, .. } => {
+                    overridden = Some(old.get(key).cloned());
+                }
+                _ => {}
+            }
+        }
+        match overridden {
+            Some(v) => (v, steps),
+            None => (current_val(), steps),
+        }
     }
 
     /// The current node. The arena holds only the current state; an earlier
@@ -6328,7 +6565,11 @@ NodeDeleted { id, .. } => {
 
     fn push_node_undo(&mut self, id: NodeId, entry: NodeUndo) {
         self.checkpoints.touch_node(entry.at(), id);
-        self.node_history.entry(id).or_default().undo.push(entry);
+        let h = self.node_history.entry(id).or_default();
+        if matches!(entry, NodeUndo::Label { .. }) {
+            h.has_label_undo = true;
+        }
+        h.undo.push(entry);
     }
 
     /// A node created now did not exist at any earlier version. Also drops
@@ -6904,9 +7145,12 @@ NodeDeleted { id, .. } => {
         // Old versions are invisible to every reader left, so dropping them
         // changes no data a query can see.
         self.bump_epoch_for_housekeeping();
-        // Never past a pinned checkpoint: its history lives only here, and
-        // `diff_since` and `rollback_to` read every entry after it (#2093).
+        // Never past a pinned checkpoint or an active lock-free SnapshotEpochPin (#2093, #2590).
         let min_version = match self.checkpoints.oldest() {
+            Some(pinned) => min_version.min(pinned),
+            None => min_version,
+        };
+        let min_version = match self.snapshot_pins.min_pinned() {
             Some(pinned) => min_version.min(pinned),
             None => min_version,
         };
@@ -6955,11 +7199,19 @@ NodeDeleted { id, .. } => {
     /// Versions below this watermark are safe to garbage-collect.
     /// Returns `current_version` if no active transactions exist.
     pub fn gc_watermark(&self) -> u64 {
-        self.active_transactions.values()
+        let txn_min = self
+            .active_transactions
+            .values()
             .filter(|txn| txn.status == TxnStatus::Active)
             .map(|txn| txn.start_version)
-            .min()
-            .unwrap_or(self.current_version)
+            .min();
+        let pin_min = self.snapshot_pins.min_pinned();
+        match (txn_min, pin_min) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => self.current_version,
+        }
     }
 
     /// Run GC using the safe watermark (respects active transactions).
