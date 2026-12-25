@@ -19,6 +19,10 @@ name: CI
 
 on:
   pull_request:
+    # Include `edited` so changing a PR's base branch dropdown (e.g. retargeting
+    # between `main` and `dev`) triggers `base-branch` and recomputes `ci-ok`
+    # against the new base (#2659).
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   # The merge queue builds the prospective merge of a pull request with dev
@@ -1941,6 +1945,31 @@ jobs:
           python3 -m pip install --quiet schemathesis==4.33.4
           python3 scripts/api_fuzz.py --bin target/release/samyama
 
+  base-branch:
+    # Reject feature/fix/docs PRs opened against `main` instead of `dev`, and
+    # warn when a PR into `dev` carries `main`-only commits from a stale fork
+    # (#2659).
+    name: PR base branch guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Offline base-branch guard rules
+        run: python3 scripts/test_check_pr_base_branch.py
+      - name: Verify pull request base branch
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check_pr_base_branch.py
+
   triage-sla-contract:
     name: triage SLA role lookup (workflow token)
     runs-on: ubuntu-24.04
@@ -2581,6 +2610,7 @@ jobs:
       - changes
       - instruction-counts
       - bpftrace
+      - base-branch
       - triage-sla-contract
       - supply-chain
       - workflow-audit
