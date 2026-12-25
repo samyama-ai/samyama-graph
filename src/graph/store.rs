@@ -95,7 +95,10 @@ use thiserror::Error;
 use crate::agent::{AgentRuntime, tools::WebSearchTool};
 
 mod checkpoint;
-pub use checkpoint::{EntityRef, GraphDiff, LabelChange, PropertyChange, RollbackConflict, RollbackStats};
+pub use checkpoint::{
+    EntityRef, GraphDiff, IncrementalDelta, LabelChange, PitrStatus, PropertyChange,
+    RollbackConflict, RollbackStats,
+};
 
 // Add chrono dependency (local hack like in node.rs)
 mod chrono {
@@ -1467,6 +1470,9 @@ pub struct GraphStore {
     /// checkpoint is held.
     checkpoints: checkpoint::Checkpoints,
 
+    /// Optional timestamped PITR & incremental backup timeline (`REL-05`, `#1653`).
+    pitr: Option<Box<checkpoint::PitrTimeline>>,
+
     /// Free node IDs for reuse
     free_node_ids: Vec<u64>,
 
@@ -1737,6 +1743,7 @@ impl GraphStore {
             node_history: HashMap::new(),
             session_txn: None,
             checkpoints: checkpoint::Checkpoints::default(),
+            pitr: None,
             edge_last_commit: HashMap::new(),
             free_node_ids: Vec::new(),
             free_edge_ids: Vec::new(),
@@ -6393,6 +6400,7 @@ NodeDeleted { id, .. } => {
         // The ids it freed stay free now that nothing can put them back.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        self.record_pitr_commit();
         Ok(txn.version)
     }
 
@@ -6986,6 +6994,7 @@ NodeDeleted { id, .. } => {
         self.edge_properties.clear();
         self.edge_history.clear();
         self.node_history.clear();
+        let was_pitr = self.pitr.take().map(|p| p.retention_ms);
         self.session_txn = None;
         self.checkpoints = checkpoint::Checkpoints::default();
         self.outgoing.clear();
@@ -7013,6 +7022,9 @@ NodeDeleted { id, .. } => {
         self.next_node_id = 1;
         self.next_edge_id = 1;
         self.catalog.clear();
+        if let Some(retention_ms) = was_pitr {
+            self.enable_pitr(retention_ms);
+        }
     }
 
     // ============================================================

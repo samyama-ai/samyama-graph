@@ -1699,6 +1699,31 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: incremental
+          in: query
+          required: false
+          description: Export only changes since the last backup (REL-05, #1653).
+          schema:
+            type: boolean
+        - name: mode
+          in: query
+          required: false
+          description: Backup mode ('full' or 'incremental', #1653).
+          schema:
+            type: string
+            enum: [full, incremental]
+        - name: since
+          in: query
+          required: false
+          description: Export only changes strictly after this RFC 3339 timestamp (#1653).
+          schema:
+            type: string
+        - name: at
+          in: query
+          required: false
+          description: Non-destructively export a point-in-time snapshot as of this RFC 3339 timestamp (#1653).
+          schema:
+            type: string
       responses:
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -1709,6 +1734,171 @@ paths:
               schema:
                 type: string
                 format: binary
+
+  /api/snapshot/incremental:
+    post:
+      operationId: exportIncrementalSnapshot
+      summary: Export an incremental .sgsnap delta since the last backup or a chosen timestamp
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: Optional RFC 3339 cutoff timestamp; defaults to the last backup point.
+          schema:
+            type: string
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '200':
+          description: The incremental snapshot bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+
+  /api/backup/incremental:
+    post:
+      operationId: exportBackupIncremental
+      summary: Alias for incremental .sgsnap delta export (REL-05)
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '200':
+          description: The incremental snapshot bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+
+  /api/snapshot/restore:
+    post:
+      operationId: restoreSnapshotToPointInTime
+      summary: Restore the live graph to a point-in-time timestamp within retention
+      parameters:
+        - name: to
+          in: query
+          required: false
+          description: Target RFC 3339 timestamp to restore to.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                to:
+                  type: string
+                timestamp:
+                  type: string
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          description: Persistence / WAL is not enabled on this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '200':
+          description: Point-in-time restore summary
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/pitr:
+    get:
+      operationId: getPitrStatus
+      summary: Inspect Point-in-Time Restore retention window and commit timeline
+      responses:
+        '200':
+          description: PITR timeline status
+          content:
+            application/json:
+              schema:
+                type: object
+    post:
+      operationId: restoreToPointInTime
+      summary: Restore the live graph to a point-in-time timestamp within retention
+      parameters:
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                to:
+                  type: string
+                timestamp:
+                  type: string
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          description: Persistence / WAL is not enabled on this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '200':
+          description: Point-in-time restore summary
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/restore:
+    post:
+      operationId: restoreDatabaseToPointInTime
+      summary: Alias for point-in-time restore (REL-05)
+      parameters:
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                to:
+                  type: string
+                timestamp:
+                  type: string
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          description: Persistence / WAL is not enabled on this server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '200':
+          description: Point-in-time restore summary
+          content:
+            application/json:
+              schema:
+                type: object
 
   /api/snapshot/import:
     post:

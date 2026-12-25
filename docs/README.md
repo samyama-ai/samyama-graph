@@ -61,6 +61,7 @@ eight of eighteen documents (#1450).
 - **[FUZZING.md](./FUZZING.md)** — the property tests, cargo-fuzz targets, Cypher TLP/NoREC oracles and the Miri/ASAN/TSAN lane: how to run each, reproduce a failure from its seed, and the defects they have found that are still open.
 - **[QUERY-MEMORY.md](./QUERY-MEMORY.md)** — heap a Cypher query uses while it runs: peak per workload, what is released after success, failure and timeout, behaviour under concurrency, and the CI regression gate.
 - **[SOC2-CONTROL-SET.md](./SOC2-CONTROL-SET.md)** — SOC 2 gap analysis (documented, not certified): access control, audit, change management, backup and incident response, each control with its evidence and its gap.
+- **[BACKUP-AND-PITR.md](./BACKUP-AND-PITR.md)** — incremental `.sgsnap` backups, WAL segment archiving, and point-in-time recovery (PITR) to an exact WAL LSN or ISO-8601 timestamp (#1653).
 - **[BI-CONNECTIVITY.md](./BI-CONNECTIVITY.md)** — connecting BI tools.
 - **[ORCHESTRATION.md](./ORCHESTRATION.md)** — loading the graph from a scheduled pipeline: a retry-safe, parameter-bound load with validation, as reference pipelines for Airflow and Dagster that the test suite runs against a real server.
 - **[ORCHESTRATION-AIRFLOW.md](./ORCHESTRATION-AIRFLOW.md)** — how to run the reference DAG in Airflow 3: credential, Connection, params, what a failure means.

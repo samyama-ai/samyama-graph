@@ -251,6 +251,7 @@ fn plan_return_projection(
 /// Offered as "did you mean" for an unknown procedure (DX-06);
 /// `every_listed_procedure_plans` keeps the list honest.
 pub const KNOWN_DB_PROCEDURES: &[&str] = &[
+    "db.backup",
     "db.checkIntegrity",
     "db.hybrid.search",
     "db.index.fulltext.queryNodes",
@@ -259,6 +260,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.labels",
     "db.propertyKeys",
     "db.relationshipTypes",
+    "db.restoreToPointInTime",
     "db.retention.drop",
     "db.retention.list",
     "db.retention.set",
@@ -276,6 +278,7 @@ pub const KNOWN_OTHER_PROCEDURES: &[&str] =
         "ai.rag.verify_or_refuse",
         "eval.checkConsistency",
         "eval.verifyClaim",
+        "snapshot.incremental",
     ];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
@@ -1880,6 +1883,7 @@ mod tests {
             with_split_index: None,
             post_with_where_clause: None,
             extra_with_stages: vec![],
+            as_of_system_time: None,
         };
         let result = planner.plan(&query, &store);
         assert!(result.is_err());

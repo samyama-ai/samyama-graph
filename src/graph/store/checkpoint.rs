@@ -902,3 +902,661 @@ impl GraphStore {
         }
     }
 }
+
+// ── Incremental Backup & Point-in-Time Restore (REL-05, #1653) ───────────────
+
+/// Net entity delta since a base version or timestamp (`#1653`).
+#[derive(Debug, Clone, Default)]
+pub struct IncrementalDelta {
+    pub upserted_nodes: Vec<Node>,
+    pub deleted_nodes: Vec<u64>,
+    pub upserted_edges: Vec<Edge>,
+    pub deleted_edges: Vec<u64>,
+}
+
+/// Observable status of the Point-in-Time Restore timeline (`GET /api/pitr`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PitrStatus {
+    pub enabled: bool,
+    pub retention_secs: u64,
+    pub commit_points: usize,
+    pub oldest_timestamp_ms: Option<i64>,
+    pub latest_timestamp_ms: Option<i64>,
+    pub last_backup_timestamp_ms: Option<i64>,
+    pub last_backup_version: Option<u64>,
+}
+
+/// Timestamped MVCC checkpoint ring for incremental backup and PITR (`#1653`).
+#[derive(Debug)]
+pub(super) struct PitrTimeline {
+    pub(super) retention_ms: i64,
+    pub(super) boot_was_empty: bool,
+    pub(super) evicted_any: bool,
+    /// Monotonically ordered `(timestamp_ms, pinned_checkpoint_version)` pairs.
+    pub(super) points: std::collections::VecDeque<(i64, u64)>,
+    pub(super) last_backup_version: std::sync::atomic::AtomicU64,
+    pub(super) last_backup_ms: std::sync::atomic::AtomicI64,
+}
+
+fn now_epoch_ms() -> i64 {
+    ::chrono::Utc::now().timestamp_millis()
+}
+
+impl Checkpoints {
+    fn has_touches_after(&self, version: u64) -> bool {
+        self.touched_nodes.last().is_some_and(|&(at, _)| at > version)
+            || self.touched_edges.last().is_some_and(|&(at, _)| at > version)
+    }
+}
+
+impl GraphStore {
+    /// Enable the timestamped PITR & incremental backup timeline with the default
+    /// retention window (`SAMYAMA_PITR_RETENTION_SECS` or 7 days).
+    pub fn enable_pitr_default(&mut self) {
+        let retention_ms = crate::snapshot::backup::configured_pitr_retention_ms();
+        self.enable_pitr(retention_ms);
+    }
+
+    /// Enable the PITR timeline with `retention_ms` milliseconds of retained history.
+    pub fn enable_pitr(&mut self, retention_ms: i64) {
+        let retention_ms = retention_ms.max(1_000);
+        if let Some(pitr) = self.pitr.as_mut() {
+            pitr.retention_ms = retention_ms;
+            return;
+        }
+        let boot_was_empty = self.node_count() == 0 && self.edge_count() == 0;
+        let base_v = if self.session_txn.is_none() {
+            self.checkpoint().unwrap_or(self.current_version)
+        } else {
+            let v = self.current_version;
+            *self.checkpoints.pins.entry(v).or_insert(0) += 1;
+            v
+        };
+        let now = now_epoch_ms();
+        let mut points = std::collections::VecDeque::with_capacity(64);
+        points.push_back((now, base_v));
+        self.pitr = Some(Box::new(PitrTimeline {
+            retention_ms,
+            boot_was_empty,
+            evicted_any: false,
+            points,
+            last_backup_version: std::sync::atomic::AtomicU64::new(0),
+            last_backup_ms: std::sync::atomic::AtomicI64::new(0),
+        }));
+    }
+
+    pub fn pitr_enabled(&self) -> bool {
+        self.pitr.is_some()
+    }
+
+    pub fn pitr_status(&self) -> PitrStatus {
+        use std::sync::atomic::Ordering;
+        let Some(pitr) = self.pitr.as_ref() else {
+            return PitrStatus::default();
+        };
+        let lb_v = pitr.last_backup_version.load(Ordering::Relaxed);
+        let lb_ms = pitr.last_backup_ms.load(Ordering::Relaxed);
+        PitrStatus {
+            enabled: true,
+            retention_secs: (pitr.retention_ms.max(0) / 1_000) as u64,
+            commit_points: pitr.points.len(),
+            oldest_timestamp_ms: pitr.points.front().map(|&(ts, _)| ts),
+            latest_timestamp_ms: pitr.points.back().map(|&(ts, _)| ts),
+            last_backup_timestamp_ms: (lb_v > 0).then_some(lb_ms),
+            last_backup_version: (lb_v > 0).then_some(lb_v),
+        }
+    }
+
+    /// Latest pinned PITR checkpoint version, if PITR is enabled.
+    pub fn latest_pitr_version(&self) -> Option<u64> {
+        self.pitr
+            .as_ref()
+            .and_then(|p| p.points.back().map(|&(_, v)| v))
+    }
+
+    /// Record a timestamped commit point when mutations have landed since the
+    /// last pinned point (`#1653`). Safe and O(1) to call after any write.
+    pub fn record_pitr_commit(&mut self) {
+        self.record_pitr_commit_at(now_epoch_ms());
+    }
+
+    /// Record a timestamped commit point at `ts_ms`.
+    pub fn record_pitr_commit_at(&mut self, ts_ms: i64) {
+        use std::sync::atomic::Ordering;
+        if self.pitr.is_none() || self.session_txn.is_some() {
+            return;
+        }
+        let last_v = self
+            .pitr
+            .as_ref()
+            .and_then(|p| p.points.back().copied())
+            .map(|(_, v)| v);
+        if let Some(lv) = last_v {
+            if !self.checkpoints.has_touches_after(lv) {
+                return;
+            }
+        }
+        let Ok(v) = self.checkpoint() else {
+            return;
+        };
+        let mut to_release = Vec::new();
+        if let Some(pitr) = self.pitr.as_mut() {
+            let monotonic_ts = pitr
+                .points
+                .back()
+                .map(|&(prev_ts, _)| ts_ms.max(prev_ts))
+                .unwrap_or(ts_ms);
+            pitr.points.push_back((monotonic_ts, v));
+
+            let cutoff = monotonic_ts.saturating_sub(pitr.retention_ms);
+            let lb_v = pitr.last_backup_version.load(Ordering::Relaxed);
+            // Keep at least one point <= cutoff so timestamps at the start of the
+            // retention window resolve cleanly, and never drop `last_backup_version`.
+            while pitr.points.len() > 2 {
+                let Some(&(_, next_v)) = pitr.points.get(1) else {
+                    break;
+                };
+                let next_ts = pitr.points.get(1).map(|&(t, _)| t).unwrap_or(monotonic_ts);
+                let front_v = pitr.points.front().map(|&(_, fv)| fv).unwrap_or(0);
+                if next_ts <= cutoff && front_v != lb_v && next_v != lb_v {
+                    if let Some((_, old_v)) = pitr.points.pop_front() {
+                        pitr.evicted_any = true;
+                        to_release.push(old_v);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for old_v in to_release {
+            self.release_checkpoint(old_v);
+        }
+    }
+
+    /// Record the current pinned PITR checkpoint as the base of the most recent
+    /// full or incremental backup (`&self`, atomic).
+    pub fn mark_backup_point(&self, ts_ms: i64) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let pitr = self.pitr.as_ref()?;
+        let &(_, v) = pitr.points.back()?;
+        pitr.last_backup_version.store(v, Ordering::SeqCst);
+        pitr.last_backup_ms.store(ts_ms, Ordering::SeqCst);
+        Some(v)
+    }
+
+    /// Resolve a wall-clock timestamp `target_ms` to the pinned MVCC checkpoint
+    /// version representing the database state at `target_ms`.
+    pub fn resolve_pitr_version(&self, target_ms: i64) -> Result<u64, String> {
+        let Some(pitr) = self.pitr.as_ref() else {
+            return Err("point-in-time history is not enabled on this store".to_string());
+        };
+        let now = now_epoch_ms();
+        if target_ms > now.saturating_add(5_000) {
+            return Err(format!(
+                "cannot restore to future timestamp {} (current server time is {})",
+                crate::snapshot::backup::format_timestamp_ms(target_ms),
+                crate::snapshot::backup::format_timestamp_ms(now)
+            ));
+        }
+        let Some(&(oldest_ts, oldest_v)) = pitr.points.front() else {
+            return Err("no PITR commit points are recorded".to_string());
+        };
+        if target_ms < oldest_ts {
+            // If no history has ever been evicted and the store booted empty,
+            // the state at any timestamp prior to the first write is `oldest_v` (empty).
+            if !pitr.evicted_any && pitr.boot_was_empty {
+                return Ok(oldest_v);
+            }
+            return Err(format!(
+                "requested timestamp {} predates oldest retained PITR point {}",
+                crate::snapshot::backup::format_timestamp_ms(target_ms),
+                crate::snapshot::backup::format_timestamp_ms(oldest_ts)
+            ));
+        }
+        let mut chosen = oldest_v;
+        for &(ts, v) in &pitr.points {
+            if ts <= target_ms {
+                chosen = v;
+            } else {
+                break;
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// Net [`IncrementalDelta`] since the last recorded backup (or boot if no prior
+    /// backup was taken), returning `(delta, since_timestamp_ms)`.
+    pub fn incremental_delta_since_last_backup(&self) -> Result<(IncrementalDelta, i64), String> {
+        use std::sync::atomic::Ordering;
+        if let Some(pitr) = self.pitr.as_ref() {
+            let lb_v = pitr.last_backup_version.load(Ordering::SeqCst);
+            let lb_ms = pitr.last_backup_ms.load(Ordering::SeqCst);
+            if lb_v > 0 && self.checkpoints.pins.contains_key(&lb_v) {
+                let delta = self
+                    .incremental_delta_since_version(lb_v)
+                    .map_err(|e| e.to_string())?;
+                return Ok((delta, lb_ms));
+            }
+            if let Some(&(boot_ts, boot_v)) = pitr.points.front() {
+                let delta = self
+                    .incremental_delta_since_version(boot_v)
+                    .map_err(|e| e.to_string())?;
+                return Ok((delta, boot_ts));
+            }
+        }
+        let delta = self.incremental_delta_since_timestamp(0)?;
+        Ok((delta, 0))
+    }
+
+    /// Net [`IncrementalDelta`] since `since_ms` (epoch milliseconds).
+    pub fn incremental_delta_since_timestamp(
+        &self,
+        since_ms: i64,
+    ) -> Result<IncrementalDelta, String> {
+        if self.pitr.is_some() {
+            // Allow `since_ms` in the future to yield an empty delta cleanly.
+            let now = now_epoch_ms();
+            if since_ms > now {
+                return Ok(IncrementalDelta::default());
+            }
+            if let Ok(base_v) = self.resolve_pitr_version(since_ms) {
+                return self
+                    .incremental_delta_since_version(base_v)
+                    .map_err(|e| e.to_string());
+            }
+        }
+        // Fallback when PITR timeline was not attached: filter live nodes by timestamp.
+        let mut delta = IncrementalDelta::default();
+        let mut kept_nodes = HashSet::new();
+        for node in self.all_nodes() {
+            let touched_ms = node.updated_at.max(node.created_at);
+            if since_ms <= 0 || touched_ms > since_ms {
+                if let Some(mat) = self.node_materialized(node.id) {
+                    kept_nodes.insert(node.id);
+                    delta.upserted_nodes.push(mat);
+                }
+            }
+        }
+        for node in self.all_nodes() {
+            let idx = node.id.as_u64() as usize;
+            let frozen = self.frozen_outgoing_neighbors(idx);
+            let buf = self.get_outgoing_neighbor_slice(node.id);
+            for &(tgt, eid) in frozen.iter().chain(buf.iter()) {
+                if (since_ms <= 0 || kept_nodes.contains(&node.id) || kept_nodes.contains(&tgt))
+                    && self.get_edge_type(eid).is_some()
+                {
+                    if let Some(edge) = self.get_edge(eid) {
+                        delta.upserted_edges.push(edge);
+                    }
+                }
+            }
+        }
+        Ok(delta)
+    }
+
+    /// Net [`IncrementalDelta`] since pinned checkpoint `base_version`.
+    pub fn incremental_delta_since_version(
+        &self,
+        base_version: u64,
+    ) -> GraphResult<IncrementalDelta> {
+        self.require_pinned(base_version)?;
+        let nodes = self.node_changes(base_version);
+        let edges = self.edge_changes(base_version);
+        let mut delta = IncrementalDelta::default();
+
+        for (&id, c) in &nodes {
+            match (&c.before, &c.after) {
+                (None, Some(a)) => delta.upserted_nodes.push(a.clone()),
+                (Some(_), None) => delta.deleted_nodes.push(id.as_u64()),
+                (Some(_), Some(a)) if node_differs(c) => delta.upserted_nodes.push(a.clone()),
+                _ => {}
+            }
+        }
+        for (&id, c) in &edges {
+            match (&c.before, &c.after) {
+                (None, Some(a)) => delta.upserted_edges.push(a.clone()),
+                (Some(_), None) => delta.deleted_edges.push(id.as_u64()),
+                (Some(_), Some(a)) if edge_differs(c) => delta.upserted_edges.push(a.clone()),
+                _ => {}
+            }
+        }
+        Ok(delta)
+    }
+
+    /// Build a [`DurablePitrCommit`] summarizing what changed after `base_version`.
+    pub fn durable_pitr_commit_since(
+        &self,
+        base_version: u64,
+        ts_ms: i64,
+    ) -> Option<crate::snapshot::backup::DurablePitrCommit> {
+        if !self.checkpoints.pins.contains_key(&base_version) {
+            return None;
+        }
+        let nodes = self.node_changes(base_version);
+        let edges = self.edge_changes(base_version);
+        let mut out = crate::snapshot::backup::DurablePitrCommit {
+            ts_ms,
+            before_nodes: Vec::new(),
+            after_nodes: Vec::new(),
+            deleted_nodes: Vec::new(),
+            before_edges: Vec::new(),
+            after_edges: Vec::new(),
+            deleted_edges: Vec::new(),
+        };
+        for (&id, c) in &nodes {
+            if !node_differs(c) {
+                continue;
+            }
+            if let Some(b) = &c.before {
+                out.before_nodes
+                    .push(crate::snapshot::backup::node_to_snapshot_node(b));
+            }
+            match &c.after {
+                Some(a) => out
+                    .after_nodes
+                    .push(crate::snapshot::backup::node_to_snapshot_node(a)),
+                None => out.deleted_nodes.push(id.as_u64()),
+            }
+        }
+        for (&id, c) in &edges {
+            if !edge_differs(c) {
+                continue;
+            }
+            if let Some(b) = &c.before {
+                out.before_edges
+                    .push(crate::snapshot::backup::edge_to_snapshot_edge(b));
+            }
+            match &c.after {
+                Some(a) => out
+                    .after_edges
+                    .push(crate::snapshot::backup::edge_to_snapshot_edge(a)),
+                None => out.deleted_edges.push(id.as_u64()),
+            }
+        }
+        if out.before_nodes.is_empty()
+            && out.after_nodes.is_empty()
+            && out.deleted_nodes.is_empty()
+            && out.before_edges.is_empty()
+            && out.after_edges.is_empty()
+            && out.deleted_edges.is_empty()
+        {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// Materialize a standalone read-only [`GraphStore`] representing the graph
+    /// as it existed at `target_ms` (`POST /api/snapshot/export?at=`, `AS OF SYSTEM TIME`).
+    pub fn snapshot_store_at_timestamp(&self, target_ms: i64) -> Result<GraphStore, String> {
+        let v = self.resolve_pitr_version(target_ms)?;
+        self.snapshot_store_at_version(v).map_err(|e| e.to_string())
+    }
+
+    /// Materialize a standalone [`GraphStore`] as of pinned checkpoint `version`.
+    pub fn snapshot_store_at_version(&self, version: u64) -> GraphResult<GraphStore> {
+        self.require_pinned(version)?;
+        let node_diffs = self.node_changes(version);
+        let edge_diffs = self.edge_changes(version);
+
+        let mut out = GraphStore::new();
+        out.structure_registry.replace(self.structure_registry.list());
+        if let Some(style) = self.icon_style() {
+            out.set_icon_style(Some(style.clone()), self.icon_style_source());
+        }
+
+        let mut target_nodes: BTreeMap<NodeId, Node> = BTreeMap::new();
+        for node in self.all_nodes() {
+            if !node_diffs.contains_key(&node.id) {
+                if let Some(mat) = self.node_materialized(node.id) {
+                    target_nodes.insert(node.id, mat);
+                }
+            }
+        }
+        for (&id, c) in &node_diffs {
+            if let Some(before) = &c.before {
+                target_nodes.insert(id, before.clone());
+            }
+        }
+        for (_, node) in target_nodes {
+            let _ = out.apply_incremental_node_upsert(node);
+        }
+
+        let mut target_edges: BTreeMap<EdgeId, Edge> = BTreeMap::new();
+        for node in self.all_nodes() {
+            let idx = node.id.as_u64() as usize;
+            let frozen = self.frozen_outgoing_neighbors(idx);
+            let buf = self.get_outgoing_neighbor_slice(node.id);
+            for &(_, eid) in frozen.iter().chain(buf.iter()) {
+                if !edge_diffs.contains_key(&eid) && self.get_edge_type(eid).is_some() {
+                    if let Some(e) = self.get_edge(eid) {
+                        target_edges.insert(eid, e);
+                    }
+                }
+            }
+        }
+        for (&eid, c) in &edge_diffs {
+            if let Some(before) = &c.before {
+                target_edges.insert(eid, before.clone());
+            }
+        }
+        for (_, edge) in target_edges {
+            let _ = out.apply_incremental_edge_upsert(edge);
+        }
+
+        let _ = out.restore_index_catalog(&self.index_catalog());
+        Ok(out)
+    }
+
+    /// Restore the live store in-place to `target_ms` (`POST /api/pitr`,
+    /// `CALL db.restoreToPointInTime`, `RESTORE DATABASE TO TIMESTAMP`).
+    pub fn pitr_restore_to_timestamp(&mut self, target_ms: i64) -> Result<RollbackStats, String> {
+        let v = self.resolve_pitr_version(target_ms)?;
+        self.pitr_restore_to_version(v).map_err(|e| e.to_string())
+    }
+
+    /// Administrative PITR restore to pinned `version`: works both standalone and
+    /// inside `atomically`'s open session transaction, keeps `version` pinned so
+    /// repeated PITR restores remain valid, and records a new PITR commit point.
+    pub fn pitr_restore_to_version(&mut self, version: u64) -> GraphResult<RollbackStats> {
+        self.require_pinned(version)?;
+        let nodes = self.node_changes(version);
+        let edges = self.edge_changes(version);
+
+        self.bump_epoch();
+        self.invalidate_statistics_cache();
+        if self.session_txn.is_none() {
+            self.current_version += 1;
+        }
+        let mut stats = RollbackStats {
+            checkpoint: version,
+            version: self.current_version,
+            ..RollbackStats::default()
+        };
+
+        for (&id, c) in &edges {
+            if c.before.is_none() && c.after.is_some() {
+                match self.delete_edge(id) {
+                    Ok(_) => stats.edges_removed += 1,
+                    Err(e) => stats
+                        .failures
+                        .push(format!("delete relationship {}: {e}", id.as_u64())),
+                }
+            }
+        }
+        for (&id, c) in &nodes {
+            if c.before.is_none() && c.after.is_some() {
+                match self.delete_node("default", id) {
+                    Ok(_) => stats.nodes_removed += 1,
+                    Err(e) => stats
+                        .failures
+                        .push(format!("delete node {}: {e}", id.as_u64())),
+                }
+            }
+        }
+
+        for (&id, c) in &nodes {
+            let (Some(b), Some(a)) = (&c.before, &c.after) else {
+                continue;
+            };
+            for key in changed_keys(&b.properties, &a.properties) {
+                if a.properties.contains_key(&key) {
+                    self.remove_node_property(id, &key);
+                }
+            }
+            for label in sorted_labels(&a.labels) {
+                if !b.labels.contains(&label) {
+                    match self.remove_label_from_node(id, &label) {
+                        Ok(_) => stats.labels_reverted += 1,
+                        Err(e) => stats
+                            .failures
+                            .push(format!("remove label from node {}: {e}", id.as_u64())),
+                    }
+                }
+            }
+        }
+        for (&id, c) in &edges {
+            let (Some(b), Some(a)) = (&c.before, &c.after) else {
+                continue;
+            };
+            for key in changed_keys(&b.properties, &a.properties) {
+                if a.properties.contains_key(&key) {
+                    self.remove_edge_property(id, &key);
+                }
+            }
+        }
+
+        for c in nodes.values() {
+            if let (Some(b), None) = (&c.before, &c.after) {
+                self.restore_node(b, &mut stats);
+                stats.nodes_restored += 1;
+            }
+        }
+
+        for (&id, c) in &nodes {
+            let (Some(b), Some(a)) = (&c.before, &c.after) else {
+                continue;
+            };
+            for label in sorted_labels(&b.labels) {
+                if !a.labels.contains(&label) {
+                    match self.add_label_to_node_inner("default", id, label, false) {
+                        Ok(()) => stats.labels_reverted += 1,
+                        Err(e) => stats
+                            .failures
+                            .push(format!("add label from node {}: {e}", id.as_u64())),
+                    }
+                }
+            }
+            for key in changed_keys(&b.properties, &a.properties) {
+                stats.properties_reverted += 1;
+                if let Some(value) = b.properties.get(&key) {
+                    if let Err(e) =
+                        self.set_node_property("default", id, key.clone(), value.clone())
+                    {
+                        stats
+                            .failures
+                            .push(format!("set {key} on node {}: {e}", id.as_u64()));
+                    }
+                }
+            }
+        }
+        for (&id, c) in &edges {
+            let (Some(b), Some(a)) = (&c.before, &c.after) else {
+                continue;
+            };
+            for key in changed_keys(&b.properties, &a.properties) {
+                stats.properties_reverted += 1;
+                if let Some(value) = b.properties.get(&key) {
+                    self.set_edge_property_sparse(id, key, value.clone());
+                }
+            }
+        }
+
+        for c in edges.values() {
+            if let (Some(b), None) = (&c.before, &c.after) {
+                match self.restore_edge(b) {
+                    Ok(()) => stats.edges_restored += 1,
+                    Err(e) => stats
+                        .failures
+                        .push(format!("restore relationship {}: {e}", b.id.as_u64())),
+                }
+            }
+        }
+
+        if self.session_txn.is_none() {
+            self.record_pitr_commit();
+        }
+        Ok(stats)
+    }
+
+    /// Upsert a node under its exact `NodeId` when applying an incremental `.sgsnap`
+    /// or offline PITR journal (`#1653`).
+    pub fn apply_incremental_node_upsert(&mut self, node: Node) -> GraphResult<()> {
+        let id = node.id;
+        if self.has_node(id) {
+            let current_labels: Vec<Label> = self
+                .get_node(id)
+                .map(|n| n.labels.iter().cloned().collect())
+                .unwrap_or_default();
+            for l in &current_labels {
+                if !node.labels.contains(l) {
+                    let _ = self.remove_label_from_node(id, l);
+                }
+            }
+            for l in &node.labels {
+                if !current_labels.contains(l) {
+                    self.add_label_to_node("default", id, l.clone())?;
+                }
+            }
+            let current_props = self.node_properties_full(id);
+            for k in current_props.keys() {
+                if !node.properties.contains_key(k) {
+                    self.remove_node_property(id, k);
+                }
+            }
+            let mut keys: Vec<&String> = node.properties.keys().collect();
+            keys.sort();
+            for k in keys {
+                self.set_node_property("default", id, k.clone(), node.properties[k].clone())?;
+            }
+            if let Some(n_mut) = self.get_node_mut(id) {
+                if node.created_at != 0 {
+                    n_mut.created_at = node.created_at;
+                }
+                if node.updated_at != 0 {
+                    n_mut.updated_at = node.updated_at;
+                }
+            }
+        } else {
+            let mut dummy_stats = RollbackStats::default();
+            self.restore_node(&node, &mut dummy_stats);
+            if let Some(first_err) = dummy_stats.failures.into_iter().next() {
+                return Err(GraphError::CheckpointRefused(first_err));
+            }
+        }
+        Ok(())
+    }
+
+    /// Upsert a relationship under its exact `EdgeId` when applying an incremental
+    /// `.sgsnap` or offline PITR journal (`#1653`).
+    pub fn apply_incremental_edge_upsert(&mut self, edge: Edge) -> GraphResult<()> {
+        let id = edge.id;
+        if self.has_edge(id) {
+            let current_props = self.edge_properties_merged(id);
+            for k in current_props.keys() {
+                if !edge.properties.contains_key(k) {
+                    self.remove_edge_property(id, k);
+                }
+            }
+            let mut keys: Vec<&String> = edge.properties.keys().collect();
+            keys.sort();
+            for k in keys {
+                self.set_edge_property_sparse(id, k.clone(), edge.properties[k].clone());
+            }
+            self.journal(Mutation::EdgeUpserted(id));
+        } else {
+            self.restore_edge(&edge)?;
+        }
+        Ok(())
+    }
+}

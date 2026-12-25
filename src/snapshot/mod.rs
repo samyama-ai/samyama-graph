@@ -10,6 +10,7 @@
 //! On import, old node IDs are remapped to new IDs via a HashMap.
 
 pub mod align;
+pub mod backup;
 pub mod codec;
 pub mod content_hash;
 pub mod encryption;
@@ -532,6 +533,11 @@ fn export_tenant_counted(
         sources,
         structures: store.structure_registry.list(),
         icons: store.icon_style().cloned(),
+        incremental: false,
+        since: None,
+        as_of: None,
+        deleted_node_count: 0,
+        deleted_edge_count: 0,
     };
     let header_json = serde_json::to_string(&header)?;
     gz.write_all(header_json.as_bytes())?;
@@ -953,6 +959,8 @@ enum ParsedRecord {
     Node(SnapshotNode),
     Hierarchy(SnapshotHierarchyIndex),
     Edge(SnapshotEdge),
+    DeletedNode(format::SnapshotDeletedNode),
+    DeletedEdge(format::SnapshotDeletedEdge),
     Catalog(SnapshotIndexCatalog),
     /// A record type this build does not know. Skipped, as it always was.
     Unknown,
@@ -973,6 +981,10 @@ fn parse_record(line: &str) -> ParsedRecord {
     }
     if line.is_empty() {
         ParsedRecord::Empty
+    } else if line.contains("\"t\":\"dn\"") {
+        parse(line, ParsedRecord::DeletedNode)
+    } else if line.contains("\"t\":\"de\"") {
+        parse(line, ParsedRecord::DeletedEdge)
     } else if line.contains("\"t\":\"n\"") {
         parse(line, ParsedRecord::Node)
     } else if line.contains("\"t\":\"h\"") {
@@ -1501,7 +1513,10 @@ fn import_with_undo(
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
     match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
-        Ok(stats) => Ok(stats),
+        Ok(stats) => {
+            store.record_pitr_commit();
+            Ok(stats)
+        }
         Err(e) => {
             for undo in merged.into_iter().rev() {
                 match undo {
@@ -1581,6 +1596,9 @@ fn import_tenant_inner(
         .into());
     }
     let use_stubs = header.version >= 2;
+    if header.incremental {
+        return apply_incremental_import(store, &header, lines);
+    }
 
     let mut id_remap: HashMap<u64, NodeId> = HashMap::new();
     let mut imported_node_count: u64 = 0;
@@ -2376,6 +2394,91 @@ fn import_tenant_inner(
     })
 }
 
+/// Apply an incremental `.sgsnap` delta (`header.incremental == true`, `#1653`)
+/// onto `store`, upserting nodes/edges under their exact IDs and deleting
+/// `"t":"dn"` / `"t":"de"` tombstones.
+fn apply_incremental_import<R: BufRead>(
+    store: &mut GraphStore,
+    header: &SnapshotHeader,
+    lines: BoundedLines<R>,
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let mut upserted_nodes = 0u64;
+    let mut upserted_edges = 0u64;
+    let mut labels_seen = HashSet::new();
+    let mut edge_types_seen = HashSet::new();
+
+    for record in ParsedRecords::new(lines) {
+        let record = record?;
+        match record {
+            ParsedRecord::Empty | ParsedRecord::Unknown | ParsedRecord::Hierarchy(_) => {}
+            ParsedRecord::Malformed(e) => return Err(e.into()),
+            ParsedRecord::Catalog(snap_cat) => {
+                let existing = store.index_catalog().definitions;
+                let mut accepted = crate::index::catalog::IndexCatalog::default();
+                for def in snap_cat.definitions {
+                    if !existing.contains(&def) && !accepted.definitions.contains(&def) {
+                        accepted.definitions.push(def);
+                    }
+                }
+                if !accepted.is_empty() {
+                    let _ = store.restore_index_catalog(&accepted);
+                    store.mark_index_catalog_changed();
+                }
+            }
+            ParsedRecord::Node(sn) => {
+                for l in &sn.labels {
+                    labels_seen.insert(l.clone());
+                }
+                let node = backup::snapshot_node_to_node(&sn);
+                store.apply_incremental_node_upsert(node)?;
+                upserted_nodes += 1;
+            }
+            ParsedRecord::Edge(se) => {
+                edge_types_seen.insert(se.edge_type.clone());
+                let edge = backup::snapshot_edge_to_edge(&se);
+                store.apply_incremental_edge_upsert(edge)?;
+                upserted_edges += 1;
+            }
+            ParsedRecord::DeletedEdge(de) => {
+                let _ = store.delete_edge(crate::graph::EdgeId::new(de.id));
+            }
+            ParsedRecord::DeletedNode(dn) => {
+                let _ = store.delete_node("default", crate::graph::NodeId::new(dn.id));
+            }
+        }
+    }
+
+    for convention in &header.structures {
+        store.structure_registry.upsert(convention.clone());
+    }
+
+    let mut labels: Vec<String> = labels_seen.into_iter().collect();
+    labels.sort();
+    let mut edge_types: Vec<String> = edge_types_seen.into_iter().collect();
+    edge_types.sort();
+
+    Ok(ImportStats {
+        node_count: upserted_nodes,
+        edge_count: upserted_edges,
+        merged_count: 0,
+        merges_refused_conflicting: 0,
+        edges_deduplicated: 0,
+        parallel_edges_kept: 0,
+        merge_groups: 0,
+        largest_merge_group: 0,
+        merges_by_key: Vec::new(),
+        property_conflicts_by_key: Vec::new(),
+        property_conflict_samples: Vec::new(),
+        dedup_keys_unused: Vec::new(),
+        labels,
+        edge_types,
+        hierarchy_count: 0,
+        indexes: None,
+        index_conflicts: 0,
+        icons: Box::default(),
+    })
+}
+
 /// How many conflicts per key [`ImportStats::property_conflict_samples`]
 /// keeps (#1951).
 pub const PROPERTY_CONFLICT_SAMPLES: usize = 5;
@@ -2590,6 +2693,8 @@ mod tests {
             ParsedRecord::Hierarchy(h) => format!("h:{}", h.name),
             ParsedRecord::Node(n) => format!("n:{}", n.id),
             ParsedRecord::Edge(e) => format!("e:{}:{}->{}", e.id, e.src, e.tgt),
+            ParsedRecord::DeletedNode(d) => format!("dn:{}", d.id),
+            ParsedRecord::DeletedEdge(d) => format!("de:{}", d.id),
             ParsedRecord::Malformed(_) => "malformed".into(),
         }
     }
@@ -3318,6 +3423,11 @@ mod tests {
             sources: Vec::new(),
             structures: Vec::new(),
             icons: None,
+            incremental: false,
+            since: None,
+            as_of: None,
+            deleted_node_count: 0,
+            deleted_edge_count: 0,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();
@@ -3351,6 +3461,11 @@ mod tests {
             sources: Vec::new(),
             structures: Vec::new(),
             icons: None,
+            incremental: false,
+            since: None,
+            as_of: None,
+            deleted_node_count: 0,
+            deleted_edge_count: 0,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();

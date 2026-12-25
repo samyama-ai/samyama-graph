@@ -1246,3 +1246,220 @@ impl PhysicalOperator for SchemaForLlmOperator {
         }
     }
 }
+
+// ── Incremental Backup & Point-in-Time Restore Operators (REL-05, #1653) ─────
+
+/// `CALL snapshot.incremental([since])` and `CALL db.backup([{incremental, since, path}])`.
+pub struct BackupProcedureOperator {
+    incremental: bool,
+    since: Option<String>,
+    output_path: Option<String>,
+    emitted: bool,
+}
+
+impl BackupProcedureOperator {
+    pub fn new(incremental: bool, since: Option<String>, output_path: Option<String>) -> Self {
+        Self {
+            incremental,
+            since,
+            output_path,
+            emitted: false,
+        }
+    }
+}
+
+impl PhysicalOperator for BackupProcedureOperator {
+    fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
+        if self.emitted {
+            return Ok(None);
+        }
+        self.emitted = true;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut buf = Vec::new();
+        let (mode, since_str, node_count, edge_count, deleted_nodes, deleted_edges) =
+            if self.incremental {
+                let (delta, since_ms) = match &self.since {
+                    Some(raw) => {
+                        let ms = crate::snapshot::backup::parse_timestamp_ms(raw)
+                            .map_err(ExecutionError::bad_argument)?;
+                        let d = store
+                            .incremental_delta_since_timestamp(ms)
+                            .map_err(ExecutionError::RuntimeError)?;
+                        (d, ms)
+                    }
+                    None => store
+                        .incremental_delta_since_last_backup()
+                        .map_err(ExecutionError::RuntimeError)?,
+                };
+                let del_n = delta.deleted_nodes.len() as i64;
+                let del_e = delta.deleted_edges.len() as i64;
+                let stats = crate::snapshot::backup::export_incremental_with_key(
+                    store,
+                    &delta,
+                    since_ms,
+                    &mut buf,
+                    None,
+                )
+                .map_err(|e| ExecutionError::RuntimeError(e.to_string()))?;
+                (
+                    "incremental",
+                    PropertyValue::String(crate::snapshot::backup::format_timestamp_ms(since_ms)),
+                    stats.node_count as i64,
+                    stats.edge_count as i64,
+                    del_n,
+                    del_e,
+                )
+            } else {
+                let stats = crate::snapshot::export_tenant(store, &mut buf)
+                    .map_err(|e| ExecutionError::RuntimeError(e.to_string()))?;
+                let _ = store.mark_backup_point(now_ms);
+                (
+                    "full",
+                    PropertyValue::Null,
+                    stats.node_count as i64,
+                    stats.edge_count as i64,
+                    0,
+                    0,
+                )
+            };
+
+        if let Some(path) = &self.output_path {
+            std::fs::write(path, &buf).map_err(|e| {
+                ExecutionError::RuntimeError(format!("failed to write backup to {path:?}: {e}"))
+            })?;
+        }
+
+        let mut rec = Record::new();
+        rec.bind(
+            "mode".to_string(),
+            Value::Property(PropertyValue::String(mode.to_string())),
+        );
+        rec.bind("since".to_string(), Value::Property(since_str));
+        rec.bind(
+            "node_count".to_string(),
+            Value::Property(PropertyValue::Integer(node_count)),
+        );
+        rec.bind(
+            "edge_count".to_string(),
+            Value::Property(PropertyValue::Integer(edge_count)),
+        );
+        rec.bind(
+            "deleted_node_count".to_string(),
+            Value::Property(PropertyValue::Integer(deleted_nodes)),
+        );
+        rec.bind(
+            "deleted_edge_count".to_string(),
+            Value::Property(PropertyValue::Integer(deleted_edges)),
+        );
+        rec.bind(
+            "bytes".to_string(),
+            Value::Property(PropertyValue::Integer(buf.len() as i64)),
+        );
+        Ok(Some(rec))
+    }
+
+    fn reset(&mut self) {
+        self.emitted = false;
+    }
+
+    fn describe(&self) -> OperatorDescription {
+        OperatorDescription {
+            name: "BackupProcedure".to_string(),
+            details: format!("incremental={}", self.incremental),
+            children: Vec::new(),
+        }
+    }
+}
+
+/// `CALL db.restoreToPointInTime(timestamp)` and `RESTORE DATABASE TO TIMESTAMP '...'`.
+pub struct PitrRestoreOperator {
+    target_timestamp: String,
+    executed: bool,
+}
+
+impl PitrRestoreOperator {
+    pub fn new(target_timestamp: String) -> Self {
+        Self {
+            target_timestamp,
+            executed: false,
+        }
+    }
+}
+
+impl PhysicalOperator for PitrRestoreOperator {
+    fn next(&mut self, _store: &GraphStore) -> ExecutionResult<Option<Record>> {
+        Err(ExecutionError::RuntimeError(
+            "db.restoreToPointInTime requires mutable store access".to_string(),
+        ))
+    }
+
+    fn next_mut(
+        &mut self,
+        store: &mut GraphStore,
+        _tenant_id: &str,
+    ) -> ExecutionResult<Option<Record>> {
+        if self.executed {
+            return Ok(None);
+        }
+        let target_ms = crate::snapshot::backup::parse_timestamp_ms(&self.target_timestamp)
+            .map_err(ExecutionError::bad_argument)?;
+        let stats = store
+            .pitr_restore_to_timestamp(target_ms)
+            .map_err(ExecutionError::RuntimeError)?;
+        self.executed = true;
+
+        let mut rec = Record::new();
+        rec.bind(
+            "restored_to".to_string(),
+            Value::Property(PropertyValue::String(
+                crate::snapshot::backup::format_timestamp_ms(target_ms),
+            )),
+        );
+        rec.bind(
+            "node_count".to_string(),
+            Value::Property(PropertyValue::Integer(store.node_count() as i64)),
+        );
+        rec.bind(
+            "edge_count".to_string(),
+            Value::Property(PropertyValue::Integer(store.edge_count() as i64)),
+        );
+        rec.bind(
+            "nodes_removed".to_string(),
+            Value::Property(PropertyValue::Integer(stats.nodes_removed as i64)),
+        );
+        rec.bind(
+            "nodes_restored".to_string(),
+            Value::Property(PropertyValue::Integer(stats.nodes_restored as i64)),
+        );
+        rec.bind(
+            "edges_removed".to_string(),
+            Value::Property(PropertyValue::Integer(stats.edges_removed as i64)),
+        );
+        rec.bind(
+            "edges_restored".to_string(),
+            Value::Property(PropertyValue::Integer(stats.edges_restored as i64)),
+        );
+        rec.bind(
+            "properties_reverted".to_string(),
+            Value::Property(PropertyValue::Integer(stats.properties_reverted as i64)),
+        );
+        Ok(Some(rec))
+    }
+
+    fn reset(&mut self) {
+        self.executed = false;
+    }
+
+    fn is_mutating(&self) -> bool {
+        true
+    }
+
+    fn describe(&self) -> OperatorDescription {
+        OperatorDescription {
+            name: "PitrRestore".to_string(),
+            details: format!("to={}", self.target_timestamp),
+            children: Vec::new(),
+        }
+    }
+}
