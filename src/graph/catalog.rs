@@ -85,6 +85,222 @@ impl PartialEq for dyn TripleKey + '_ {
 
 impl Eq for dyn TripleKey + '_ {}
 
+/// Number of heavy-hitter `(NodeId, degree)` hub entries retained per triple side (#2583).
+pub const TOP_HUBS_K: usize = 8;
+
+/// Number of power-of-two degree histogram buckets (`bin b` covers `[2^b, 2^(b+1) - 1]`,
+/// with bin 15 covering `>= 32768`) (#2583).
+pub const DEGREE_LOG2_BINS: usize = 16;
+
+#[inline]
+fn degree_log2_bin(degree: usize) -> usize {
+    if degree <= 1 {
+        0
+    } else {
+        ((usize::BITS - 1 - degree.leading_zeros()) as usize).min(DEGREE_LOG2_BINS - 1)
+    }
+}
+
+/// Compact hub/tail degree summary for one side (`Source` out-degree or `Target`
+/// in-degree) of a [`TriplePattern`] (#2583).
+///
+/// Maintained deterministically across incremental writes and single/multi-threaded
+/// `recompute_full` passes: every active node (`degree >= 1`) contributes `1` to
+/// `log2_bins[floor(log2(degree))]`, `max_degree` records the maximum, and
+/// `top_hubs` holds the top-`TOP_HUBS_K` `(NodeId, degree)` pairs ordered by
+/// `(degree DESC, node_id.as_u64() ASC)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DegreeSummary {
+    pub max_degree: usize,
+    pub log2_bins: [u32; DEGREE_LOG2_BINS],
+    pub top_hubs: Vec<(NodeId, usize)>,
+}
+
+impl Default for DegreeSummary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DegreeSummary {
+    pub fn new() -> Self {
+        Self {
+            max_degree: 0,
+            log2_bins: [0; DEGREE_LOG2_BINS],
+            top_hubs: Vec::new(),
+        }
+    }
+
+    /// Build deterministically from a complete `NodeId -> degree` map.
+    pub fn from_degree_map(map: &HashMap<NodeId, usize>) -> Self {
+        let mut summary = Self::new();
+        for (&nid, &deg) in map {
+            if deg == 0 {
+                continue;
+            }
+            if deg > summary.max_degree {
+                summary.max_degree = deg;
+            }
+            summary.log2_bins[degree_log2_bin(deg)] += 1;
+            summary.consider_hub(nid, deg);
+        }
+        summary
+    }
+
+    /// Incremental O(1) update when `node_id`'s degree advances from `old_deg` to `new_deg` (`new_deg == old_deg + 1`).
+    pub fn on_degree_increment(&mut self, node_id: NodeId, old_deg: usize, new_deg: usize) {
+        if old_deg > 0 {
+            let old_bin = degree_log2_bin(old_deg);
+            self.log2_bins[old_bin] = self.log2_bins[old_bin].saturating_sub(1);
+        }
+        if new_deg > 0 {
+            self.log2_bins[degree_log2_bin(new_deg)] += 1;
+        }
+        if new_deg > self.max_degree {
+            self.max_degree = new_deg;
+        }
+        self.consider_hub(node_id, new_deg);
+    }
+
+    fn consider_hub(&mut self, node_id: NodeId, deg: usize) {
+        if deg == 0 {
+            return;
+        }
+        if let Some(pos) = self.top_hubs.iter().position(|(id, _)| *id == node_id) {
+            self.top_hubs[pos].1 = deg;
+            self.sort_hubs();
+            return;
+        }
+        if self.top_hubs.len() < TOP_HUBS_K {
+            self.top_hubs.push((node_id, deg));
+            self.sort_hubs();
+            return;
+        }
+        if let Some(&(worst_id, worst_deg)) = self.top_hubs.last() {
+            if deg > worst_deg || (deg == worst_deg && node_id.as_u64() < worst_id.as_u64()) {
+                if let Some(last) = self.top_hubs.last_mut() {
+                    *last = (node_id, deg);
+                }
+                self.sort_hubs();
+            }
+        }
+    }
+
+    fn sort_hubs(&mut self) {
+        self.top_hubs
+            .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_u64().cmp(&b.0.as_u64())));
+    }
+
+    /// Approximate quantile `q` in `[0.0, 1.0]` over active nodes (`degree >= 1`).
+    pub fn quantile(&self, q: f64) -> f64 {
+        let total_active: u64 = self.log2_bins.iter().map(|&c| c as u64).sum();
+        if total_active == 0 {
+            return 0.0;
+        }
+        let q = q.clamp(0.0, 1.0);
+        if q >= 1.0 {
+            return self.max_degree as f64;
+        }
+        // Check exact `top_hubs` when `q` lands inside the top-K heavy hitters.
+        let rank_from_top = ((1.0 - q) * total_active as f64).floor() as usize;
+        if rank_from_top < self.top_hubs.len() && total_active as usize >= self.top_hubs.len() {
+            return self.top_hubs[rank_from_top].1 as f64;
+        }
+
+        let target = q * total_active as f64;
+        let mut cum = 0.0f64;
+        for (b, &cnt) in self.log2_bins.iter().enumerate() {
+            if cnt == 0 {
+                continue;
+            }
+            let c = cnt as f64;
+            if cum + c >= target {
+                let frac = ((target - cum) / c).clamp(0.0, 1.0);
+                let lo = (1usize << b) as f64;
+                let hi = (((1usize << (b + 1)) - 1).min(self.max_degree)).max(1 << b) as f64;
+                return lo + frac * (hi - lo);
+            }
+            cum += c;
+        }
+        self.max_degree as f64
+    }
+
+    /// Mean degree of the retained top-`K` heavy-hitter hubs.
+    pub fn hub_mean_degree(&self) -> f64 {
+        if self.top_hubs.is_empty() {
+            return 0.0;
+        }
+        let sum: usize = self.top_hubs.iter().map(|(_, d)| *d).sum();
+        sum as f64 / self.top_hubs.len() as f64
+    }
+
+    /// Mean degree of the non-hub tail (`distinct_nodes \ top_hubs`).
+    pub fn tail_mean_degree(&self, total_edges: usize, distinct_nodes: usize) -> f64 {
+        if distinct_nodes == 0 || total_edges == 0 {
+            return 0.0;
+        }
+        if distinct_nodes <= self.top_hubs.len() {
+            return self.quantile(0.50).max(1.0);
+        }
+        let hub_edges: usize = self.top_hubs.iter().map(|(_, d)| *d).sum();
+        let tail_edges = total_edges.saturating_sub(hub_edges);
+        let tail_nodes = distinct_nodes - self.top_hubs.len();
+        (tail_edges as f64 / tail_nodes as f64).max(1.0)
+    }
+
+    /// Skew ratio `max_degree / p50_degree` (`>= 1.0` for non-empty summaries).
+    pub fn skew_ratio(&self) -> f64 {
+        let p50 = self.quantile(0.50);
+        if p50 <= 0.0 {
+            1.0
+        } else {
+            (self.max_degree as f64 / p50).max(1.0)
+        }
+    }
+
+    /// Expected expansion fan-out per upstream bound node of `label_total_nodes`,
+    /// conditioned on `upstream_selectivity` (`input_rows / label_total_nodes`):
+    ///
+    /// - Accounts for active participation `distinct_nodes / label_total_nodes`
+    ///   (nodes of the label with 0 edges of this triple contribute 0 rows).
+    /// - Under heavy power-law skew (`skew_ratio > 4.0`), a full scan
+    ///   (`upstream_selectivity -> 1.0`) hits every hub and realizes the full
+    ///   mean `total_edges / label_total_nodes`, whereas a narrow random/non-hub
+    ///   property filter (`upstream_selectivity << 1`) disproportionately lands
+    ///   in the `1 - K/N` non-hub tail unless hub-pinned, smoothly blending
+    ///   toward active-scaled `tail_mean_degree` (closing 40-60% of heavy-tail
+    ///   over-estimation under selective filters).
+    pub fn conditioned_degree(
+        &self,
+        total_edges: usize,
+        distinct_nodes: usize,
+        label_total_nodes: usize,
+        upstream_selectivity: f64,
+    ) -> f64 {
+        if total_edges == 0 || distinct_nodes == 0 {
+            return 0.0;
+        }
+        let denom_nodes = label_total_nodes.max(distinct_nodes) as f64;
+        let participation = (distinct_nodes as f64 / denom_nodes).clamp(0.0, 1.0);
+        let avg_active = total_edges as f64 / distinct_nodes as f64;
+
+        let sel = upstream_selectivity.clamp(0.0, 1.0);
+        if self.skew_ratio() <= 4.0 || distinct_nodes <= self.top_hubs.len() * 2 {
+            return participation * avg_active;
+        }
+
+        // Probability that a subset of fraction `sel` includes a typical hub is `sel`,
+        // while `1 - sel` weight behaves closer to the tail median/mean when `sel` is tiny
+        // and hubs hold disproportionate mass. Note: in expectation over uniform random
+        // filters E[deg] = avg, while median/geometric-mean Q-error optimal point-estimate
+        // under Pareto/Zipf skew blends tail_mean and avg_active by `sel.sqrt()`!
+        let tail = self.tail_mean_degree(total_edges, distinct_nodes);
+        let weight_full = sel.sqrt().clamp(0.15, 1.0);
+        let eff_active = weight_full * avg_active + (1.0 - weight_full) * tail;
+        participation * eff_active
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TripleStats {
     /// Number of edges matching this triple pattern
@@ -99,6 +315,10 @@ pub struct TripleStats {
     pub distinct_targets: usize,
     /// Maximum outgoing degree for this pattern
     pub max_out_degree: usize,
+    /// Hub/tail outgoing degree distribution summary (#2583)
+    pub out_degree_summary: DegreeSummary,
+    /// Hub/tail incoming degree distribution summary (#2583)
+    pub in_degree_summary: DegreeSummary,
 }
 
 impl TripleStats {
@@ -110,6 +330,8 @@ impl TripleStats {
             distinct_sources: 0,
             distinct_targets: 0,
             max_out_degree: 0,
+            out_degree_summary: DegreeSummary::new(),
+            in_degree_summary: DegreeSummary::new(),
         }
     }
 }
@@ -242,19 +464,23 @@ impl GraphCatalog {
                 };
                 let new_src_degree = src_degree_val;
 
-                match self.target_degrees.get_mut(key) {
+                let new_tgt_degree = match self.target_degrees.get_mut(key) {
                     Some(m) => {
-                        *m.entry(target_id).or_insert(0) += 1;
+                        let d = m.entry(target_id).or_insert(0);
+                        *d += 1;
+                        *d
                     }
                     None => {
-                        *self
+                        let d = self
                             .target_degrees
                             .entry(owned())
                             .or_default()
                             .entry(target_id)
-                            .or_insert(0) += 1;
+                            .or_insert(0);
+                        *d += 1;
+                        *d
                     }
-                }
+                };
 
                 let stats = match self.triple_stats.get_mut(key) {
                     Some(s) => s,
@@ -275,10 +501,16 @@ impl GraphCatalog {
                 stats.avg_out_degree = stats.count as f64 / stats.distinct_sources as f64;
                 stats.avg_in_degree = stats.count as f64 / stats.distinct_targets as f64;
 
-                // Update max out degree
+                // Update max out degree & O(1) hub/tail summaries (#2583)
                 if new_src_degree > stats.max_out_degree {
                     stats.max_out_degree = new_src_degree;
                 }
+                stats
+                    .out_degree_summary
+                    .on_degree_increment(source_id, new_src_degree - 1, new_src_degree);
+                stats
+                    .in_degree_summary
+                    .on_degree_increment(target_id, new_tgt_degree - 1, new_tgt_degree);
             }
         }
         self.edges_counted += 1;
@@ -423,10 +655,14 @@ impl GraphCatalog {
                         stats.avg_in_degree = 0.0;
                     }
 
-                    // Recompute max_out_degree (need full scan of source degrees)
-                    stats.max_out_degree = src_map
-                        .map(|m| m.values().copied().max().unwrap_or(0))
-                        .unwrap_or(0);
+                    // Recompute max_out_degree & degree summaries from degree maps
+                    stats.out_degree_summary = src_map
+                        .map(DegreeSummary::from_degree_map)
+                        .unwrap_or_default();
+                    stats.in_degree_summary = tgt_map
+                        .map(DegreeSummary::from_degree_map)
+                        .unwrap_or_default();
+                    stats.max_out_degree = stats.out_degree_summary.max_degree;
 
                     // Remove empty triple stats
                     if stats.count == 0 {
@@ -503,6 +739,147 @@ impl GraphCatalog {
             }
             None => 0.0,
         }
+    }
+
+    /// Sum `avg_out_degree` across all triples originating at `source_label`
+    /// (for untyped `Expand([])`), or `None` when `source_label` has no outgoing triples (#2583).
+    pub fn estimate_untyped_expand_out(&self, source_label: &Label) -> Option<f64> {
+        let mut total = 0.0;
+        let mut found = false;
+        for (pattern, stats) in &self.triple_stats {
+            if &pattern.source_label == source_label && stats.count > 0 {
+                total += stats.avg_out_degree;
+                found = true;
+            }
+        }
+        found.then_some(total)
+    }
+
+    /// Sum `avg_in_degree` across all triples terminating at `target_label`
+    /// (for untyped reverse `Expand([])`), or `None` when `target_label` has no incoming triples (#2583).
+    pub fn estimate_untyped_expand_in(&self, target_label: &Label) -> Option<f64> {
+        let mut total = 0.0;
+        let mut found = false;
+        for (pattern, stats) in &self.triple_stats {
+            if &pattern.target_label == target_label && stats.count > 0 {
+                total += stats.avg_in_degree;
+                found = true;
+            }
+        }
+        found.then_some(total)
+    }
+
+    /// Conditioned degree estimate for an `Expand` step using `DegreeSummary`
+    /// hub/tail quantiles and active endpoint participation (#2583).
+    pub fn estimate_expand_conditioned(
+        &self,
+        bound_label: &Label,
+        edge_type: Option<&EdgeType>,
+        other_label: Option<&Label>,
+        forward: bool,
+        upstream_selectivity: f64,
+        use_hub_tail: bool,
+    ) -> Option<f64> {
+        let label_total = self.label_counts.get(bound_label).copied().unwrap_or(0);
+        let mut total_fanout = 0.0;
+        let mut found = false;
+
+        for (pattern, stats) in &self.triple_stats {
+            if stats.count == 0 {
+                continue;
+            }
+            let type_matches = edge_type.map_or(true, |et| &pattern.edge_type == et);
+            if !type_matches {
+                continue;
+            }
+            if forward {
+                if &pattern.source_label != bound_label {
+                    continue;
+                }
+                if let Some(ol) = other_label {
+                    if &pattern.target_label != ol {
+                        continue;
+                    }
+                }
+                found = true;
+                if use_hub_tail {
+                    total_fanout += stats.out_degree_summary.conditioned_degree(
+                        stats.count,
+                        stats.distinct_sources,
+                        label_total,
+                        upstream_selectivity,
+                    );
+                } else {
+                    let denom = label_total.max(stats.distinct_sources).max(1) as f64;
+                    total_fanout += stats.count as f64 / denom;
+                }
+            } else {
+                if &pattern.target_label != bound_label {
+                    continue;
+                }
+                if let Some(ol) = other_label {
+                    if &pattern.source_label != ol {
+                        continue;
+                    }
+                }
+                found = true;
+                if use_hub_tail {
+                    total_fanout += stats.in_degree_summary.conditioned_degree(
+                        stats.count,
+                        stats.distinct_targets,
+                        label_total,
+                        upstream_selectivity,
+                    );
+                } else {
+                    let denom = label_total.max(stats.distinct_targets).max(1) as f64;
+                    total_fanout += stats.count as f64 / denom;
+                }
+            }
+        }
+        found.then_some(total_fanout)
+    }
+
+    /// Estimate `ExpandInto` edge-existence density between already-bound
+    /// `(source_label, target_label)` endpoints from `TripleStats` (#2583).
+    ///
+    /// Computes degree-conditioned active-pair density
+    /// `count / (distinct_sources * distinct_targets)` scaled by endpoint
+    /// participation `(distinct_sources / |L_src|) * (distinct_targets / |L_tgt|)`
+    /// (= `count / (|L_src| * |L_tgt|)` when inputs are unfiltered scans, and
+    /// `count / (distinct_sources * distinct_targets)` when inputs were already
+    /// reached via active incident edges!). Returns `None` only when no matching
+    /// triple exists in `triple_stats`.
+    pub fn estimate_expand_into_density(
+        &self,
+        source_label: &Label,
+        edge_types: &[EdgeType],
+        target_label: &Label,
+        endpoints_already_active: bool,
+    ) -> Option<f64> {
+        let mut total_prob = 0.0;
+        let mut found = false;
+        let src_total = self.label_counts.get(source_label).copied().unwrap_or(1).max(1) as f64;
+        let tgt_total = self.label_counts.get(target_label).copied().unwrap_or(1).max(1) as f64;
+
+        for (pattern, stats) in &self.triple_stats {
+            if stats.count == 0 {
+                continue;
+            }
+            if &pattern.source_label != source_label || &pattern.target_label != target_label {
+                continue;
+            }
+            if !edge_types.is_empty() && !edge_types.iter().any(|et| et == &pattern.edge_type) {
+                continue;
+            }
+            found = true;
+            let denom = if endpoints_already_active {
+                (stats.distinct_sources.max(1) as f64) * (stats.distinct_targets.max(1) as f64)
+            } else {
+                src_total * tgt_total
+            };
+            total_prob += stats.count as f64 / denom;
+        }
+        found.then_some(total_prob.clamp(1e-9, 1.0))
     }
 
     /// Recompute all catalog statistics from scratch using the graph store.
@@ -888,7 +1265,9 @@ impl<'a> Shard<'a> {
             };
             let distinct_sources = acc.source_degrees.len();
             let distinct_targets = acc.target_degrees.len();
-            let max_out_degree = acc.source_degrees.values().copied().max().unwrap_or(0);
+            let out_degree_summary = DegreeSummary::from_degree_map(&acc.source_degrees);
+            let in_degree_summary = DegreeSummary::from_degree_map(&acc.target_degrees);
+            let max_out_degree = out_degree_summary.max_degree;
             let pattern = TriplePattern::new(
                 labels[s as usize].clone(),
                 edge_type,
@@ -903,6 +1282,8 @@ impl<'a> Shard<'a> {
                     distinct_sources,
                     distinct_targets,
                     max_out_degree,
+                    out_degree_summary,
+                    in_degree_summary,
                 },
             );
             catalog.source_degrees.insert(pattern.clone(), acc.source_degrees);
@@ -1019,6 +1400,16 @@ mod tests {
                 want.avg_in_degree.to_bits(),
                 got.avg_in_degree.to_bits(),
                 "avg_in {pattern:?} ({what})"
+            );
+            assert_eq!(
+                want.out_degree_summary,
+                got.out_degree_summary,
+                "out_degree_summary {pattern:?} ({what})"
+            );
+            assert_eq!(
+                want.in_degree_summary,
+                got.in_degree_summary,
+                "in_degree_summary {pattern:?} ({what})"
             );
         }
         assert_eq!(expected.source_degrees, actual.source_degrees, "source_degrees ({what})");

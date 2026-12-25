@@ -591,9 +591,10 @@ impl QueryPlanner {
     /// `pick`-th cheapest, counting from 0 -- the cheapest unless `CYPHER
     /// plan=N` forced another (#1616).
     pub(super) fn plan_match_native(&self, match_clause: &MatchClause, where_clause: Option<&WhereClause>, store: &GraphStore, pick: usize) -> ExecutionResult<OperatorBox> {
+        use crate::query::executor::cost_model::CostModelContext;
         use crate::query::executor::logical_plan::PatternGraph;
-        use crate::query::executor::plan_enumerator::{enumerate_plans, EnumerationConfig};
-        use crate::query::executor::physical_planner::logical_to_physical;
+        use crate::query::executor::plan_enumerator::{enumerate_plans_with_context, EnumerationConfig};
+        use crate::query::executor::physical_planner::logical_to_physical_with_estimates;
 
         if let Some(why) = Self::not_enumerable(match_clause) {
             return Err(ExecutionError::PlanningError(format!("the cost-based enumerator does not plan {why}")));
@@ -608,11 +609,14 @@ impl QueryPlanner {
 
         let pg = PatternGraph::from_match_clause(&clause);
         let catalog = store.catalog();
+        let stats = store.statistics();
+        let sketches = crate::index::sketch::CorrelationSketchSet::build_from_store(store, 512);
+        let ctx = CostModelContext::with_store_stats(catalog, &stats, Some(&sketches));
         let config = EnumerationConfig {
             max_candidate_plans: self.config.max_candidate_plans,
         };
 
-        let candidates = enumerate_plans(&pg, where_clause.as_ref(), catalog, &store.property_index, &config);
+        let candidates = enumerate_plans_with_context(&pg, where_clause.as_ref(), &ctx, &store.property_index, &config);
         if candidates.is_empty() {
             return Err(ExecutionError::PlanningError("No valid plans enumerated".to_string()));
         }
@@ -635,7 +639,7 @@ impl QueryPlanner {
         let chosen_cost = candidates[pick].1;
 
         let (chosen_plan, _) = candidates.into_iter().nth(pick).expect("pick is in range");
-        let physical = logical_to_physical(&chosen_plan);
+        let physical = logical_to_physical_with_estimates(&chosen_plan, &ctx);
 
         // Store diagnostics in thread-local for EXPLAIN to pick up
         PLAN_DIAGNOSTICS.with(|diag| {
