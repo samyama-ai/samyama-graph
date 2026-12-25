@@ -2273,12 +2273,11 @@ fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -
                 merge_where(query, parsed, after_optional.take());
             }
             Rule::with_clause => {
-                if query.with_clause.is_some() {
+                if let Some(prev_with) = query.with_clause.take() {
                     // Additional WITH clause — save current post-WITH state as an extra stage
                     let split = query.with_split_index.unwrap_or(query.match_clauses.len());
                     let post_matches: Vec<_> = query.match_clauses.drain(split..).collect();
                     let post_where = query.post_with_where_clause.take();
-                    let prev_with = query.with_clause.take().unwrap();
                     // The UNWIND that belongs to the stage being closed is the
                     // one written *after* its WITH. The query's leading UNWIND
                     // belongs at the head and stays in `unwind_clause`.
@@ -3650,7 +3649,10 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                 }
             }
 
-            let mut expr = parse_primary(primary_pair.unwrap())?;
+            let primary = primary_pair.ok_or_else(|| {
+                ParseError::SemanticError("postfix expression missing primary operand".to_string())
+            })?;
+            let mut expr = parse_primary(primary)?;
 
             // Apply each index/slice suffix in source order, so chained
             // subscripts like m["a"]["b"] and xs[0][1] compose left to right.
@@ -3681,11 +3683,15 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                         for slice_inner in idx_inner.into_inner() {
                             match slice_inner.as_rule() {
                                 Rule::slice_start => {
-                                    let expr_inner = slice_inner.into_inner().next().unwrap();
+                                    let expr_inner = slice_inner.into_inner().next().ok_or_else(|| {
+                                        ParseError::SemanticError("slice start missing expression".to_string())
+                                    })?;
                                     start_expr = Some(Box::new(parse_expression(expr_inner)?));
                                 }
                                 Rule::slice_end => {
-                                    let expr_inner = slice_inner.into_inner().next().unwrap();
+                                    let expr_inner = slice_inner.into_inner().next().ok_or_else(|| {
+                                        ParseError::SemanticError("slice end missing expression".to_string())
+                                    })?;
                                     end_expr = Some(Box::new(parse_expression(expr_inner)?));
                                 }
                                 _ => {}

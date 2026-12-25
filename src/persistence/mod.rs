@@ -260,7 +260,7 @@ impl PersistenceManager {
     /// cost that measures half the path is a cost that understates.
     #[doc(hidden)]
     pub fn set_wal_sync_for_test(&self, sync: bool) {
-        self.wal.lock().unwrap().set_sync_mode(sync);
+        wal::lock(&self.wal).set_sync_mode(sync);
     }
 
     /// Make the next [`Self::apply_mutations`] fail, once.
@@ -368,7 +368,7 @@ impl PersistenceManager {
             labels: node.labels.iter().map(|l| l.as_str().to_string()).collect(),
             properties,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.put_node(tenant, node)?;
@@ -396,7 +396,7 @@ impl PersistenceManager {
             edge_type: edge.edge_type.as_str().to_string(),
             properties,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.put_edge(tenant, edge)?;
@@ -414,7 +414,7 @@ impl PersistenceManager {
             tenant: tenant.to_string(),
             node_id,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.delete_node(tenant, node_id)?;
@@ -432,7 +432,7 @@ impl PersistenceManager {
             tenant: tenant.to_string(),
             edge_id,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.delete_edge(tenant, edge_id)?;
@@ -1046,7 +1046,7 @@ impl PersistenceManager {
             properties: properties_bytes,
             version,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
         Ok(())
     }
 
@@ -1065,7 +1065,7 @@ impl PersistenceManager {
             properties: properties_bytes,
             version,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
         Ok(())
     }
 
@@ -1238,7 +1238,7 @@ impl PersistenceManager {
         info!("Creating checkpoint");
 
         // Flush WAL
-        self.wal.lock().unwrap().flush()?;
+        wal::lock(&self.wal).flush()?;
 
         // Flush storage
         self.storage.flush()?;
@@ -1247,8 +1247,8 @@ impl PersistenceManager {
         // Previously this was hardcoded to 0, which caused misleading output
         // in the banking demo where WAL checkpoint always showed "sequence 0"
         // even after writing thousands of entries
-        let sequence = self.wal.lock().unwrap().current_sequence();
-        self.wal.lock().unwrap().checkpoint(sequence)?;
+        let sequence = wal::lock(&self.wal).current_sequence();
+        wal::lock(&self.wal).checkpoint(sequence)?;
 
         info!("Checkpoint created successfully");
 
@@ -1257,7 +1257,7 @@ impl PersistenceManager {
 
     /// Flush all pending writes
     pub fn flush(&self) -> Result<(), PersistenceError> {
-        self.wal.lock().unwrap().flush()?;
+        wal::lock(&self.wal).flush()?;
         self.storage.flush()?;
         Ok(())
     }

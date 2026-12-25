@@ -141,21 +141,24 @@ impl ChangeFeed {
         tenant: &str,
         load: impl FnOnce() -> Result<FeedMeta, E>,
     ) -> Result<FeedMeta, E> {
-        if let Some(m) = self.meta.lock().unwrap().get(tenant) {
+        if let Some(m) = self.meta.lock().unwrap_or_else(|p| p.into_inner()).get(tenant) {
             return Ok(*m);
         }
         let m = load()?;
         Ok(*self
             .meta
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .entry(tenant.to_string())
             .or_insert(m))
     }
 
     /// Record a position that has reached disk.
     pub(crate) fn committed(&self, tenant: &str, meta: FeedMeta) {
-        self.meta.lock().unwrap().insert(tenant.to_string(), meta);
+        self.meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(tenant.to_string(), meta);
     }
 }
 
