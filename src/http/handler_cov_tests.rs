@@ -2823,6 +2823,7 @@ async fn metrics_lists_the_model_call_counters() {
         "samyama_llm_prompt_tokens_total",
         "samyama_llm_completion_tokens_total",
         "samyama_llm_call_duration_seconds_total",
+        "samyama_llm_budget_refusals_total",
     ] {
         assert!(t.contains(&format!("# TYPE {name} counter")), "{name}");
     }

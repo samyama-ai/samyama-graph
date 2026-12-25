@@ -19,6 +19,7 @@ static CALLS_WITHOUT_USAGE: AtomicU64 = AtomicU64::new(0);
 static PROMPT_TOKENS: AtomicU64 = AtomicU64::new(0);
 static COMPLETION_TOKENS: AtomicU64 = AtomicU64::new(0);
 static DURATION_MICROS: AtomicU64 = AtomicU64::new(0);
+static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
 const MICROS_PER_SECOND: f64 = 1_000_000.0;
 
 /// Count a call that returned an answer.
@@ -41,6 +42,17 @@ pub fn record_failure(latency: Duration) {
     CALLS.fetch_add(1, Ordering::Relaxed);
     FAILED_CALLS.fetch_add(1, Ordering::Relaxed);
     add_duration(latency);
+}
+
+/// Count an AI request (`/api/nlq` or `/api/enrich`) refused before reaching
+/// the model because its tenant exceeded its configured AI budget (#2689).
+pub fn record_budget_refusal() {
+    BUDGET_REFUSALS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total AI calls refused by per-tenant AI budget enforcement since startup (#2689).
+pub fn budget_refusals() -> u64 {
+    BUDGET_REFUSALS.load(Ordering::Relaxed)
 }
 
 fn add_duration(latency: Duration) {
@@ -80,11 +92,11 @@ pub fn snapshot() -> Snapshot {
 
 /// The counters in Prometheus text format.
 pub fn render() -> String {
-    render_snapshot(&snapshot())
+    render_with_budget_refusals(&snapshot(), budget_refusals())
 }
 
-fn render_snapshot(s: &Snapshot) -> String {
-    let counters: [(&str, &str, String); 6] = [
+fn render_with_budget_refusals(s: &Snapshot, budget_refusals: u64) -> String {
+    let counters: [(&str, &str, String); 7] = [
         (
             "samyama_llm_calls_total",
             "Model calls made for NLQ, agents and enrichment, failed ones included.",
@@ -115,6 +127,11 @@ fn render_snapshot(s: &Snapshot) -> String {
             "Wall-clock time spent waiting on model calls.",
             s.duration_seconds().to_string(),
         ),
+        (
+            "samyama_llm_budget_refusals_total",
+            "AI requests refused because the tenant reached its configured AI budget.",
+            budget_refusals.to_string(),
+        ),
     ];
     let mut out = String::new();
     for (name, help, value) in counters {
@@ -143,7 +160,7 @@ mod tests {
             completion_tokens: 17,
             duration_micros: 1_500_000,
         };
-        let out = render_snapshot(&s);
+        let out = render_with_budget_refusals(&s, 2);
         for (name, value) in [
             ("samyama_llm_calls_total", "3"),
             ("samyama_llm_calls_failed_total", "1"),
@@ -151,6 +168,7 @@ mod tests {
             ("samyama_llm_prompt_tokens_total", "412"),
             ("samyama_llm_completion_tokens_total", "17"),
             ("samyama_llm_call_duration_seconds_total", "1.5"),
+            ("samyama_llm_budget_refusals_total", "2"),
         ] {
             assert!(out.contains(&format!("# TYPE {name} counter\n")), "{name}");
             assert!(out.contains(&format!("# HELP {name} ")), "{name}");

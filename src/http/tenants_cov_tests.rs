@@ -287,3 +287,55 @@ async fn patch_with_an_unusable_config_is_a_400() {
     );
     assert!(tm.get_tenant("default").unwrap().embed_config.is_none());
 }
+
+#[tokio::test]
+async fn patch_and_create_roundtrip_ai_budget_and_validate_limits() {
+    let (app, tm, _) = app();
+    let create = json!({
+        "id": "budgeted",
+        "name": "Budgeted Tenant",
+        "ai_budget": { "max_cost_usd": 1.25, "max_tokens": 50_000, "period_secs": 3600 }
+    })
+    .to_string();
+    let (status, body) = call(app.clone(), "POST", "/api/tenants", Some(&create)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["ai_budget"]["max_cost_usd"], 1.25);
+    assert_eq!(body["ai_budget"]["max_tokens"], 50_000);
+    assert_eq!(body["ai_budget"]["period_secs"], 3600);
+    assert_eq!(body["ai_spend"]["tokens_used"], 0);
+    assert_eq!(body["ai_spend"]["cost_usd"], 0.0);
+
+    // Empty PATCH preserves ai_budget
+    let (status, body) = call(app.clone(), "PATCH", "/api/tenants/budgeted", Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ai_budget"]["max_tokens"], 50_000);
+
+    // Invalid PATCH (0s period or empty limits) returns 400 and preserves previous budget
+    for bad in [
+        json!({ "ai_budget": { "max_tokens": 100, "period_secs": 0 } }),
+        json!({ "ai_budget": { "period_secs": 60 } }),
+        json!({ "ai_budget": { "max_cost_usd": -0.5 } }),
+    ] {
+        let (status, err) = call(
+            app.clone(),
+            "PATCH",
+            "/api/tenants/budgeted",
+            Some(&bad.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {err}");
+        assert_eq!(tm.ai_budget("budgeted").unwrap().max_tokens, Some(50_000));
+    }
+
+    // Explicit null clears ai_budget
+    let (status, body) = call(
+        app,
+        "PATCH",
+        "/api/tenants/budgeted",
+        Some(r#"{"ai_budget":null}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["ai_budget"].is_null());
+    assert!(tm.ai_budget("budgeted").is_none());
+}
