@@ -73,6 +73,7 @@ pub struct RemoteClient {
     // On the client rather than in `ConnectionConfig`: a new public field
     // there would break every caller that builds the struct with a literal.
     idempotency_keys: bool,
+    bearer_token: Option<String>,
 }
 
 impl RemoteClient {
@@ -123,7 +124,22 @@ impl RemoteClient {
             http_client,
             config,
             idempotency_keys: true,
+            bearer_token: None,
         }
+    }
+
+    /// Attach a bearer token (`Authorization: Bearer <token>`) to every HTTP
+    /// request sent by this client (#2292). Passing an empty string clears any
+    /// previously configured token.
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        let t = token.into();
+        self.bearer_token = if t.is_empty() { None } else { Some(t) };
+        self
+    }
+
+    /// Whether a bearer token is configured on this client.
+    pub fn has_bearer_token(&self) -> bool {
+        self.bearer_token.is_some()
     }
 
     /// Send every write with an `Idempotency-Key` of its own (#2176), made
@@ -182,7 +198,8 @@ impl RemoteClient {
         err.is_connect() || (replay == Replay::Safe && err.is_timeout())
     }
 
-    /// Send with retry and exponential backoff.
+    /// Send with retry and exponential backoff, attaching the configured bearer
+    /// token (if any) on every attempt.
     async fn send_with_retry(
         &self,
         replay: Replay,
@@ -191,7 +208,11 @@ impl RemoteClient {
         let mut delay = self.config.retry_base_delay;
         let mut attempt = 0;
         loop {
-            match make().send().await {
+            let mut req = make();
+            if let Some(token) = &self.bearer_token {
+                req = req.bearer_auth(token);
+            }
+            match req.send().await {
                 Ok(r) => return Ok(r),
                 Err(e) if attempt < self.config.max_retries && Self::is_retryable(&e, replay) => {
                     tokio::time::sleep(delay).await;
@@ -385,15 +406,7 @@ impl RemoteClient {
         });
         let response = bounded(self.config.timeout, send).await??;
         if !response.status().is_success() {
-            let error_body: serde_json::Value = response
-                .json()
-                .await
-                .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
-            let msg = error_body
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown error")
-                .to_string();
+            let msg = extract_error_message(response).await;
             return Err(SamyamaError::QueryError(msg));
         }
         let mut stream = RowStream {
@@ -481,6 +494,48 @@ impl RemoteClient {
             .await
     }
 
+    /// Execute a Cypher query with bound JSON parameters (`$name`, #2292).
+    pub async fn query_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: serde_json::Value,
+    ) -> SamyamaResult<QueryResult> {
+        if !params.is_null() && !params.is_object() {
+            return Err(SamyamaError::QueryError(
+                "query parameters must be a JSON object mapping parameter names to values"
+                    .to_string(),
+            ));
+        }
+        let obj = if params.is_null() {
+            serde_json::json!({})
+        } else {
+            params
+        };
+        self.post_query_with(graph, cypher, obj, false).await
+    }
+
+    /// Execute a read-only Cypher query with bound JSON parameters (`$name`, #2292).
+    pub async fn query_readonly_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: serde_json::Value,
+    ) -> SamyamaResult<QueryResult> {
+        if !params.is_null() && !params.is_object() {
+            return Err(SamyamaError::QueryError(
+                "query parameters must be a JSON object mapping parameter names to values"
+                    .to_string(),
+            ));
+        }
+        let obj = if params.is_null() {
+            serde_json::json!({})
+        } else {
+            params
+        };
+        self.post_query_with(graph, cypher, obj, true).await
+    }
+
     /// Run `cypher` under an idempotency key the caller chose (#2176).
     ///
     /// Every call that may write is already sent with a key of its own, so
@@ -566,12 +621,7 @@ impl RemoteClient {
             let result: QueryResult = response.json().await?;
             Ok(result)
         } else {
-            let error_body: serde_json::Value = response.json().await
-                .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
-            let msg = error_body.get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown error")
-                .to_string();
+            let msg = extract_error_message(response).await;
             Err(SamyamaError::QueryError(msg))
         }
     }
@@ -630,6 +680,31 @@ impl SamyamaClient for RemoteClient {
 }
 
 const NDJSON: &str = "application/x-ndjson";
+
+/// Extract the `"error"` string from a JSON error response, or fall back to
+/// `HTTP <status>[: <body>]` for non-JSON responses such as `401 Unauthorized`
+/// from the auth middleware (#2292).
+async fn extract_error_message(response: reqwest::Response) -> String {
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
+            return err.to_string();
+        }
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        let trimmed = text.trim();
+        return if trimmed.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {trimmed}")
+        };
+    }
+    "Unknown error".to_string()
+}
 
 /// May a request be sent again after it timed out (#2175)?
 ///

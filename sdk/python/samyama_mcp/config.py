@@ -25,6 +25,7 @@ class ToolConfig:
     include_algorithm_tools: bool = True
     exclude_labels: list[str] = field(default_factory=list)
     custom_tools: list[CustomTool] = field(default_factory=list)
+    graphs: list[str] = field(default_factory=list)
 
     @classmethod
     def default(cls) -> ToolConfig:
@@ -55,6 +56,7 @@ class ToolConfig:
             include_algorithm_tools=data.get("include_algorithm_tools", True),
             exclude_labels=data.get("exclude_labels", []),
             custom_tools=custom,
+            graphs=[str(g).strip() for g in data.get("graphs", []) if str(g).strip()],
         )
 
     def to_sgqueries_catalog(self, tenant: str | None = None) -> dict:

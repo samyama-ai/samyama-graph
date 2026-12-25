@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from samyama_mcp.escape import escape_string, validate_identifier
-from samyama_mcp.generators.base import ToolGenerator, to_dicts
+from samyama_mcp.generators.base import (
+    ToolGenerator,
+    coerce_property_value,
+    lookup_property_type,
+    query_readonly_with_param,
+    to_dicts,
+)
 
 
 class NodeToolGenerator(ToolGenerator):
@@ -80,15 +86,21 @@ class NodeToolGenerator(ToolGenerator):
         client = self.client
         graph = self.graph
         prop_name = prop.name
+        prop_type = prop.type
 
         def get_by(value: str) -> str:
-            safe_v = escape_string(str(value))
+            try:
+                coerced = coerce_property_value(value, prop_type)
+            except ValueError as exc:
+                return self._json({"error": str(exc)})
             cypher = (
-                f'MATCH (n:{label} {{{prop_name}: "{safe_v}"}}) '
+                f"MATCH (n:{label} {{{prop_name}: $value}}) "
                 f"RETURN {return_clause}"
             )
             try:
-                result = client.query_readonly(cypher, graph)
+                result = query_readonly_with_param(
+                    client, graph, cypher, "value", coerced
+                )
                 rows = to_dicts(result)
                 if not rows:
                     return self._json(
@@ -109,21 +121,34 @@ class NodeToolGenerator(ToolGenerator):
     def _make_count(self, label, label_lower):
         client = self.client
         graph = self.graph
+        schema = self.schema
 
         def count(filter_property: str = "", filter_value: str = "") -> str:
-            if filter_property and filter_value:
+            if filter_property and filter_value != "":
                 try:
                     validate_identifier(filter_property)
                 except ValueError:
                     return self._json(
                         {"error": f"Invalid property name: {filter_property!r}"}
                     )
-                safe_v = escape_string(filter_value)
+                prop_type = lookup_property_type(schema, label, filter_property)
+                try:
+                    coerced = coerce_property_value(filter_value, prop_type)
+                except ValueError as exc:
+                    return self._json({"error": str(exc)})
                 cypher = (
                     f"MATCH (n:{label}) "
-                    f'WHERE n.{filter_property} = "{safe_v}" '
+                    f"WHERE n.{filter_property} = $value "
                     f"RETURN count(n) AS count"
                 )
+                try:
+                    result = query_readonly_with_param(
+                        client, graph, cypher, "value", coerced
+                    )
+                    rows = to_dicts(result)
+                    return self._json(rows[0] if rows else {"count": 0})
+                except Exception as exc:
+                    return self._json({"error": str(exc)})
             else:
                 cypher = f"MATCH (n:{label}) RETURN count(n) AS count"
 
