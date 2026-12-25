@@ -228,6 +228,7 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         && (path.starts_with("/api/import/")
             || path == "/api/enrich"
             || path == "/api/verify"
+            || path == "/api/evidence/sync"
             || path == "/api/vector/indexes"
             || path == "/api/queries/import")
     {
@@ -1302,6 +1303,9 @@ impl HttpServer {
             .route("/api/enrich", post(enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
+            .route("/api/evidence/query", post(super::evidence::evidence_query_handler))
+            .route("/api/evidence/compliance", get(super::evidence::evidence_compliance_handler))
+            .route("/api/evidence/sync", post(super::evidence::evidence_sync_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
