@@ -87,6 +87,7 @@ eight of eighteen documents (#1450).
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
 - **[BINARY-SIZE.md](./BINARY-SIZE.md)** — the server and Edge build profiles, their measured sizes against HW-05's budgets (the Edge build misses its 15 MB), what the Edge build leaves out and refuses by name, and the size and growth check in `scripts/binary_size.py`.
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
+- **[SIMD-KERNELS.md](./SIMD-KERNELS.md)** — the vectorized distance, filter, aggregation and scan kernels (AVX2 / NEON / scalar, chosen at run time), what "the same answer" means for each, the measured speedups, and why the query engine does not call them yet (HW-12).
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.

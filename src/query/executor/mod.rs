@@ -79,6 +79,7 @@
 pub mod adjacency_agg_detector;
 pub mod algorithm_catalog;
 pub mod analyze_ops;
+pub mod column_kernels;
 pub mod cost_model;
 pub mod hierarchy_detector;
 pub mod hierarchy_ops;

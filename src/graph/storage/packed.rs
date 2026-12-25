@@ -153,6 +153,22 @@ impl Block {
         self.reference.wrapping_add(off as i64)
     }
 
+    /// Decode every lane into `out`. An absent lane decodes to some value
+    /// inside the frame; only the presence bits say which rows are real.
+    fn decode_all(&self, out: &mut [i64; BLOCK_ROWS]) {
+        if self.width == 0 {
+            out.fill(self.reference);
+            return;
+        }
+        let width = self.width as usize;
+        let mask = lane_mask(self.width);
+        for (lanes, &word) in out.chunks_exact_mut(64 / width).zip(self.words.iter()) {
+            for (i, slot) in lanes.iter_mut().enumerate() {
+                *slot = self.reference.wrapping_add(((word >> (i * width)) & mask) as i64);
+            }
+        }
+    }
+
     /// Write `v`'s offset into lane `i`. The caller has made sure it fits.
     #[inline]
     fn encode(&mut self, i: usize, v: i64) {
@@ -372,6 +388,22 @@ impl PackedInts {
                 continue;
             }
             self.visit_block(b, block, &mut visit);
+        }
+    }
+
+    /// Visit each block that has a present row as `(first row, values,
+    /// present)`, decoded into one reused buffer. The last block is cut at the
+    /// span. This is what the vectorized kernels read (#1688).
+    pub fn for_each_block(&self, mut visit: impl FnMut(usize, &[i64], &[u64])) {
+        let mut values = [0i64; BLOCK_ROWS];
+        for (b, block) in self.blocks.iter().enumerate() {
+            if block.count == 0 {
+                continue;
+            }
+            block.decode_all(&mut values);
+            let first = b * BLOCK_ROWS;
+            let rows = (self.span - first).min(BLOCK_ROWS);
+            visit(self.base + first, &values[..rows], block_present(&self.present, b));
         }
     }
 
@@ -683,7 +715,42 @@ mod tests {
                 let want = if i % 2 == 0 { top } else { b.reference };
                 assert_eq!(b.decode(i), want, "width {width} lane {i}");
             }
+            let mut all = [0i64; BLOCK_ROWS];
+            b.decode_all(&mut all);
+            for (i, &v) in all.iter().enumerate() {
+                assert_eq!(v, b.decode(i), "decode_all, width {width} lane {i}");
+            }
         }
+    }
+
+    #[test]
+    fn blocks_visit_the_rows_a_row_walk_does() {
+        // A span that ends mid-block, one block with nothing in it, and
+        // blocks of different widths.
+        const SPAN: usize = 4 * BLOCK_ROWS + 37;
+        let mut p = PackedInts::with_span(100, SPAN);
+        for slot in (0..SPAN).filter(|s| s % 5 != 0 && s / BLOCK_ROWS != 2) {
+            let scale = [1, 1_000, 0, i64::MAX / 4096, 7][slot / BLOCK_ROWS];
+            p.set_slot(slot, (slot % 1024) as i64 * scale - 3);
+        }
+        let mut want = Vec::new();
+        p.for_each(|row, v| want.push((row, v)));
+        let mut got = Vec::new();
+        let mut firsts = Vec::new();
+        p.for_each_block(|first, values, present| {
+            firsts.push((first, values.len()));
+            for (i, &v) in values.iter().enumerate() {
+                if bit(present, i) {
+                    got.push((first + i, v));
+                }
+            }
+        });
+        assert_eq!(got, want);
+        assert_eq!(
+            firsts,
+            [(100, 1024), (1124, 1024), (3172, 1024), (4196, 37)],
+            "the empty block is skipped and the last is cut at the span"
+        );
     }
 
     #[test]
