@@ -110,6 +110,7 @@ pub mod operator_trace;
 mod plan_json;
 pub mod physical_planner;
 pub mod plan_enumerator;
+pub mod plan_stability;
 pub mod planner;
 pub mod record;
 

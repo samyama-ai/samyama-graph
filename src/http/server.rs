@@ -1326,6 +1326,7 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            .route("/api/planner/diagram", post(super::plan_diagram::plan_diagram_handler))
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))

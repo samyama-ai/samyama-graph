@@ -353,6 +353,40 @@ fn flatten_and_predicates(expr: &Expression) -> Vec<Expression> {
     }
 }
 
+/// Enumerate multi-order connected join plans up to `config.max_candidate_plans`
+/// with Bellman dominated-prefix pruning (`VIS-06`, `#2584`).
+///
+/// Preserves optimal plan quality on complex $>5$-pattern `MATCH` queries while
+/// discarding partial connected subplans `(bound_vars, closed_edges)` whose
+/// `(cost, cardinality)` are dominated by an earlier prefix over the same subset.
+pub fn enumerate_plans_pruned(
+    pattern: &PatternGraph,
+    where_clause: Option<&WhereClause>,
+    catalog: &GraphCatalog,
+    index: &IndexManager,
+    config: &EnumerationConfig,
+) -> (
+    Vec<(LogicalPlanNode, f64)>,
+    super::plan_stability::EnumerationStats,
+) {
+    let cell = super::plan_stability::ParametricCellContext {
+        var_selectivity: std::collections::HashMap::new(),
+        hub_density: 0.02,
+        hub_degree_multiplier: 25.0,
+        direction_asymmetry: 1.0,
+        regime: super::plan_stability::CostModelRegime::HistogramAndTopology,
+    };
+    super::plan_stability::enumerate_multi_order_candidates(
+        pattern,
+        where_clause,
+        catalog,
+        index,
+        &cell,
+        config.max_candidate_plans,
+        true,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

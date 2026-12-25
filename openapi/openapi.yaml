@@ -455,6 +455,53 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/planner/diagram:
+    post:
+      operationId: postPlannerDiagram
+      summary: Generate a 2-D selectivity and topology-axis plan-stability diagram
+      description: >
+        Sweeps a G x G 2-D parameter grid across predicate selectivity and
+        hub-density / degree asymmetry (`VIS-06`, `#2584`), returning either a
+        JSON plan-stability report (plan-ID matrix, cost surface, direction-flip
+        boundary cells, Shannon entropy, and Haritsa anorexic reduction curve)
+        or a self-contained SVG visualization (`format: "svg"`). Read-only
+        (`Read` role).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode:
+                  type: string
+                  enum: [selectivity2d, selectivity_by_topology]
+                regime:
+                  type: string
+                  enum: [flat_constants, histogram_and_topology]
+                template:
+                  type: string
+                  enum: [ldbc_ic2_chain, cyclic_triangle_tag, ldbc_bi6_complex]
+                grid_size:
+                  type: integer
+                  default: 32
+                format:
+                  type: string
+                  enum: [json, svg]
+                  default: json
+      responses:
+        '200':
+          description: Plan-stability diagram in JSON or SVG format
+          content:
+            application/json:
+              schema:
+                type: object
+            image/svg+xml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
   /api/algorithms/catalog:
     get:
       operationId: getAlgorithmCatalog
