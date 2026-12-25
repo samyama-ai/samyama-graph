@@ -5893,7 +5893,14 @@ pub async fn nlq_handler(
     let config = match resolved {
         Ok(c) => c,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": e,
+                    "error_kind": "config_error",
+                })),
+            )
+                .into_response();
         }
     };
 
@@ -5901,11 +5908,7 @@ pub async fn nlq_handler(
     let pipeline = match NLQPipeline::new(config) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return nlq_error_response(&e, None);
         }
     };
 
@@ -5915,7 +5918,7 @@ pub async fn nlq_handler(
         store_guard.schema_summary()
     };
 
-    match pipeline.translate(&payload.question, &schema).await {
+    match pipeline.translate_detailed(&payload.question, &schema).await {
         // What the call cost, so a caller can account for it per access
         // method (COST-07 #1790, AI-15 #1732): tokens, latency and dollars.
         // `cost_usd` is priced from `NLQ_PRICES` for the model that ran, and is
@@ -5944,12 +5947,31 @@ pub async fn nlq_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(failure) => nlq_error_response(&failure.error, failure.cypher.as_deref()),
     }
+}
+
+/// Map [`crate::nlq::NLQError`] variants to proper HTTP status codes (#2692)
+/// and attach the rejected generated query text when present (#2362).
+fn nlq_error_response(
+    err: &crate::nlq::NLQError,
+    rejected_cypher: Option<&str>,
+) -> axum::response::Response {
+    use crate::nlq::NLQError;
+    let status = match err {
+        NLQError::ValidationError(_) => StatusCode::BAD_REQUEST,
+        NLQError::ConfigError(_) => StatusCode::SERVICE_UNAVAILABLE,
+        NLQError::NetworkError(_) | NLQError::ApiError(_) | NLQError::SerializationError(_) => {
+            StatusCode::BAD_GATEWAY
+        }
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), json!(err.to_string()));
+    body.insert("error_kind".into(), json!(err.error_kind()));
+    if let Some(cypher) = rejected_cypher {
+        body.insert("cypher".into(), json!(cypher));
+    }
+    (status, Json(serde_json::Value::Object(body))).into_response()
 }
 
 #[cfg(test)]

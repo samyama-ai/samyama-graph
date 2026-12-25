@@ -95,3 +95,28 @@ async fn a_success_without_cypher_is_a_protocol_error_not_an_empty_query() {
         other => panic!("expected ProtocolError, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn upstream_502_and_config_503_responses_surface_the_servers_error_message() {
+    for (status, body, expected_substr) in [
+        (
+            "502 Bad Gateway",
+            r#"{"error":"LLM API error: OpenAI error: 503 Service Unavailable","error_kind":"api_error"}"#,
+            "LLM API error",
+        ),
+        (
+            "503 Service Unavailable",
+            r#"{"error":"Configuration error: missing endpoint","error_kind":"config_error"}"#,
+            "Configuration error",
+        ),
+    ] {
+        let (url, _) = respond_once(status, body).await;
+        let client = RemoteClient::new(&url);
+        match client.nlq("anything").await {
+            Err(SamyamaError::QueryError(msg)) => {
+                assert!(msg.contains(expected_substr), "unexpected message: {msg}");
+            }
+            other => panic!("expected QueryError for {status}, got {other:?}"),
+        }
+    }
+}

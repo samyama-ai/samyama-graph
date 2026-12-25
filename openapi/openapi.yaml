@@ -2366,7 +2366,19 @@ paths:
                       read-only statement; the schema constrains the answer's
                       envelope, not the Cypher grammar.
         '400':
-          description: NLQ disabled or generation error
+          description: NLQ disabled or generated Cypher failed validation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Upstream LLM provider unreachable, timed out, or returned an invalid/error response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: NLQ provider configuration error
           content:
             application/json:
               schema:
