@@ -60,6 +60,25 @@ exclude = [
     "*.cast",
 ]
 
+# `cargo binstall samyama` (#2200): downloads the server tarball the GitHub
+# Release already carries for the host's target, instead of compiling the
+# engine and RocksDB's C++ from source (about 15 minutes). The names are the
+# ones tag-release.yml uploads: samyama-v{version}-{target}.tar.gz, holding
+# samyama-v{version}-{target}/samyama. scripts/test_binstall_metadata.py
+# checks the two agree for every target the release builds.
+#
+# binstall reads this table from the crate on crates.io, so it takes effect
+# from the first published version that carries it.
+#
+# QuickInstall is turned off: it is a third-party build service, and its
+# binaries carry none of the release's attestations (docs/SUPPLY-CHAIN.md). A
+# target the release does not build compiles from source instead.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
+
 [dependencies]
 # Core dependencies
 serde = { version = "1.0", features = ["derive"] }
