@@ -45,7 +45,7 @@ jobs:
       pull-requests: read   # which PR produced this commit
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 # zizmor: ignore[artipacked] -- tag job executes git fetch origin release-gate and git push origin v$VERSION
         with:
           fetch-depth: 0   # need full tag history to check what already exists
 
@@ -257,6 +257,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: v${{ needs.tag.outputs.version }}
+          persist-credentials: false
 
       # On AlmaLinux 9 in a container, so the binary runs on glibc 2.34 and newer
       # (#2203). Built on the runner itself it needed glibc 2.39, and the

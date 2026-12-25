@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
 
       # Trusted Publishing needs npm CLI >= 11.5.1. The version bundled with a
       # given setup-node Node release lags behind npm's own releases, so it is
@@ -57,6 +58,7 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
 
       - name: Update npm to a Trusted-Publishing-capable version
         run: npm install -g npm@^11.5.1

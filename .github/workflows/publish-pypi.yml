@@ -39,6 +39,9 @@ on:
 env:
   PYTHON_SDK_DIR: sdk/python
 
+permissions:
+  contents: read
+
 jobs:
   wheels:
     name: wheel (${{ matrix.platform }})
@@ -58,7 +61,6 @@ jobs:
             runner: ubuntu-24.04
             target: x86_64
             manylinux: "2_28"
-            sccache: "true"
           # Built natively on an arm runner. Cross-compiling through the
           # manylinux cross image failed twice (2026-09-07 and v1.8.0): bindgen
           # found no aarch64 sysroot headers, `bits/libc-header-start.h`.
@@ -66,7 +68,6 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64
             manylinux: "2_28"
-            sccache: "true"
           # manylinux is meaningless off Linux, but every entry sets it so the
           # action never receives an empty string for an input it expects unset.
           # macos-13 is no longer a GitHub-hosted label; a job asking for it
@@ -75,7 +76,6 @@ jobs:
             runner: macos-15-intel
             target: x86_64
             manylinux: "off"
-            sccache: "true"
           # macos-14 retires 2026-11-02, and GitHub fails jobs asking for it
           # during announced brownouts before then -- the first was 2026-10-05
           # 14:00 UTC. A brownout here withholds every wheel, because `publish`
@@ -84,16 +84,15 @@ jobs:
             runner: macos-15
             target: aarch64
             manylinux: "off"
-            sccache: "true"
           - platform: windows-x64
             runner: windows-2022
             target: x64
             manylinux: "off"
-            sccache: "false"
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref }}
           fetch-depth: 0
 
@@ -148,11 +147,9 @@ jobs:
           # 2026-10-05; nothing in sdk/python's native build changed between
           # the two tags, so the trigger was the toolchain, not this repo.
           #
-          # The runner is pinned to windows-2022 below, so sccache would very
-          # likely work again -- it stays off anyway. A cache miss costs
-          # minutes on one job; this cost v1.12.0 its entire PyPI release, and
-          # the pin will eventually have to move.
-          sccache: ${{ matrix.sccache }}
+          # Cold release build (#2482): disables PR-writable GHA sccache restore
+          # and avoids the MSVC 14.51 sccache `/WX-` wrapper bug across all platforms.
+          sccache: "false"
           # librocksdb-sys generates its bindings with bindgen, which needs
           # libclang, and the manylinux images ship none: v1.8.0's x86_64 wheel
           # failed on "Unable to find libclang". Runs only in the Linux container.
@@ -197,6 +194,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref }}
 
       # maturin walks up to the repository root and vendors the whole cargo
@@ -248,6 +246,7 @@ jobs:
     # checks, so renaming it means reconfiguring the trusted publisher.
     environment: ${{ github.event_name == 'release' && 'pypi' || inputs.target }}
     permissions:
+      contents: read
       id-token: write
 
     steps:

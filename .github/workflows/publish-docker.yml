@@ -14,6 +14,9 @@ on:
         type: string
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
   build-and-push:
     # Only publish from a semver tag. The `release: published` trigger also
@@ -56,6 +59,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
 
       # metadata-action derives the version from the ref, and a branch or sha
       # carries none -- so a dispatch states it, and the three moving tags are
@@ -63,9 +67,11 @@ jobs:
       - name: Resolve the version being published
         id: ver
         if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
+          V="$VERSION"
           echo "$V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+' || {
             echo "::error::'$V' is not a bare semver (expected e.g. 1.10.0, no leading v)"; exit 1; }
           echo "version=$V"                        >> "$GITHUB_OUTPUT"
@@ -299,6 +305,9 @@ jobs:
             arch: arm64
     name: smoke-test (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: read
     steps:
       # Auth lets the first release pull the package while it's still private.
       # GHCR packages default to private on first publish — flip to public in
@@ -317,10 +326,12 @@ jobs:
       # Pin to the version just built. Pulling `:latest` here could smoke-test
       # a different image than the one this run produced.
       - name: Pull and start container
+        env:
+          IMAGE_VERSION: ${{ needs.build-and-push.outputs.version }}
         run: |
           docker run -d --name samyama \
             -p 6379:6379 -p 8080:8080 \
-            ghcr.io/samyama-ai/samyama-graph:${{ needs.build-and-push.outputs.version }}
+            "ghcr.io/samyama-ai/samyama-graph:${IMAGE_VERSION}"
 
       - name: Wait for healthy
         run: |

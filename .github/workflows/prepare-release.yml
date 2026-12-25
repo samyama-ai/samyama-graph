@@ -27,14 +27,18 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    env:
+      VERSION: ${{ inputs.version }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Validate version format
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
+          V="$VERSION"
           if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::'$V' is not a bare semver (expected e.g. 1.7.2, no leading v)"
             exit 1
@@ -49,7 +53,7 @@ jobs:
       - name: Bump workspace version
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
+          V="$VERSION"
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" Cargo.toml
           grep -q "^version = \"$V\"" Cargo.toml || { echo "::error::Cargo.toml bump did not take"; exit 1; }
 
@@ -60,7 +64,7 @@ jobs:
       - name: Bump sdk/python
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
+          V="$VERSION"
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" sdk/python/Cargo.toml
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" sdk/python/pyproject.toml
           sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$V\"/g" server.json
@@ -71,7 +75,7 @@ jobs:
 
       - name: Bump sdk/typescript
         working-directory: sdk/typescript
-        run: npm version "${{ inputs.version }}" --no-git-tag-version --allow-same-version
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
 
       # The manifests are not the only places the version is published, and
       # tests/version_consistency.rs guards the rest: openapi/openapi.yaml (the
@@ -94,7 +98,7 @@ jobs:
       - name: Bump the version locations that are not manifests
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
+          V="$VERSION"
           PREV=$(git show HEAD:Cargo.toml 2>/dev/null | grep -m1 '^version = ' | cut -d'"' -f2 || true)
           [ -n "$PREV" ] || PREV=$(git show origin/main:Cargo.toml | grep -m1 '^version = ' | cut -d'"' -f2)
           echo "bumping prose and openapi from $PREV to $V"
@@ -124,7 +128,7 @@ jobs:
       - name: Bump internal dependency pins
         run: |
           set -euo pipefail
-          V="${{ inputs.version }}"
+          V="$VERSION"
           PREV=$(git show HEAD:Cargo.toml | grep -m1 '^version = ' | cut -d'"' -f2)
           MANIFESTS="Cargo.toml sdk/python/Cargo.toml $(ls crates/*/Cargo.toml)"
           sed -i -E "s/(path = \"[^\"]*\", version = \")${PREV//./\\.}\"/\1$V\"/" $MANIFESTS
@@ -134,7 +138,7 @@ jobs:
           fi
           echo "ok: $(grep -c "path = .*version = \"$V\"" $MANIFESTS | awk -F: '{s+=$2} END {print s}') internal pins now name $V"
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
