@@ -959,6 +959,7 @@ pub fn unknown_procedure_message(name: &str) -> String {
         .chain(KNOWN_OTHER_PROCEDURES)
         .chain(super::feature_ops::FeatureProcedure::NAMES)
         .chain(super::memory_ops::MemoryProcedure::NAMES)
+        .chain(super::optimizer_ops::OptimizerProcedure::NAMES)
         .copied();
     match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),
@@ -4333,6 +4334,20 @@ impl QueryPlanner {
                 .map(|item| (item.name.clone(), item.alias.clone()))
                 .collect();
             return Ok(Box::new(super::memory_ops::MemoryOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        // The teleprompter's outcomes and tool statistics (#2131).
+        if let Some(procedure) = super::optimizer_ops::OptimizerProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(super::optimizer_ops::OptimizerOperator::new(
                 procedure,
                 call_clause.arguments.clone(),
                 &yields,
