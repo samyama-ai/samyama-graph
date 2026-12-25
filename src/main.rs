@@ -2754,13 +2754,23 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         .and_then(|pos| std::env::args().nth(pos + 1));
 
     // Logged once, here, where it is known whether RocksDB is opened at all.
-    if config.data_path.is_some() {
+    if config.data_path.is_some() || budget.tiering.is_enabled() {
         println!("{}", budget.describe());
     } else {
         println!(
             "runtime profile {}: --ephemeral, so no RocksDB is opened and its budget does not apply",
             budget.profile
         );
+    }
+
+    // Configure hybrid RAM/disk columnar string tiering (#1656, #2420, PERF-11)
+    // before recovering or loading data so tiered columns stream straight into `.strblob`.
+    if let Err(e) = graph.configure_tiering(
+        &budget.tiering,
+        config.data_path.as_deref().map(std::path::Path::new),
+    ) {
+        eprintln!("FATAL: cannot initialize cold string tiering directory: {e}");
+        std::process::exit(2);
     }
 
     // Initialize persistence FIRST (before loading data)

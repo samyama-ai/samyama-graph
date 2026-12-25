@@ -962,9 +962,58 @@ pub(super) fn borrowed_str_comparison(
     if !borrowable(left) || !borrowable(right) {
         return None;
     }
+    if let Some(ans) = cold_str_literal_comparison(op, left, right, record, store) {
+        return Some(ans);
+    }
     let l = borrowed_str(left, record, store)?;
     let r = borrowed_str(right, record, store)?;
     str_comparison(op, l, r)
+}
+
+/// Fast-path evaluation of `<prop> <op> <string-literal>` (or `<string-literal> <op> <prop>`)
+/// when `<prop>` lives in a `Column::ColdString` column (`#2420`).
+///
+/// Uses the 16-byte German-string prefix header to reject mismatches in RAM
+/// with zero `pread` disk I/O, and streams any required full-string scan reads
+/// without polluting `HotStringCache`.
+fn cold_str_literal_comparison(
+    op: &BinaryOp,
+    left: &Expression,
+    right: &Expression,
+    record: &Record,
+    store: &GraphStore,
+) -> Option<bool> {
+    let (prop_expr, lit, prop_on_left) = match (left, right) {
+        (
+            p @ Expression::Property { .. },
+            Expression::Literal(PropertyValue::String(s)),
+        ) => (p, s.as_str(), true),
+        (
+            Expression::Literal(PropertyValue::String(s)),
+            p @ Expression::Property { .. },
+        ) => (p, s.as_str(), false),
+        _ => return None,
+    };
+    let Expression::Property { variable, property } = prop_expr else {
+        return None;
+    };
+    match record.get(variable)? {
+        Value::NodeRef(id) | Value::Node(id, _) => {
+            store.get_node(*id)?;
+            let col_id = store.node_columns.column_id(property)?;
+            let cold = store.node_columns.cold_str_column(col_id)?;
+            cold.compare_with_literal(id.as_u64() as usize, prop_on_left, op, lit)
+        }
+        Value::EdgeRef(id, ..) | Value::Edge(id, _) => {
+            if !store.has_edge(*id) {
+                return None;
+            }
+            let col_id = store.edge_columns.column_id(property)?;
+            let cold = store.edge_columns.cold_str_column(col_id)?;
+            cold.compare_with_literal(id.as_u64() as usize, prop_on_left, op, lit)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn read_property(

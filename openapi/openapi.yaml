@@ -1106,6 +1106,47 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/tiers:
+    get:
+      operationId: getStorageTiers
+      summary: Inspect hot/cold columnar storage tiering state
+      description: >
+        Reports the active storage tier (`hot`, `hybrid`, `cold`), `ColdString`
+        header mode (`prefix16` or `compact8`), `hot_budget_bytes`,
+        `cold_string_index_bytes` (RAM), `cold_string_cache_bytes` (RAM),
+        `cold_string_disk_bytes` (disk), and LRU hit/miss/eviction counters
+        (PERF-11, #1656, #2420).
+      responses:
+        '200':
+          description: Storage tiering status
+          content:
+            application/json:
+              schema:
+                type: object
+    post:
+      operationId: updateStorageTiers
+      summary: Update hot string cache budget or evict cached cold strings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                hot_budget_bytes:
+                  type: integer
+                  minimum: 0
+                evict:
+                  type: boolean
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '200':
+          description: Updated storage tiering state
+          content:
+            application/json:
+              schema:
+                type: object
   /metrics:
     get:
       operationId: getMetrics

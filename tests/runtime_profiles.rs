@@ -191,9 +191,11 @@ fn invalid_values_are_refused() {
             &[("SAMYAMA_ROCKSDB_MAX_BG_JOBS", "many")],
             "SAMYAMA_ROCKSDB_MAX_BG_JOBS",
         ),
-        // The mechanisms these would set do not exist yet (#1656).
-        (&["--max-memory", "2g"], &[], "#1656"),
-        (&["--hot-budget=512"], &[], "#1656"),
+        // Invalid hot-budget / max-memory / tier values (#1656, #2420).
+        (&["--max-memory", "100"], &[], "at least 65536"),
+        (&["--hot-budget=512"], &[], "at least 65536"),
+        (&["--hot-budget", "64XB"], &[], "unknown size unit"),
+        (&["--tier", "mars"], &[], "unknown storage tier"),
     ];
     for (a, e, want) in refused {
         let err = resolve(&args(a), env(e)).expect_err(&format!("{a:?} {e:?} accepted"));

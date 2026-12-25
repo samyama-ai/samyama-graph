@@ -817,6 +817,145 @@ impl PhysicalOperator for ShowLabelsOperator {
     }
 }
 
+/// Action dispatched by [`StorageTierOperator`] (`PERF-11`, `#1656`, `#2420`).
+#[derive(Debug, Clone, Copy)]
+pub enum StorageTierAction {
+    /// `CALL db.tier()` / `CALL db.storageTiers()`
+    Inspect,
+    /// `CALL db.evict()`
+    Evict,
+    /// `CALL db.setHotBudget(bytes)`
+    SetHotBudget(usize),
+}
+
+/// Storage tiering introspection and control operator (`PERF-11`, `#1656`, `#2420`).
+pub struct StorageTierOperator {
+    action: StorageTierAction,
+    results: Option<std::vec::IntoIter<Record>>,
+}
+
+impl StorageTierOperator {
+    pub fn new(action: StorageTierAction) -> Self {
+        Self {
+            action,
+            results: None,
+        }
+    }
+}
+
+impl PhysicalOperator for StorageTierOperator {
+    fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
+        if self.results.is_none() {
+            let mut records = Vec::new();
+            match self.action {
+                StorageTierAction::Inspect => {
+                    let r = store.memory_report();
+                    let mut hot = Record::new();
+                    hot.bind(
+                        "tier".to_string(),
+                        Value::Property(PropertyValue::String("hot".to_string())),
+                    );
+                    hot.bind(
+                        "resident_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(r.attributed() as i64)),
+                    );
+                    hot.bind(
+                        "disk_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(0)),
+                    );
+                    let budget = store
+                        .cold_string_cache()
+                        .map(|c| c.budget_bytes() as i64)
+                        .unwrap_or(0);
+                    hot.bind(
+                        "budget_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(budget)),
+                    );
+                    records.push(hot);
+
+                    let mut cold = Record::new();
+                    cold.bind(
+                        "tier".to_string(),
+                        Value::Property(PropertyValue::String(
+                            if store.cold_string_cache().is_some() {
+                                "cold"
+                            } else {
+                                "cold (inactive)"
+                            }
+                            .to_string(),
+                        )),
+                    );
+                    cold.bind(
+                        "resident_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(
+                            (r.cold_string_index_bytes + r.cold_string_cache_bytes) as i64,
+                        )),
+                    );
+                    cold.bind(
+                        "disk_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(r.cold_string_disk_bytes as i64)),
+                    );
+                    cold.bind(
+                        "budget_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(budget)),
+                    );
+                    records.push(cold);
+                }
+                StorageTierAction::Evict => {
+                    let evicted = store
+                        .cold_string_cache()
+                        .map(|c| c.evict_all())
+                        .unwrap_or(0);
+                    let remaining = store
+                        .cold_string_cache()
+                        .map(|c| c.cached_bytes())
+                        .unwrap_or(0);
+                    let mut rec = Record::new();
+                    rec.bind(
+                        "evicted_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(evicted as i64)),
+                    );
+                    rec.bind(
+                        "remaining_cache_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(remaining as i64)),
+                    );
+                    records.push(rec);
+                }
+                StorageTierAction::SetHotBudget(bytes) => {
+                    let remaining = store
+                        .cold_string_cache()
+                        .map(|c| c.set_budget_bytes(bytes))
+                        .unwrap_or(0);
+                    let mut rec = Record::new();
+                    rec.bind(
+                        "hot_budget_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(bytes as i64)),
+                    );
+                    rec.bind(
+                        "cache_bytes".to_string(),
+                        Value::Property(PropertyValue::Integer(remaining as i64)),
+                    );
+                    records.push(rec);
+                }
+            }
+            self.results = Some(records.into_iter());
+        }
+        Ok(self.results.as_mut().unwrap().next())
+    }
+
+    fn reset(&mut self) {
+        self.results = None;
+    }
+
+    fn describe(&self) -> OperatorDescription {
+        OperatorDescription {
+            name: "StorageTier".to_string(),
+            details: format!("{:?}", self.action),
+            children: Vec::new(),
+        }
+    }
+}
+
 /// Show relationship types operator: CALL db.relationshipTypes()
 pub struct ShowRelationshipTypesOperator {
     results: Option<std::vec::IntoIter<Record>>,
