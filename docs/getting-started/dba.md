@@ -125,6 +125,8 @@ RETURN count(kind) AS problems;
 This is the operator guide's map. Each page says what is promised and how it
 is measured:
 
+- **Kubernetes:** a Helm chart, one replica on a persistent volume with
+  optional bearer-token auth; [`ops/helm/samyama/`](../../ops/helm/samyama/README.md).
 - **Backups and moving data:** snapshots (`.sgsnap`) export and import a whole
   graph; [MOVING-DATA.md](../MOVING-DATA.md).
 - **Transactions and durability:** [ACID-GUARANTEES.md](../ACID-GUARANTEES.md).
