@@ -3,6 +3,8 @@ pub mod benchmarks;
 pub mod budget;
 pub mod common;
 pub mod constraints;
+pub mod interop;
+pub mod linear;
 pub mod moo;
 pub mod stats;
 
@@ -17,3 +19,5 @@ pub fn init() {
 #[cfg(test)]
 #[path = "lib_cov_tests.rs"]
 mod cov_tests;
+#[cfg(test)]
+mod interop_tests;
