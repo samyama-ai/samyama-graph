@@ -826,6 +826,49 @@ pub fn export_tenant_encrypted_with_options(
     Ok(stats)
 }
 
+/// Export encrypted using the `SGSNAPENC\0\0\x02` crypto-agility header (#2458),
+/// supporting `ChaCha20-Poly1305` or `AES-256-GCM` and either a raw symmetric
+/// key or a hybrid `X25519 + ML-KEM-768` recipient public key.
+pub fn export_tenant_encrypted_v2(
+    store: &GraphStore,
+    writer: impl Write,
+    aead_alg: encryption::AeadAlgorithm,
+    recipient: &encryption::SnapshotEncryptionRecipient,
+    opts: &WriteOptions,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    let mut enc = encryption::EncryptingWriter::new_v2(writer, aead_alg, recipient)?;
+    let stats = export_tenant_with_options(store, &mut enc, opts)?;
+    enc.finish()?;
+    Ok(stats)
+}
+
+/// Import a snapshot that may be unencrypted, `SGSNAPENC v1`, or `SGSNAPENC v2`
+/// (symmetric or hybrid `X25519 + ML-KEM-768`, #2458).
+pub fn import_tenant_with_decryption_key(
+    store: &mut GraphStore,
+    mut reader: impl Read,
+    credential: Option<&encryption::SnapshotDecryptionKey>,
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let mut head = [0u8; 12];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    let head = &head[..filled];
+
+    if !encryption::looks_encrypted(head) {
+        return import_tenant_with_dedup(store, head.chain(reader), &[]);
+    }
+    let cred = credential.ok_or(
+        "this snapshot is encrypted and no key was given: pass --snapshot-key or --decrypt-key",
+    )?;
+    let dec = encryption::DecryptingReader::with_decryption_key(reader, cred, head)?;
+    import_tenant_with_dedup(store, dec, &[])
+}
+
 /// Import a snapshot that may or may not be encrypted.
 ///
 /// The first bytes decide: an encrypted file starts with a magic string, and
