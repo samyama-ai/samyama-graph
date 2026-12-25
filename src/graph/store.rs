@@ -2889,6 +2889,13 @@ NodeDeleted { id, .. } => {
         }
     }
 
+    /// Non-atomic epoch & data-change bump exploiting `&mut self` exclusive access (#2525).
+    #[inline(always)]
+    fn bump_epoch_mut(&mut self) {
+        *self.epoch.get_mut() += 1;
+        *self.data_changes.get_mut() += 1;
+    }
+
     /// Fast bulk stub-edge insertion using a pre-interned `type_id` from
     /// [`Self::intern_edge_type`] (#2525).
     ///
@@ -2915,8 +2922,7 @@ NodeDeleted { id, .. } => {
         );
 
         // Non-atomic epoch & cache invalidation via `&mut self` exclusive access.
-        *self.epoch.get_mut() += 1;
-        *self.data_changes.get_mut() += 1;
+        self.bump_epoch_mut();
         if let Ok(slot) = self.statistics_cache.get_mut() {
             *slot = None;
         } else {
@@ -9114,6 +9120,7 @@ mod tests {
             ("note_node_birth", "records a new node's creation version for reads at an earlier version; a query reads the current version, which never consults it (#1200)"),
             ("journal", "appends to the journal, which no query reads"),
             ("shrink_to_fit", "returns unused capacity; every element and every id is unchanged"),
+            ("reserve_edges", "pre-allocates edge array capacity ahead of bulk loading; every element, count and id is unchanged (#2525)"),
             ("optimize_label_index", "re-encodes each label's bitmap in its smallest container form; every member, count and order is unchanged (#2488)"),
             ("intern_edge_type", "adds a type name to the table; no edge exists at that type until the caller creates one, and that path bumps"),
             ("begin_transaction", "opens a transaction record; nothing is visible until commit_transaction, which bumps"),
@@ -9186,7 +9193,7 @@ mod tests {
         // `bump_epoch_for_housekeeping` moves the epoch too; it only leaves
         // `data_changes` alone (ALGO-05), which is not what this test guards.
         let mut bumps: std::collections::HashSet<String> =
-            ["bump_epoch", "bump_epoch_for_housekeeping", "invalidate_statistics_cache"]
+            ["bump_epoch", "bump_epoch_mut", "bump_epoch_for_housekeeping", "invalidate_statistics_cache"]
                 .iter().map(|s| s.to_string()).collect();
         loop {
             let mut grew = false;
