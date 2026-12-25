@@ -34,14 +34,19 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::str::FromStr;
 
+#[cfg(not(miri))]
 use aws_lc_rs::aead::{
     Aad, LessSafeKey, Nonce as LcNonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305,
 };
+#[cfg(not(miri))]
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
+#[cfg(not(miri))]
 use aws_lc_rs::hkdf::{Salt, HKDF_SHA256};
+#[cfg(not(miri))]
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+#[cfg(not(miri))]
 use sha2::{Digest, Sha256};
 
 /// Shared 11-byte prefix before the 1-byte container version.
@@ -182,6 +187,7 @@ impl HybridPublicKey {
             ));
         }
         // Validate ML-KEM-768 public key structure immediately via aws-lc-rs.
+        #[cfg(not(miri))]
         let _ = EncapsulationKey::new(&ML_KEM_768, &bytes[X25519_KEY_BYTES..])
             .map_err(|_| "invalid ML-KEM-768 public key".to_string())?;
         let mut x25519_pub = [0u8; X25519_KEY_BYTES];
@@ -226,10 +232,13 @@ impl HybridPrivateKey {
                 bytes.len()
             ));
         }
-        let _ = PrivateKey::from_private_key(&X25519, &bytes[..X25519_KEY_BYTES])
-            .map_err(|_| "invalid X25519 private key".to_string())?;
-        let _ = DecapsulationKey::new(&ML_KEM_768, &bytes[X25519_KEY_BYTES..])
-            .map_err(|_| "invalid ML-KEM-768 decapsulation key".to_string())?;
+        #[cfg(not(miri))]
+        {
+            let _ = PrivateKey::from_private_key(&X25519, &bytes[..X25519_KEY_BYTES])
+                .map_err(|_| "invalid X25519 private key".to_string())?;
+            let _ = DecapsulationKey::new(&ML_KEM_768, &bytes[X25519_KEY_BYTES..])
+                .map_err(|_| "invalid ML-KEM-768 decapsulation key".to_string())?;
+        }
         let mut x25519_seed = [0u8; X25519_KEY_BYTES];
         x25519_seed.copy_from_slice(&bytes[..X25519_KEY_BYTES]);
         Ok(Self {
@@ -252,6 +261,7 @@ impl HybridPrivateKey {
 }
 
 /// Generate a fresh hybrid `X25519 + ML-KEM-768` keypair via `aws-lc-rs`.
+#[cfg(not(miri))]
 pub fn generate_hybrid_keypair() -> Result<(HybridPublicKey, HybridPrivateKey), String> {
     let mut x25519_seed = [0u8; X25519_KEY_BYTES];
     os_random(&mut x25519_seed)?;
@@ -289,6 +299,11 @@ pub fn generate_hybrid_keypair() -> Result<(HybridPublicKey, HybridPrivateKey), 
             mlkem_priv,
         },
     ))
+}
+
+#[cfg(miri)]
+pub fn generate_hybrid_keypair() -> Result<(HybridPublicKey, HybridPrivateKey), String> {
+    Err("aws-lc-rs C FFI is excluded under Miri".to_string())
 }
 
 /// Key material capable of decrypting an encrypted `.sgsnap` (`v1` or `v2`).
@@ -399,6 +414,7 @@ pub fn generate_key() -> Result<String, String> {
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+#[cfg(not(miri))]
 fn derive_hybrid_kek(
     ss_x25519: &[u8],
     ss_mlkem: &[u8],
@@ -427,6 +443,7 @@ fn derive_hybrid_kek(
     Ok(LessSafeKey::new(UnboundKey::from(okm)))
 }
 
+#[cfg(not(miri))]
 fn wrap_dek_hybrid(
     recipient: &HybridPublicKey,
     dek: &[u8; KEY_BYTES],
@@ -494,6 +511,16 @@ fn wrap_dek_hybrid(
     Ok(out)
 }
 
+#[cfg(miri)]
+fn wrap_dek_hybrid(
+    _recipient: &HybridPublicKey,
+    _dek: &[u8; KEY_BYTES],
+    _aead_alg: AeadAlgorithm,
+) -> Result<Vec<u8>, String> {
+    Err("aws-lc-rs C FFI is excluded under Miri".to_string())
+}
+
+#[cfg(not(miri))]
 fn unwrap_dek_hybrid(
     priv_key: &HybridPrivateKey,
     envelope: &[u8],
@@ -564,10 +591,20 @@ fn unwrap_dek_hybrid(
     Ok(dek)
 }
 
+#[cfg(miri)]
+fn unwrap_dek_hybrid(
+    _priv_key: &HybridPrivateKey,
+    _envelope: &[u8],
+    _aead_alg: AeadAlgorithm,
+) -> Result<[u8; KEY_BYTES], String> {
+    Err("aws-lc-rs C FFI is excluded under Miri".to_string())
+}
+
 enum FrameCipher {
     /// `v1` ChaCha20-Poly1305 (4-byte counter AAD).
     V1ChaCha(ChaCha20Poly1305),
     /// `v2` AEAD via `aws-lc-rs` (7-byte AAD binding `[counter_le_4, 0x02, aead_id, kek_id]`).
+    #[cfg(not(miri))]
     V2 {
         key: LessSafeKey,
         header_meta: [u8; 3],
@@ -575,6 +612,7 @@ enum FrameCipher {
 }
 
 impl FrameCipher {
+    #[cfg(not(miri))]
     fn new_v2(dek: &[u8; KEY_BYTES], aead_alg: AeadAlgorithm, kek_alg: KekAlgorithm) -> Result<Self, String> {
         let alg = match aead_alg {
             AeadAlgorithm::ChaCha20Poly1305 => &CHACHA20_POLY1305,
@@ -586,6 +624,11 @@ impl FrameCipher {
             key: LessSafeKey::new(unbound),
             header_meta: [0x02, aead_alg.id(), kek_alg.id()],
         })
+    }
+
+    #[cfg(miri)]
+    fn new_v2(_dek: &[u8; KEY_BYTES], _aead_alg: AeadAlgorithm, _kek_alg: KekAlgorithm) -> Result<Self, String> {
+        Err("aws-lc-rs C FFI is excluded under Miri".to_string())
     }
 
     fn seal(&self, prefix: &[u8; 8], counter: u32, plaintext: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -604,6 +647,7 @@ impl FrameCipher {
                 )
                 .map_err(|_| std::io::Error::other("snapshot encryption failed"))
             }
+            #[cfg(not(miri))]
             FrameCipher::V2 { key, header_meta } => {
                 let mut aad = [0u8; 7];
                 aad[..4].copy_from_slice(&counter.to_le_bytes());
@@ -646,6 +690,7 @@ impl FrameCipher {
                     )
                 })
             }
+            #[cfg(not(miri))]
             FrameCipher::V2 { key, header_meta } => {
                 let mut aad = [0u8; 7];
                 aad[..4].copy_from_slice(&counter.to_le_bytes());
