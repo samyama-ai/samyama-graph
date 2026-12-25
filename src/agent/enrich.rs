@@ -916,9 +916,19 @@ pub(crate) fn seed_promoted_enrichment(store: &mut GraphStore) -> (NodeId, NodeI
 
 /// Build an [`EnrichmentWorker`] from environment config (same knobs as `/api/nlq`).
 pub fn worker_from_env() -> Result<EnrichmentWorker, String> {
-    // Same refusal as `/api/nlq`, and it matters more here: enrichment sends the
-    // gap node's actual property **values**, not just schema metadata.
-    let mut config = crate::nlq::config_from_env()?;
+    worker_from_config(crate::nlq::config_from_env()?)
+}
+
+/// Build an [`EnrichmentWorker`] for `graph`'s tenant (`nlq_config` first, falling
+/// back to environment variables when the tenant has no `nlq_config`) (#2689).
+pub fn worker_for_tenant(
+    tenants: &crate::persistence::tenant::TenantManager,
+    graph: &str,
+) -> Result<EnrichmentWorker, String> {
+    worker_from_config(crate::nlq::config_for_tenant(tenants, graph)?)
+}
+
+fn worker_from_config(mut config: crate::persistence::tenant::NLQConfig) -> Result<EnrichmentWorker, String> {
     let model = config.model.clone();
     // Neutral domain prompt — the NLQ client otherwise defaults to "You are a Cypher
     // expert", which biases enrichment answers toward Cypher instead of facts.

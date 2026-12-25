@@ -2051,6 +2051,9 @@ paths:
                 query:
                   type: string
                   description: The Cypher query whose surfaced nodes are enriched.
+                graph:
+                  type: string
+                  description: Optional tenant/graph identifier for per-tenant NLQ config and AI budget accounting (defaults to "default").
       responses:
         '200':
           description: Enrichment completed
@@ -2088,6 +2091,12 @@ paths:
                     type: string
         '400':
           description: Query or enrichment error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Per-tenant AI budget exceeded
           content:
             application/json:
               schema:
@@ -2367,6 +2376,12 @@ paths:
                       envelope, not the Cypher grammar.
         '400':
           description: NLQ disabled or generation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Per-tenant AI budget exceeded
           content:
             application/json:
               schema:
@@ -3670,6 +3685,47 @@ components:
           type: object
           nullable: true
           description: Auto-embed configuration
+        ai_budget:
+          $ref: '#/components/schemas/AiBudget'
+        ai_spend:
+          $ref: '#/components/schemas/AiSpend'
+
+    AiBudget:
+      type: object
+      nullable: true
+      description: Per-tenant AI spend ceiling over a rolling period (AI-15, #2689).
+      properties:
+        max_cost_usd:
+          type: number
+          nullable: true
+          description: Maximum dollar spend allowed within one period (null = unlimited).
+        max_tokens:
+          type: integer
+          nullable: true
+          description: Maximum total tokens allowed within one period (null = unlimited).
+        period_secs:
+          type: integer
+          description: Rolling budget window in seconds (default 86400).
+
+    AiSpend:
+      type: object
+      description: Observed AI usage and dollar spend for a tenant in its active budget window (AI-15, #2689).
+      properties:
+        calls:
+          type: integer
+        prompt_tokens_used:
+          type: integer
+        completion_tokens_used:
+          type: integer
+        tokens_used:
+          type: integer
+        cost_usd:
+          type: number
+        period_started_at_ms:
+          type: integer
+        period_resets_at_ms:
+          type: integer
+          nullable: true
 
     ResourceQuotas:
       type: object
@@ -3713,6 +3769,8 @@ components:
           description: Display name
         quotas:
           $ref: '#/components/schemas/ResourceQuotas'
+        ai_budget:
+          $ref: '#/components/schemas/AiBudget'
 
     UpdateTenantRequest:
       type: object
@@ -3731,6 +3789,8 @@ components:
         embed_config:
           type: object
           description: Auto-embed configuration
+        ai_budget:
+          $ref: '#/components/schemas/AiBudget'
 
     UsageResponse:
       type: object
