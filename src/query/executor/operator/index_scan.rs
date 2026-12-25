@@ -656,6 +656,19 @@ impl PhysicalOperator for VectorSearchOperator {
         self.current = 0;
     }
 
+    fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
+        let indexed = store
+            .vector_index
+            .get_index(&self.label, &self.property_key)
+            .and_then(|idx| idx.read().ok().map(|g| g.len()))
+            .unwrap_or_else(|| store.label_node_count(&Label::new(self.label.as_str())));
+        let surviving = match &self.plan {
+            Some(p) => ((indexed as f64 * p.selectivity).ceil() as usize).min(self.k),
+            None => self.k.min(indexed),
+        };
+        Some(surviving as f64)
+    }
+
     fn work(&self) -> Vec<(&'static str, u64)> {
         let Some(w) = self.work else { return Vec::new() };
         vec![

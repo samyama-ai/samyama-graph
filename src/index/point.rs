@@ -188,6 +188,37 @@ impl PointIndex {
         self.at.is_empty()
     }
 
+    /// Bounding box enclosing every point currently indexed, if non-empty.
+    pub fn bounds(&self) -> Option<Rect> {
+        self.root.bounds()
+    }
+
+    /// Estimate the fraction of indexed points falling inside `query_box` in `(0.0..=1.0)`
+    /// using the clipped overlap with the R-tree root bounding rectangle (NDS-07/NDS-12, #2586).
+    pub fn estimate_box_selectivity(&self, query_box: &Rect) -> f64 {
+        let n = self.at.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let Some(ext) = self.root.bounds() else {
+            return 0.0;
+        };
+        if !ext.intersects(query_box) {
+            return 0.0;
+        }
+        let ix = (ext.max_x.min(query_box.max_x) - ext.min_x.max(query_box.min_x)).max(0.0);
+        let iy = (ext.max_y.min(query_box.max_y) - ext.min_y.max(query_box.min_y)).max(0.0);
+        let wx = (ext.max_x - ext.min_x).max(0.0);
+        let wy = (ext.max_y - ext.min_y).max(0.0);
+        let ratio = match (wx > 1e-12, wy > 1e-12) {
+            (true, true) => (ix / wx) * (iy / wy),
+            (true, false) => ix / wx,
+            (false, true) => iy / wy,
+            (false, false) => 1.0,
+        };
+        ratio.clamp(1.0 / n as f64, 1.0)
+    }
+
     /// Index `id` at `value`, replacing where it was. A value that is not a
     /// point removes it.
     pub fn set(&mut self, id: NodeId, value: &PropertyValue) {
