@@ -923,8 +923,8 @@ pub struct AppState {
     pub snapshot_key: Option<Arc<[u8; crate::snapshot::encryption::KEY_BYTES]>>,
     /// Open HTTP transactions, each holding the writer's lock (#1200 step 6b).
     pub transactions: super::transactions::TxnSessions,
-    /// Each graph's loaded query catalog (#2026). In memory: a restart drops
-    /// them, and a snapshot import drops the graph's.
+    /// Each graph's loaded query catalog (#2026). Persisted in RocksDB per
+    /// tenant on non-`--ephemeral` servers and restored at start-up (#2679).
     pub query_catalogs: super::queries::Catalogs,
 }
 
@@ -1271,6 +1271,11 @@ impl HttpServer {
         let embed_cache: Arc<RwLock<HashMap<String, Arc<EmbedPipeline>>>> =
             Arc::new(RwLock::new(HashMap::new()));
 
+        let query_catalogs: super::queries::Catalogs = Default::default();
+        if let Some(pm) = &self.persistence {
+            super::queries::restore_persisted_catalogs(&query_catalogs, pm);
+        }
+
         let state = AppState {
             store: Arc::clone(&self.store),
             engine: Arc::new(QueryEngine::new().with_plan_hash(true)),
@@ -1281,7 +1286,7 @@ impl HttpServer {
             persistence: self.persistence.clone(),
             snapshot_key: self.snapshot_key.clone(),
             transactions: Default::default(),
-            query_catalogs: Default::default(),
+            query_catalogs,
         };
 
         let optimize_state = Arc::new(super::optimize::OptimizeState::default());

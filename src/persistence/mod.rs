@@ -1166,6 +1166,44 @@ impl PersistenceManager {
         Ok(())
     }
 
+    /// Persist a graph's uploaded `.sgqueries` catalog bytes and SHA-256 (#2679).
+    pub fn save_query_catalog(
+        &self,
+        tenant: &str,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<(), PersistenceError> {
+        Ok(self.storage.put_query_catalog(tenant, sha256, bytes)?)
+    }
+
+    /// Read one graph's persisted `.sgqueries` catalog `(sha256, bytes)` (#2679).
+    pub fn load_query_catalog(
+        &self,
+        tenant: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, PersistenceError> {
+        Ok(self
+            .storage
+            .get_query_catalog(tenant)?
+            .map(|c| (c.sha256, c.bytes)))
+    }
+
+    /// Delete one graph's persisted `.sgqueries` catalog (#2679).
+    pub fn delete_query_catalog(&self, tenant: &str) -> Result<(), PersistenceError> {
+        Ok(self.storage.delete_query_catalog(tenant)?)
+    }
+
+    /// Scan all persisted `.sgqueries` catalogs `(tenant, sha256, bytes)` (#2679).
+    pub fn load_all_query_catalogs(
+        &self,
+    ) -> Result<Vec<(String, String, Vec<u8>)>, PersistenceError> {
+        Ok(self
+            .storage
+            .scan_query_catalogs()?
+            .into_iter()
+            .map(|(t, c)| (t, c.sha256, c.bytes))
+            .collect())
+    }
+
     /// Re-declare a tenant's indexes and build them from the rows already in
     /// `store` (#1477).
     ///

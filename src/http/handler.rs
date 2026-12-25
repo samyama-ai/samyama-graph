@@ -4616,19 +4616,10 @@ pub async fn restore_snapshot_handler(
             };
 
             // The graph's data was replaced, so its catalog's questions are
-            // about a graph that is gone (#2026). The sidecar, checked above,
-            // takes its place.
+            // about a graph that is gone (#2026). Persist the replacement (or
+            // drop) alongside the rows so a restart sees the same catalog
+            // state (#2679).
             let graph = default_graph();
-            super::queries::drop_catalog(&state.query_catalogs, &graph);
-            let loaded = sidecar
-                .map(|(bytes, c)| super::queries::install(&state.query_catalogs, &graph, bytes, c));
-            let queries = json!({
-                "linked": queries_link.is_some(),
-                "expected_file": queries_link.as_ref().map(|l| &l.file),
-                "sha256": queries_link.as_ref().map(|l| &l.sha256),
-                "loaded": loaded.is_some(),
-            });
-
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
                     // The rows are in memory but not on disk. Said so here
@@ -4648,6 +4639,43 @@ pub async fn restore_snapshot_handler(
                         .into_response();
                 }
             }
+
+            let catalog_persist_err = match &sidecar {
+                Some((bytes, c)) => super::queries::install_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                    bytes,
+                    c.clone(),
+                )
+                .err(),
+                None => super::queries::drop_catalog_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                )
+                .err(),
+            };
+            if let Some(e) = catalog_persist_err {
+                crate::persistence::health::mark_degraded(e.clone());
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!(
+                            "the snapshot was imported but its query catalog could not be saved: {e}"
+                        ),
+                        "nodes_imported": stats.node_count,
+                        "edges_imported": stats.edge_count,
+                    })),
+                )
+                    .into_response();
+            }
+            let queries = json!({
+                "linked": queries_link.is_some(),
+                "expected_file": queries_link.as_ref().map(|l| &l.file),
+                "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                "loaded": sidecar.is_some(),
+            });
 
             Json(json!({
                 "status": "ok",

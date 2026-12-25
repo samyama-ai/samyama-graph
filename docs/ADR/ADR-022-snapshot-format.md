@@ -92,7 +92,7 @@ asset with `catalog-build ... --link`; until then `verify` takes `--queries`.
 - `GET /api/queries/:id` adds the entry's Cypher and its work ceiling.
 - `POST /api/queries/:id/run` with `{params}` runs the entry through `run_template_in` in `RunMode::Api`. Over HTTP an omitted parameter is refused (`param_missing`) instead of taking its sample, as the CLI does. Refusals carry a `code` (`param_missing`, `param_unknown`, `param_type`, `param_not_allowed`, `work_ceiling`, `no_catalog`, `query_not_found`) and the fields that name the input at fault.
 - `POST /api/snapshot/import` takes an optional `queries` part. It is checked against the header's `queries.sha256` before anything is written, and a mismatch is a 409 `catalog_mismatch`. Every import drops the graph's previous catalog. The response's `queries: {linked, expected_file, sha256, loaded}` tells a client whether to ask for the file.
-- Catalogs are held in memory, so a restart drops them.
+- On persistent (non-`--ephemeral`) servers, loaded catalogs are saved per graph in RocksDB (preserving the exact uploaded bytes and SHA-256), restored and re-validated at start-up, and deleted when a snapshot import drops the graph's catalog (#2679).
 
 **A read-only snapshot may carry materialized results** (`read_only`,
 `results: {file, sha256}`, added 2026-10-01 for #1158). A second sidecar,
