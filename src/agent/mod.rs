@@ -9,6 +9,7 @@ pub mod lifetime;
 pub mod memory;
 pub mod memory_dir;
 pub mod memory_labels;
+pub mod optimizer;
 pub mod planner;
 pub mod signature;
 pub mod smriti;

@@ -1,0 +1,484 @@
+//! The teleprompter (#2131, Samyama Smriti Phase 3), part 1: outcomes.
+//!
+//! [`crate::agent::executor::PlanExecutor`] writes one
+//! `(:AgentQuestion)-[:USED_TOOL]->(:AgentTool)` edge per tool call, with a
+//! `hit_rate` that is a **guess** made when the call returned: 1 for a
+//! non-empty answer, 0.5 for an empty one, 0 for an error. Nothing read the
+//! record back, so the guess never met what actually happened.
+//!
+//! This closes that loop. Each run's edges carry a `trace_id`; when the run's
+//! answer is judged -- by environment verification (`SamyamaEnv::verify`,
+//! #2095), the verify-or-refuse gate (#2098), answer synthesis, or a person --
+//! [`record_outcome_in`] writes the verified reward onto that run's edges.
+//! [`learned_hit_rate`] is then the mean of real rewards for a tool, and the
+//! guess is only what is known before any outcome arrives.
+//!
+//! ## What is written
+//!
+//! On each `USED_TOOL` edge of the run:
+//!
+//! | property | value |
+//! |---|---|
+//! | `reward` | the verified reward (0 to 1) if the call was used in the answer, else 0 |
+//! | `used` | whether the call was used in the answer |
+//! | `reward_source` | `verifier`, `verify_or_refuse`, `synthesis` or `human` |
+//! | `rewarded_at` | epoch milliseconds |
+//! | `attested` | true once a **person** has judged the run (spec §8) |
+//!
+//! A later outcome for the same run replaces the reward: the latest judgement
+//! stands. Attestation is not withdrawn by a later automatic one: once a
+//! person has looked, the run stays attested.
+//!
+//! Only a run a person attested can later become a *verified demonstration*
+//! (spec §8): a passing check alone is not enough.
+
+use std::collections::BTreeMap;
+
+use crate::agent::memory_labels::{AGENT_QUESTION, AGENT_TOOL};
+use crate::graph::{EdgeId, GraphStore, Label, NodeId, PropertyValue};
+
+/// The relationship the executor writes per tool call.
+pub const USED_TOOL: &str = "USED_TOOL";
+/// The property naming the run an edge belongs to.
+pub const TRACE_ID: &str = "trace_id";
+
+/// Who judged a run's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewardSource {
+    /// Deterministic environment verification (`SamyamaEnv::verify`, #2095).
+    Verifier,
+    /// The verify-or-refuse gate (`ai.rag.verify_or_refuse`, #2098).
+    VerifyOrRefuse,
+    /// Downstream answer synthesis.
+    Synthesis,
+    /// A person. The only source that attests a run (spec §8).
+    Human,
+}
+
+impl RewardSource {
+    pub const NAMES: [&'static str; 4] = ["verifier", "verify_or_refuse", "synthesis", "human"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Verifier => "verifier",
+            Self::VerifyOrRefuse => "verify_or_refuse",
+            Self::Synthesis => "synthesis",
+            Self::Human => "human",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "verifier" => Some(Self::Verifier),
+            "verify_or_refuse" => Some(Self::VerifyOrRefuse),
+            "synthesis" => Some(Self::Synthesis),
+            "human" => Some(Self::Human),
+            _ => None,
+        }
+    }
+}
+
+/// A judgement of one run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome {
+    /// The run's question, `PlanExecutor::question_id(prompt)`.
+    pub question_id: String,
+    /// The run, as `PlanExecutor::execute_traced` returned it.
+    pub trace_id: String,
+    /// How good the answer was, 0 to 1.
+    pub reward: f64,
+    /// The plan slots whose results the answer used; `None` for all of them.
+    pub used_slots: Option<Vec<usize>>,
+    pub source: RewardSource,
+}
+
+/// What [`record_outcome_in`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeRecorded {
+    /// Calls rewarded as used.
+    pub used: usize,
+    /// Calls the answer did not use, rewarded 0.
+    pub unused: usize,
+    /// Whether the run is attested after this outcome.
+    pub attested: bool,
+}
+
+/// The question node with `qid`, if any.
+pub fn question_node(store: &GraphStore, qid: &str) -> Option<NodeId> {
+    store
+        .get_nodes_by_label(&Label::new(AGENT_QUESTION))
+        .into_iter()
+        .find(|n| matches!(store.node_property(n.id, "qid"), Some(PropertyValue::String(s)) if s == qid))
+        .map(|n| n.id)
+}
+
+/// `(slot, edge)` for each call of one run, in slot order.
+pub fn run_edges(store: &GraphStore, question: NodeId, trace_id: &str) -> Vec<(usize, EdgeId)> {
+    let mut edges: Vec<(usize, EdgeId)> = store
+        .get_outgoing_edges(question)
+        .into_iter()
+        .filter(|e| e.edge_type.as_str() == USED_TOOL)
+        .filter(|e| matches!(e.properties.get(TRACE_ID), Some(PropertyValue::String(t)) if t == trace_id))
+        .map(|e| {
+            let slot = match e.properties.get("slot") {
+                Some(PropertyValue::Integer(s)) => *s as usize,
+                _ => usize::MAX,
+            };
+            (slot, e.id)
+        })
+        .collect();
+    edges.sort();
+    edges
+}
+
+/// Write `outcome` onto its run's `USED_TOOL` edges, inside a transaction the
+/// caller holds (`CALL agent.optimizer.record_outcome`, or a
+/// `PersistedWriter::write` body). `now` is the write's time.
+///
+/// Refused, before anything is written: a reward outside 0..=1, an unknown
+/// question or run, and a used slot the run does not have.
+pub fn record_outcome_in(store: &mut GraphStore, outcome: &Outcome, now: i64) -> Result<OutcomeRecorded, String> {
+    if !(outcome.reward.is_finite() && (0.0..=1.0).contains(&outcome.reward)) {
+        return Err(format!("reward must be between 0 and 1, got {}", outcome.reward));
+    }
+    let question = question_node(store, &outcome.question_id)
+        .ok_or_else(|| format!("no question with id {:?}", outcome.question_id))?;
+    let edges = run_edges(store, question, &outcome.trace_id);
+    if edges.is_empty() {
+        return Err(format!(
+            "question {:?} has no run with trace id {:?}",
+            outcome.question_id, outcome.trace_id
+        ));
+    }
+    if let Some(slots) = &outcome.used_slots {
+        let known: Vec<usize> = edges.iter().map(|(s, _)| *s).collect();
+        if let Some(bad) = slots.iter().find(|s| !known.contains(s)) {
+            return Err(format!(
+                "used slot {bad} is not in run {:?}, which has slots {known:?}",
+                outcome.trace_id
+            ));
+        }
+    }
+    let was_attested = edges.iter().any(|(_, e)| {
+        store
+            .get_edge(*e)
+            .is_some_and(|edge| edge.properties.get("attested") == Some(&PropertyValue::Boolean(true)))
+    });
+    let attested = was_attested || outcome.source == RewardSource::Human;
+    let (mut used, mut unused) = (0, 0);
+    for (slot, edge) in edges {
+        let is_used = outcome.used_slots.as_ref().is_none_or(|s| s.contains(&slot));
+        let reward = if is_used { outcome.reward } else { 0.0 };
+        if is_used {
+            used += 1;
+        } else {
+            unused += 1;
+        }
+        for (key, value) in [
+            ("reward", PropertyValue::Float(reward)),
+            ("used", PropertyValue::Boolean(is_used)),
+            ("reward_source", PropertyValue::String(outcome.source.name().to_string())),
+            ("rewarded_at", PropertyValue::Integer(now)),
+            ("attested", PropertyValue::Boolean(attested)),
+        ] {
+            store.set_edge_property(edge, key, value).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(OutcomeRecorded { used, unused, attested })
+}
+
+/// One tool's record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolStats {
+    pub tool: String,
+    pub calls: usize,
+    /// Calls whose run has an outcome.
+    pub rewarded: usize,
+    /// Mean verified reward over `rewarded`; `None` before any outcome.
+    pub learned_hit_rate: Option<f64>,
+    /// Mean of the executor's guesses over every call.
+    pub heuristic_hit_rate: Option<f64>,
+}
+
+impl ToolStats {
+    /// The learned rate where there is one, else the guess: what to rank the
+    /// tool by.
+    pub fn hit_rate(&self) -> Option<f64> {
+        self.learned_hit_rate.or(self.heuristic_hit_rate)
+    }
+}
+
+fn mean(v: &[f64]) -> Option<f64> {
+    (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+}
+
+/// Every tool's record, by tool id.
+pub fn tool_stats(store: &GraphStore) -> Vec<ToolStats> {
+    let mut by_tool: BTreeMap<String, (usize, Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    for tool in store.get_nodes_by_label(&Label::new(AGENT_TOOL)) {
+        let Some(PropertyValue::String(tid)) = store.node_property(tool.id, "tid") else {
+            continue;
+        };
+        let entry = by_tool.entry(tid.clone()).or_default();
+        for e in store.get_incoming_edges(tool.id) {
+            if e.edge_type.as_str() != USED_TOOL {
+                continue;
+            }
+            entry.0 += 1;
+            if let Some(PropertyValue::Float(h)) = e.properties.get("hit_rate") {
+                entry.2.push(*h);
+            }
+            if let Some(PropertyValue::Float(r)) = e.properties.get("reward") {
+                entry.1.push(*r);
+            }
+        }
+    }
+    by_tool
+        .into_iter()
+        .map(|(tool, (calls, rewards, guesses))| ToolStats {
+            tool,
+            calls,
+            rewarded: rewards.len(),
+            learned_hit_rate: mean(&rewards),
+            heuristic_hit_rate: mean(&guesses),
+        })
+        .collect()
+}
+
+/// The mean verified reward of `tool`'s calls; `None` before any outcome.
+pub fn learned_hit_rate(store: &GraphStore, tool: &str) -> Option<f64> {
+    tool_stats(store).into_iter().find(|t| t.tool == tool)?.learned_hit_rate
+}
+
+// ------------------------------------------------- demonstration selection --
+//
+// Part 2 of #2131: given a new question, pick the past runs worth showing
+// the model as examples. A candidate is one run (a question and a trace),
+// eligible when a person attested it (spec §8) and its reward is at least
+// `min_reward`. The set is chosen greedily by
+//
+//   gain(e | D) = α·sim(q, e) + β·reward(e) − γ·tokens(e)/max_tokens
+//               + λ·|tools(e) ∩ scope(q) \ covered(D)|
+//
+// The coverage term is submodular -- a second example covering the same
+// tools adds less -- so the set favours examples that together show more of
+// what the question can use, not k copies of the closest one.
+
+/// One past run offered as an example.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Demonstration {
+    pub question_id: String,
+    pub trace_id: String,
+    /// The question's text.
+    pub question: String,
+    /// The tools it called, in plan order.
+    pub tools: Vec<String>,
+    pub reward: f64,
+    pub token_cost: u64,
+    pub attested: bool,
+    /// Word cosine similarity to the query, 0 to 1.
+    pub similarity: f64,
+    /// What it added to the set when it was chosen.
+    pub gain: f64,
+}
+
+/// The weights of the selection objective; the defaults weigh relevance and
+/// reward equally, cost and coverage less.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionWeights {
+    pub similarity: f64,
+    pub reward: f64,
+    pub token_cost: f64,
+    pub coverage: f64,
+}
+
+impl Default for SelectionWeights {
+    fn default() -> Self {
+        Self { similarity: 1.0, reward: 1.0, token_cost: 0.25, coverage: 0.5 }
+    }
+}
+
+/// What to select for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectQuery {
+    pub text: String,
+    /// The tools the new question can use; coverage counts these.
+    pub tools_in_scope: Vec<String>,
+    pub k: usize,
+    pub min_reward: f64,
+    /// Only runs a person attested (spec §8). On by default; off only to
+    /// inspect what would be chosen before anyone has attested.
+    pub require_attested: bool,
+    pub weights: SelectionWeights,
+}
+
+impl Default for SelectQuery {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            tools_in_scope: Vec::new(),
+            k: 3,
+            min_reward: 0.7,
+            require_attested: true,
+            weights: SelectionWeights::default(),
+        }
+    }
+}
+
+/// The most examples one selection returns.
+pub const MAX_DEMOS: usize = 50;
+
+fn words(text: &str) -> BTreeMap<String, f64> {
+    let mut counts = BTreeMap::new();
+    for w in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+    {
+        *counts.entry(w).or_insert(0.0) += 1.0;
+    }
+    counts
+}
+
+fn cosine(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> f64 {
+    let dot: f64 = a.iter().filter_map(|(w, x)| b.get(w).map(|y| x * y)).sum();
+    let norm = |v: &BTreeMap<String, f64>| v.values().map(|x| x * x).sum::<f64>().sqrt();
+    let (na, nb) = (norm(a), norm(b));
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot / (na * nb)
+    }
+}
+
+/// One call of a run, as `judged_runs` gathers it.
+struct RunCall {
+    slot: i64,
+    tool: String,
+    /// The verified reward when the answer used the call.
+    reward: Option<f64>,
+    tokens: i64,
+    attested: bool,
+}
+
+/// Every judged run: its question, tools, reward (the best of its used
+/// calls' rewards, as the outcome gave every used call the same one), token
+/// cost and attestation. Runs with no outcome are not candidates.
+pub fn judged_runs(store: &GraphStore) -> Vec<Demonstration> {
+    let mut out = Vec::new();
+    for q in store.get_nodes_by_label(&Label::new(AGENT_QUESTION)) {
+        let text = |k: &str| match store.node_property(q.id, k) {
+            Some(PropertyValue::String(s)) => s,
+            _ => String::new(),
+        };
+        let (qid, question) = (text("qid"), text("text"));
+        let mut runs: BTreeMap<String, Vec<RunCall>> = BTreeMap::new();
+        for e in store.get_outgoing_edges(q.id) {
+            if e.edge_type.as_str() != USED_TOOL {
+                continue;
+            }
+            let Some(PropertyValue::String(trace)) = e.properties.get(TRACE_ID) else {
+                continue;
+            };
+            let tool = match store.node_property(e.target, "tid") {
+                Some(PropertyValue::String(t)) => t,
+                _ => continue,
+            };
+            let int = |k: &str| match e.properties.get(k) {
+                Some(PropertyValue::Integer(i)) => *i,
+                _ => 0,
+            };
+            let reward = match (e.properties.get("reward"), e.properties.get("used")) {
+                (Some(PropertyValue::Float(r)), Some(PropertyValue::Boolean(true))) => Some(*r),
+                _ => None,
+            };
+            let attested = e.properties.get("attested") == Some(&PropertyValue::Boolean(true));
+            runs.entry(trace.clone()).or_default().push(RunCall {
+                slot: int("slot"),
+                tool,
+                reward,
+                tokens: int("token_cost"),
+                attested,
+            });
+        }
+        for (trace_id, mut calls) in runs {
+            calls.sort_by_key(|c| c.slot);
+            let judged = calls.iter().any(|c| c.reward.is_some());
+            if !judged {
+                continue;
+            }
+            out.push(Demonstration {
+                question_id: qid.clone(),
+                trace_id,
+                question: question.clone(),
+                tools: calls.iter().map(|c| c.tool.clone()).collect(),
+                reward: calls.iter().filter_map(|c| c.reward).fold(0.0, f64::max),
+                token_cost: calls.iter().map(|c| c.tokens.max(0) as u64).sum(),
+                attested: calls.iter().any(|c| c.attested),
+                similarity: 0.0,
+                gain: 0.0,
+            });
+        }
+    }
+    out
+}
+
+/// The `k` past runs that best serve as examples for `query`, in the order
+/// chosen (best first). See the section comment for the objective.
+pub fn select_demos(store: &GraphStore, query: &SelectQuery) -> Result<Vec<Demonstration>, String> {
+    if query.text.trim().is_empty() {
+        return Err("the query text is empty".into());
+    }
+    if query.k == 0 || query.k > MAX_DEMOS {
+        return Err(format!("k must be 1 to {MAX_DEMOS}, got {}", query.k));
+    }
+    if !(0.0..=1.0).contains(&query.min_reward) {
+        return Err(format!("min_reward must be between 0 and 1, got {}", query.min_reward));
+    }
+    let w = query.weights;
+    if [w.similarity, w.reward, w.token_cost, w.coverage].iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err("weights must be finite and not negative".into());
+    }
+    let q = words(&query.text);
+    let mut pool: Vec<Demonstration> = judged_runs(store)
+        .into_iter()
+        .filter(|d| d.reward >= query.min_reward && (d.attested || !query.require_attested))
+        .map(|mut d| {
+            d.similarity = cosine(&q, &words(&d.question));
+            d
+        })
+        .collect();
+    let max_tokens = pool.iter().map(|d| d.token_cost).max().unwrap_or(0).max(1) as f64;
+    let scope: std::collections::BTreeSet<&str> = query.tools_in_scope.iter().map(String::as_str).collect();
+    let mut covered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut chosen = Vec::new();
+    while chosen.len() < query.k && !pool.is_empty() {
+        let gain = |d: &Demonstration| {
+            let new_coverage = d
+                .tools
+                .iter()
+                .filter(|t| scope.contains(t.as_str()) && !covered.contains(*t))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len() as f64;
+            w.similarity * d.similarity + w.reward * d.reward - w.token_cost * d.token_cost as f64 / max_tokens
+                + w.coverage * new_coverage
+        };
+        // Highest gain; ties to the more similar, then the stable ids.
+        let (best, g) = pool
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (i, gain(d)))
+            .max_by(|(i, a), (j, b)| {
+                a.total_cmp(b)
+                    .then(pool[*i].similarity.total_cmp(&pool[*j].similarity))
+                    .then(pool[*j].question_id.cmp(&pool[*i].question_id))
+                    .then(pool[*j].trace_id.cmp(&pool[*i].trace_id))
+            })
+            .expect("pool is not empty");
+        let mut d = pool.swap_remove(best);
+        d.gain = g;
+        covered.extend(d.tools.iter().filter(|t| scope.contains(t.as_str())).cloned());
+        chosen.push(d);
+    }
+    Ok(chosen)
+}

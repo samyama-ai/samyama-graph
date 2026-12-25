@@ -419,6 +419,10 @@ name = "restore_curve"
 harness = false
 
 [[bench]]
+name = "teleprompter_select_benchmark"
+harness = false
+
+[[bench]]
 name = "persist_row_cost"
 harness = false
 
