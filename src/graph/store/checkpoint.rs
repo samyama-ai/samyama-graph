@@ -314,7 +314,7 @@ fn changed_keys(before: &PropertyMap, after: &PropertyMap) -> Vec<String> {
         .collect()
 }
 
-fn sorted_labels(labels: &HashSet<Label>) -> Vec<Label> {
+fn sorted_labels(labels: &crate::graph::node::NodeLabelSet) -> Vec<Label> {
     let mut v: Vec<Label> = labels.iter().cloned().collect();
     v.sort();
     v
@@ -727,10 +727,10 @@ impl GraphStore {
                         old: Some(old),
                         ..
                     } => {
-                        node.properties.insert(key.clone(), old.clone());
+                        node.properties.insert(key.as_str().to_string(), old.clone());
                     }
                     NodeUndo::Property { key, old: None, .. } => {
-                        node.properties.remove(key);
+                        node.properties.remove(key.as_str());
                     }
                     NodeUndo::Label {
                         label, had: true, ..
@@ -767,10 +767,10 @@ impl GraphStore {
                         old: Some(old),
                         ..
                     } => {
-                        edge.properties.insert(key.clone(), old.clone());
+                        edge.properties.insert(key.as_str().to_string(), old.clone());
                     }
                     EdgeUndo::Property { key, old: None, .. } => {
-                        edge.properties.remove(key);
+                        edge.properties.remove(key.as_str());
                     }
                     EdgeUndo::Map { old, .. } => edge.properties = old.clone(),
                 }

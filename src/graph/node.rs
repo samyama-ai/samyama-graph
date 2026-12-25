@@ -38,9 +38,278 @@
 //! - REQ-GRAPH-006: Multiple labels per node
 
 use super::property::{PropertyMap, PropertyValue};
-use super::types::{Label, NodeId};
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use super::types::{Label, LabelId, NodeId};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Borrow;
+use std::fmt;
+
+/// Compact inline label set storing up to two [`LabelId`] (`u16`) handles directly
+/// inside [`Node`] (`16` bytes total vs `48` bytes for `HashSet<Label>`, with **zero**
+/// heap allocations for `0..=2` labels; `ADR-028`, `#2419`).
+///
+/// Nodes with 3+ labels (or an overflow `Label` beyond `u16::MAX` distinct labels)
+/// spill additional unique [`Label`]s into `overflow`.
+#[derive(Clone, Default)]
+pub struct NodeLabelSet {
+    inline: [LabelId; 2],
+    inline_len: u8,
+    overflow: Option<Box<Vec<Label>>>,
+}
+
+impl NodeLabelSet {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            inline: [LabelId(0), LabelId(0)],
+            inline_len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    pub const fn with_capacity(_cap: usize) -> Self {
+        Self::new()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        (self.inline_len as usize) + self.overflow.as_ref().map_or(0, |v| v.len())
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.as_ref().is_none_or(|v| v.is_empty())
+    }
+
+    /// Number of spilled heap elements (`0` whenever labels fit inline).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.overflow.as_ref().map_or(0, |v| v.capacity())
+    }
+
+    /// Heap bytes owned by this label set (`0` for `0..=2` interned labels).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match &self.overflow {
+            None => 0,
+            Some(v) => std::mem::size_of::<Vec<Label>>() + v.capacity() * std::mem::size_of::<Label>(),
+        }
+    }
+
+    /// Inline [`LabelId`] slice (`0..=2` elements).
+    #[inline]
+    pub fn inline_ids(&self) -> &[LabelId] {
+        &self.inline[..self.inline_len as usize]
+    }
+
+    pub fn clear(&mut self) {
+        self.inline_len = 0;
+        self.overflow = None;
+    }
+
+    /// Insert `label` if not already present; returns `true` iff newly inserted.
+    pub fn insert(&mut self, label: Label) -> bool {
+        if self.contains(&label) {
+            return false;
+        }
+        if let Some(id) = label.id() {
+            if (self.inline_len as usize) < 2 && id.as_label().is_some() {
+                self.inline[self.inline_len as usize] = id;
+                self.inline_len += 1;
+                return true;
+            }
+        }
+        self.overflow
+            .get_or_insert_with(|| Box::new(Vec::with_capacity(2)))
+            .push(label);
+        true
+    }
+
+    /// Remove `label` if present; returns `true` iff removed.
+    pub fn remove<Q>(&mut self, q: &Q) -> bool
+    where
+        Label: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        for i in 0..(self.inline_len as usize) {
+            if let Some(lbl) = self.inline[i].as_label() {
+                if lbl.borrow() == q {
+                    if i == 0 && self.inline_len == 2 {
+                        self.inline[0] = self.inline[1];
+                    }
+                    self.inline_len -= 1;
+                    // Promote one interned overflow label back inline if available
+                    if let Some(ov) = &mut self.overflow {
+                        if let Some(pos) = ov.iter().position(|l| l.id().and_then(LabelId::as_label).is_some()) {
+                            let promoted = ov.swap_remove(pos);
+                            if let Some(pid) = promoted.id() {
+                                self.inline[self.inline_len as usize] = pid;
+                                self.inline_len += 1;
+                            }
+                        }
+                        if ov.is_empty() {
+                            self.overflow = None;
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        if let Some(ov) = &mut self.overflow {
+            if let Some(pos) = ov.iter().position(|l| l.borrow() == q) {
+                ov.swap_remove(pos);
+                if ov.is_empty() {
+                    self.overflow = None;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn contains<Q>(&self, q: &Q) -> bool
+    where
+        Label: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        for i in 0..(self.inline_len as usize) {
+            if let Some(lbl) = self.inline[i].as_label() {
+                if lbl.borrow() == q {
+                    return true;
+                }
+            }
+        }
+        if let Some(ov) = &self.overflow {
+            return ov.iter().any(|l| l.borrow() == q);
+        }
+        false
+    }
+
+    #[inline]
+    pub fn iter(&self) -> NodeLabelIter<'_> {
+        NodeLabelIter {
+            set: self,
+            pos: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct NodeLabelIter<'a> {
+    set: &'a NodeLabelSet,
+    pos: usize,
+}
+
+impl<'a> Iterator for NodeLabelIter<'a> {
+    type Item = &'a Label;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let ilen = self.set.inline_len as usize;
+        while self.pos < ilen {
+            let idx = self.pos;
+            self.pos += 1;
+            if let Some(lbl) = self.set.inline[idx].as_label() {
+                return Some(lbl);
+            }
+        }
+        let ov = self.set.overflow.as_ref()?;
+        let ov_idx = self.pos - ilen;
+        if ov_idx < ov.len() {
+            self.pos += 1;
+            Some(&ov[ov_idx])
+        } else {
+            None
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.set.len().saturating_sub(self.pos);
+        (rem, Some(rem))
+    }
+}
+
+impl<'a> ExactSizeIterator for NodeLabelIter<'a> {}
+
+pub struct NodeLabelIntoIter {
+    items: std::vec::IntoIter<Label>,
+}
+
+impl Iterator for NodeLabelIntoIter {
+    type Item = Label;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.items.next()
+    }
+}
+
+impl<'a> IntoIterator for &'a NodeLabelSet {
+    type Item = &'a Label;
+    type IntoIter = NodeLabelIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for NodeLabelSet {
+    type Item = Label;
+    type IntoIter = NodeLabelIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let v: Vec<Label> = self.iter().cloned().collect();
+        NodeLabelIntoIter {
+            items: v.into_iter(),
+        }
+    }
+}
+
+impl FromIterator<Label> for NodeLabelSet {
+    fn from_iter<T: IntoIterator<Item = Label>>(iter: T) -> Self {
+        let mut set = NodeLabelSet::new();
+        for l in iter {
+            set.insert(l);
+        }
+        set
+    }
+}
+
+impl Extend<Label> for NodeLabelSet {
+    fn extend<T: IntoIterator<Item = Label>>(&mut self, iter: T) {
+        for l in iter {
+            self.insert(l);
+        }
+    }
+}
+
+impl PartialEq for NodeLabelSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|l| other.contains(l))
+    }
+}
+
+impl Eq for NodeLabelSet {}
+
+impl fmt::Debug for NodeLabelSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl Serialize for NodeLabelSet {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeLabelSet {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let vec = Vec::<Label>::deserialize(deserializer)?;
+        Ok(vec.into_iter().collect())
+    }
+}
 
 /// A node in the property graph
 ///
@@ -57,8 +326,8 @@ pub struct Node {
     /// Version for MVCC
     pub version: u64,
 
-    /// Set of labels for this node (supports multiple labels)
-    pub labels: HashSet<Label>,
+    /// Set of labels for this node (inline `[LabelId; 2]` + overflow, ADR-028 / #2419)
+    pub labels: NodeLabelSet,
 
     /// Properties associated with this node
     pub properties: PropertyMap,
@@ -92,7 +361,7 @@ impl Node {
 
     pub fn new(id: NodeId, label: impl Into<Label>) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
-        let mut labels = HashSet::new();
+        let mut labels = NodeLabelSet::new();
         labels.insert(label.into());
 
         Node {
@@ -109,7 +378,7 @@ impl Node {
     /// Used for two-phase bulk loading: Phase A creates topology, Phase B adds properties via ColumnStore.
     /// The empty PropertyMap uses HashMap::new() which allocates nothing until first insert.
     pub fn new_stub(id: NodeId, label: impl Into<Label>) -> Self {
-        let mut labels = HashSet::with_capacity(1);
+        let mut labels = NodeLabelSet::with_capacity(1);
         labels.insert(label.into());
         Node {
             id,
@@ -124,7 +393,7 @@ impl Node {
     /// Create a new node with multiple labels (REQ-GRAPH-006)
     pub fn new_with_labels(id: NodeId, labels: Vec<Label>) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
-        let label_set: HashSet<Label> = labels.into_iter().collect();
+        let label_set: NodeLabelSet = labels.into_iter().collect();
 
         Node {
             id,
@@ -143,7 +412,7 @@ impl Node {
         properties: PropertyMap,
     ) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
-        let label_set: HashSet<Label> = labels.into_iter().collect();
+        let label_set: NodeLabelSet = labels.into_iter().collect();
 
         Node {
             id,

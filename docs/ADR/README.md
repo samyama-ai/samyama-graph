@@ -60,7 +60,7 @@ Links to related ADRs
 | [025](./ADR-025-gpu-compute-wgsl.md) | GPU Compute — `samyama-gpu` crate, WGSL by default, CUDA opt-in | Shipped (v1.0.0) | 2026-05-05 |
 | [026](./ADR-026-rao-optimization-crate.md) | Rao-Family Optimization Crate (`samyama-optimization`) | Shipped (v1.0.0) | 2026-05-05 |
 | [027](./ADR-027-aggregation-with-pushdown.md) | Aggregation Push-Down and WITH Push-Down | Shipped (v1.0.0) | 2026-05-05 |
-| [028](./ADR-028-label-interning.md) | Label and Property-Key Interning | Shipped (v1.0.0) | 2026-05-05 |
+| [028](./ADR-028-label-interning.md) | Label and Property-Key Interning | Implemented (v1.20.0, #2419) | 2026-05-05 |
 | [029](./ADR-029-index-manager.md) | Index Manager — Property, Unique, Composite Indexes | Shipped (v1.0.0) | 2026-05-05 |
 | [030](./ADR-030-bandwidth-and-observability.md) | Bandwidth Accounting and Operator Observability | Proposed | 2026-05-05 |
 | [034](./ADR-034-unified-memory-seam.md) | Unified-memory buffer seam for zero-ETL CPU/GPU graph sharing | Proposed / scaffolded | 2026-07-22 |

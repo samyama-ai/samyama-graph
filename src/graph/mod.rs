@@ -70,12 +70,12 @@ pub mod structure_log;
 
 // Re-export main types
 pub use edge::{Edge, EdgeView};
-pub use node::Node;
+pub use node::{Node, NodeLabelSet};
 pub use node_id_set::NodeIdSet;
 pub use property::{PropertyMap, PropertyValue};
 pub use store::{EntityRef, GraphDiff, LabelChange, PropertyChange, RollbackConflict, RollbackStats};
 pub use store::{IntegrityViolation, GraphError, GraphResult, GraphStore, GraphStatistics, PropertyStats, Histogram, HistogramAxis, IsolationLevel, TxnId, TxnStatus, Transaction, TypeAdjacency, WriteAdmission};
-pub use types::{EdgeId, EdgeType, Label, NodeId};
+pub use types::{EdgeId, EdgeType, InternOverflowError, Label, LabelId, NodeId, PropertyKeyId, SymbolTable, MAX_U16_INTERNED_SYMBOLS};
 pub use catalog::GraphCatalog;
 pub use event::{IndexEvent, Mutation};
 pub use storage::{Column, ColumnStore};
