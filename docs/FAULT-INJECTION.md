@@ -56,6 +56,27 @@ crate's action syntax. The argument of `return(...)` picks the error:
 The errors are real OS error codes (`io::Error::from_raw_os_error`), so code
 that inspects `raw_os_error` sees what a full or dying disk would give it.
 
+### A lost or busy GPU
+
+One more point lives in the `samyama-gpu` crate, not in `src/failpoints.rs`,
+because the kernels are there (HW-10, #2260):
+
+| Point | Where | Fault |
+|---|---|---|
+| `gpu::readback` | every kernel's read-back: `buffer::download_f32` / `download_u32` (wgpu) and their CUDA twins, after the kernel was submitted | `return(lost)` (the default): a failed buffer map naming an injected lost device; `return(timeout)`: `GpuError::Timeout`, a busy device |
+
+The engine's `failpoints` feature arms it in a `gpu` build too. Its test,
+`crates/samyama-graph-algorithms/tests/gpu_device_loss.rs`, runs PageRank,
+CDLP, LCC and triangle count through their public entry points on a graph
+routed to the GPU. It checks that each answer equals the CPU path's and that
+each warning carries the injected error. The warning is the proof the fault
+was reached. The test needs a GPU (a software Vulkan driver such as lavapipe
+will do) and skips without one, unless `SAMYAMA_REQUIRE_GPU=1`:
+
+```bash
+cargo test -p samyama-graph-algorithms --features gpu,failpoints --test gpu_device_loss
+```
+
 ### What the failpoint suite checks
 
 For each point, the suite injects the fault and then checks five things:

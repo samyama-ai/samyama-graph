@@ -132,6 +132,7 @@ pub fn download_f32(
         let _ = tx.send(result);
     });
     ctx.device.poll(wgpu::Maintain::Wait);
+    crate::fault::check_readback()?;
 
     rx.recv()
         .map_err(|_| GpuError::BufferMapFailed("channel recv failed".into()))?
@@ -168,6 +169,7 @@ pub fn download_u32(
         let _ = tx.send(result);
     });
     ctx.device.poll(wgpu::Maintain::Wait);
+    crate::fault::check_readback()?;
 
     rx.recv()
         .map_err(|_| GpuError::BufferMapFailed("channel recv failed".into()))?
