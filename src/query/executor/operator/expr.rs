@@ -628,7 +628,10 @@ pub(super) fn eval_unary_op(op: &UnaryOp, val: Value) -> ExecutionResult<Value> 
             Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(-f))),
             // -null is null, matching NOT above and the binary arithmetic ops (#457).
             Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-            _ => Err(ExecutionError::TypeError("Negation requires numeric type".to_string())),
+            other => Err(ExecutionError::TypeError(format!(
+                "Negation requires a number, got {}",
+                type_name_of(&other)
+            ))),
         },
     }
 }

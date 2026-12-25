@@ -329,34 +329,7 @@ impl FilterOperator {
             }
             Expression::Unary { op, expr } => {
                 let val = self.evaluate_expression(expr, record, store)?;
-                match op {
-                    UnaryOp::IsNull => {
-                        let is_null = matches!(val, Value::Null | Value::Property(PropertyValue::Null));
-                        Ok(Value::Property(PropertyValue::Boolean(is_null)))
-                    }
-                    UnaryOp::IsNotNull => {
-                        let is_null = matches!(val, Value::Null | Value::Property(PropertyValue::Null));
-                        Ok(Value::Property(PropertyValue::Boolean(!is_null)))
-                    }
-                    UnaryOp::Not => {
-                        match val {
-                            Value::Property(PropertyValue::Boolean(b)) => Ok(Value::Property(PropertyValue::Boolean(!b))),
-                            Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-                            _ => return Err(ExecutionError::TypeError("NOT requires boolean".to_string())),
-                        }
-                    }
-                    UnaryOp::Minus => {
-                        match val {
-                            Value::Property(PropertyValue::Integer(i)) => i
-                .checked_neg()
-                .map(|n| Value::Property(PropertyValue::Integer(n)))
-                .ok_or_else(|| ExecutionError::RuntimeError(format!("numeric value out of range: -({i})"))),
-                            Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(-f))),
-                            Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-                            _ => Err(ExecutionError::TypeError("Negation requires numeric type".to_string())),
-                        }
-                    }
-                }
+                eval_unary_op(op, val)
             }
             Expression::Case { operand, when_clauses, else_result } => {
                 eval_case(operand.as_deref(), when_clauses, else_result.as_deref(), |e| self.evaluate_expression(e, record, store))

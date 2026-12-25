@@ -3725,8 +3725,55 @@ mod tests {
 
     #[test]
     fn test_unary_op_minus_type_error() {
-        let result = eval_unary_op(&UnaryOp::Minus, Value::Property(PropertyValue::String("x".to_string())));
-        assert!(result.is_err());
+        let store = GraphStore::new();
+        for (operand, expected) in [
+            (PropertyValue::String("a".to_string()), "String"),
+            (PropertyValue::Boolean(true), "Boolean"),
+            (
+                PropertyValue::Array(vec![PropertyValue::Integer(1)]),
+                "Array",
+            ),
+        ] {
+            let expr = Expression::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(Expression::Literal(operand)),
+            };
+            let filter = FilterOperator::new(Box::new(SingleRowOperator::new()), expr.clone());
+            let record = Record::new();
+            let message = format!("Negation requires a number, got {expected}");
+            for result in [
+                eval_expression(&expr, &record, &store),
+                filter.evaluate_expression(&expr, &record, &store),
+            ] {
+                match result.unwrap_err() {
+                    ExecutionError::TypeError(actual) => assert_eq!(actual, message),
+                    error => panic!("expected a type error, got {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unary_op_minus_null() {
+        for operand in [Value::Null, Value::Property(PropertyValue::Null)] {
+            let result = eval_unary_op(&UnaryOp::Minus, operand).unwrap();
+            assert_eq!(result, Value::Property(PropertyValue::Null));
+        }
+    }
+
+    #[test]
+    fn test_unary_op_minus_overflow() {
+        let operand = Value::Property(PropertyValue::Integer(i64::MIN));
+        let error = eval_unary_op(&UnaryOp::Minus, operand).unwrap_err();
+        match error {
+            ExecutionError::RuntimeError(message) => {
+                assert_eq!(
+                    message,
+                    "numeric value out of range: -(-9223372036854775808)"
+                );
+            }
+            error => panic!("expected a runtime error, got {error}"),
+        }
     }
 
     // ========== eval_index + eval_list_slice tests ==========
