@@ -674,3 +674,9 @@ pub fn triage<'a>(report: &'a Report, waivers: &'a [Waiver]) -> Triage<'a> {
 }
 
 #[cfg(test)] #[path = "pii_cov_tests.rs"] mod cov_tests;
+
+// Re-export differentially-private GraphCatalog exporter & privacy budget ledger (TRUST-13, #2592).
+pub use crate::graph::dp_catalog::{
+    DpCatalogConfig, DpCatalogError, DpGraphCatalog, DpNoiseMechanism, DpPrivacyModel,
+    DpTripleStats, FrontierPoint, PrivacyBudgetLedger,
+};
