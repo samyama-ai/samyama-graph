@@ -481,6 +481,87 @@ impl RemoteClient {
             .await
     }
 
+    /// Ingest batch scalar telemetry ticks and 1D barycentric kinematic updates
+    /// via `POST /api/signals/ingest` (`NDS-03b`, #2646).
+    pub async fn ingest_signals(
+        &self,
+        graph: &str,
+        signals: &[samyama::graph::SignalTickInput],
+        kinematics: &[samyama::graph::KinematicTickInput],
+    ) -> SamyamaResult<samyama::graph::SignalIngestReport> {
+        let url = format!("{}/api/signals/ingest", self.http_base_url);
+        let body = serde_json::json!({
+            "graph": graph,
+            "signals": signals,
+            "kinematics": kinematics,
+        });
+        let key = self.idempotency_keys.then(new_idempotency_key);
+        let replay = if key.is_some() {
+            Replay::Safe
+        } else {
+            Replay::Unsafe
+        };
+        let response = self
+            .send_with_retry(replay, || {
+                let req = self.http_client.post(&url).json(&body);
+                match &key {
+                    Some(k) => req.header(IDEMPOTENCY_KEY, k),
+                    None => req,
+                }
+            })
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.json().await?);
+        }
+        let error_body: serde_json::Value = response
+            .json()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
+        let msg = error_body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error")
+            .to_string();
+        Err(SamyamaError::QueryError(format!(
+            "{} from /api/signals/ingest: {msg}",
+            status.as_u16()
+        )))
+    }
+
+    /// Poll a coalesced dirty-entity telemetry and kinematic delta frame via
+    /// `GET /api/signals/delta` (`VIS-14`, #2646).
+    pub async fn signal_delta(
+        &self,
+        graph: &str,
+        since_seq: u64,
+    ) -> SamyamaResult<samyama::graph::SignalDeltaFrame> {
+        let url = format!(
+            "{}/api/signals/delta?since_seq={}&graph={}",
+            self.http_base_url, since_seq, graph
+        );
+        let response = self
+            .send_with_retry(Replay::Safe, || self.http_client.get(&url))
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response.json().await?);
+        }
+        let error_body: serde_json::Value = response
+            .json()
+            .await
+            .unwrap_or_else(|_| serde_json::json!({"error": "Unknown error"}));
+        let msg = error_body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown error")
+            .to_string();
+        Err(SamyamaError::QueryError(format!(
+            "{} from /api/signals/delta: {msg}",
+            status.as_u16()
+        )))
+    }
+
     /// Run `cypher` under an idempotency key the caller chose (#2176).
     ///
     /// Every call that may write is already sent with a key of its own, so

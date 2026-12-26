@@ -112,6 +112,7 @@ impl CommandHandler {
             "GRAPH.COMMIT" | "GRAPH.ROLLBACK" => (Some("default".to_string()), None),
             // A subgraph definition is part of the tenant graph's catalog (#337).
             "GRAPH.SUBGRAPH.CREATE" | "GRAPH.SUBGRAPH.DROP" => (Some("default".to_string()), None),
+            "GRAPH.SIGNAL.ADD" => (named_graph(), None),
             _ => return None,
         };
         Some(AuditEntry { command, tenant, query_hash })
@@ -183,6 +184,7 @@ impl CommandHandler {
             "GRAPH.SUBGRAPH.DROP" => self.handle_subgraph_drop(args, store, auth).await,
             "GRAPH.SUBGRAPH.LIST" => self.handle_subgraph_list(args, store, auth).await,
             "GRAPH.SUBGRAPH.INFO" => self.handle_subgraph_info(args, store, auth).await,
+            "GRAPH.SIGNAL.ADD" => self.handle_signal_add(args, store, auth).await,
             "PING" => self.handle_ping(args),
             "ECHO" => self.handle_echo(args),
             "INFO" => self.handle_info(store).await,
@@ -1514,6 +1516,182 @@ impl CommandHandler {
                 RespValue::BulkString(Some(path_str.into_bytes()))
             }
             Value::Null => RespValue::Null,
+        }
+    }
+
+    /// Handle `GRAPH.SIGNAL.ADD` (`NDS-03b`, #2646).
+    ///
+    /// Formats:
+    /// - Scalar series ticks:
+    ///   `GRAPH.SIGNAL.ADD <graph> NODE|EDGE <id> <channel> <timestamp_ms> <value> [<timestamp_ms> <value> ...]`
+    /// - 1D barycentric kinematic coordinate update:
+    ///   `GRAPH.SIGNAL.ADD <graph> KINEMATIC <entity_id> <carrier_edge_id> <progress_alpha> <velocity> <heading_deg> <updated_at_ms>`
+    async fn handle_signal_add(
+        &self,
+        args: &[RespValue],
+        store: &Arc<RwLock<GraphStore>>,
+        auth: Option<&crate::auth::Credential>,
+    ) -> RespValue {
+        let arg_str = |idx: usize, label: &str| -> Result<String, RespValue> {
+            match args.get(idx).map(|v| v.as_string()) {
+                Some(Ok(Some(s))) => Ok(s),
+                Some(Ok(None)) => Err(RespValue::Error(format!("ERR null {label}"))),
+                Some(Err(e)) => Err(RespValue::Error(format!("ERR {e}"))),
+                None => Err(RespValue::Error(format!("ERR missing {label}"))),
+            }
+        };
+
+        if args.len() < 7 {
+            return RespValue::Error(
+                "ERR wrong number of arguments for 'GRAPH.SIGNAL.ADD': expected \
+                 `GRAPH.SIGNAL.ADD <graph> NODE|EDGE <id> <channel> <ts_ms> <val> [...]` or \
+                 `GRAPH.SIGNAL.ADD <graph> KINEMATIC <entity_id> <edge_id> <alpha> <velocity> <heading_deg> <ts_ms>`"
+                    .to_string(),
+            );
+        }
+
+        let graph_name = match arg_str(1, "graph name") {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        if let Some(user) = auth {
+            if let Err(e) = user.authorize_statement(&graph_name, Ok::<bool, ()>(true)) {
+                return RespValue::Error(format!("ERR {e}"));
+            }
+        }
+        if graph_name != "default" {
+            return RespValue::Error(format!(
+                "ERR this build serves a single graph ('default'); graph '{}' does not exist",
+                graph_name
+            ));
+        }
+
+        let mode = match arg_str(2, "target kind") {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+
+        if mode.eq_ignore_ascii_case("KINEMATIC") {
+            if args.len() != 9 {
+                return RespValue::Error(
+                    "ERR GRAPH.SIGNAL.ADD KINEMATIC requires `<graph> KINEMATIC <entity_id> <carrier_edge_id> <progress_alpha> <velocity> <heading_deg> <updated_at_ms>`"
+                        .to_string(),
+                );
+            }
+            let entity_id = match arg_str(3, "entity_id").and_then(|s| {
+                s.parse::<u64>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid entity_id {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let carrier_edge_id = match arg_str(4, "carrier_edge_id").and_then(|s| {
+                s.parse::<u64>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid carrier_edge_id {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let progress_alpha = match arg_str(5, "progress_alpha").and_then(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid progress_alpha {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let velocity = match arg_str(6, "velocity").and_then(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid velocity {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let heading_deg = match arg_str(7, "heading_deg").and_then(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid heading_deg {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let updated_at_ms = match arg_str(8, "updated_at_ms").and_then(|s| {
+                s.parse::<i64>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid updated_at_ms {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+
+            let guard = crate::store_lock::read(store).await;
+            match guard.signals.update_kinematic(
+                entity_id,
+                crate::graph::EdgeId::new(carrier_edge_id),
+                progress_alpha,
+                velocity,
+                heading_deg,
+                updated_at_ms,
+            ) {
+                Ok(_) => RespValue::Integer(1),
+                Err(e) => RespValue::Error(format!("ERR {e}")),
+            }
+        } else {
+            if (args.len() - 5) % 2 != 0 {
+                return RespValue::Error(
+                    "ERR GRAPH.SIGNAL.ADD signal ticks must come in `<timestamp_ms> <value>` pairs"
+                        .to_string(),
+                );
+            }
+            let entity_id = match arg_str(3, "entity_id").and_then(|s| {
+                s.parse::<u64>()
+                    .map_err(|_| RespValue::Error(format!("ERR invalid entity_id {s:?}")))
+            }) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let channel = match arg_str(4, "channel") {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+
+            let pair_count = (args.len() - 5) / 2;
+            let mut batch = Vec::with_capacity(pair_count);
+            for i in 0..pair_count {
+                let ts_raw = match arg_str(5 + 2 * i, "timestamp_ms") {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                let timestamp_ms = match ts_raw.parse::<i64>() {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return RespValue::Error(format!(
+                            "ERR invalid timestamp_ms {ts_raw:?}"
+                        ))
+                    }
+                };
+                let val_raw = match arg_str(6 + 2 * i, "value") {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                let scalar = if let Ok(iv) = val_raw.parse::<i64>() {
+                    crate::graph::signals::SignalScalar::Integer(iv)
+                } else if let Ok(fv) = val_raw.parse::<f64>() {
+                    crate::graph::signals::SignalScalar::Float(fv)
+                } else {
+                    return RespValue::Error(format!("ERR invalid numeric signal value {val_raw:?}"));
+                };
+                batch.push(crate::graph::signals::SignalTickInput {
+                    entity_type: mode.clone(),
+                    entity_id,
+                    channel: channel.clone(),
+                    timestamp_ms,
+                    value: scalar,
+                });
+            }
+
+            let guard = crate::store_lock::read(store).await;
+            match guard.signals.ingest_batch(&batch, &[]) {
+                Ok(report) => RespValue::Integer(report.ingested_signals as i64),
+                Err(e) => RespValue::Error(format!("ERR {e}")),
+            }
         }
     }
 }

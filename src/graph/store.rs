@@ -1549,6 +1549,9 @@ pub struct GraphStore {
     /// R-tree point indexes (NDS-04, #1618), maintained on the same paths as
     /// the full-text indexes.
     pub point_index: crate::index::point::PointIndexes,
+    /// Shard-striped ring-buffered scalar telemetry and 1D barycentric
+    /// kinematic overlay column (NDS-03b, #2646).
+    pub signals: Arc<super::signals::SignalOverlayStore>,
 
     /// Property indices manager
     pub property_index: Arc<IndexManager>,
@@ -1752,6 +1755,7 @@ impl GraphStore {
             vector_index: Arc::new(VectorIndexManager::new()),
             fulltext: Default::default(),
             point_index: Default::default(),
+            signals: Arc::new(super::signals::SignalOverlayStore::new()),
             property_index: Arc::new(IndexManager::new()),
             index_catalog_dirty: std::sync::atomic::AtomicBool::new(false),
             idempotency: Default::default(),
