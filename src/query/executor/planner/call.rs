@@ -292,6 +292,18 @@ impl QueryPlanner {
             )));
         }
 
+        // Graph-native cascading disruption & queue-spillback simulator (ALGO-14 / ALGO-15, #2648).
+        if crate::query::executor::cascade_call::SimulateCascadeOperator::is_procedure(
+            &call_clause.procedure_name,
+        ) {
+            return Ok(Box::new(
+                crate::query::executor::cascade_call::SimulateCascadeOperator::from_call(
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
         // Declarative feature definitions and their values (ML-07, #1742).
         if let Some(procedure) = crate::query::executor::feature_ops::FeatureProcedure::from_name(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause

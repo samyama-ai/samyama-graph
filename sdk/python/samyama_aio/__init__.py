@@ -281,6 +281,21 @@ class AsyncSamyamaClient:
     ) -> int:
         return await _to_thread(self._client.triangle_count, label, edge_type)
 
+    async def simulate_cascade(
+        self,
+        disruptions_cypher: str,
+        config_cypher: str = "{}",
+        graph: str = "default",
+        write_mode: bool = False,
+    ) -> Any:
+        return await _to_thread(
+            self._client.simulate_cascade,
+            disruptions_cypher,
+            config_cypher,
+            graph,
+            write_mode,
+        )
+
     # ── vectors ─────────────────────────────────────────────────────────────
 
     async def create_vector_index(

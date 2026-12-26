@@ -38,6 +38,7 @@ pub mod metrics;
 pub mod pathfinding_extra;
 pub mod traversal;
 pub mod temporal;
+pub mod cascade;
 pub mod embeddings;
 pub mod split;
 pub mod contamination;

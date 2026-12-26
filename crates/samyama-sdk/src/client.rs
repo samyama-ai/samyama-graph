@@ -28,4 +28,26 @@ pub trait SamyamaClient: Send + Sync {
 
     /// Ping the server
     async fn ping(&self) -> SamyamaResult<String>;
+
+    /// Run `CALL algo.simulateCascade(disruptions, config)` over embedded or remote HTTP (`#2648`).
+    async fn simulate_cascade(
+        &self,
+        graph: &str,
+        disruptions_cypher: &str,
+        config_cypher: &str,
+        write_mode: bool,
+    ) -> SamyamaResult<QueryResult> {
+        let cypher = format!(
+            "CALL algo.simulateCascade({disruptions_cypher}, {config_cypher}) \
+             YIELD entity_id, entity_kind, horizon_sec, predicted_delay_sec, utilization_pct, \
+                   queue_len, state, onset_sec, affected_agents, causal_path \
+             RETURN entity_id, entity_kind, horizon_sec, predicted_delay_sec, utilization_pct, \
+                    queue_len, state, onset_sec, affected_agents, causal_path"
+        );
+        if write_mode {
+            self.query(graph, &cypher).await
+        } else {
+            self.query_readonly(graph, &cypher).await
+        }
+    }
 }
