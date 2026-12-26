@@ -1591,6 +1591,86 @@ paths:
               schema:
                 type: object
 
+  /api/signals/ingest:
+    post:
+      operationId: ingestSignals
+      summary: Ingest batch entity telemetry signals and 1D kinematic ticks (NDS-03b)
+      description: >
+        Appends high-frequency scalar telemetry ticks and 1D barycentric edge-progress
+        coordinates into the shard-striped Entity Signal & Kinematic Overlay Store without
+        mutating topology CSR segments. Accepts `application/json` or streaming
+        `application/x-ndjson`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                graph:
+                  type: string
+                  default: default
+                signals:
+                  type: array
+                  items:
+                    type: object
+                kinematics:
+                  type: array
+                  items:
+                    type: object
+          application/x-ndjson:
+            schema:
+              type: string
+      responses:
+        '200':
+          description: Batch telemetry ingested
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/signals/delta:
+    get:
+      operationId: getSignalDelta
+      summary: Poll coalesced dirty-entity telemetry and kinematic delta frame (VIS-14)
+      parameters:
+        - name: since_seq
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: graph
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+      responses:
+        '200':
+          description: Coalesced dirty signal and kinematic states since `since_seq`
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/vector/indexes:
     get:
       operationId: listVectorIndexes

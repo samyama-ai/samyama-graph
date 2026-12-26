@@ -1557,6 +1557,125 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             };
             Ok(answer.map_or(Value::Null, |b| Value::Property(PropertyValue::Boolean(b))))
         }
+        // Entity Signal & Kinematic Overlay functions (NDS-03b, #2646):
+        //   signal.last(entity, 'channel')
+        //   signal.lastTimestamp(entity, 'channel')
+        //   signal.series(entity, 'channel')
+        //   signal.window(entity, 'channel', duration, 'avg'|'max'|'min'|'slope'|'sum'|'count'[, anchor])
+        //   signal.kinematic(entity)
+        "signal.last" => {
+            let store = store.ok_or_else(|| {
+                ExecutionError::RuntimeError("signal.last() requires graph context".to_string())
+            })?;
+            let entity = extract_signal_entity(&args[0], "signal.last")?;
+            let channel = extract_string(&args[1])?;
+            match store.signals.last_sample(entity, &channel) {
+                Some(sample) => Ok(Value::Property(signal_scalar_to_property(sample.value))),
+                None => Ok(Value::Null),
+            }
+        }
+        "signal.lasttimestamp" => {
+            let store = store.ok_or_else(|| {
+                ExecutionError::RuntimeError(
+                    "signal.lastTimestamp() requires graph context".to_string(),
+                )
+            })?;
+            let entity = extract_signal_entity(&args[0], "signal.lastTimestamp")?;
+            let channel = extract_string(&args[1])?;
+            match store.signals.last_sample(entity, &channel) {
+                Some(sample) => Ok(Value::Property(epoch_ms_to_zoned_datetime(
+                    sample.timestamp_ms,
+                ))),
+                None => Ok(Value::Null),
+            }
+        }
+        "signal.series" => {
+            let store = store.ok_or_else(|| {
+                ExecutionError::RuntimeError("signal.series() requires graph context".to_string())
+            })?;
+            let entity = extract_signal_entity(&args[0], "signal.series")?;
+            let channel = extract_string(&args[1])?;
+            let samples = store.signals.series_samples(entity, &channel);
+            let arr: Vec<PropertyValue> = samples
+                .into_iter()
+                .map(|s| {
+                    PropertyValue::Array(vec![
+                        epoch_ms_to_zoned_datetime(s.timestamp_ms),
+                        signal_scalar_to_property(s.value),
+                    ])
+                })
+                .collect();
+            Ok(Value::Property(PropertyValue::Array(arr)))
+        }
+        "signal.window" => {
+            let store = store.ok_or_else(|| {
+                ExecutionError::RuntimeError("signal.window() requires graph context".to_string())
+            })?;
+            let entity = extract_signal_entity(&args[0], "signal.window")?;
+            let channel = extract_string(&args[1])?;
+            let window_ms = extract_duration_ms(&args[2], "signal.window")?;
+            let op_str = extract_string(&args[3])?;
+            let op = crate::graph::signals::SignalWindowOp::parse(&op_str)
+                .map_err(ExecutionError::bad_argument)?;
+            let anchor_ms = match args.get(4) {
+                Some(v) => Some(extract_timestamp_ms(v, "signal.window")?),
+                None => None,
+            };
+            match store
+                .signals
+                .window_aggregate(entity, &channel, window_ms, op, anchor_ms)
+            {
+                Some(val) => Ok(Value::Property(PropertyValue::Float(val))),
+                None => Ok(Value::Null),
+            }
+        }
+        "signal.kinematic" => {
+            let store = store.ok_or_else(|| {
+                ExecutionError::RuntimeError(
+                    "signal.kinematic() requires graph context".to_string(),
+                )
+            })?;
+            let entity_id = extract_kinematic_entity_id(&args[0], "signal.kinematic")?;
+            match store.signals.kinematic_state(entity_id) {
+                Some(k) => {
+                    let mut out = HashMap::with_capacity(5);
+                    out.insert(
+                        "carrier_edge_id".to_string(),
+                        PropertyValue::Integer(k.carrier_edge_id.as_u64() as i64),
+                    );
+                    out.insert(
+                        "progress_alpha".to_string(),
+                        PropertyValue::Float(k.progress_alpha as f64),
+                    );
+                    out.insert(
+                        "velocity".to_string(),
+                        PropertyValue::Float(k.velocity as f64),
+                    );
+                    out.insert(
+                        "heading_deg".to_string(),
+                        PropertyValue::Float(k.heading_deg as f64),
+                    );
+                    out.insert(
+                        "updated_at_ms".to_string(),
+                        PropertyValue::Integer(k.updated_at_ms),
+                    );
+                    Ok(Value::Property(PropertyValue::Map(out)))
+                }
+                None => Ok(Value::Null),
+            }
+        }
+        // Inline `[[timestamp, value], ...]` series aggregations (NDS-03b).
+        "series.last" => eval_inline_series_last(&args[0]),
+        "series.avg" | "series.max" | "series.min" | "series.slope" => {
+            let op = match lowered.as_str() {
+                "series.avg" => crate::graph::signals::SignalWindowOp::Avg,
+                "series.max" => crate::graph::signals::SignalWindowOp::Max,
+                "series.min" => crate::graph::signals::SignalWindowOp::Min,
+                _ => crate::graph::signals::SignalWindowOp::Slope,
+            };
+            let window_ms = extract_duration_ms(&args[1], &lowered)?;
+            eval_inline_series_window(&args[0], window_ms, op, &lowered)
+        }
         "point.withinbbox" => {
             let p = as_point(&args[0], "point.withinBBox")?;
             let ll = as_point(&args[1], "point.withinBBox")?;
@@ -1887,6 +2006,197 @@ pub(super) fn extract_string(val: &Value) -> ExecutionResult<String> {
     match val {
         Value::Property(PropertyValue::String(s)) => Ok(s.clone()),
         _ => Err(ExecutionError::TypeError("Expected string argument".to_string())),
+    }
+}
+
+fn signal_scalar_to_property(s: crate::graph::signals::SignalScalar) -> PropertyValue {
+    match s {
+        crate::graph::signals::SignalScalar::Integer(i) => PropertyValue::Integer(i),
+        crate::graph::signals::SignalScalar::Float(f) => PropertyValue::Float(f),
+    }
+}
+
+fn epoch_ms_to_zoned_datetime(ts_ms: i64) -> PropertyValue {
+    PropertyValue::ZonedDateTime {
+        secs: ts_ms.div_euclid(1_000),
+        nanos: (ts_ms.rem_euclid(1_000) as u32) * 1_000_000,
+        offset_seconds: 0,
+        zone: None,
+    }
+}
+
+fn extract_signal_entity(
+    val: &Value,
+    who: &str,
+) -> ExecutionResult<crate::graph::signals::SignalEntity> {
+    match val {
+        Value::Node(id, _) | Value::NodeRef(id) => {
+            Ok(crate::graph::signals::SignalEntity::Node(*id))
+        }
+        Value::Edge(id, _) | Value::EdgeRef(id, ..) => {
+            Ok(crate::graph::signals::SignalEntity::Edge(*id))
+        }
+        Value::Property(PropertyValue::Integer(i)) if *i >= 0 => {
+            Ok(crate::graph::signals::SignalEntity::Node(NodeId::new(*i as u64)))
+        }
+        other => Err(ExecutionError::TypeError(format!(
+            "`{who}()` expects a node, relationship, or non-negative entity id as first argument; got {other:?}"
+        ))),
+    }
+}
+
+fn extract_kinematic_entity_id(val: &Value, who: &str) -> ExecutionResult<u64> {
+    match val {
+        Value::Node(id, _) | Value::NodeRef(id) => Ok(id.as_u64()),
+        Value::Edge(id, _) | Value::EdgeRef(id, ..) => Ok(id.as_u64()),
+        Value::Property(PropertyValue::Integer(i)) if *i >= 0 => Ok(*i as u64),
+        other => Err(ExecutionError::TypeError(format!(
+            "`{who}()` expects a node, relationship, or non-negative entity id; got {other:?}"
+        ))),
+    }
+}
+
+fn extract_duration_ms(val: &Value, who: &str) -> ExecutionResult<i64> {
+    match val {
+        Value::Property(PropertyValue::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        }) => {
+            let total_days = months.saturating_mul(30).saturating_add(*days);
+            let ms = total_days
+                .saturating_mul(86_400_000)
+                .saturating_add(seconds.saturating_mul(1_000))
+                .saturating_add((*nanos as i64) / 1_000_000);
+            if ms < 0 {
+                return Err(ExecutionError::bad_argument(format!(
+                    "`{who}()` window duration must be non-negative"
+                )));
+            }
+            Ok(ms)
+        }
+        Value::Property(PropertyValue::Integer(ms)) if *ms >= 0 => Ok(*ms),
+        other => Err(ExecutionError::TypeError(format!(
+            "`{who}()` expects a Cypher duration (e.g. `duration('PT5M')`), got {other:?}"
+        ))),
+    }
+}
+
+fn extract_property_timestamp_ms(pv: &PropertyValue, who: &str) -> ExecutionResult<i64> {
+    match pv {
+        PropertyValue::ZonedDateTime { secs, nanos, .. }
+        | PropertyValue::LocalDateTime { secs, nanos } => {
+            Ok(secs.saturating_mul(1_000) + (*nanos as i64) / 1_000_000)
+        }
+        PropertyValue::DateTime(ms) | PropertyValue::Integer(ms) => Ok(*ms),
+        PropertyValue::Float(ms) if ms.is_finite() => Ok(*ms as i64),
+        PropertyValue::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.timestamp_millis())
+            .map_err(|e| {
+                ExecutionError::TypeError(format!(
+                    "`{who}()`: unable to parse timestamp {s:?}: {e}"
+                ))
+            }),
+        other => Err(ExecutionError::TypeError(format!(
+            "`{who}()` expected a datetime or epoch-ms timestamp, got {other:?}"
+        ))),
+    }
+}
+
+fn extract_timestamp_ms(val: &Value, who: &str) -> ExecutionResult<i64> {
+    match val {
+        Value::Property(pv) => extract_property_timestamp_ms(pv, who),
+        other => Err(ExecutionError::TypeError(format!(
+            "`{who}()` expected a datetime or epoch-ms timestamp, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_inline_series_ring(
+    val: &Value,
+    who: &str,
+) -> ExecutionResult<crate::graph::signals::SignalRingBuffer> {
+    let items: Vec<PropertyValue> = match val {
+        Value::Property(PropertyValue::Array(xs)) => xs.clone(),
+        Value::List(xs) => xs
+            .iter()
+            .map(|v| match v {
+                Value::Property(p) => Ok(p.clone()),
+                other => Err(ExecutionError::TypeError(format!(
+                    "`{who}()` series element must be a `[timestamp, value]` pair, got {other:?}"
+                ))),
+            })
+            .collect::<ExecutionResult<Vec<_>>>()?,
+        other => {
+            return Err(ExecutionError::TypeError(format!(
+                "`{who}()` expects a series list `[[timestamp, value], ...]`, got {other:?}"
+            )))
+        }
+    };
+
+    let mut ring =
+        crate::graph::signals::SignalRingBuffer::with_capacity(items.len().max(4));
+    for (idx, item) in items.iter().enumerate() {
+        let pair = match item {
+            PropertyValue::Array(p) if p.len() >= 2 => p,
+            PropertyValue::Vector(v) if v.len() >= 2 => {
+                ring.push(
+                    crate::graph::signals::SignalSample {
+                        timestamp_ms: v[0] as i64,
+                        value: crate::graph::signals::SignalScalar::Float(v[1] as f64),
+                    },
+                    (idx + 1) as u64,
+                );
+                continue;
+            }
+            other => {
+                return Err(ExecutionError::TypeError(format!(
+                    "`{who}()` series element #{idx} must be `[timestamp, value]`, got {other:?}"
+                )))
+            }
+        };
+        let ts_ms = extract_property_timestamp_ms(&pair[0], who)?;
+        let scalar = match &pair[1] {
+            PropertyValue::Integer(i) => crate::graph::signals::SignalScalar::Integer(*i),
+            PropertyValue::Float(f) if f.is_finite() => {
+                crate::graph::signals::SignalScalar::Float(*f)
+            }
+            other => {
+                return Err(ExecutionError::TypeError(format!(
+                    "`{who}()` series value #{idx} must be numeric, got {other:?}"
+                )))
+            }
+        };
+        ring.push(
+            crate::graph::signals::SignalSample {
+                timestamp_ms: ts_ms,
+                value: scalar,
+            },
+            (idx + 1) as u64,
+        );
+    }
+    Ok(ring)
+}
+
+fn eval_inline_series_last(val: &Value) -> ExecutionResult<Value> {
+    let ring = parse_inline_series_ring(val, "series.last")?;
+    match ring.latest() {
+        Some(s) => Ok(Value::Property(signal_scalar_to_property(s.value))),
+        None => Ok(Value::Null),
+    }
+}
+
+fn eval_inline_series_window(
+    val: &Value,
+    window_ms: i64,
+    op: crate::graph::signals::SignalWindowOp,
+    who: &str,
+) -> ExecutionResult<Value> {
+    let ring = parse_inline_series_ring(val, who)?;
+    match ring.aggregate_window(window_ms, op, None) {
+        Some(v) => Ok(Value::Property(PropertyValue::Float(v))),
+        None => Ok(Value::Null),
     }
 }
 

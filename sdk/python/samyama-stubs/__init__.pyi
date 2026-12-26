@@ -295,6 +295,17 @@ class SamyamaClient:
         self, label: str, property: str, query_vector: list[float], k: int = 10
     ) -> list[tuple[int, float]]: ...
 
+    # Entity Signal & Kinematic Overlay (NDS-03b, #2646).
+    def ingest_signals(
+        self,
+        signals: list[dict[str, Any]] | None = None,
+        kinematics: list[dict[str, Any]] | None = None,
+        graph: str = "default",
+    ) -> dict[str, Any]: ...
+    def signal_delta(
+        self, since_seq: int = 0, graph: str = "default"
+    ) -> dict[str, Any]: ...
+
     # Checkpoints (#2093). Embedded only; not durable.
     def checkpoint(self) -> int:
         """Pin the current version. Release it, or roll back to it, when done."""

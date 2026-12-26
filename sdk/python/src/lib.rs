@@ -1363,6 +1363,63 @@ impl SamyamaClient {
         Ok(results.into_iter().map(|(nid, dist)| (nid.0, dist)).collect())
     }
 
+    /// Ingest batch scalar telemetry ticks and 1D barycentric kinematic updates
+    /// (`NDS-03b`, #2646). Works in both embedded and remote HTTP modes.
+    #[pyo3(signature = (signals=None, kinematics=None, graph="default"))]
+    fn ingest_signals(
+        &self,
+        py: Python<'_>,
+        signals: Option<&Bound<'_, PyAny>>,
+        kinematics: Option<&Bound<'_, PyAny>>,
+        graph: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let json_mod = py.import("json")?;
+        let sig_vec: Vec<samyama_sdk::SignalTickInput> = match signals {
+            None => Vec::new(),
+            Some(obj) => {
+                let dumped: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
+                serde_json::from_str(&dumped)
+                    .map_err(|e| PyValueError::new_err(format!("invalid signals list: {e}")))?
+            }
+        };
+        let kin_vec: Vec<samyama_sdk::KinematicTickInput> = match kinematics {
+            None => Vec::new(),
+            Some(obj) => {
+                let dumped: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
+                serde_json::from_str(&dumped)
+                    .map_err(|e| PyValueError::new_err(format!("invalid kinematics list: {e}")))?
+            }
+        };
+        let report = match &*self.inner {
+            ClientInner::Embedded(c) => wait(py, None, c.ingest_signals(graph, &sig_vec, &kin_vec))?,
+            ClientInner::Remote(c) => wait(py, None, c.ingest_signals(graph, &sig_vec, &kin_vec))?,
+        }
+        .map_err(sdk_err)?;
+        let raw = serde_json::to_string(&report)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(json_mod.call_method1("loads", (raw,))?.unbind())
+    }
+
+    /// Poll a coalesced dirty-entity telemetry and kinematic delta frame since
+    /// `since_seq` (`VIS-14`, #2646). Works in both embedded and remote HTTP modes.
+    #[pyo3(signature = (since_seq=0, graph="default"))]
+    fn signal_delta(
+        &self,
+        py: Python<'_>,
+        since_seq: u64,
+        graph: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let frame = match &*self.inner {
+            ClientInner::Embedded(c) => wait(py, None, c.signal_delta(graph, since_seq))?,
+            ClientInner::Remote(c) => wait(py, None, c.signal_delta(graph, since_seq))?,
+        }
+        .map_err(sdk_err)?;
+        let json_mod = py.import("json")?;
+        let raw = serde_json::to_string(&frame)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(json_mod.call_method1("loads", (raw,))?.unbind())
+    }
+
     /// Pin the graph's current version and return it (#2093). Every change
     /// after it can be listed with `diff_since` and undone with `rollback_to`.
     /// Release it with `release_checkpoint` when done: while it is pinned the

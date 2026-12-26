@@ -142,6 +142,47 @@ export interface JsonImportResult {
   label: string;
 }
 
+/** One scalar telemetry tick in `POST /api/signals/ingest` (NDS-03b, #2646) */
+export interface SignalTick {
+  entity_type?: "node" | "edge";
+  entity_id: number;
+  channel: string;
+  timestamp_ms: number;
+  value: number;
+}
+
+/** One 1D barycentric kinematic tick in `POST /api/signals/ingest` (NDS-03b, #2646) */
+export interface KinematicTick {
+  entity_id: number;
+  carrier_edge_id: number;
+  progress_alpha: number;
+  velocity?: number;
+  heading_deg?: number;
+  updated_at_ms: number;
+}
+
+/** Request payload for `POST /api/signals/ingest` */
+export interface SignalIngestRequest {
+  graph?: string;
+  signals?: SignalTick[];
+  kinematics?: KinematicTick[];
+}
+
+/** Response payload from `POST /api/signals/ingest` */
+export interface SignalIngestResult {
+  ingested_signals: number;
+  ingested_kinematics: number;
+  sequence: number;
+}
+
+/** Coalesced dirty-entity delta frame from `GET /api/signals/delta` (VIS-14, #2646) */
+export interface SignalDeltaFrame {
+  from_sequence: number;
+  to_sequence: number;
+  signals: Required<SignalTick>[];
+  kinematics: Required<KinematicTick>[];
+}
+
 /** A declared parameter of a catalog entry (#2026) */
 export interface CatalogParam {
   name: string;

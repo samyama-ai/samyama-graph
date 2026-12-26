@@ -229,6 +229,7 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
             || path == "/api/enrich"
             || path == "/api/verify"
             || path == "/api/vector/indexes"
+            || path == "/api/signals/ingest"
             || path == "/api/queries/import")
     {
         return Role::Write;
@@ -1329,6 +1330,12 @@ impl HttpServer {
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))
+            .route(
+                "/api/signals/ingest",
+                post(super::signals::ingest_signals_handler)
+                    .layer(DefaultBodyLimit::max(self.import_body_limit)),
+            )
+            .route("/api/signals/delta", get(super::signals::delta_signals_handler))
             .route(
                 "/api/import/csv",
                 post(import_csv_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),

@@ -7,6 +7,9 @@ import type {
   SampleResult,
   CsvImportResult,
   JsonImportResult,
+  SignalIngestRequest,
+  SignalIngestResult,
+  SignalDeltaFrame,
   CatalogImportResult,
   CatalogListResult,
   CatalogEntryDetail,
@@ -193,6 +196,25 @@ export class SamyamaClient {
    */
   async sample(options: SampleRequest = {}): Promise<SampleResult> {
     return this.http.post<SampleResult>("/api/sample", options);
+  }
+
+  /**
+   * Ingest batch scalar telemetry ticks and 1D barycentric kinematic updates
+   * without mutating CSR topology segments (NDS-03b, #2646).
+   */
+  async ingestSignals(payload: SignalIngestRequest): Promise<SignalIngestResult> {
+    return this.http.ingestSignals(payload);
+  }
+
+  /**
+   * Poll coalesced dirty-entity telemetry and kinematic delta frame since
+   * `sinceSeq` (VIS-14, #2646).
+   */
+  async signalDelta(
+    sinceSeq: number = 0,
+    graph: string = "default",
+  ): Promise<SignalDeltaFrame> {
+    return this.http.signalDelta(sinceSeq, graph);
   }
 
   /**

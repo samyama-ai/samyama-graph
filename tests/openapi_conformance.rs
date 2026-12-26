@@ -259,6 +259,20 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("a sample", "/api/sample", r#"{}"#),
             json("broken JSON", "/api/sample", BROKEN),
         ],
+        ("POST", "/api/signals/ingest") => vec![
+            json("empty batch", "/api/signals/ingest", r#"{"signals": [], "kinematics": []}"#),
+            raw(
+                "ndjson tick",
+                "/api/signals/ingest",
+                "application/x-ndjson",
+                r#"{"entity_type":"node","entity_id":1,"channel":"speed_kmh","timestamp_ms":1700000000000,"value":85.5}"#,
+            ),
+            json("broken JSON", "/api/signals/ingest", BROKEN),
+        ],
+        ("GET", "/api/signals/delta") => vec![
+            bare("from zero", "/api/signals/delta?since_seq=0"),
+            bare("bad since_seq", "/api/signals/delta?since_seq=nope"),
+        ],
         ("GET", "/api/vector/indexes") => vec![bare("list", "/api/vector/indexes")],
         ("POST", "/api/vector/indexes") => vec![
             json("no fields", "/api/vector/indexes", r#"{}"#),

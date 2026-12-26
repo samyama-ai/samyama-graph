@@ -304,6 +304,26 @@ class AsyncSamyamaClient:
             self._client.vector_search, label, property, list(query_vector), k
         )
 
+    # ── signals & kinematics (NDS-03b, #2646) ───────────────────────────────
+
+    async def ingest_signals(
+        self,
+        signals: Optional[Sequence[Dict[str, Any]]] = None,
+        kinematics: Optional[Sequence[Dict[str, Any]]] = None,
+        graph: str = "default",
+    ) -> Dict[str, Any]:
+        return await _to_thread(
+            self._client.ingest_signals,
+            list(signals) if signals is not None else None,
+            list(kinematics) if kinematics is not None else None,
+            graph,
+        )
+
+    async def signal_delta(
+        self, since_seq: int = 0, graph: str = "default"
+    ) -> Dict[str, Any]:
+        return await _to_thread(self._client.signal_delta, since_seq, graph)
+
     def __repr__(self) -> str:
         return f"AsyncSamyamaClient({self._client!r})"
 

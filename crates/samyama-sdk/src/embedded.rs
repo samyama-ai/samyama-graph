@@ -416,6 +416,35 @@ impl EmbeddedClient {
             e => RollbackError::Other(SamyamaError::QueryError(e.to_string())),
         })
     }
+
+    /// Ingest batch scalar telemetry ticks and 1D barycentric kinematic updates
+    /// into the Entity Signal & Kinematic Overlay Store (`NDS-03b`, #2646)
+    /// without mutating CSR topology segments.
+    pub async fn ingest_signals(
+        &self,
+        graph: &str,
+        signals: &[samyama::graph::SignalTickInput],
+        kinematics: &[samyama::graph::KinematicTickInput],
+    ) -> SamyamaResult<samyama::graph::SignalIngestReport> {
+        reject_foreign_graph(graph)?;
+        let guard = self.store.read().await;
+        guard
+            .signals
+            .ingest_batch(signals, kinematics)
+            .map_err(SamyamaError::QueryError)
+    }
+
+    /// Poll a coalesced dirty-entity telemetry and kinematic delta frame since
+    /// `since_seq` (`VIS-14`, #2646).
+    pub async fn signal_delta(
+        &self,
+        graph: &str,
+        since_seq: u64,
+    ) -> SamyamaResult<samyama::graph::SignalDeltaFrame> {
+        reject_foreign_graph(graph)?;
+        let guard = self.store.read().await;
+        Ok(guard.signals.drain_delta_frame(since_seq))
+    }
 }
 
 impl Default for EmbeddedClient {
