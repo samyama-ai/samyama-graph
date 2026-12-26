@@ -85,6 +85,7 @@ pub mod hierarchy_ops;
 pub mod feature_ops;
 pub mod retention_ops;
 pub mod memory_ops;
+pub mod gsp_call;
 pub mod projection_ops;
 pub mod structure_ops;
 pub mod point_ops;
