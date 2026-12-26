@@ -863,6 +863,48 @@ pub fn recall(store: &GraphStore, query: &RecallQuery) -> Result<Vec<Recalled>, 
     Ok(out)
 }
 
+/// The episodes of `session` that `scope` may see and consolidation has not
+/// yet distilled, newest first, as (node, `observed_at`). `compile_context`
+/// (#2133) reads the conversation so far from these, whatever the question:
+/// recent turns are context because they are recent, not because they match.
+pub fn session_episodes(
+    store: &GraphStore,
+    scope: &MemoryScope,
+    session: &str,
+) -> Vec<(NodeId, i64)> {
+    let query = RecallQuery {
+        sessions: Some(vec![session.to_owned()]),
+        scope: Some(scope.clone()),
+        ..RecallQuery::default()
+    };
+    let view = View {
+        store,
+        query: &query,
+    };
+    let mut out: Vec<(NodeId, i64)> = store
+        .nodes_with_label(&Label::new(labels::EPISODE))
+        .map(|ids| {
+            ids.iter()
+                .filter(|&id| view.visible(id) && !view.retired(id))
+                .map(|id| (id, int_property(store, id, "observed_at").unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    out
+}
+
+/// The text `recall` matches a memory node on: an episode's content, a
+/// fact's "subject relation object", a rule's intent and plan.
+pub fn memory_text(store: &GraphStore, id: NodeId) -> String {
+    let query = RecallQuery::default();
+    View {
+        store,
+        query: &query,
+    }
+    .text(id)
+}
+
 /// What `recall` may see, under its session filter and its instant.
 struct View<'a> {
     store: &'a GraphStore,
