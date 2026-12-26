@@ -13,6 +13,7 @@ A signature proves *who* built a file. Whether you accept it is a policy: the fo
 | Server tarballs (`samyama-vX.Y.Z-<target>.tar.gz`) | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
 | `.deb` and `.rpm` packages | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
 | Source SBOM (`sbom-source.spdx.json`) | GitHub Release | `tag-release.yml` | SPDX SBOM |
+| Cryptography BOM (`cbom.cyclonedx.json`) | GitHub Release | `tag-release.yml` | CycloneDX 1.6 BOM ([CBOM](#the-cryptography-inside-cbom)) |
 | Docker image `ghcr.io/samyama-ai/samyama-graph` | GHCR | `publish-docker.yml` | build provenance, SPDX SBOM |
 | Rust crates (`samyama`, `samyama-sdk`, …) | crates.io | `publish-crate.yml` | build provenance |
 | Python package `samyama` | PyPI | `publish-pypi.yml` | PEP 740 provenance, stored on PyPI |
@@ -59,7 +60,7 @@ gh attestation verify ~/.cargo/registry/cache/index.crates.io-*/samyama-$V.crate
   --deny-self-hosted-runners
 ```
 
-Add `--predicate-type https://spdx.dev/Document/v2.3` to check an SBOM attestation instead of the build provenance.
+Add `--predicate-type https://spdx.dev/Document/v2.3` to check an SBOM attestation instead of the build provenance, or `--predicate-type https://cyclonedx.org/bom` for the CBOM (`cbom.cyclonedx.json`).
 
 ### What the release passed
 
@@ -104,7 +105,7 @@ python3 scripts/verify_release.py --version 1.20.0             # everything
 python3 scripts/verify_release.py --version 1.20.0 --only image # release | image | crates
 ```
 
-For the tarballs, `.deb` and `.rpm` it checks the build provenance and the [release gate](#what-the-release-passed). It reports each artifact as verified, failed (with the reason) or not published (a crate crates.io does not have at that version), and exits 1 if anything failed. A release cut before #2513, such as v1.20.0, fails the release-gate checks: it carries no such attestation, and the script does not exempt it. `verify-release.yml` runs it as the last job of `tag-release.yml`, `publish-docker.yml` and `publish-crate.yml`, every Monday against the latest release, and on demand. After `tag-release.yml` it also reports what changed in the dependencies since the previous release (`scripts/sbom_diff.py`).
+For the tarballs, `.deb` and `.rpm` it checks the build provenance and the [release gate](#what-the-release-passed); the source SBOM and, on releases that have one, the CBOM are checked as SBOM attestations. It reports each artifact as verified, failed (with the reason) or not published (a crate crates.io does not have at that version), and exits 1 if anything failed. A release cut before #2513, such as v1.20.0, fails the release-gate checks: it carries no such attestation, and the script does not exempt it. `verify-release.yml` runs it as the last job of `tag-release.yml`, `publish-docker.yml` and `publish-crate.yml`, every Monday against the latest release, and on demand. After `tag-release.yml` it also reports what changed in the dependencies since the previous release (`scripts/sbom_diff.py`).
 
 ## The dependency list inside the binary
 
@@ -113,6 +114,28 @@ Release binaries are built with [`cargo-auditable`](https://github.com/rust-secu
 ```bash
 syft scan file:/usr/local/bin/samyama       # or: trivy rootfs, rust-audit-info
 ```
+
+## The cryptography inside (CBOM)
+
+From the first release that includes #2459, each GitHub Release carries `cbom.cyclonedx.json`: an [OWASP CycloneDX 1.6](https://cyclonedx.org/capabilities/cbom/) Cryptography Bill of Materials, for post-quantum readiness reviews (NIST IR 8547, CNSA 2.0). It lists
+
+- each crate that implements cryptography, at the version `Cargo.lock` pins, with the Cargo features it is built with (`rustls` on `aws-lc-rs`, `aws-lc-rs`, `rustls-webpki`, `ring`, `chacha20poly1305`, `sha2`, `argon2`, and the crates inside them) and what the engine uses it for;
+- the algorithms each provides (`provides` in `dependencies`), with OID, classical security bits and NIST quantum security category: `X25519MLKEM768` (hybrid ML-KEM-768, category 3) for TLS 1.3 key exchange, ChaCha20-Poly1305 for snapshot encryption at rest, SHA-256, Argon2id for stored passwords, Ed25519 for agent capability grants, and the AES-GCM, ECDHE, ECDSA and RSA (2048 bits and up, certificate verification only) that TLS negotiates;
+- TLS 1.3 and 1.2 as protocol assets, with their cipher suites and key-exchange groups.
+
+`X25519MLKEM768` carries a `samyama:tls-group-order` property. rustls is built without its `prefer-post-quantum` feature, so the group is offered after X25519, P-256 and P-384. The HTTPS listener follows the client's preference, so a client that prefers the hybrid group (current browsers do) gets it; outbound HTTPS offers X25519 first.
+
+What each crate provides is written once in `crypto-policy.toml`; which crates ship, and at what version, is read from `Cargo.lock` through `cargo metadata` on every run (`scripts/cbom.py generate`). "Ships" means reachable from a workspace member through normal or build dependencies, on any platform; dev-dependencies are left out.
+
+### The cryptography gate
+
+The `supply-chain` job in `ci.yml` runs `scripts/cbom.py check` on every pull request and fails it when the shipped graph
+
+- contains MD5 (`md-5`, `md5`), SHA-1 (`sha1`, `sha-1`, `sha1_smol`), software RSA (`rsa`, which accepts RSA-1024), DES, RC4 or MD4, unless `crypto-policy.toml` has a `[[waiver]]` naming the crate, why, and what removes it. A waiver for a crate that no longer ships fails too;
+- builds `rustls` or `rustls-webpki` without the `aws-lc-rs` provider, or with `ring` as provider (no ML-KEM);
+- contains a cryptographic crate (`[watch]`) that no `[[library]]` describes, which would leave it out of the CBOM.
+
+The same job generates the CBOM and validates it against the CycloneDX 1.6 JSON schema, and keeps it as the `cbom` artifact of the run. `tag-release.yml` runs the check again before generating, validating, attesting and attaching the release CBOM.
 
 ## The workflows that do the signing
 
@@ -126,7 +149,8 @@ Provenance says a file came from this source through this process. It does not s
 
 | Release | Attested |
 |---|---|
-| The first release that includes #2513, and later | everything in [What is attested](#what-is-attested) |
+| The first release that includes #2459, and later | everything in [What is attested](#what-is-attested) |
+| The first release that includes #2513 | everything except the CBOM |
 | v1.20.0, the first release that includes #2198 | everything except the release gate. `samyama-gpu`, `samyama-graph-algorithms` and `samyama-optimization` are on crates.io with provenance; `samyama`, `samyama-convert`, `samyama-sdk` and `samyama-cli` are not published at 1.20.0 |
 | v1.9.0 – v1.18.0 | the Docker image (provenance and SBOM) and the source SBOM. Tarballs, packages and crates: none. PyPI and npm: whatever the registry shows for that version |
 | v1.8.0 and earlier | nothing |

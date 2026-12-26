@@ -30,6 +30,7 @@ ASSETS = [
     "samyama_1.19.0-1_amd64.deb", "samyama_1.19.0-1_amd64.deb.sha256",
     "samyama-1.19.0-1.x86_64.rpm", "samyama-1.19.0-1.x86_64.rpm.sha256",
     "sbom-source.spdx.json",
+    "cbom.cyclonedx.json",
 ]
 
 
@@ -117,9 +118,9 @@ def test_everything_verified_exits_zero_and_writes_the_summary():
         text = summary.read_text()
     assert "0 failed" in text and "✅" in text, text
     subjects = fake.verified()
-    # 3 installable x (provenance + release gate) + source SBOM
+    # 3 installable x (provenance + release gate) + source SBOM + CBOM
     # + image provenance + image SBOM + 7 crates
-    assert len(subjects) == 16, subjects
+    assert len(subjects) == 17, subjects
     assert not any(s.endswith(".sha256") for s in subjects), subjects
 
 
@@ -219,6 +220,30 @@ def test_unreadable_verify_output_fails():
             return (0, "not json") if v.RELEASE_GATE in cmd else super().__call__(cmd)
     ch = v.Check("release", "/tmp/a.deb", "a.deb", "tag-release.yml", v.RELEASE_GATE)
     assert v.verify_subject(ch, COMMIT, Garbage()).status == "failed"
+
+
+def test_the_cbom_is_verified_as_cyclonedx():
+    fake = Fake()
+    assert main_rc(["--only", "release"], fake) == 0
+    cbom = [c for c in fake.calls if c[:3] == ["gh", "attestation", "verify"] and c[3].endswith(v.CBOM)]
+    assert len(cbom) == 1, cbom
+    assert cbom[0][cbom[0].index("--predicate-type") + 1] == v.CYCLONEDX, cbom
+    assert "tag-release.yml" in " ".join(cbom[0]), cbom
+
+
+def test_an_unattested_cbom_fails_the_run():
+    assert main_rc(["--only", "release"], Fake(failing={"cbom"})) == 1
+
+
+def test_a_release_before_the_cbom_still_verifies():
+    global ASSETS
+    saved, ASSETS = ASSETS, [a for a in ASSETS if a != v.CBOM]
+    try:
+        fake = Fake()
+        assert main_rc(["--only", "release"], fake) == 0
+        assert not any(c[3].endswith(v.CBOM) for c in fake.calls if c[:3] == ["gh", "attestation", "verify"])
+    finally:
+        ASSETS = saved
 
 
 def test_bad_version_is_usage_error():
