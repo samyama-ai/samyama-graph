@@ -276,6 +276,32 @@ The client sends query text without a parameter map, so both adapters write
 property name as a backticked name. In embedded mode there is one graph,
 `default`; a server serves several, chosen with `graph=`.
 
+**LangGraph.** `SamyamaCheckpointSaver` is a LangGraph checkpointer
+(`BaseCheckpointSaver`, sync and async), so a compiled graph keeps its threads
+in Samyama (#2134, `pip install 'samyama[langgraph]'`):
+
+```python
+import samyama
+from samyama_integrations.langgraph import SamyamaCheckpointSaver
+
+client = samyama.SamyamaClient.embedded()             # or SamyamaClient.connect(url)
+app = builder.compile(checkpointer=SamyamaCheckpointSaver(client))
+app.invoke(inputs, {"configurable": {"thread_id": "t1"}})
+app.get_state_history({"configurable": {"thread_id": "t1"}})   # time travel by checkpoint id
+```
+
+- Each checkpoint is an `(:AgentCheckpoint)` node and each pending write an
+  `(:AgentCheckpointWrite)`, keyed by `thread`, `ns` and `checkpoint_id`:
+  ordinary nodes, so a server persists them and a thread outlives the process.
+  (#2093's MVCC checkpoints are in-memory only, so they are not used here.)
+- `copy_thread` forks a thread with its whole history; `prune` with
+  `keep_latest` keeps the newest checkpoint's full parent chain;
+  `delete_thread` and `delete_for_runs` remove what they name.
+- Both labels are **agent memory**: a default `export_snapshot` leaves them
+  out, since a checkpoint can hold a user's conversation, and
+  `export_snapshot(path, include_agent_memory=True)` writes them for a full
+  backup an embedded agent can resume from.
+
 ## More
 
 - [`docs/SDK-API-CLI-ARCHITECTURE.md`](https://github.com/samyama-ai/samyama-graph/blob/main/docs/SDK-API-CLI-ARCHITECTURE.md)
