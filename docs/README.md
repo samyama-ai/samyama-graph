@@ -2,6 +2,8 @@
 
 **Last updated:** 2026-10-29 · **Engine version:** see [Releases](https://github.com/samyama-ai/samyama-graph/releases) — documents below state the version they were verified against
 
+**One copy per release:** [samyama-ai.github.io/samyama-graph](https://samyama-ai.github.io/samyama-graph/) publishes this directory as it was at each release, and each page names its release at the top. The [versions page](https://samyama-ai.github.io/samyama-graph/versions.html) lists them; read the one that matches `samyama --version`. Built by `.github/workflows/docs-site.yml`.
+
 ## Primary sources
 
 Most architectural and design information now lives outside this directory:

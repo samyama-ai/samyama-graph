@@ -1,0 +1,154 @@
+name: Docs site
+
+# Publishes docs/ as it was at a release, one directory per version, with "You
+# are reading the documentation for vX" at the top of every page (DX-05, #1780).
+# scripts/build_docs_site.py builds the book source and the version index; this
+# file only decides which version and where it goes.
+#
+#   dispatched by tag-release.yml   the version it just released
+#   weekly                          the latest release, if it is not there yet
+#   by hand                         any released version (backfilling an older
+#                                   release works too: docs/ is read from the
+#                                   tag, the scripts from this workflow's ref)
+#
+# The result is committed to the `gh-pages` branch: an older version stays as
+# it was published, and a re-run replaces only its own directory. GitHub Pages
+# serves that branch at https://samyama-ai.github.io/samyama-graph/ once a
+# repository admin sets Settings -> Pages -> Source to "Deploy from a branch",
+# `gh-pages`, `/ (root)`. Until then this still builds and commits; nothing is
+# served.
+#
+# mdBook is installed from crates.io at a pinned version with --locked, so the
+# build does not depend on a downloaded binary. No cache is restored: this
+# publishes, and a cache that pull-request jobs can write is not an input to
+# something that ships (#2482).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Released version to publish (e.g. 1.20.0). Empty: the latest release."
+        type: string
+        default: ""
+  schedule:
+    - cron: "41 5 * * 1"
+
+permissions: {}
+
+concurrency:
+  # Two publishes at once would race on the gh-pages push.
+  group: docs-site
+  cancel-in-progress: false
+
+env:
+  MDBOOK_VERSION: "0.5.4"
+
+jobs:
+  publish:
+    name: publish the docs for one release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write   # push to gh-pages
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          # scripts/ to build with, docs/ for the rules' check against the real tree.
+          sparse-checkout: |
+            scripts
+            docs
+
+      - name: Which version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WANTED: ${{ inputs.version }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "${WANTED:-}" ]; then
+            tag="v${WANTED#v}"
+          else
+            tag=$(gh release view -R "$REPO" --json tagName -q .tagName)
+          fi
+          # The version becomes a directory name: refuse anything else.
+          python3 -c 'import sys; sys.path.insert(0, "scripts"); import build_docs_site as s; s.parse_version(sys.argv[1])' "$tag"
+          gh release view "$tag" -R "$REPO" --json tagName >/dev/null \
+            || { echo "::error::$tag is not a published release"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # The weekly run only fills a gap; it does not rebuild what is there.
+          if [ "$EVENT" = schedule ] && git ls-remote --exit-code "https://github.com/$REPO" refs/heads/gh-pages >/dev/null \
+             && curl -fsS -o /dev/null "https://raw.githubusercontent.com/$REPO/gh-pages/$tag/index.html"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$tag is already published"
+          fi
+
+      - name: docs/ at the release tag
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ steps.ver.outputs.tag }}
+          path: release
+          # The whole tree, not just docs/: a link that leaves docs/ is pointed
+          # at the file on GitHub only after checking the file exists at the tag.
+
+      - name: Rules of the site
+        if: steps.ver.outputs.skip != 'true'
+        run: python3 scripts/test_build_docs_site.py
+
+      - name: Install mdBook
+        if: steps.ver.outputs.skip != 'true'
+        run: cargo install mdbook --version "$MDBOOK_VERSION" --locked
+
+      - name: The gh-pages branch, or a new one
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code "https://github.com/$REPO" refs/heads/gh-pages >/dev/null; then
+            git clone --depth 1 --branch gh-pages --single-branch "https://github.com/$REPO" site
+          else
+            git init -b gh-pages site
+          fi
+
+      - name: Build the book
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/build_docs_site.py book --docs release/docs --version "$TAG" --out book
+          rm -rf "site/$TAG"
+          mdbook build book -d "$PWD/site/$TAG"
+          python3 scripts/build_docs_site.py index --site site
+          grep -q "You are reading the documentation for Samyama Graph $TAG" "site/$TAG/index.html" \
+            || { echo "::error::the built front page has no version banner"; exit 1; }
+
+      - name: Commit and push gh-pages
+        if: steps.ver.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "nothing changed for $TAG"
+            exit 0
+          fi
+          git commit -q -m "docs: publish $TAG"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" HEAD:gh-pages
+          {
+            echo "## Docs site"
+            echo
+            echo "Published **$TAG** to \`gh-pages\`."
+            echo "Versions on the branch: $(python3 -c 'import json; print(", ".join(v["version"] for v in json.load(open("versions.json"))["versions"]))')"
+          } >> "$GITHUB_STEP_SUMMARY"
