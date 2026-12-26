@@ -31,11 +31,11 @@ the targets. This page owns what the engine does about them.
 | Workstation tier | 100M edges on 16–64 GB | not measured | — |
 | Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured; no Pi reachable, no query set yet | HW-03, #1678 |
 | Edge tier | feature-minimal build ≤15 MB | no such build exists | HW-05, #1623 |
-| Micro tier | 100K edges read-only in 512 MB on one core, no swap | not measured; deferred to H2 by the spec | HW-04, #1679 |
+| Micro tier | 100K edges read-only in 512 MB on one core, no swap | floor measured: 83 MB peak at 100K edges, `0f082e12`, Intel Core i9-9880H, in a container held to 512 MB and one core ([MICRO-TIER.md](./MICRO-TIER.md)); not measured on a device | HW-04, #1679 |
 | Browser tier | a `.sgsnap` queried in a tab | no WASM build exists; deferred to H2 by the spec | HW-14, #1692 |
 
-Nothing in this table is measured yet. When one is, the row gains the number,
-the commit and the hardware, and drops "not".
+Only the Micro tier's floor is measured so far. When a figure is measured, its
+row gains the number, the commit and the hardware, and drops "not".
 
 ## Builds
 
@@ -72,7 +72,7 @@ A test is either an integration test in `tests/` (`name`, run as `cargo test --t
 | Cypher reads | `advanced_cypher` `traversal_from_cypher` `cypher_projection_semantics` | required | required | required | required | gap | Browser: no WASM build, #1692 |
 | Cypher writes and transactions | `mvcc_isolation_anomalies` `eager_before_delete` `create_edge_allocations` | required | required | required | unsupported | unsupported | Micro and Browser serve reads only |
 | Read-only queries (`GRAPH.RO_QUERY`, `read_only: true`) | `resp_audits_writes` `materialized_results` | required | required | required | required | gap | Browser: #1692 |
-| Server-wide read-only serving | | — | — | — | gap | gap | no mode refuses every write; read-only is per request today. Micro: HW-04, #1679. Browser: #1692 |
+| Server-wide read-only serving | `serve_snapshot_read_only` | — | — | — | required | gap | `samyama --serve-snapshot`, see MICRO-TIER.md. Browser: #1692 |
 | RESP and HTTP server | `server_binary` `resp_errors_are_one_line` `http_requires_a_credential` | required | required | required | required | unsupported | a browser tab opens no port |
 | Snapshot import and export | `snapshot_persistence` `snapshot_verify` `snapshot_import_rollback` | required | required | required | required | gap | Micro gets its graph from a snapshot. Browser: fetch a `.sgsnap`, #1692 |
 | Durable storage (RocksDB, WAL) | `recovery_reads_rocksdb_alone` `durability_is_a_choice` `snapshot_import_survives_restart` | required | required | required | — | unsupported | |
