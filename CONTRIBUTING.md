@@ -206,6 +206,21 @@ docs(quickstart): clarify RESP connection steps
 3. In the PR description, explain **what** changed and **why**, and link any
    related issue (e.g. `Closes #123`).
 
+   Pull requests merge into `dev`, and GitHub acts on a closing keyword only
+   when a PR merges into `main`. So a keyword in a dev PR is acted on later:
+   when a promotion PR (`promote/*`, `release/*`, `hotfix/*` or `dev`) merges
+   into `main`, `close-promoted-issues.yml` finds the dev PRs it carried and
+   closes each open issue their bodies name with `close`, `closes`, `closed`,
+   `fix`, `fixes`, `fixed`, `resolve`, `resolves` or `resolved` followed by
+   `#N` (or `samyama-ai/samyama-graph#N`, or the issue's URL), commenting
+   "Closed by #<dev PR>, released to main in #<promotion>." A mention — `For
+   #N`, `Part of #N`, a title — closes nothing, nor does a keyword inside code
+   or an HTML comment, nor one naming another repository. The parser reads
+   keywords as GitHub does, so a sentence like "the next slice is what closes
+   #N" closes #N too: write `For #N` when the issue should stay open. To see
+   what a promotion would close, dispatch the workflow with its PR number; it
+   is a dry run unless `dry_run` is unticked.
+
 4. Ensure CI is green. A maintainer (see [`CODEOWNERS`](CODEOWNERS)) will review
    your change. Please respond to review feedback by pushing additional commits
    to the same branch.
@@ -220,6 +235,7 @@ Small, well-scoped PRs are reviewed and merged faster than large ones.
 | **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study; and the nextest stress run (the whole suite repeated for two hours, to surface flakes) | ~50 min |
 | **GPU CI** (`gpu-ci.yml`) | manual dispatch only | GPU-path tests on a self-hosted runner | — |
 | **Triage SLA** (`triage-sla.yml`) | 03:30 UTC on weekdays, or manual dispatch | `scripts/triage_sla.py` — fails if an outside issue waited more than 2 business days for a first response ([SUPPORT.md](SUPPORT.md)) | ~1 min |
+| **Close promoted issues** (`close-promoted-issues.yml`) | a `promote/*`, `release/*`, `hotfix/*` or `dev` PR merges into `main`, or manual dispatch (dry run by default) | `scripts/close_promoted_issues.py` — closes the issues named by closing keywords in the dev PRs the promotion carried (see below) | ~1 min |
 
 **`ci-ok` is the one required check on `main` and `dev`.** It waits for every
 suite in `ci.yml` and passes only if each one succeeded or was skipped by the

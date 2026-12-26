@@ -932,6 +932,13 @@ jobs:
         # change that breaks them should fail here, not on some later weekday.
         run: python3 scripts/test_triage_sla.py
 
+      - name: Closing an issue on promotion reads closing keywords, not mentions
+        if: matrix.os == 'ubuntu-24.04'
+        # close-promoted-issues.yml runs only when a promotion merges into
+        # main, so a parser that started closing "For #N" issues would first
+        # show up by closing them. Its rules are pinned here instead (#2669).
+        run: python3 scripts/test_close_promoted_issues.py
+
       - name: LINT-RATCHET — the clippy warning count may not rise
         id: lint_ratchet
         if: matrix.os == 'ubuntu-24.04'
