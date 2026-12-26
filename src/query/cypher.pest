@@ -100,9 +100,9 @@ rebuild_hierarchy_index_stmt = { ^"REBUILD" ~ ^"HIERARCHY" ~ ^"INDEX" ~ variable
 // `ManifoldSpec`, so the grammar cannot express a convention the index cannot
 // build.
 create_structure_index_stmt = { ^"CREATE" ~ ^"STRUCTURE" ~ ^"INDEX" ~ variable ~ ^"ON" ~ ":" ~ label ~ sgi_coords ~ sgi_metric? ~ sgi_backbone? ~ sgi_contact_radius? ~ sgi_measure? }
-sgi_coords = { "(" ~ property_key ~ ("," ~ property_key){1,2} ~ ")" }
+sgi_coords = { "(" ~ property_key ~ ("," ~ property_key){1,3} ~ ")" }
 sgi_metric = { ^"METRIC" ~ sgi_metric_name }
-sgi_metric_name = @{ ^"euclidean" | ^"geospherical" | ^"geo" | ^"spherical" }
+sgi_metric_name = @{ ^"spatiotemporal4d" | ^"spatiotemporal" | ^"euclidean" | ^"geospherical" | ^"geo" | ^"spherical" }
 sgi_backbone = { ^"BACKBONE" ~ property_key ~ sgi_group_by? }
 sgi_group_by = { ^"GROUP" ~ ^"BY" ~ property_key }
 sgi_contact_radius = { ^"CONTACT_RADIUS" ~ (float | integer) }
