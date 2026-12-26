@@ -1305,6 +1305,33 @@ impl SamyamaClient {
         Ok(py.detach(|| rt.block_on(client.count_triangles(label, edge_type))))
     }
 
+    /// Run the graph-native cascading disruption & queue-spillback simulator (`#2648`)
+    /// in both embedded and remote HTTP modes.
+    #[pyo3(signature = (disruptions_cypher, config_cypher="{}", graph="default", write_mode=false))]
+    fn simulate_cascade(
+        &self,
+        py: Python<'_>,
+        disruptions_cypher: &str,
+        config_cypher: &str,
+        graph: &str,
+        write_mode: bool,
+    ) -> PyResult<QueryResult> {
+        let res = match &*self.inner {
+            ClientInner::Embedded(c) => wait(
+                py,
+                None,
+                c.simulate_cascade(graph, disruptions_cypher, config_cypher, write_mode),
+            )?,
+            ClientInner::Remote(c) => wait(
+                py,
+                None,
+                c.simulate_cascade(graph, disruptions_cypher, config_cypher, write_mode),
+            )?,
+        }
+        .map_err(sdk_err)?;
+        convert_query_result(res)
+    }
+
     // ========================================================================
     // Vector methods (embedded mode only)
     // ========================================================================

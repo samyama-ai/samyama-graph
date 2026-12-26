@@ -283,6 +283,13 @@ class SamyamaClient:
     def triangle_count(
         self, label: str | None = None, edge_type: str | None = None
     ) -> int: ...
+    def simulate_cascade(
+        self,
+        disruptions_cypher: str,
+        config_cypher: str = "{}",
+        graph: str = "default",
+        write_mode: bool = False,
+    ) -> QueryResult: ...
 
     # Vector search.
     def create_vector_index(

@@ -760,6 +760,9 @@ impl AlgorithmOperator {
             // queries read, as `REFRESH GRAPH PROJECTION` does, and takes the
             // same path.
             || Self::config_has_key(args, Self::MUTATE_PROPERTY_KEY)
+            || crate::query::executor::cascade_call::SimulateCascadeOperator::call_writes(
+                name, args,
+            )
     }
 
     /// Whether any literal config map among `args` holds `key`.
