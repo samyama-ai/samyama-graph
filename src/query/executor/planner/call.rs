@@ -334,6 +334,19 @@ impl QueryPlanner {
             )?));
         }
 
+        // In-Engine Graph Signal Processing (NDS-03b, #2655).
+        if let Some(gsp_proc) =
+            crate::query::executor::gsp_call::GspProcedure::from_name(&call_clause.procedure_name)
+        {
+            return Ok(Box::new(
+                crate::query::executor::gsp_call::GspCallOperator::from_call(
+                    gsp_proc,
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
         // BM25 + vector + local expansion, fused and reranked (#1279).
         if crate::query::executor::hybrid_ops::is_procedure(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
