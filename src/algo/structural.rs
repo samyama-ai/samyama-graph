@@ -180,6 +180,7 @@ fn kind(c: &StructuralConvention) -> &'static str {
         ManifoldSpec::GeoSpherical { .. } => "geographic",
         ManifoldSpec::HierarchyPoset { .. } => "hierarchy",
         ManifoldSpec::CausalSpacetime { .. } => "space-time",
+        ManifoldSpec::Spatiotemporal4d { .. } => "4D spatiotemporal",
     }
 }
 

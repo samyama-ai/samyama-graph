@@ -1641,23 +1641,39 @@ fn parse_create_structure_index_statement(
         }
     }
 
-    // Two coordinates are a geographic pair, three a 3D position. Anything else
-    // the grammar cannot produce, but the check states the contract rather than
-    // trusting it.
-    if !(2..=3).contains(&coords.len()) {
+    // Two coordinates are a geographic pair, three a 3D position, four a 4D
+    // spatiotemporal position (lat, lon, z, time) (#2654).
+    if !(2..=4).contains(&coords.len()) {
         return Err(ParseError::SemanticError(format!(
-            "CREATE STRUCTURE INDEX takes two or three coordinate properties, got {}",
+            "CREATE STRUCTURE INDEX takes two, three, or four coordinate properties, got {}",
             coords.len()
         )));
     }
     if let Some(m) = &metric {
         let euclidean = m == "euclidean";
+        let st4d = m == "spatiotemporal" || m == "spatiotemporal4d";
         if euclidean && coords.len() != 3 {
             return Err(ParseError::SemanticError(
                 "METRIC euclidean needs three coordinates (x, y, z)".to_string(),
             ));
         }
-        if !euclidean && coords.len() == 3 && m != "geospherical" && m != "geo" && m != "spherical" {
+        if st4d && coords.len() != 4 {
+            return Err(ParseError::SemanticError(
+                "METRIC spatiotemporal needs four coordinates (lat, lon, z, time)".to_string(),
+            ));
+        }
+        if !st4d && coords.len() == 4 {
+            return Err(ParseError::SemanticError(format!(
+                "four coordinates require METRIC spatiotemporal (or omit METRIC), got {m}"
+            )));
+        }
+        if !euclidean
+            && !st4d
+            && coords.len() == 3
+            && m != "geospherical"
+            && m != "geo"
+            && m != "spherical"
+        {
             return Err(ParseError::SemanticError(format!("Unknown METRIC {m}")));
         }
     }
