@@ -41,9 +41,9 @@ class QueryResult:
         """Rows, each a list positionally aligned with `columns`."""
         ...
     @property
-    def nodes(self) -> list[dict[str, Any]]: ...
+    def nodes(self) -> list[Any]: ...
     @property
-    def edges(self) -> list[dict[str, Any]]: ...
+    def edges(self) -> list[Any]: ...
     def __len__(self) -> int:
         """The number of records, not of nodes."""
         ...
@@ -68,7 +68,7 @@ class RollbackConflict(Exception):
     entities since the checkpoint (#2093). The graph is unchanged."""
 
     checkpoint: int
-    entities: list[dict[str, Any]]
+    entities: list[Any]
     diff: dict[str, Any]
 
 class Branch:
@@ -298,8 +298,8 @@ class SamyamaClient:
     # Entity Signal & Kinematic Overlay (NDS-03b, #2646).
     def ingest_signals(
         self,
-        signals: list[dict[str, Any]] | None = None,
-        kinematics: list[dict[str, Any]] | None = None,
+        signals: list[Any] | None = None,
+        kinematics: list[Any] | None = None,
         graph: str = "default",
     ) -> dict[str, Any]: ...
     def signal_delta(
@@ -364,11 +364,11 @@ class SamyamaEnv:
         """Score `prediction` without ending the episode."""
         ...
     @property
-    def trajectory(self) -> list[dict[str, Any]]:
+    def trajectory(self) -> list[Any]:
         """This episode's actions, in the form `step` accepts."""
         ...
     @property
-    def tasks(self) -> list[dict[str, Any]]: ...
+    def tasks(self) -> list[Any]: ...
     @property
     def snapshot_sha256(self) -> str: ...
     @property
