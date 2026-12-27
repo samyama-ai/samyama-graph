@@ -67,11 +67,11 @@ fn a_client_session_over_stdio_gets_only_protocol_messages_on_stdout() {
     }
     assert_eq!(replies.len(), 3, "three requests, one notification: {stdout}");
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-    // One label and one relationship type: `auto` serves it eager, the seven
+    // One label and one relationship type: `auto` serves it eager, the nine
     // meta-tools and a tool for each.
     let tools: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tools.len(), 10, "{tools:?}");
-    assert_eq!(&tools[8..], ["expand_INTERACTS_WITH", "find_Drug"]);
+    assert_eq!(tools.len(), 11, "{tools:?}");
+    assert_eq!(&tools[9..], ["expand_INTERACTS_WITH", "find_Drug"]);
     let found = &replies[2]["result"]["structuredContent"];
     assert_eq!(found["row_count"], 1, "{found}");
     assert_eq!(found["rows"][0]["n"]["properties"]["name"], "warfarin");
@@ -109,10 +109,10 @@ fn tool_mode_lazy_lists_one_tool_and_announces_what_a_search_adds() {
         v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(lines.len(), 4, "three replies and one notification: {lines:?}");
-    assert_eq!(names(&lines[0]), ["samyama_search_tools", "samyama_read_resource"]);
+    assert_eq!(names(&lines[0]), ["samyama_search_tools", "samyama_execute_plan", "samyama_read_resource"]);
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[2]["method"], "notifications/tools/list_changed");
-    assert_eq!(names(&lines[3]), ["samyama_search_tools", "graph_lookup_entity", "samyama_read_resource"]);
+    assert_eq!(names(&lines[3]), ["samyama_search_tools", "samyama_execute_plan", "graph_lookup_entity", "samyama_read_resource"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("lazy tools"));
 }
 

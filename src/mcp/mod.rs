@@ -35,17 +35,16 @@
 //!   tool per label and relationship type -- the Python SDK's shape, which is
 //!   what a small graph is best served by;
 //! - `progressive`: the meta-tools only, a fixed list on any graph;
-//! - `lazy`: one entry point, `samyama_search_tools`. The tools a search
+//! - `lazy`: three entry points, `samyama_search_tools`,
+//!   `samyama_execute_plan` and `samyama_read_resource`. The tools a search
 //!   finds (or a call names) are added to *this session's* list and stay
 //!   there, and the client is told with `notifications/tools/list_changed`.
 //!
 //! Without a mode, a graph of more than [`EAGER_UP_TO`] labels and
 //! relationship types is served `progressive`, a smaller one `eager`.
 //!
-//! Not here yet: MCP resources and prompts, `graph_execute_plan` and the
-//! `samyama_execute_plan` / `samyama_read_resource` lazy entry points (#2220),
-//! and per-grant capability checks (#2216; the HTTP route is held to the
-//! server's roles today).
+//! Not here yet: per-grant capability checks (#2216; the HTTP route is held
+//! to the server's roles today).
 
 use crate::graph::{GraphStore, NodeId, PropertyValue};
 use crate::query::executor::algorithm_catalog::{AlgorithmCategory, AlgorithmEntry, ALGORITHM_CATALOG};
@@ -57,6 +56,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
+mod dts;
+pub mod plan;
 pub mod prompts;
 pub mod resources;
 
@@ -489,10 +490,12 @@ impl McpServer {
         let instructions = match mode {
             ToolMode::Lazy => "A Samyama graph. Call samyama_search_tools with what you want to do: \
                 the tools it finds are added to your tool list for this session. Start with \
-                \"graph schema\". Every tool is read-only and returns a bounded number of rows.",
+                \"graph schema\". samyama_execute_plan runs several steps in one call. \
+                Every tool is read-only and returns a bounded number of rows.",
             _ => "A Samyama graph. Call graph_discover_schema first to see its labels, \
                 properties and relationships; graph_search_tools finds a catalogued question or \
-                tool by intent. Every tool is read-only and returns at most a bounded number of rows.",
+                tool by intent; graph_execute_plan runs several steps in one call. \
+                Every tool is read-only and returns at most a bounded number of rows.",
         };
         json!({
             "protocolVersion": version,
@@ -573,6 +576,7 @@ impl McpServer {
                 "Read a samyama:// resource: the next page of a cut answer (its resource_uri with ?offset=N), a node (samyama://default/node/{id}), its provenance (.../provenance), or one label's schema (samyama://default/schema/{label}).",
                 json!({"type": "object", "required": ["uri"], "properties": {
                     "uri": {"type": "string", "description": "a samyama:// URI, e.g. a resource_uri from a cut answer"}}})),
+            plan::definition(&read_only),
         ];
         if self.config.catalog.is_some() {
             tools.push(tool("graph_invoke_catalog_query", "Catalogued question",
@@ -634,9 +638,10 @@ impl McpServer {
                 tools
             }
             ToolMode::Lazy => {
-                // The entry points, always: search, and reading a resource,
-                // which is how a cut answer's further pages are reached.
-                let mut tools = vec![Self::lazy_search_definition()];
+                // The entry points, always: search, running a plan, and
+                // reading a resource, which is how a cut answer's further
+                // pages are reached.
+                let mut tools = vec![Self::lazy_search_definition(), plan::lazy_definition()];
                 tools.extend(self.tool_definitions().into_iter().filter(|t| {
                     t["name"].as_str().is_some_and(|n| n == READ_RESOURCE || session.active.contains(n))
                 }));
@@ -667,10 +672,11 @@ impl McpServer {
         let mut changed = false;
         // Which names this session may call: what its mode lists, and in lazy
         // mode any meta-tool, which calling adds to the session's list.
-        // `samyama_search_tools` is no meta-tool and no generated name
-        // (those start `find_`/`expand_`), so other modes refuse it below.
+        // `samyama_search_tools` and `samyama_execute_plan` are no meta-tools
+        // and no generated names (those start `find_`/`expand_`), so other
+        // modes refuse them below.
         let generated = match mode {
-            ToolMode::Lazy if name == LAZY_SEARCH || name == READ_RESOURCE => None,
+            ToolMode::Lazy if [LAZY_SEARCH, plan::LAZY_EXECUTE_PLAN, READ_RESOURCE].contains(&name) => None,
             ToolMode::Lazy if meta => {
                 changed |= session.active.insert(name.to_string());
                 None
@@ -728,6 +734,7 @@ impl McpServer {
             "graph_traverse" => self.traverse(args, store, engine),
             "graph_hybrid_search" => self.hybrid_search(args, store, engine),
             "graph_run_algorithm" => self.run_algorithm(args, store, engine),
+            plan::EXECUTE_PLAN | plan::LAZY_EXECUTE_PLAN => self.execute_plan(args, store, engine),
             READ_RESOURCE => self.read_resource_tool(args, session, store, engine),
             "graph_invoke_catalog_query" if self.config.catalog.is_some() => {
                 self.invoke_catalog_query(args, store)
@@ -796,17 +803,22 @@ impl McpServer {
     }
 
     fn query_readonly(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
+        let raw_vectors = include_vectors_arg(args)?;
+        let batch = self.readonly_batch(args, store, engine)?;
+        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::tool(raw_vectors)))
+    }
+
+    /// One read-only statement's rows, uncut.
+    fn readonly_batch(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> Result<RecordBatch, ToolError> {
         let cypher = str_arg(args, "cypher")?.ok_or("cypher is required")?;
         let params = object_params(args.get("params"))?;
-        let raw_vectors = include_vectors_arg(args)?;
         crate::query::bind::reject_unused(&cypher, &params)?;
         if engine.statement_is_write(&cypher).map_err(|e| e.to_string())? {
             return Err(ToolError(
                 "this tool is read-only: the statement writes to the graph".into(),
             ));
         }
-        let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::tool(raw_vectors)))
+        self.read(engine, store, &cypher, &params)
     }
 
     fn lookup_entity(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
@@ -829,24 +841,8 @@ impl McpServer {
         if start < 0 {
             return Err("start_id must not be negative".into());
         }
-        let hops = int_arg(args, "max_hops")?.unwrap_or(1);
-        if !(1..=MAX_HOPS as i64).contains(&hops) {
-            return Err(format!("max_hops must be 1 to {MAX_HOPS}").into());
-        }
-        let types: Vec<String> = match args.get("edge_types") {
-            None | Some(J::Null) => Vec::new(),
-            Some(J::Array(items)) => {
-                let known_types: Vec<&str> = store.all_edge_types().iter().map(|t| t.as_str()).collect();
-                items
-                    .iter()
-                    .map(|t| {
-                        let t = t.as_str().ok_or("edge_types must be strings")?;
-                        known(t, known_types.iter().copied(), "relationship type")
-                    })
-                    .collect::<Result<_, ToolError>>()?
-            }
-            Some(_) => return Err("edge_types must be an array".into()),
-        };
+        let hops = hops_arg(args)?;
+        let types = edge_types_arg(args, store)?;
         let rel = if types.is_empty() {
             format!("[*1..{hops}]")
         } else {
@@ -871,8 +867,14 @@ impl McpServer {
     }
 
     fn hybrid_search(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
-        let k = int_arg(args, "k")?.unwrap_or(DEFAULT_HYBRID_K).clamp(1, MAX_HYBRID_K);
         let raw_vectors = include_vectors_arg(args)?;
+        let batch = self.hybrid_batch(args, store, engine)?;
+        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::tool(raw_vectors)))
+    }
+
+    /// `node, score` of a hybrid search, best first, uncut.
+    fn hybrid_batch(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> Result<RecordBatch, ToolError> {
+        let k = int_arg(args, "k")?.unwrap_or(DEFAULT_HYBRID_K).clamp(1, MAX_HYBRID_K);
         let label = match str_arg(args, "label_filter")? {
             Some(l) => Some(known(&l, store.all_labels().iter().map(|l| l.as_str()), "label")?),
             None => None,
@@ -915,11 +917,16 @@ impl McpServer {
             cypher.push_str(&format!(" WITH node, score WHERE node:`{l}`"));
         }
         cypher.push_str(&format!(" RETURN node, score ORDER BY score DESC LIMIT {k}"));
-        let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::tool(raw_vectors)))
+        self.read(engine, store, &cypher, &params)
     }
 
     fn run_algorithm(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> ToolResult {
+        let batch = self.algorithm_batch(args, store, engine)?;
+        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::compact()))
+    }
+
+    /// A read-only algorithm's rows, uncut; a ranking's highest score first.
+    fn algorithm_batch(&self, args: &J, store: &GraphStore, engine: &QueryEngine) -> Result<RecordBatch, ToolError> {
         let asked = str_arg(args, "algorithm")?.ok_or("algorithm is required")?;
         let entry = find_algorithm(&asked).ok_or_else(|| {
             let names: Vec<&str> = ALGORITHM_CATALOG.iter().filter(|a| !a.writes).map(|a| a.name).collect();
@@ -962,8 +969,7 @@ impl McpServer {
             ""
         };
         let cypher = format!("CALL {}({call_args}) YIELD {yields} RETURN {yields}{order}", entry.name);
-        let batch = self.read(engine, store, &cypher, &params)?;
-        Ok(self.bounded_with(&batch, store, self.config.max_rows, RenderOpts::compact()))
+        self.read(engine, store, &cypher, &params)
     }
 
     fn invoke_catalog_query(&self, args: &J, store: &GraphStore) -> ToolResult {
@@ -1323,6 +1329,33 @@ fn bool_arg(args: &J, name: &str) -> Result<Option<bool>, ToolError> {
             .as_bool()
             .map(Some)
             .ok_or_else(|| ToolError(format!("{name} must be a boolean"))),
+    }
+}
+
+/// `max_hops`: 1 unless given, at most [`MAX_HOPS`].
+fn hops_arg(args: &J) -> Result<i64, ToolError> {
+    let hops = int_arg(args, "max_hops")?.unwrap_or(1);
+    if !(1..=MAX_HOPS as i64).contains(&hops) {
+        return Err(format!("max_hops must be 1 to {MAX_HOPS}").into());
+    }
+    Ok(hops)
+}
+
+/// `edge_types`, each one the graph has; none given means any.
+fn edge_types_arg(args: &J, store: &GraphStore) -> Result<Vec<String>, ToolError> {
+    match args.get("edge_types") {
+        None | Some(J::Null) => Ok(Vec::new()),
+        Some(J::Array(items)) => {
+            let known_types: Vec<&str> = store.all_edge_types().iter().map(|t| t.as_str()).collect();
+            items
+                .iter()
+                .map(|t| {
+                    let t = t.as_str().ok_or("edge_types must be strings")?;
+                    known(t, known_types.iter().copied(), "relationship type")
+                })
+                .collect()
+        }
+        Some(_) => Err("edge_types must be an array".into()),
     }
 }
 

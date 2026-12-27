@@ -75,6 +75,8 @@ fn initialize_declares_resources_with_subscriptions_and_prompts() {
     assert_eq!(caps["prompts"], json!({"listChanged": false}));
 }
 
+const TOOLS_D_TS: &str = "samyama://default/sdk/tools.d.ts";
+
 #[test]
 fn resources_list_shows_the_schema_and_only_what_this_server_serves() {
     let (store, engine) = graph();
@@ -82,17 +84,17 @@ fn resources_list_shows_the_schema_and_only_what_this_server_serves() {
         let (r, _) = rpc(s, session, &store, &engine, "resources/list", json!({}));
         r["result"]["resources"].as_array().unwrap().iter().map(|x| x["uri"].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(uris(&server(), &mut Session::default()), [SCHEMA_URI]);
+    assert_eq!(uris(&server(), &mut Session::default()), [SCHEMA_URI, TOOLS_D_TS]);
     let diag = McpServer::new(McpConfig { diagnostics: true, ..McpConfig::default() });
-    assert_eq!(uris(&diag, &mut Session::default()), [SCHEMA_URI, "samyama://default/diagnostics/slowlog"]);
+    assert_eq!(uris(&diag, &mut Session::default()), [SCHEMA_URI, TOOLS_D_TS, "samyama://default/diagnostics/slowlog"]);
 
     // A cut answer's cursor joins the list for its session.
     let s = server();
     let mut session = Session::persistent();
     let (_, out) = call(&s, &mut session, &store, &engine, "graph_query_readonly", json!({"cypher": ALL_ITEMS}));
     let listed = uris(&s, &mut session);
-    assert_eq!(listed.len(), 2);
-    assert_eq!(listed[1], out["resource_uri"].as_str().unwrap());
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[2], out["resource_uri"].as_str().unwrap());
 }
 
 #[test]
