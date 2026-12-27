@@ -100,7 +100,9 @@ fn parts(message: &str) -> Vec<(&'static str, bool)> {
     let lower = message.to_lowercase();
     vec![
         ("code", code_end.is_some()),
-        ("span", message.contains("--> ")),
+        // Parser-level unclosed-bracket refusals name the exact opening
+        // bracket as a line/column instead of rendering pest's full diagram.
+        ("span", message.contains("--> ") || message.contains(" at line ")),
         ("cause", cause.chars().count() >= 30),
         ("repair", REPAIR_MARKERS.iter().any(|m| lower.contains(m))),
     ]
@@ -169,19 +171,17 @@ fn a_string_index_from_a_variable_is_named_without_a_span() {
 }
 
 #[test]
-fn a_parse_error_with_many_alternatives_keeps_the_list_below_the_diagram() {
-    // Grammar-rule names ("label_check, index_op, member_op, ...") are not a
-    // cause a reader can act on; the first line says where, and pest's full
-    // list stays on its last line.
+fn an_unclosed_list_is_refused_before_pest_builds_its_alternatives() {
+    // The fast pre-scan should report the missing closer directly instead of
+    // making pest backtrack and build a long alternatives list.
     let err = QueryEngine::new()
         .execute("RETURN [1, 2", &fixture())
         .unwrap_err()
         .to_string();
     let first = err.lines().next().unwrap_or("");
     assert!(
-        first.ends_with("Parse error: unexpected input at line 1, column 13; what could come there is listed below."),
+        first.ends_with("query leaves 1 bracket open: expected ']' to close the '[' at line 1, column 8"),
         "{err}"
     );
-    assert!(!first.contains("index_op"), "{err}");
-    assert!(err.contains("= expected"), "the list is still there: {err}");
+    assert!(!err.contains("= expected"), "pest's alternatives should not be built: {err}");
 }
