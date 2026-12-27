@@ -3,7 +3,7 @@
 What a Cypher query costs in heap while it executes, what it leaves behind,
 and how that behaves under concurrency and a time limit (#2084). The stored
 graph's footprint is a different question, answered by
-`benches/memory_footprint.rs` (#477).
+`crates/samyama-examples/benches/memory_footprint.rs` (#477).
 
 ## How it is measured
 
