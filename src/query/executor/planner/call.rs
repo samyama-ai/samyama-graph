@@ -483,6 +483,17 @@ impl QueryPlanner {
             return Ok(Box::new(crate::query::executor::rag_ops::RagRetrieveOperator::new(search, hops, &yields)?));
         }
 
+        // Zero-Leakage Continuous-Time Dynamic Graph (CTDG) sampler & split auditor (#2656).
+        if let Some(ctdg_proc) =
+            crate::query::executor::ctdg_call::CtdgProcedure::from_name(&call_clause.procedure_name)
+        {
+            return crate::query::executor::ctdg_call::plan_ctdg_call(
+                ctdg_proc,
+                &call_clause.arguments,
+                &call_clause.yield_items,
+            );
+        }
+
         if call_clause.procedure_name == "db.index.vector.queryNodes" {
             // Two spellings of the same call, because the name is Neo4j's (#1041):
             //

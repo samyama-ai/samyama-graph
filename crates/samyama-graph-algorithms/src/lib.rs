@@ -31,6 +31,7 @@ pub mod centrality;
 pub mod centrality_extra;
 pub mod link_prediction;
 pub mod neighbour_sampling;
+pub mod ctdg_sampler;
 pub mod subgraph_sampling;
 pub mod negative_sampling;
 pub mod community_detect;
