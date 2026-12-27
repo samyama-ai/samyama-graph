@@ -346,7 +346,7 @@ fn wrap(
 /// Clamped at zero. A child can out-measure its parent by a few nanoseconds
 /// because the two timers are taken at slightly different points; reporting a
 /// negative self-time would be worse than reporting nothing.
-fn self_times(nodes: &[ProfileNode]) -> Vec<Duration> {
+pub(crate) fn self_times(nodes: &[ProfileNode]) -> Vec<Duration> {
     let mut child_totals = vec![Duration::ZERO; nodes.len()];
     for node in nodes {
         if let Some(parent) = node.parent {

@@ -32,7 +32,7 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,13 @@ pub struct Config {
     pub write_pause: Duration,
     /// How often the sampler reads RocksDB's stall properties.
     pub sample_every: Duration,
+    /// How much longer than `phase` a phase may run while it still has a
+    /// number it has not measured: no reader has completed a read, or the
+    /// writer has not completed a statement. A safety cap, not a target --
+    /// on a host that is keeping up, nothing waits and this is unused. When
+    /// it runs out the phase ends anyway and the missing number is reported
+    /// as zero, so a wedged run fails loudly instead of hanging (#2470).
+    pub grace: Duration,
     /// Where RocksDB lives. `None` is a temporary directory, removed after.
     pub data_dir: Option<PathBuf>,
 }
@@ -78,6 +85,7 @@ impl Default for Config {
             value_bytes: 256,
             write_pause: Duration::ZERO,
             sample_every: Duration::from_millis(50),
+            grace: Duration::from_secs(30),
             data_dir: None,
         }
     }
@@ -253,18 +261,49 @@ impl Bench {
         &self.pm
     }
 
-    /// Run one phase for `cfg.phase`.
+    /// Run one phase for at least `cfg.phase`, and past it -- by up to
+    /// `cfg.grace` -- while a number it reports has not been measured yet.
+    ///
+    /// The phase used to end on the clock alone, which made
+    /// "every number was measured" depend on how fast the host was: a
+    /// `windows-2022` runner that spent the whole 300 ms of a test phase
+    /// opening RocksDB reported zero write statements, and one whose writer
+    /// held the DB mutex throughout reported zero stall samples (#2470). The
+    /// numbers are the same numbers; what changed is that the phase does not
+    /// end before the harness has them.
     pub fn run_phase(&mut self, name: &'static str, writes: Writes) -> PhaseReport {
         let stop = Arc::new(AtomicBool::new(false));
+        let reads_done = Arc::new(AtomicU64::new(0));
+        let writes_done = Arc::new(AtomicU64::new(0));
         let started = Instant::now();
 
         let readers: Vec<_> = (0..self.cfg.readers)
             .map(|r| {
                 let (store, engine, stop) = (self.store.clone(), self.engine.clone(), stop.clone());
                 let people = self.cfg.people.max(1) as u64;
-                std::thread::spawn(move || read_loop(r as u64, people, &store, &engine, &stop))
+                let done = reads_done.clone();
+                std::thread::spawn(move || {
+                    read_loop(r as u64, people, &store, &engine, &stop, &done)
+                })
             })
             .collect();
+
+        // Taken here, before the writer exists, and the sampler thread continues
+        // from it. `stall_stats` reads RocksDB properties, each of which takes
+        // the DB mutex -- the same mutex a stalling writer holds -- so the
+        // sampler's first call can block past the end of a short phase and
+        // leave the summary empty. Taken before the writer starts, it cannot
+        // block, which is what makes `samples > 0` a fact about the harness
+        // rather than about the host (#2470).
+        //
+        // It costs the summary nothing: a quiet sample raises no `max_*`,
+        // leaves `min_delayed_rate` alone (only a non-zero rate sets it) and
+        // cannot make `stalled()` true, which reads the stall counts.
+        let seeded = (writes == Writes::Persist).then(|| {
+            let mut s = StallSummary::default();
+            s.add(&self.pm.storage().stall_stats());
+            s
+        });
 
         let writer = (writes != Writes::None).then(|| {
             let (store, engine, pm, stop) = (
@@ -275,6 +314,7 @@ impl Bench {
             );
             let cfg = self.cfg.clone();
             let first = self.next_seq;
+            let done = writes_done.clone();
             std::thread::spawn(move || {
                 write_loop(
                     &cfg,
@@ -284,23 +324,41 @@ impl Bench {
                     &engine,
                     &pm,
                     &stop,
+                    &done,
                 )
             })
         });
 
-        let sampler = (writes == Writes::Persist).then(|| {
+        let sampler = seeded.map(|seeded| {
             let (pm, stop, every) = (self.pm.clone(), stop.clone(), self.cfg.sample_every);
             std::thread::spawn(move || {
-                let mut s = StallSummary::default();
+                let mut s = seeded;
                 while !stop.load(Ordering::Relaxed) {
-                    s.add(&pm.storage().stall_stats());
                     std::thread::sleep(every);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    s.add(&pm.storage().stall_stats());
                 }
                 s
             })
         });
 
         std::thread::sleep(self.cfg.phase);
+        // Past the phase, wait for any number still unmeasured, up to `grace`.
+        // Only for a component this phase actually runs: a writer runs in the
+        // writing phases, and `readers: 0` reports no read latency by request,
+        // so waiting on either where it cannot arrive would spend the whole
+        // grace on every phase.
+        let needs_reader = self.cfg.readers > 0;
+        let needs_writer = writes != Writes::None;
+        let deadline = Instant::now() + self.cfg.grace;
+        while Instant::now() < deadline
+            && ((needs_reader && reads_done.load(Ordering::Relaxed) == 0)
+                || (needs_writer && writes_done.load(Ordering::Relaxed) == 0))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         stop.store(true, Ordering::Relaxed);
 
         let mut report = PhaseReport {
@@ -354,6 +412,7 @@ fn read_loop(
     store: &RwLock<GraphStore>,
     engine: &QueryEngine,
     stop: &AtomicBool,
+    done: &AtomicU64,
 ) -> ReadOut {
     let mut out = ReadOut {
         latency_us: Vec::new(),
@@ -378,6 +437,7 @@ fn read_loop(
         }
         out.latency_us.push(total.as_secs_f64() * 1e6);
         out.lock_wait_us.push(waited.as_secs_f64() * 1e6);
+        done.fetch_add(1, Ordering::Relaxed);
     }
     out
 }
@@ -402,6 +462,7 @@ fn write_loop(
     engine: &QueryEngine,
     pm: &PersistenceManager,
     stop: &AtomicBool,
+    done: &AtomicU64,
 ) -> WriteOut {
     let mut out = WriteOut {
         hold_us: Vec::new(),
@@ -440,6 +501,7 @@ fn write_loop(
         }
         drop(guard);
         out.hold_us.push(held.elapsed().as_secs_f64() * 1e6);
+        done.fetch_add(1, Ordering::Relaxed);
         match res {
             Ok(_) => out.rows += batch,
             Err(_) => out.errors += 1,

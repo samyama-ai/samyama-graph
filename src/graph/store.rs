@@ -89,7 +89,7 @@ use crate::index::hierarchy::HierarchyIndexManager;
 use crate::graph::storage::ColumnStore;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use std::collections::{HashMap, HashSet};
-use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use thiserror::Error;
 use crate::agent::{AgentRuntime, tools::WebSearchTool};
@@ -646,8 +646,8 @@ impl GraphStatistics {
 /// |---|---|---|---|
 /// | `nodes` | `Vec<Vec<Node>>` | Arena-allocated node versions, indexed by `NodeId` | O(1) |
 /// | `edges` | `Vec<Vec<Edge>>` | Arena-allocated edge versions, indexed by `EdgeId` | O(1) |
-/// | `outgoing` | `Vec<Vec<(NodeId, EdgeId)>>` | Sorted adjacency list per node (outgoing) | O(log d) binary search |
-/// | `incoming` | `Vec<Vec<(NodeId, EdgeId)>>` | Sorted adjacency list per node (incoming) | O(log d) binary search |
+/// | `outgoing` | `DeltaAdjacency` | Write buffer: adjacency per node with recent edges (outgoing) | O(1) hash + O(log d) |
+/// | `incoming` | `DeltaAdjacency` | Write buffer: adjacency per node with recent edges (incoming) | O(1) hash + O(log d) |
 /// | `label_index` | `HashMap<Label, NodeIdSet>` | Secondary index: label -> Roaring bitmap of nodes | O(1) lookup, O(n) ascending scan |
 /// | `edge_type_index` | `HashMap<EdgeType, HashSet<EdgeId>>` | Secondary index: type -> edge set | O(1) lookup, O(n) scan |
 /// | `node_columns` | `ColumnStore` | Columnar property storage for late materialization | O(1) per cell |
@@ -764,6 +764,139 @@ impl FrozenAdjacencyStore {
     }
 }
 
+/// The adjacency write buffer for one direction: edges created since the last
+/// `compact_adjacency`, keyed by node.
+///
+/// This used to be a `Vec<Vec<(NodeId, EdgeId)>>` with a slot for **every node
+/// id in the store**, edges or not. Compaction emptied the inner `Vec`s but kept
+/// their 24-byte headers, so a fully compacted store still paid 48 bytes per node
+/// across the two directions for buffers holding nothing -- 15.7 GB of resident
+/// zeroes at 328M nodes (#2487). Only nodes with at least one buffered edge hold
+/// an entry here, and `clear` releases the table itself, so a compacted store
+/// pays nothing.
+///
+/// A node's list is removed as soon as it becomes empty, so "has an entry" and
+/// "has a buffered edge" are the same thing. Lookups on an empty buffer -- the
+/// steady state after a load -- return before hashing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeltaAdjacency {
+    lists: FxHashMap<u64, Vec<(NodeId, EdgeId)>>,
+    /// One past the largest node index that has held an entry since the last
+    /// `clear`. An upper bound for walks that visit nodes by index; it is not
+    /// lowered when a list empties, which keeps it O(1) to maintain.
+    span: usize,
+}
+
+impl DeltaAdjacency {
+    /// This node's buffered entries, or `None` when it has none.
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&Vec<(NodeId, EdgeId)>> {
+        if self.lists.is_empty() {
+            return None;
+        }
+        self.lists.get(&(idx as u64))
+    }
+
+    /// This node's list, created empty if it has none. A caller that may leave
+    /// it empty must remove it again (see `remove_edge`).
+    #[inline]
+    fn list_mut(&mut self, idx: usize) -> &mut Vec<(NodeId, EdgeId)> {
+        if idx >= self.span {
+            self.span = idx + 1;
+        }
+        self.lists.entry(idx as u64).or_default()
+    }
+
+    /// Append without keeping the list sorted (`create_edge_stub`).
+    #[inline]
+    fn push(&mut self, idx: usize, entry: (NodeId, EdgeId)) {
+        self.list_mut(idx).push(entry);
+    }
+
+    /// Insert keeping the list sorted by neighbour.
+    #[inline]
+    fn insert_sorted(&mut self, idx: usize, entry: (NodeId, EdgeId)) {
+        let list = self.list_mut(idx);
+        let pos = list
+            .binary_search_by_key(&entry.0, |(nid, _)| *nid)
+            .unwrap_or_else(|p| p);
+        list.insert(pos, entry);
+    }
+
+    /// Remove and return every entry of this node.
+    #[inline]
+    fn take(&mut self, idx: usize) -> Vec<(NodeId, EdgeId)> {
+        if self.lists.is_empty() {
+            return Vec::new();
+        }
+        self.lists.remove(&(idx as u64)).unwrap_or_default()
+    }
+
+    /// Drop this node's entries for `edge`; returns how many went.
+    fn remove_edge(&mut self, idx: usize, edge: EdgeId) -> usize {
+        if self.lists.is_empty() {
+            return 0;
+        }
+        let key = idx as u64;
+        let Some(list) = self.lists.get_mut(&key) else {
+            return 0;
+        };
+        let before = list.len();
+        list.retain(|&(_, eid)| eid != edge);
+        let removed = before - list.len();
+        if list.is_empty() {
+            self.lists.remove(&key);
+        }
+        removed
+    }
+
+    /// Upper bound on the node indexes holding entries (exclusive).
+    #[inline]
+    fn span(&self) -> usize {
+        self.span
+    }
+
+    /// Entries across every node.
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.lists.values().map(Vec::len).sum()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.lists.is_empty()
+    }
+
+    /// Every non-empty list with its node index, in no particular order.
+    fn iter(&self) -> impl Iterator<Item = (usize, &Vec<(NodeId, EdgeId)>)> + '_ {
+        self.lists.iter().map(|(&k, v)| (k as usize, v))
+    }
+
+    /// Resident bytes: the table's slots plus every list's capacity.
+    fn heap_bytes(&self) -> usize {
+        let slot = std::mem::size_of::<u64>() + std::mem::size_of::<Vec<(NodeId, EdgeId)>>() + 1;
+        self.lists.capacity() * slot
+            + self
+                .lists
+                .values()
+                .map(|v| v.capacity() * std::mem::size_of::<(NodeId, EdgeId)>())
+                .sum::<usize>()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        for v in self.lists.values_mut() {
+            v.shrink_to_fit();
+        }
+        self.lists.shrink_to_fit();
+    }
+
+    /// Drop every entry and release the table.
+    fn clear(&mut self) {
+        self.lists = FxHashMap::default();
+        self.span = 0;
+    }
+}
+
 /// Compressed Sparse Row (CSR) storage for bulk-loaded adjacency data.
 /// Immutable after construction — all new edges go to the write buffer (Vec-of-Vec).
 /// Queries merge results from frozen tier + write buffer transparently.
@@ -853,6 +986,7 @@ impl FrozenAdjacency {
     /// Per-node neighbor lists are sorted by NodeId so binary-search lookups
     /// (find_neighbor / find_all_neighbors) are correct. `create_edge_stub`
     /// appends unsorted, so the sort must happen here.
+    #[cfg(test)]
     fn from_vec_of_vec(adj: &[Vec<(NodeId, EdgeId)>]) -> Self {
         let num_nodes = adj.len();
         let total_edges: usize = adj.iter().map(|v| v.len()).sum();
@@ -873,6 +1007,67 @@ impl FrozenAdjacency {
         }
         offsets.push(offset); // sentinel
 
+        Self { offsets, edges }
+    }
+
+    /// Build a segment from the sparse write buffer.
+    ///
+    /// Same result as `from_vec_of_vec` over the dense buffer this replaced:
+    /// each node's entries in one run, sorted by neighbour, parallel edges to
+    /// the same neighbour in insertion order (the sort is stable). Built by
+    /// counting -- offsets first, then each list copied to its place -- so it
+    /// needs no per-node scratch and visits only the nodes that have entries.
+    fn from_delta(delta: &DeltaAdjacency) -> Self {
+        let num_nodes = delta.span();
+        let mut offsets = vec![0u32; num_nodes + 1];
+        let mut total = 0usize;
+        for (idx, list) in delta.iter() {
+            offsets[idx + 1] = list.len() as u32;
+            total += list.len();
+        }
+        for i in 1..offsets.len() {
+            offsets[i] += offsets[i - 1];
+        }
+
+        let mut edges = vec![(NodeId::new(0), EdgeId::new(0)); total];
+        for (idx, list) in delta.iter() {
+            let start = offsets[idx] as usize;
+            let run = &mut edges[start..start + list.len()];
+            run.copy_from_slice(list);
+            run.sort_by_key(|(nid, _)| *nid);
+        }
+
+        Self { offsets, edges }
+    }
+
+    /// One segment holding every live entry of `frozen`'s segments and of
+    /// `delta`, for nodes `0..capacity` (`merge_frozen_segments`).
+    ///
+    /// Written straight into the CSR rather than through a per-node
+    /// `Vec<Vec<..>>`, which would cost a 24-byte header per node on top of the
+    /// result. Within a node, frozen entries come before buffered ones and the
+    /// stable sort keeps that order among parallel edges, as before.
+    fn from_merge(
+        capacity: usize,
+        frozen: &FrozenAdjacencyStore,
+        delta: &DeltaAdjacency,
+        live: impl Fn(EdgeId) -> bool,
+    ) -> Self {
+        let mut offsets = Vec::with_capacity(capacity + 1);
+        let mut edges: Vec<(NodeId, EdgeId)> = Vec::with_capacity(frozen.edge_count());
+        for idx in 0..capacity {
+            offsets.push(edges.len() as u32);
+            let start = edges.len();
+            for seg in &frozen.segments {
+                edges.extend(seg.neighbors(idx).iter().copied().filter(|&(_, e)| live(e)));
+            }
+            if let Some(buf) = delta.get(idx) {
+                edges.extend(buf.iter().copied().filter(|&(_, e)| live(e)));
+            }
+            edges[start..].sort_by_key(|(nid, _)| *nid);
+        }
+        offsets.push(edges.len() as u32);
+        edges.shrink_to_fit();
         Self { offsets, edges }
     }
 
@@ -1096,7 +1291,7 @@ pub struct MemoryReport {
     pub edge_type_ids: usize,
     /// Sparse edge property maps.
     pub edge_properties: usize,
-    /// Mutable `Vec<Vec<..>>` adjacency, both directions.
+    /// Mutable write-buffer adjacency (`DeltaAdjacency`), both directions.
     pub adjacency_write_buffer: usize,
     /// Frozen CSR segments, both directions.
     pub adjacency_frozen: usize,
@@ -1221,16 +1416,17 @@ pub struct GraphStore {
     /// MVCC version log for edges. Sparse — only edges that have been updated get entries.
     edge_history: HashMap<EdgeId, EdgeHistory>,
 
-    /// Outgoing edges write buffer: new edges from CREATE go here (mutable, Vec-of-Vec)
-    outgoing: Vec<Vec<(NodeId, EdgeId)>>,
+    /// Outgoing edges write buffer: new edges from CREATE go here, keyed by
+    /// node and holding nothing for nodes without buffered edges (#2487).
+    outgoing: DeltaAdjacency,
 
-    /// Incoming edges write buffer: new edges from CREATE go here (mutable, Vec-of-Vec)
-    incoming: Vec<Vec<(NodeId, EdgeId)>>,
+    /// Incoming edges write buffer, the mirror of `outgoing`.
+    incoming: DeltaAdjacency,
 
     /// Number of entries across `outgoing`, kept in step with it.
     ///
-    /// `edge_count` used to sum the lengths of `outgoing`, which has a slot per
-    /// node id in the store whether or not the node has an edge in the buffer.
+    /// `edge_count` used to sum the lengths of `outgoing`, which had a slot per
+    /// node id in the store whether or not the node had an edge in the buffer.
     /// That made a count of edges cost a pass over every node: 46 ms at 33M
     /// nodes, and the planner and `AdjacencyCountAggregate` each ask once per
     /// query to decide whether the catalog's degrees are exact -- so the
@@ -1529,8 +1725,8 @@ impl GraphStore {
             edge_endpoints: Vec::with_capacity(4096),
             edge_properties: HashMap::new(),
             edge_history: HashMap::new(),
-            outgoing: Vec::with_capacity(1024),
-            incoming: Vec::with_capacity(1024),
+            outgoing: DeltaAdjacency::default(),
+            incoming: DeltaAdjacency::default(),
             buffer_edge_count: 0,
             frozen_outgoing: FrozenAdjacencyStore::new(),
             frozen_incoming: FrozenAdjacencyStore::new(),
@@ -1823,9 +2019,6 @@ impl GraphStore {
         // built at exactly their size already.
         self.outgoing.shrink_to_fit();
         self.incoming.shrink_to_fit();
-        for v in self.outgoing.iter_mut().chain(self.incoming.iter_mut()) {
-            v.shrink_to_fit();
-        }
         self.free_node_ids.shrink_to_fit();
         self.free_edge_ids.shrink_to_fit();
     }
@@ -1957,15 +2150,7 @@ impl GraphStore {
             }
         }
 
-        let write_buffer: usize = self
-            .outgoing
-            .iter()
-            .chain(self.incoming.iter())
-            .map(|v| {
-                v.capacity() * std::mem::size_of::<(NodeId, EdgeId)>()
-                    + std::mem::size_of::<Vec<(NodeId, EdgeId)>>()
-            })
-            .sum();
+        let write_buffer = self.outgoing.heap_bytes() + self.incoming.heap_bytes();
         let frozen = self.frozen_outgoing.heap_bytes() + self.frozen_incoming.heap_bytes();
 
         let edge_endpoints = self.edge_endpoints.capacity()
@@ -2291,8 +2476,6 @@ NodeDeleted { id, .. } => {
         // Ensure storage capacity
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // Build the event only where it is actually consumed. A subscriber may
@@ -2367,7 +2550,7 @@ NodeDeleted { id, .. } => {
                         .into_iter()
                         .filter(|&id| {
                             self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(holder) = holder {
@@ -2436,8 +2619,6 @@ NodeDeleted { id, .. } => {
         // Ensure storage capacity
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // Index here, on the writing thread, whether or not a subscriber
@@ -2650,8 +2831,6 @@ NodeDeleted { id, .. } => {
 
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // `Vec` grows 0 -> capacity 4 on first push, and `Node` is 128 bytes, so
@@ -2938,6 +3117,9 @@ NodeDeleted { id, .. } => {
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
         let latest_node = self.get_node(id).ok_or(GraphError::NodeNotFound(id))?.clone();
+        if !self.hierarchy_index.is_empty() {
+            self.hierarchy_index.node_deleted(id);
+        }
 
         // A deletion is the one change the undo log cannot reconstruct, so an
         // open session transaction keeps the whole node to put back (#1200
@@ -3056,13 +3238,13 @@ NodeDeleted { id, .. } => {
         // Remove all connected edges — collect from both frozen tier and write buffer
         let mut outgoing_edges: Vec<EdgeId> = self.frozen_outgoing.neighbors_collected(idx)
             .iter().map(|&(_, eid)| eid).collect();
-        let buffered_out = std::mem::take(&mut self.outgoing[idx]);
+        let buffered_out = self.outgoing.take(idx);
         self.buffer_edge_count -= buffered_out.len();
         outgoing_edges.extend(buffered_out.into_iter().map(|(_, eid)| eid));
         let mut incoming_edges: Vec<EdgeId> = self.frozen_incoming.neighbors_collected(idx)
             .iter().map(|&(_, eid)| eid).collect();
         incoming_edges.extend(
-            std::mem::take(&mut self.incoming[idx]).into_iter().map(|(_, eid)| eid)
+            self.incoming.take(idx).into_iter().map(|(_, eid)| eid)
         );
 
         // The node's labels came off above, before its edges come off here, so
@@ -3355,9 +3537,9 @@ NodeDeleted { id, .. } => {
 
         // Unsorted append — O(1) per edge. Sorted at compact_adjacency().
         // Saves ~50% of edge phase time vs sorted insert (no binary search + shift).
-        self.outgoing[source.as_u64() as usize].push((target, edge_id));
+        self.outgoing.push(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        self.incoming[target.as_u64() as usize].push((source, edge_id));
+        self.incoming.push(target.as_u64() as usize, (source, edge_id));
 
         // Compact edge type: 2 bytes per edge (DS-07c)
         let type_id = self.intern_edge_type(&edge_type);
@@ -3413,25 +3595,14 @@ NodeDeleted { id, .. } => {
         let idx = edge_id_u64 as usize;
 
         let edge_type = edge_type.into();
-        self.invalidate_hierarchies_for_edge_type(&edge_type);
         // No `Edge` is built: endpoints, type id and properties each live in
         // their own array since DS-07c. One was built here anyway -- cloning
         // the type string and reading the clock -- and dropped unread (#491).
 
         // Update adjacency lists (sorted insert by target/source NodeId)
-        {
-            let out_list = &mut self.outgoing[source.as_u64() as usize];
-            let pos = out_list.binary_search_by_key(&target, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            out_list.insert(pos, (target, edge_id));
-        }
+        self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        {
-            let in_list = &mut self.incoming[target.as_u64() as usize];
-            let pos = in_list.binary_search_by_key(&source, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            in_list.insert(pos, (source, edge_id));
-        }
+        self.incoming.insert_sorted(target.as_u64() as usize, (source, edge_id));
 
         // DS-07c: Edge endpoints + compact type
         if idx >= self.edge_endpoints.len() {
@@ -3486,6 +3657,7 @@ NodeDeleted { id, .. } => {
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
         self.structure_log.edge_added(edge_id);
+        self.update_hierarchies_for_edge_insert(&edge_type, source, target);
         Ok(edge_id)
     }
 
@@ -3524,22 +3696,10 @@ NodeDeleted { id, .. } => {
         }
 
         let edge_type = edge_type.into();
-        self.invalidate_hierarchies_for_edge_type(&edge_type);
-
         // Update adjacency lists (sorted insert by target/source NodeId)
-        {
-            let out_list = &mut self.outgoing[source.as_u64() as usize];
-            let pos = out_list.binary_search_by_key(&target, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            out_list.insert(pos, (target, edge_id));
-        }
+        self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        {
-            let in_list = &mut self.incoming[target.as_u64() as usize];
-            let pos = in_list.binary_search_by_key(&source, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            in_list.insert(pos, (source, edge_id));
-        }
+        self.incoming.insert_sorted(target.as_u64() as usize, (source, edge_id));
 
         // DS-07c: Edge endpoints + compact type + sparse properties
         if idx >= self.edge_endpoints.len() {
@@ -3596,6 +3756,7 @@ NodeDeleted { id, .. } => {
         self.note_edge_created(edge_id);
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
         self.structure_log.edge_added(edge_id);
+        self.update_hierarchies_for_edge_insert(&edge_type, source, target);
         Ok(edge_id)
     }
 
@@ -3853,7 +4014,6 @@ NodeDeleted { id, .. } => {
                 }
             }
         }
-        self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
         // Kept whole while a checkpoint is pinned, as `delete_node` keeps a
         // node (#2093).
         let pinned = self.checkpoints.is_pinned();
@@ -3861,7 +4021,6 @@ NodeDeleted { id, .. } => {
             let born = self.edge_history.get(&id).and_then(|h| h.born);
             self.checkpoints.bury_edge(self.current_version, born, edge.clone());
         }
-
         // Collect catalog info
         let src_labels: Vec<Label> = self.get_node(edge.source).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
         let tgt_labels: Vec<Label> = self.get_node(edge.target).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default();
@@ -3887,14 +4046,8 @@ NodeDeleted { id, .. } => {
         }
 
         // Remove from adjacency lists
-        if let Some(adj) = self.outgoing.get_mut(edge.source.as_u64() as usize) {
-            let before = adj.len();
-            adj.retain(|&(_, eid)| eid != id);
-            self.buffer_edge_count -= before - adj.len();
-        }
-        if let Some(adj) = self.incoming.get_mut(edge.target.as_u64() as usize) {
-            adj.retain(|&(_, eid)| eid != id);
-        }
+        self.buffer_edge_count -= self.outgoing.remove_edge(edge.source.as_u64() as usize, id);
+        self.incoming.remove_edge(edge.target.as_u64() as usize, id);
 
         // Clear DS-07c fields
         if idx < self.edge_endpoints.len() {
@@ -3921,6 +4074,7 @@ NodeDeleted { id, .. } => {
 
         self.journal(crate::graph::event::Mutation::EdgeDeleted(id));
         self.structure_log.rewritten();
+        self.update_hierarchies_for_edge_delete(&edge.edge_type, edge.source, edge.target);
         Ok(edge)
     }
 
@@ -4598,8 +4752,8 @@ NodeDeleted { id, .. } => {
             .frozen_outgoing
             .node_capacity()
             .max(self.frozen_incoming.node_capacity())
-            .max(self.outgoing.len())
-            .max(self.incoming.len());
+            .max(self.outgoing.span())
+            .max(self.incoming.span());
 
         let mut index: HashMap<NodeId, (u32, u32)> = HashMap::new();
         let mut entries: Vec<(NodeId, EdgeId)> = Vec::new();
@@ -4691,7 +4845,7 @@ NodeDeleted { id, .. } => {
         let node_capacity = self
             .frozen_outgoing
             .node_capacity()
-            .max(self.outgoing.len());
+            .max(self.outgoing.span());
         for idx in 0..node_capacity {
             let node = NodeId::new(idx as u64);
             self.for_each_outgoing_neighbor(node, None, |_, eid| {
@@ -4954,7 +5108,7 @@ NodeDeleted { id, .. } => {
         #[cfg(test)]
         assert_eq!(
             self.buffer_edge_count,
-            self.outgoing.iter().map(|v| v.len()).sum::<usize>(),
+            self.outgoing.entry_count(),
             "buffer_edge_count drifted from the outgoing write buffer"
         );
         frozen + self.buffer_edge_count
@@ -5061,17 +5215,48 @@ NodeDeleted { id, .. } => {
     }
 
     /// Invalidate the cached statistics. Called from every mutation path.
-    /// Mark every hierarchy index built on `edge_type` stale (ADR-035 §6).
-    ///
-    /// OEH is a static index: a write to the covering relation invalidates it. The stale
-    /// index is then invisible to the planner, so the query falls back to variable-length
-    /// expansion and stays correct — a wrong-but-fast answer is the one outcome that is
-    /// never acceptable here. The `is_empty` guard keeps this off the hot write path for
-    /// the overwhelmingly common case of a store with no hierarchy declared.
+    /// Mark every hierarchy index built on `edge_type` stale when a mutation path cannot
+    /// apply an incremental update (for example, a bulk-load stub or recovered edge).
+    /// A stale index is invisible to the planner, which then uses a correct traversal.
     #[inline]
     pub fn invalidate_hierarchies_for_edge_type(&self, edge_type: &EdgeType) {
         if !self.hierarchy_index.is_empty() {
             self.hierarchy_index.mark_stale_for_edge_type(edge_type);
+        }
+    }
+
+    /// Keep compatible hierarchy entries current after a covering-edge insertion.
+    #[inline]
+    fn update_hierarchies_for_edge_insert(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        if !self.hierarchy_index.is_empty() {
+            self.hierarchy_index
+                .edge_inserted(self, edge_type, source, target);
+        }
+    }
+
+    /// Keep compatible hierarchy entries current after a covering-edge deletion.
+    #[inline]
+    fn update_hierarchies_for_edge_delete(
+        &self,
+        edge_type: &EdgeType,
+        source: NodeId,
+        target: NodeId,
+    ) {
+        if self.hierarchy_index.covers_edge_type(edge_type) {
+            let covering_pair_remains = self.get_outgoing_edges(source).iter().any(|edge| {
+                edge.target == target && &edge.edge_type == edge_type
+            });
+            self.hierarchy_index.edge_deleted(
+                edge_type,
+                source,
+                target,
+                covering_pair_remains,
+            );
         }
     }
 
@@ -5787,8 +5972,8 @@ NodeDeleted { id, .. } => {
     /// nodes before connecting them.
     fn has_any_incident_edge(&self, id: NodeId) -> bool {
         let idx = id.as_u64() as usize;
-        self.outgoing.get(idx).is_some_and(|v| !v.is_empty())
-            || self.incoming.get(idx).is_some_and(|v| !v.is_empty())
+        self.outgoing.get(idx).is_some()
+            || self.incoming.get(idx).is_some()
             || self
                 .frozen_outgoing
                 .segments
@@ -5996,67 +6181,32 @@ NodeDeleted { id, .. } => {
             .frozen_outgoing
             .node_capacity()
             .max(self.frozen_incoming.node_capacity())
-            .max(self.outgoing.len())
-            .max(self.incoming.len());
+            .max(self.outgoing.span())
+            .max(self.incoming.span());
 
-        let live = |st: &Self, eid: EdgeId| -> bool {
-            st.edge_type_ids
-                .get(eid.as_u64() as usize)
-                .copied()
-                .unwrap_or(Self::EDGE_TYPE_UNSET)
-                != Self::EDGE_TYPE_UNSET
+        let (fo, fi) = {
+            let types = &self.edge_type_ids;
+            let live = |eid: EdgeId| -> bool {
+                types
+                    .get(eid.as_u64() as usize)
+                    .copied()
+                    .unwrap_or(Self::EDGE_TYPE_UNSET)
+                    != Self::EDGE_TYPE_UNSET
+            };
+            let (fo_store, fi_store) = (&self.frozen_outgoing, &self.frozen_incoming);
+            let (out_buf, in_buf) = (&self.outgoing, &self.incoming);
+            rayon::join(
+                || FrozenAdjacency::from_merge(capacity, fo_store, out_buf, live),
+                || FrozenAdjacency::from_merge(capacity, fi_store, in_buf, live),
+            )
         };
-
-        let mut out: Vec<Vec<(NodeId, EdgeId)>> = vec![Vec::new(); capacity];
-        let mut inc: Vec<Vec<(NodeId, EdgeId)>> = vec![Vec::new(); capacity];
-        for idx in 0..capacity {
-            for seg in &self.frozen_outgoing.segments {
-                for &(t, e) in seg.neighbors(idx) {
-                    if live(self, e) {
-                        out[idx].push((t, e));
-                    }
-                }
-            }
-            if let Some(buf) = self.outgoing.get(idx) {
-                for &(t, e) in buf {
-                    if live(self, e) {
-                        out[idx].push((t, e));
-                    }
-                }
-            }
-            for seg in &self.frozen_incoming.segments {
-                for &(sv, e) in seg.neighbors(idx) {
-                    if live(self, e) {
-                        inc[idx].push((sv, e));
-                    }
-                }
-            }
-            if let Some(buf) = self.incoming.get(idx) {
-                for &(sv, e) in buf {
-                    if live(self, e) {
-                        inc[idx].push((sv, e));
-                    }
-                }
-            }
-        }
-
-        let (fo, fi) = rayon::join(
-            || FrozenAdjacency::from_vec_of_vec(&out),
-            || FrozenAdjacency::from_vec_of_vec(&inc),
-        );
         self.frozen_outgoing.clear();
         self.frozen_incoming.clear();
         self.frozen_outgoing.push(fo);
         self.frozen_incoming.push(fi);
-        for v in &mut self.outgoing {
-            v.clear();
-            v.shrink_to_fit();
-        }
+        self.outgoing.clear();
+        self.incoming.clear();
         self.buffer_edge_count = 0;
-        for v in &mut self.incoming {
-            v.clear();
-            v.shrink_to_fit();
-        }
 
         // Nothing references a dead id any more, so it can be reused — which is
         // what #739's watermark had to forbid. Every tombstoned id is free.
@@ -6113,17 +6263,16 @@ NodeDeleted { id, .. } => {
     pub fn compact_adjacency(&mut self) {
         // The same relationships, laid out differently.
         self.bump_epoch_for_housekeeping();
-        let buffer_out: usize = self.outgoing.iter().map(|v| v.len()).sum();
-        let buffer_in: usize = self.incoming.iter().map(|v| v.len()).sum();
-        if buffer_out == 0 && buffer_in == 0 {
+        // A list is removed when it empties, so no entries means no lists.
+        if self.outgoing.is_empty() && self.incoming.is_empty() {
             return; // Nothing to compact
         }
 
         // Build CSR segments in parallel (outgoing + incoming simultaneously)
         // Uses rayon's join for two independent tasks
         let (frozen_out, frozen_in) = rayon::join(
-            || FrozenAdjacency::from_vec_of_vec(&self.outgoing),
-            || FrozenAdjacency::from_vec_of_vec(&self.incoming),
+            || FrozenAdjacency::from_delta(&self.outgoing),
+            || FrozenAdjacency::from_delta(&self.incoming),
         );
         self.frozen_outgoing.push(frozen_out);
         self.frozen_incoming.push(frozen_in);
@@ -6139,14 +6288,10 @@ NodeDeleted { id, .. } => {
         self.frozen_edge_watermark = self.next_edge_id;
         self.free_edge_ids.retain(|&id| id >= self.frozen_edge_watermark);
 
-        // Clear write buffers in parallel (can be millions of Vecs)
-        if self.outgoing.len() >= 10_000 {
-            self.outgoing.par_iter_mut().for_each(|v| { v.clear(); v.shrink_to_fit(); });
-            self.incoming.par_iter_mut().for_each(|v| { v.clear(); v.shrink_to_fit(); });
-        } else {
-            for v in &mut self.outgoing { v.clear(); v.shrink_to_fit(); }
-            for v in &mut self.incoming { v.clear(); v.shrink_to_fit(); }
-        }
+        // Release the write buffers outright: no per-node header survives
+        // compaction, so `adjacency_write_buffer` reads 0 afterwards (#2487).
+        self.outgoing.clear();
+        self.incoming.clear();
         self.buffer_edge_count = 0;
 
         let frozen_edge_count = self.frozen_outgoing.edge_count();
@@ -7447,7 +7592,7 @@ NodeDeleted { id, .. } => {
                         .filter(|&id| {
                             id != node_id
                                 && self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                                && self.node_property(id, key).as_ref() == Some(value)
+                                && PropertyValue::matches_stored(self.node_property(id, key).as_ref(), value)
                         })
                         .min();
                     if let Some(other) = other {
@@ -7508,7 +7653,7 @@ NodeDeleted { id, .. } => {
             .into_iter()
             .filter(|&id| {
                 self.get_node(id).is_some_and(|n| n.labels.contains(label))
-                    && self.node_property(id, property).as_ref() == Some(value)
+                    && PropertyValue::matches_stored(self.node_property(id, property).as_ref(), value)
             })
             .collect();
         holders.sort();
@@ -8598,8 +8743,6 @@ NodeDeleted { id, .. } => {
         // Ensure storage capacity
         if idx >= self.nodes.len() {
             self.nodes.resize(idx + 1, Vec::new());
-            self.outgoing.resize(idx + 1, Vec::new());
-            self.incoming.resize(idx + 1, Vec::new());
         }
 
         // Update label indices for all labels
@@ -8647,22 +8790,13 @@ NodeDeleted { id, .. } => {
         if !self.has_node(target) {
             return Err(GraphError::InvalidEdgeTarget(target));
         }
+        self.invalidate_hierarchies_for_edge_type(&edge.edge_type);
         self.structure_log.edge_added(edge_id);
 
         // Update adjacency lists (sorted insert)
-        {
-            let out_list = &mut self.outgoing[source.as_u64() as usize];
-            let pos = out_list.binary_search_by_key(&target, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            out_list.insert(pos, (target, edge_id));
-        }
+        self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
-        {
-            let in_list = &mut self.incoming[target.as_u64() as usize];
-            let pos = in_list.binary_search_by_key(&source, |(nid, _)| *nid)
-                .unwrap_or_else(|p| p);
-            in_list.insert(pos, (source, edge_id));
-        }
+        self.incoming.insert_sorted(target.as_u64() as usize, (source, edge_id));
 
         // DS-07c: populate endpoints + compact type + properties
         if idx >= self.edge_endpoints.len() {
@@ -10601,7 +10735,7 @@ mod tests {
         store.create_edge(n1, n2, "KNOWS").unwrap();
 
         // Outgoing from n1 should be sorted by target: n2 before n3
-        let out = &store.outgoing[n1.as_u64() as usize];
+        let out = store.outgoing.get(n1.as_u64() as usize).unwrap();
         assert_eq!(out.len(), 2);
         assert!(out[0].0 <= out[1].0, "outgoing adjacency should be sorted by target NodeId");
     }
@@ -10618,7 +10752,7 @@ mod tests {
 
         store.delete_edge(e1).unwrap();
 
-        let out = &store.outgoing[n1.as_u64() as usize];
+        let out = store.outgoing.get(n1.as_u64() as usize).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, n3); // only n3 remains
     }
@@ -10633,7 +10767,7 @@ mod tests {
         let e2 = store.create_edge(n1, n2, "FOLLOWS").unwrap();
 
         // Both edges should be to the same target
-        let out = &store.outgoing[n1.as_u64() as usize];
+        let out = store.outgoing.get(n1.as_u64() as usize).unwrap();
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].0, n2);
         assert_eq!(out[1].0, n2);
@@ -10817,15 +10951,61 @@ mod tests {
         }
 
         // Before compaction: write buffer has data
-        let buffer_non_empty: usize = store.outgoing.iter().filter(|v| !v.is_empty()).count();
+        let buffer_non_empty: usize = store.outgoing.iter().filter(|(_, v)| !v.is_empty()).count();
         assert!(buffer_non_empty > 0);
 
         store.compact_adjacency();
 
         // After compaction: write buffer should be empty
-        let buffer_non_empty: usize = store.outgoing.iter().filter(|v| !v.is_empty()).count();
+        let buffer_non_empty: usize = store.outgoing.iter().filter(|(_, v)| !v.is_empty()).count();
         assert_eq!(buffer_non_empty, 0, "Write buffer should be empty after compaction");
         assert_eq!(store.frozen_outgoing.edge_count(), 99);
+    }
+
+    /// A compacted store keeps no per-node write-buffer state: the buffer holds
+    /// entries only for nodes with buffered edges, and compaction releases it
+    /// (#2487). Before, two empty `Vec` headers per node survived compaction.
+    #[test]
+    fn test_write_buffer_is_sparse_and_released_by_compaction() {
+        let mut store = GraphStore::new();
+        let nodes: Vec<NodeId> = (0..1_000).map(|_| store.create_node("Node")).collect();
+        // Nodes without edges hold nothing in the buffer.
+        assert_eq!(store.memory_report().adjacency_write_buffer, 0);
+
+        store.create_edge(nodes[0], nodes[999], "LINK").unwrap();
+        store.create_edge(nodes[0], nodes[500], "LINK").unwrap();
+        assert_eq!(store.outgoing.iter().count(), 1);
+        assert_eq!(store.incoming.iter().count(), 2);
+        assert!(store.memory_report().adjacency_write_buffer > 0);
+
+        store.compact_adjacency();
+        assert_eq!(store.memory_report().adjacency_write_buffer, 0);
+        assert_eq!(store.outgoing.iter().count(), 0);
+        assert_eq!(store.edge_count(), 2);
+        let targets: Vec<NodeId> = store
+            .get_outgoing_edge_targets(nodes[0])
+            .into_iter()
+            .map(|(_, _, t, _)| t)
+            .collect();
+        assert_eq!(targets, vec![nodes[500], nodes[999]]);
+        assert_eq!(store.get_incoming_edges(nodes[999]).len(), 1);
+
+        // A write after compaction buffers one node's entry, not one per node.
+        let e = store.create_edge(nodes[10], nodes[20], "LINK").unwrap();
+        assert_eq!(store.outgoing.iter().count(), 1);
+        store.delete_edge(e).unwrap();
+        // Emptied lists are removed, not kept as empty headers.
+        assert_eq!(store.outgoing.iter().count(), 0);
+        assert_eq!(store.incoming.iter().count(), 0);
+        assert_eq!(store.edge_count(), 2);
+
+        // Merging keeps every live edge and leaves the buffer released.
+        store.create_edge(nodes[999], nodes[0], "BACK").unwrap();
+        store.merge_frozen_segments();
+        assert_eq!(store.memory_report().adjacency_write_buffer, 0);
+        assert_eq!(store.edge_count(), 3);
+        assert_eq!(store.get_outgoing_edges(nodes[999]).len(), 1);
+        assert_eq!(store.get_incoming_edges(nodes[0]).len(), 1);
     }
 
     #[test]

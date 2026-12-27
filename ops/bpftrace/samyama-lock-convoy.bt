@@ -1,0 +1,81 @@
+#!/usr/bin/env bpftrace
+/*
+ * samyama-lock-convoy.bt -- who waits for the store's lock, and behind whom (#2219).
+ *
+ *   sudo bpftrace -p "$(pidof samyama)" ops/bpftrace/samyama-lock-convoy.bt [threshold_ms]
+ *
+ * Every request reads or writes the graph through one tokio RwLock, taken in
+ * src/store_lock.rs and nowhere else. A long writer -- an explicit
+ * transaction holds the lock until it commits -- queues every reader behind
+ * it. A tokio task waiting on that lock parks without blocking a thread, so
+ * futex and off-CPU accounting never see the wait; these two probes do:
+ *
+ *   samyama:lock__wait_start(mode)            a task starts waiting
+ *   samyama:lock__acquired(mode, wait_ns)     it got the lock, after wait_ns
+ *
+ * mode is 0 for read, 1 for write. lock__acquired reports only while
+ * lock__wait_start is attached too (the clock is read only then), so this
+ * script attaches both. wait_ns is measured in the server, so it is right
+ * even when the task resumed on another thread.
+ *
+ * For every wait of at least threshold_ms (default 10) it prints one line:
+ *
+ *   WAIT read  1503 ms  writer_held=1504 ms  writer_tid=4711
+ *
+ *   writer_held  how long ago the most recent writer got the lock. The lock
+ *                is fair (FIFO), so a reader that waited is queued behind the
+ *                last writer to get it; writer_held >= the wait says that
+ *                writer was holding it for the whole wait.
+ *
+ * Ctrl-C prints the wait histograms and total wait by mode, and the stacks
+ * that took the write lock just before a slow wait ended: the holders of the
+ * convoy (an HTTP transaction shows as `transactions::begin_handler`). The
+ * waiters' own stacks are not printed: every wait is inside the inlined
+ * store_lock helper, and the async frames above it carry no frame pointers,
+ * so they all read alike. Rust symbols print mangled; pipe through
+ * `rustfilt` to read them.
+ */
+
+BEGIN
+{
+	@threshold_ns = ($1 > 0 ? $1 : 10) * 1000000;
+}
+
+/*
+ * Map keys are string literals, one branch per mode: a key computed with
+ * `arg0 ? "write" : "read"` comes out padded differently per branch in
+ * bpftrace 0.20, and the same mode then prints as two keys.
+ */
+usdt::samyama:lock__wait_start
+{
+	if (arg0) { @waits_started["write"] = count(); } else { @waits_started["read"] = count(); }
+}
+
+usdt::samyama:lock__acquired
+{
+	if (arg0) {
+		@wait_us["write"] = hist(arg1 / 1000);
+		@wait_total_ms["write"] = sum(arg1 / 1000000);
+	} else {
+		@wait_us["read"] = hist(arg1 / 1000);
+		@wait_total_ms["read"] = sum(arg1 / 1000000);
+	}
+	if ((int64)arg1 >= @threshold_ns) {
+		$held = @writer_ts ? (nsecs - @writer_ts) / 1000000 : 0;
+		printf("WAIT %s %d ms  writer_held=%d ms  writer_tid=%d\n",
+		       arg0 ? "write" : "read ", arg1 / 1000000, $held, @writer_tid);
+		if (@writer_ts) {
+			@convoy_holders[@writer_stack] = count();
+		}
+	}
+	if (arg0) {
+		@writer_ts = nsecs;
+		@writer_tid = tid;
+		@writer_stack = ustack(12);
+	}
+}
+
+END
+{
+	clear(@threshold_ns); clear(@writer_ts); clear(@writer_tid); clear(@writer_stack);
+}
