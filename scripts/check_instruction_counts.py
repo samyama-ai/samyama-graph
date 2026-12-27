@@ -5,6 +5,11 @@
     python3 scripts/check_instruction_counts.py              # compare
     python3 scripts/check_instruction_counts.py --update     # accept the new counts
 
+    # run-to-run variance (what CI does): measure, save, measure again, compare
+    python3 scripts/check_instruction_counts.py --save-run run1.json
+    cargo bench --bench instruction_counts -- --save-summary=json
+    python3 scripts/check_instruction_counts.py --repeat-of run1.json
+
 Reads gungraun's summary.json files under target/gungraun and compares each
 benchmark's instruction count (Callgrind `Ir`) with
 benches/instruction_counts.json. Fails when:
@@ -20,6 +25,12 @@ benches/instruction_counts.json. Fails when:
 A count that falls more than the tolerance is reported, not failed: the
 improvement is real, and lowering the baseline (--update) is what stops the
 next pull request from spending it.
+
+With --repeat-of, the counts are compared with an earlier run of the same
+build instead of the baseline, and the check fails when any benchmark moves by
+more than `run_to_run_pct` (0.2%) in either direction, or when the two runs
+did not measure the same benchmarks. A 3% gate is only as good as the noise
+under it: this is what shows the noise is below 0.2%, on every pull request.
 """
 from __future__ import annotations
 
@@ -56,11 +67,40 @@ def measured(summaries: Path) -> dict[str, int]:
     return out
 
 
+def repeat_of(first: Path, counts: dict[str, int]) -> int:
+    """Fail when a count differs from the same benchmark's in `first` by more
+    than the baseline's `run_to_run_pct`."""
+    limit = json.loads(BASELINE.read_text())["run_to_run_pct"]
+    before = json.loads(first.read_text())
+    problems = [f"{n}: measured in one run and not the other"
+                for n in sorted(set(before) ^ set(counts))]
+    worst = 0.0
+    print(f"{'benchmark':40s} {'run 1':>14s} {'run 2':>14s} {'change':>9s}")
+    for name in sorted(set(before) & set(counts)):
+        was, now = before[name], counts[name]
+        pct = (now - was) / was * 100
+        worst = max(worst, abs(pct))
+        print(f"{name:40s} {was:>14,d} {now:>14,d} {pct:>+8.3f}%")
+        if abs(pct) > limit:
+            problems.append(f"{name}: {was:,d} then {now:,d} instructions, {pct:+.3f}% "
+                            f"(run-to-run limit {limit}%)")
+    if problems:
+        print("FAIL  PERF-18 run-to-run variance:\n  " + "\n  ".join(problems))
+        return 1
+    print(f"PASS  PERF-18 run-to-run variance: {len(counts)} benchmarks, "
+          f"largest change {worst:.3f}% (limit {limit}%)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--summaries", default=os.environ.get("GUNGRAUN_HOME",
                     str(Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "gungraun")))
     ap.add_argument("--update", action="store_true")
+    ap.add_argument("--save-run", metavar="FILE",
+                    help="also write this run's counts to FILE, for a later --repeat-of")
+    ap.add_argument("--repeat-of", metavar="FILE",
+                    help="compare with the run saved in FILE instead of the baseline")
     args = ap.parse_args()
 
     counts = measured(Path(args.summaries))
@@ -70,11 +110,17 @@ def main() -> int:
     rustc = tool_version(["rustc", "--version"])
     valgrind = tool_version(["valgrind", "--version"])
 
+    if args.repeat_of:
+        return repeat_of(Path(args.repeat_of), counts)
+    if args.save_run:
+        Path(args.save_run).write_text(json.dumps(dict(sorted(counts.items())), indent=2) + "\n")
+
     if args.update:
         old = json.loads(BASELINE.read_text()) if BASELINE.exists() else {}
         BASELINE.write_text(json.dumps({
             "rustc": rustc, "valgrind": valgrind,
             "tolerance_pct": old.get("tolerance_pct", 3),
+            "run_to_run_pct": old.get("run_to_run_pct", 0.2),
             "counts": dict(sorted(counts.items())),
         }, indent=2) + "\n")
         print(f"wrote {BASELINE.relative_to(ROOT)}: {len(counts)} benchmarks, {rustc}, {valgrind}")

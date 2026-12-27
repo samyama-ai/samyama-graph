@@ -65,7 +65,7 @@ carry several values per country and year with no breakdown recorded, so the
 catalog asks for ranges and extremes rather than a single value.
 
 **Fixed in the loader, not yet in the published snapshot.** Two of these
-caveats came from `examples/common/surveillance_common.rs`, not from WHO:
+caveats came from `crates/samyama-examples/examples/common/surveillance_common.rs`, not from WHO:
 
 - **The 64 countries without a region.** They had none because
   `country_regions.json` left them out, although the GHO country list gives

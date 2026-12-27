@@ -2818,6 +2818,7 @@ fn taxonomy() -> GraphStore {
         "CREATE (root:Class {code: 'ROOT', units: 0}), (c0:Class {code: 'C0', units: 1}), \
                 (c1:Class {code: 'C1', units: 2}), (c2:Class {code: 'C2', units: 3}), \
                 (c0)-[:IS_A]->(root), (c1)-[:IS_A]->(c0), (c2)-[:IS_A]->(root), \
+                (:Other)-[:IS_A]->(c1), \
                 (:Fact {p: 10})-[:ABOUT]->(c1), (:Fact {p: 20})-[:ABOUT]->(c0), (:Fact {p: 40})-[:ABOUT]->(c2)",
     );
     run(
@@ -2842,7 +2843,7 @@ fn hierarchy_rollup_and_descendant_scan() {
         col(&b, "s")
     );
     let b = read(&s, "MATCH (d)-[:IS_A*0..]->(r:Class {code: 'C0'}) RETURN d");
-    assert_eq!(b.records.len(), 2);
+    assert_eq!(b.records.len(), 3);
 }
 
 #[test]
@@ -2861,6 +2862,23 @@ fn hierarchy_order_tests_count_and_enumerate() {
     let b = read(
         &s,
         "MATCH (d:Class), (r:Class {code: 'C0'}) WHERE subsumes(d, r) RETURN d",
+    );
+    assert_eq!(b.records.len(), 2);
+}
+
+#[test]
+fn hierarchy_nested_subtree_difference_matches_full_order_predicates() {
+    let s = taxonomy();
+    let b = read(
+        &s,
+        "MATCH (d:Class), (r:Class {code: 'ROOT'}), (x:Class {code: 'C0'}) \
+         WHERE subsumes(d, r) AND NOT subsumes(d, x) RETURN count(d) AS c",
+    );
+    assert_eq!(ints(&b, "c"), vec![2]);
+    let b = read(
+        &s,
+        "MATCH (d:Class), (r:Class {code: 'ROOT'}), (x:Class {code: 'C0'}) \
+         WHERE NOT subsumes(d, x) AND subsumes(d, r) RETURN d",
     );
     assert_eq!(b.records.len(), 2);
 }
