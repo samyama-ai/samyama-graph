@@ -12,6 +12,7 @@ run yourself:
 | LDBC SNB BI | `cargo bench --bench ldbc_bi_benchmark` |
 | FinBench | `cargo bench --bench finbench_benchmark` |
 | Graphalytics | `cargo bench --bench graphalytics_benchmark` |
+| Algorithms at 1B edges | `cargo bench --bench algorithm_scale_benchmark` ([ALGORITHM-SCALE.md](./ALGORITHM-SCALE.md)) |
 | HIER (hierarchy) | `cargo run --release --example hier_benchmark` (corpus: `benches/hier/`) |
 | Memory footprint | `cargo bench --bench memory_footprint` |
 | Cardinality accuracy | `cargo bench --bench cardinality_accuracy` |

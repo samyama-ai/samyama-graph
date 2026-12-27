@@ -267,6 +267,10 @@ landlock = "0.4.7"
 seccompiler = "0.5.0"
 libc = "0.2"
 
+# Peak memory of a benchmark run (`getrusage`).
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.8"
 criterion = "0.5"
@@ -416,6 +420,13 @@ harness = false
 
 [[bench]]
 name = "vector_distance"
+harness = false
+
+# PageRank, WCC, Louvain and sampled betweenness at 1B edges against their time
+# budgets (ALGO-07, #1685). Its pure logic is in benches/algorithm_scale_common,
+# tested by tests/algorithm_scale.rs.
+[[bench]]
+name = "algorithm_scale_benchmark"
 harness = false
 
 [[bench]]
