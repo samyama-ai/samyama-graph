@@ -14,7 +14,7 @@ use samyama_graph_algorithms::cascade::{
 use crate::graph::{EdgeId, EdgeType, GraphStore, Label, PropertyValue};
 use crate::query::ast::{Expression, YieldItem};
 
-use super::operator::{check_deadline, stopped_error, OperatorDescription, PhysicalOperator};
+use super::operator::{check_deadline, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
 
@@ -23,6 +23,8 @@ use super::{ExecutionError, ExecutionResult};
 const MAX_HORIZON_SEC: i64 = 30 * 24 * 3_600;
 /// The most horizons one call may ask for: each adds a row per affected edge.
 const MAX_HORIZONS: usize = 256;
+/// The most delay waves and result rows one `headway_knockon` call holds at a time.
+const MAX_HELD: usize = 5_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CascadeExecMode {
@@ -464,9 +466,16 @@ impl SimulateCascadeOperator {
                 )));
             }
         }
-        let preds =
-            simulate_cascade_until(&net, &self.disruptions, &self.config, &|| check_deadline().is_err())
-                .ok_or_else(stopped_error)?;
+        let preds = simulate_cascade_until(&net, &self.disruptions, &self.config, &|held| {
+            held > MAX_HELD || check_deadline().is_err()
+        });
+        let Some(preds) = preds else {
+            check_deadline()?;
+            return Err(ExecutionError::RuntimeError(format!(
+                "algo.simulateCascade: more than {MAX_HELD} delay waves and rows; ask for fewer \
+                 or shorter horizons, or fewer disruptions"
+            )));
+        };
         Ok((net, preds))
     }
 

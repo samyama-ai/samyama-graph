@@ -196,12 +196,6 @@ fn stop_reason() -> &'static str {
     }
 }
 
-/// The error for a procedure whose loop was told to stop: `Query timed out` or
-/// `Query cancelled`, as everywhere else.
-pub(crate) fn stopped_error() -> ExecutionError {
-    ExecutionError::RuntimeError(stop_reason().to_string())
-}
-
 /// The error for an algorithm the deadline or a cancel stopped: `Query timed
 /// out` (the deadline's message everywhere else) or `Query cancelled`, and how
 /// far it got, in the algorithm's own `unit`.

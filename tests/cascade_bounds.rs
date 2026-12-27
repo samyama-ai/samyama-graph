@@ -2,11 +2,11 @@
 //! simulation can reach, and when it is asked to change something (#2648).
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use samyama::graph::{EdgeId, GraphStore, NodeId, PropertyValue};
-use samyama::query::executor::MutQueryExecutor;
 use samyama::query::executor::RecordBatch;
+use samyama::query::executor::{MutQueryExecutor, QueryExecutor};
 use samyama::query::parser::parse_query;
 use samyama::query::{QueryEngine, Value};
 
@@ -130,4 +130,54 @@ fn a_disruption_on_an_id_that_is_not_there_is_an_error() {
         .expect_err("no relationship 999")
         .to_string();
     assert!(err.contains("999"), "{err}");
+}
+
+/// Twenty-four junctions, each with a short way on that has a buffer and a long way
+/// without, sized so that each of the `2^24` ways through arrives later and larger
+/// than the last. Every one of them is a wave to keep.
+fn ways_that_multiply() -> (GraphStore, String) {
+    let mut store = GraphStore::new();
+    let stations: Vec<_> = (0..25).map(|_| store.create_node("Station")).collect();
+    let mut first = None;
+    for (i, pair) in stations.windows(2).enumerate() {
+        let size = (1u64 << i) as f64;
+        for (cost, buffer) in [(1.0, size), (1.0 + size * 1e-3, 0.0)] {
+            let track = store.create_edge(pair[0], pair[1], "TRACK").unwrap();
+            for (name, value) in [("base_cost_sec", cost), ("buffer_sec", buffer)] {
+                store
+                    .set_edge_property(track, name, PropertyValue::Float(value))
+                    .unwrap();
+            }
+            first = first.or(Some(track));
+        }
+    }
+    let query = format!(
+        "CALL algo.simulateCascade([{{target: {}, kind: 'added_delay_sec', value: 67108864.0}}], \
+         {{model: 'headway_knockon', horizons_sec: [100000]}}) YIELD entity_id RETURN entity_id",
+        first.unwrap().as_u64()
+    );
+    (store, query)
+}
+
+#[test]
+fn waves_that_multiply_stop_at_the_deadline() {
+    let (store, query) = ways_that_multiply();
+    let started = Instant::now();
+    let answer = QueryExecutor::new(&store)
+        .with_deadline(started + Duration::from_millis(50))
+        .execute(&parse_query(&query).unwrap());
+    let took = started.elapsed();
+    let err = answer.expect_err("50 ms is not enough").to_string();
+    assert!(!err.contains("delay waves"), "{err}");
+    assert!(took < Duration::from_secs(1), "stopped after {took:?}");
+}
+
+#[test]
+fn waves_that_multiply_are_refused_before_they_fill_memory() {
+    let (store, query) = ways_that_multiply();
+    let err = QueryEngine::new()
+        .execute(&query, &store)
+        .expect_err("more waves than one call may hold")
+        .to_string();
+    assert!(err.contains("delay waves"), "{err}");
 }

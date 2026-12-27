@@ -9,14 +9,15 @@
 //!    junction spillback throttling once `Q_e >= Q_e^max`.
 //! 2. **`HeadwayKnockon` (`headway_knockon`):** Metro & rail block-occupancy knock-on delay
 //!    propagation `Delta t_v = max(0, Delta t_u - buffer_uv)` with
-//!    physical wave-arrival `onset_sec` and post-clearing recovery. One disruption delays an
-//!    edge once: a wave that comes back round a loop is not added again.
+//!    physical wave-arrival `onset_sec` and post-clearing recovery. An edge reports the largest
+//!    delay among the waves that have reached it by the horizon, by any way and from any
+//!    disruption; they are not added up. Bunching at platforms is not modelled.
 //! 3. **`ThresholdLoadRedistribution` (`threshold_load_redistribution`):** Overload tripping
 //!    and capacity-weighted flow redistribution across surviving parallel/adjacent corridors
 //!    with exact flow/shed conservation.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 
 /// Physics regime used by [`simulate_cascade`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,11 +171,14 @@ pub struct CascadePrediction {
     pub utilization_pct: f64,
     pub queue_len: f64,
     pub state: CascadeState,
-    /// Seconds from `t = 0` when congestion/knock-on first reached this entity.
+    /// Seconds from `t = 0` when congestion/knock-on first reached this entity. For
+    /// `HeadwayKnockon`, when the delay reported here did.
     pub onset_sec: f64,
     /// Estimated vehicles / trains / shipments / passengers impacted up to `horizon_sec`.
     pub affected_agents: f64,
     /// Supporting causal path of entity IDs from root disruption to this entity (`ALGO-15`).
+    /// At most [`MAX_CAUSAL_PATH`]: a longer one keeps the disruption and the edges nearest to
+    /// this entity, and leaves out those in between.
     pub causal_path: Vec<u64>,
 }
 
@@ -317,34 +321,45 @@ impl CascadeNetwork {
     }
 }
 
-/// Reconstruct the causal chain of entity IDs leading to edge `eidx`.
+/// The most ids in [`CascadePrediction::causal_path`].
+pub const MAX_CAUSAL_PATH: usize = 65;
+
+/// The ids from the disruption to `last`, following `parent`. `root` is the entity the
+/// disruption named, which for a node is not the edge the chain starts on.
+fn causal_path(
+    last: usize,
+    root: Option<u64>,
+    parent: impl Fn(usize) -> Option<usize>,
+    edge_id: impl Fn(usize) -> u64,
+) -> Vec<u64> {
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = Some(last);
+    while let Some(step) = cur {
+        chain.push(edge_id(step));
+        cur = parent(step);
+        if chain.len() == MAX_CAUSAL_PATH {
+            break;
+        }
+    }
+    if let Some(root) = root {
+        if cur.is_some() || chain.last() != Some(&root) {
+            chain.truncate(MAX_CAUSAL_PATH - 1);
+            chain.push(root);
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+/// [`causal_path`] where each edge has one parent, and `root_entity` was copied from the parent
+/// when that was set.
 fn reconstruct_edge_causal_path(
     net: &CascadeNetwork,
     parent_edge: &[Option<usize>],
     root_entity: &[Option<u64>],
     eidx: usize,
 ) -> Vec<u64> {
-    let mut chain = Vec::with_capacity(8);
-    let mut cur = Some(eidx);
-    let mut guard = 0usize;
-    while let Some(c) = cur {
-        let eid = net.edge_ids[c];
-        if chain.contains(&eid) || guard > 64 {
-            break;
-        }
-        chain.push(eid);
-        if parent_edge[c].is_none() {
-            if let Some(root_id) = root_entity[c] {
-                if root_id != eid {
-                    chain.push(root_id);
-                }
-            }
-        }
-        cur = parent_edge[c];
-        guard += 1;
-    }
-    chain.reverse();
-    chain
+    causal_path(eidx, root_entity[eidx], |e| parent_edge[e], |e| net.edge_ids[e])
 }
 
 #[derive(Clone, Copy)]
@@ -422,16 +437,17 @@ pub fn simulate_cascade(
     disruptions: &[CascadeDisruption],
     config: &CascadeConfig,
 ) -> Vec<CascadePrediction> {
-    simulate_cascade_until(net, disruptions, config, &|| false).unwrap_or_default()
+    simulate_cascade_until(net, disruptions, config, &|_| false).unwrap_or_default()
 }
 
 /// [`simulate_cascade`], asking `should_stop` as it goes and returning `None`
-/// once it says yes.
+/// once it says yes. `should_stop` is told how many delay waves and rows are held, which
+/// only `HeadwayKnockon` can run up; the other models say 0.
 pub fn simulate_cascade_until(
     net: &CascadeNetwork,
     disruptions: &[CascadeDisruption],
     config: &CascadeConfig,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &dyn Fn(usize) -> bool,
 ) -> Option<Vec<CascadePrediction>> {
     let m = net.edge_ids.len();
     if m == 0 {
@@ -463,7 +479,7 @@ fn simulate_bpr_spillback(
     disruptions: &[CascadeDisruption],
     config: &CascadeConfig,
     horizons: &[u64],
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &dyn Fn(usize) -> bool,
 ) -> Option<Vec<CascadePrediction>> {
     let m = net.edge_ids.len();
     let n = net.node_ids.len();
@@ -507,7 +523,7 @@ fn simulate_bpr_spillback(
     let mut t = 0.0_f64;
 
     while t < max_h - 1e-9 && h_idx < horizons.len() {
-        if should_stop() {
+        if should_stop(0) {
             return None;
         }
         let next_h = horizons[h_idx] as f64;
@@ -556,6 +572,7 @@ fn simulate_bpr_spillback(
                         if onset_sec[up_e].is_none() {
                             onset_sec[up_e] = Some(t);
                             parent_edge[up_e] = Some(eidx);
+                            root_entity[up_e] = root_entity[eidx];
                         }
                     }
                 }
@@ -565,7 +582,7 @@ fn simulate_bpr_spillback(
 
         // 3. Advance queue conservation & BPR travel delay on all active edges.
         for (done, &eidx) in active_list.iter().enumerate() {
-            if done % STOP_CHECK_EVERY == STOP_CHECK_EVERY - 1 && should_stop() {
+            if done % STOP_CHECK_EVERY == STOP_CHECK_EVERY - 1 && should_stop(0) {
                 return None;
             }
             let mut cap_mult = 1.0_f64;
@@ -591,6 +608,7 @@ fn simulate_bpr_spillback(
             if downstream_theta < 1.0 && onset_sec[eidx].is_none() {
                 onset_sec[eidx] = Some(t);
                 parent_edge[eidx] = node_blocker_edge[v];
+                root_entity[eidx] = node_blocker_edge[v].and_then(|b| root_entity[b]);
             }
 
             let eff_cap_sec = net.cap_per_sec[eidx] * cap_mult * downstream_theta;
@@ -670,140 +688,209 @@ fn simulate_bpr_spillback(
     Some(results)
 }
 
-/// What one disruption's delay wave did to one edge.
-#[derive(Clone, Copy)]
-struct WaveHit {
-    delay: f64,
-    arrival_sec: f64,
-    end_sec: f64,
+/// One way a disruption's delay reaches one edge.
+struct Wave {
+    edge: usize,
+    /// The wave it came from, in the same list; `None` on a disrupted edge.
     parent: Option<usize>,
+    /// The entity the disruption named.
+    root: u64,
+    arrival_sec: f64,
+    delay: f64,
+    /// When the delay starts to recover.
+    end_sec: f64,
 }
 
-/// Follow one disruption's delay downstream until the buffers absorb it or
+impl Wave {
+    /// The delay left at `at_sec`: 10 seconds of it are recovered every minute after `end_sec`.
+    fn delay_at(&self, at_sec: f64) -> f64 {
+        if at_sec <= self.end_sec {
+            self.delay
+        } else {
+            (self.delay - (at_sec - self.end_sec) * (10.0 / 60.0)).max(0.0)
+        }
+    }
+}
+
+/// Queue order for [`knockon_waves`]: earliest arrival first, then the larger delay, then the
+/// later end. `f64::to_bits` orders non-negative floats as the numbers do. The last two fields
+/// are the edge and the parent wave (`usize::MAX` for none).
+type QueuedWave = (Reverse<u64>, u64, u64, Reverse<usize>, Reverse<usize>);
+
+/// Follow every disruption's delay downstream until the buffers absorb it or
 /// `last_horizon` is reached.
 ///
-/// Edges are settled in the order the wave first reaches them, and an edge takes the
-/// delay of that first arrival, the larger one if two arrive together. A longer way
-/// round arrives later and brings nothing more, and a wave returning round a loop -- the two directions of one track are a loop --
-/// finds the edge settled and stops. Letting it add its delay again multiplied
-/// the delay on every lap.
-fn knockon_wave(
+/// An edge keeps, for each disruption, every wave that brings more delay than all the waves
+/// before it: one that arrives later by a way with smaller buffers raises the delay from
+/// then on, and one that brings no more changes nothing. Delay only shrinks on the way, so a
+/// wave coming back round a loop is always of the second kind and ends there.
+///
+/// Cost: `O(W * d * log(W * d))` for `W` waves kept and `d` edges leaving a node. `W` is about
+/// the number of edges reached when ways differ little, but has no useful bound in general: a
+/// row of `k` junctions with two ways each can bring `2^k` waves, each later and larger than
+/// the last. `should_stop` is therefore told how many waves are held, at least once in every
+/// [`STOP_CHECK_EVERY`] edges looked at, so a caller can limit memory as well as time.
+fn knockon_waves(
     net: &CascadeNetwork,
-    disruption: &CascadeDisruption,
+    disruptions: &[CascadeDisruption],
     last_horizon: f64,
-    should_stop: &dyn Fn() -> bool,
-) -> Option<HashMap<usize, WaveHit>> {
-    let mut hits: HashMap<usize, WaveHit> = HashMap::new();
-    // `f64::to_bits` orders non-negative floats as the numbers do.
-    let mut queue: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
-    for rd in expand_disruptions(net, std::slice::from_ref(disruption)) {
-        let delay = match rd.kind {
-            DisruptionKind::AddedDelaySec => rd.value.max(0.0),
-            DisruptionKind::Closed => 1_800.0,
-            DisruptionKind::CapacityFactor => (1.0 - rd.value.clamp(0.0, 1.0)) * 900.0,
-        };
-        if delay > 0.0 {
-            hits.insert(
-                rd.edge_idx,
-                WaveHit { delay, arrival_sec: rd.start_sec, end_sec: rd.end_sec, parent: None },
-            );
-            queue.push(Reverse((rd.start_sec.to_bits(), rd.edge_idx)));
-        }
-    }
-    let primary: HashSet<usize> = hits.keys().copied().collect();
-    let mut settled: HashSet<usize> = HashSet::new();
+    should_stop: &dyn Fn(usize) -> bool,
+) -> Option<Vec<Wave>> {
+    let m = net.edge_ids.len();
+    let mut waves: Vec<Wave> = Vec::new();
+    let mut looked_at = 0usize;
+    // Per edge, for the disruption at hand: the largest delay kept so far, and the
+    // arrival, delay and end of the largest one queued.
+    let mut kept = vec![0.0_f64; m];
+    let mut queued = vec![(f64::INFINITY, 0.0_f64, 0.0_f64); m];
+    let mut touched: Vec<usize> = Vec::new();
 
-    while let Some(Reverse((_, u_edge))) = queue.pop() {
-        if !settled.insert(u_edge) {
-            continue;
+    for disruption in disruptions {
+        for edge in touched.drain(..) {
+            kept[edge] = 0.0;
+            queued[edge] = (f64::INFINITY, 0.0, 0.0);
         }
-        if settled.len().is_multiple_of(STOP_CHECK_EVERY) && should_stop() {
-            return None;
+        let mut queue: BinaryHeap<QueuedWave> = BinaryHeap::new();
+        for rd in expand_disruptions(net, std::slice::from_ref(disruption)) {
+            let delay = match rd.kind {
+                DisruptionKind::AddedDelaySec => rd.value.max(0.0),
+                DisruptionKind::Closed => 1_800.0,
+                DisruptionKind::CapacityFactor => (1.0 - rd.value.clamp(0.0, 1.0)) * 900.0,
+            };
+            if delay > 0.5 && rd.start_sec <= last_horizon {
+                touched.push(rd.edge_idx);
+                queue.push((
+                    Reverse(rd.start_sec.to_bits()),
+                    delay.to_bits(),
+                    rd.end_sec.to_bits(),
+                    Reverse(rd.edge_idx),
+                    Reverse(usize::MAX),
+                ));
+            }
         }
-        let from = hits[&u_edge];
-        let arrives = from.arrival_sec + net.base_cost_sec[u_edge];
-        if arrives > last_horizon {
-            continue;
-        }
-        for &next_e in net.outgoing_edges(net.edge_target[u_edge]) {
-            if settled.contains(&next_e) || primary.contains(&next_e) {
+
+        while let Some((Reverse(arrival), delay, end, Reverse(edge), Reverse(parent))) = queue.pop() {
+            looked_at += 1;
+            if looked_at.is_multiple_of(STOP_CHECK_EVERY) && should_stop(waves.len() + queue.len()) {
+                return None;
+            }
+            let (arrival_sec, delay, end_sec) =
+                (f64::from_bits(arrival), f64::from_bits(delay), f64::from_bits(end));
+            if delay <= kept[edge] {
                 continue;
             }
-            let delay = from.delay - net.headway_buffer_sec[next_e];
-            if delay <= 0.5 {
-                continue;
-            }
-            let hit = hits.entry(next_e).or_insert(WaveHit {
-                delay: 0.0,
-                arrival_sec: f64::INFINITY,
-                end_sec: f64::INFINITY,
-                parent: None,
+            kept[edge] = delay;
+            let this = waves.len();
+            let parent = (parent != usize::MAX).then_some(parent);
+            waves.push(Wave {
+                edge,
+                parent,
+                root: disruption.target_id,
+                arrival_sec,
+                delay,
+                end_sec,
             });
-            let sooner = arrives < hit.arrival_sec;
-            if sooner || (arrives == hit.arrival_sec && delay > hit.delay) {
-                *hit = WaveHit {
-                    delay,
-                    arrival_sec: arrives,
-                    end_sec: from.end_sec + delay,
-                    parent: Some(u_edge),
-                };
+
+            let arrives = arrival_sec + net.base_cost_sec[edge];
+            if arrives > last_horizon {
+                continue;
             }
-            if sooner {
-                queue.push(Reverse((arrives.to_bits(), next_e)));
+            for &next in net.outgoing_edges(net.edge_target[edge]) {
+                looked_at += 1;
+                if looked_at.is_multiple_of(STOP_CHECK_EVERY)
+                    && should_stop(waves.len() + queue.len())
+                {
+                    return None;
+                }
+                let next_delay = delay - net.headway_buffer_sec[next];
+                if next_delay <= 0.5 || next_delay <= kept[next] {
+                    continue;
+                }
+                let next_end = end_sec + next_delay;
+                let (q_arrival, q_delay, q_end) = queued[next];
+                if q_arrival <= arrives
+                    && q_delay >= next_delay
+                    && (q_arrival < arrives || q_delay > next_delay || q_end >= next_end)
+                {
+                    continue;
+                }
+                if next_delay >= q_delay {
+                    queued[next] = (arrives, next_delay, next_end);
+                }
+                if q_arrival.is_infinite() {
+                    touched.push(next);
+                }
+                queue.push((
+                    Reverse(arrives.to_bits()),
+                    next_delay.to_bits(),
+                    next_end.to_bits(),
+                    Reverse(next),
+                    Reverse(this),
+                ));
             }
         }
     }
-    Some(hits)
+    Some(waves)
 }
 
+/// Report, at each horizon, the wave with the most delay left on each edge among those that
+/// have arrived by then, whichever disruption it is from; of equal ones the earliest.
 fn simulate_headway_knockon(
     net: &CascadeNetwork,
     disruptions: &[CascadeDisruption],
     config: &CascadeConfig,
     horizons: &[u64],
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &dyn Fn(usize) -> bool,
 ) -> Option<Vec<CascadePrediction>> {
     let m = net.edge_ids.len();
     let last_horizon = horizons.last().copied().unwrap_or(3_600) as f64;
+    let waves = knockon_waves(net, disruptions, last_horizon, should_stop)?;
 
-    // The worst delay any one disruption causes on each edge, and when and how it got there.
-    let mut best_delay = vec![0.0_f64; m];
-    let mut arrival_sec = vec![f64::INFINITY; m];
-    let mut parent_edge: Vec<Option<usize>> = vec![None; m];
-    let mut root_entity: Vec<Option<u64>> = vec![None; m];
-    let mut active_end_sec = vec![f64::INFINITY; m];
-
-    for disruption in disruptions {
-        let wave = knockon_wave(net, disruption, last_horizon, should_stop)?;
-        for (edge, hit) in wave {
-            if hit.delay > best_delay[edge] {
-                best_delay[edge] = hit.delay;
-                arrival_sec[edge] = hit.arrival_sec;
-                parent_edge[edge] = hit.parent;
-                root_entity[edge] = Some(disruption.target_id);
-                active_end_sec[edge] = hit.end_sec;
-            }
-        }
+    // Waves by edge: those of `edge` are `by_edge[offsets[edge]..offsets[edge + 1]]`.
+    let mut offsets = vec![0usize; m + 1];
+    for w in &waves {
+        offsets[w.edge + 1] += 1;
+    }
+    for e in 0..m {
+        offsets[e + 1] += offsets[e];
+    }
+    let mut by_edge = vec![0usize; waves.len()];
+    let mut next_slot = offsets.clone();
+    for (i, w) in waves.iter().enumerate() {
+        by_edge[next_slot[w.edge]] = i;
+        next_slot[w.edge] += 1;
     }
 
-    let impacted: Vec<usize> = (0..m).filter(|&e| best_delay[e] > 0.5).collect();
     let mut results = Vec::new();
-
+    let mut looked_at = 0usize;
     for &h in horizons {
         let hf = h as f64;
-        let iter_indices: Box<dyn Iterator<Item = usize>> = if config.include_normal {
-            Box::new(0..m)
-        } else {
-            Box::new(impacted.iter().copied())
-        };
-
-        for (done, eidx) in iter_indices.enumerate() {
-            if done % STOP_CHECK_EVERY == STOP_CHECK_EVERY - 1 && should_stop() {
+        for eidx in 0..m {
+            looked_at += 1;
+            if looked_at.is_multiple_of(STOP_CHECK_EVERY) && should_stop(waves.len() + results.len()) {
                 return None;
+            }
+            let mut worst: Option<(usize, f64)> = None;
+            for &i in &by_edge[offsets[eidx]..offsets[eidx + 1]] {
+                looked_at += 1;
+                if looked_at.is_multiple_of(STOP_CHECK_EVERY)
+                    && should_stop(waves.len() + results.len())
+                {
+                    return None;
+                }
+                if waves[i].arrival_sec > hf {
+                    continue;
+                }
+                let left = waves[i].delay_at(hf);
+                if worst.is_none_or(|(w, most)| {
+                    left > most || (left == most && waves[i].arrival_sec < waves[w].arrival_sec)
+                }) {
+                    worst = Some((i, left));
+                }
             }
             let base_util_pct =
                 ((net.flow_per_sec[eidx] / net.cap_per_sec[eidx].max(1e-9)) * 100.0).min(999.9);
-            if arrival_sec[eidx] > hf || best_delay[eidx] <= 0.5 {
+            let Some((wave, cur_delay)) = worst else {
                 if config.include_normal {
                     results.push(CascadePrediction {
                         entity_id: net.edge_ids[eidx],
@@ -819,18 +906,11 @@ fn simulate_headway_knockon(
                     });
                 }
                 continue;
-            }
-            // Post-disruption recovery at buffer dissipation rate (10s of delay recovered per minute).
-            let cur_delay = if hf <= active_end_sec[eidx] {
-                best_delay[eidx]
-            } else {
-                let elapsed_after = hf - active_end_sec[eidx];
-                (best_delay[eidx] - elapsed_after * (10.0 / 60.0)).max(0.0)
             };
             if cur_delay <= 0.5 && !config.include_normal {
                 continue;
             }
-            let active_dur = (hf - arrival_sec[eidx]).max(0.0);
+            let onset_sec = waves[wave].arrival_sec;
             let q_trains = cur_delay * net.flow_per_sec[eidx];
             let st = if q_trains >= net.storage_limit[eidx] || cur_delay >= 900.0 {
                 CascadeState::SpillbackBlocked
@@ -847,13 +927,13 @@ fn simulate_headway_knockon(
                 utilization_pct: (base_util_pct * (1.0 + cur_delay / 600.0)).min(999.9),
                 queue_len: q_trains,
                 state: st,
-                onset_sec: arrival_sec[eidx],
-                affected_agents: net.flow_per_sec[eidx] * active_dur,
-                causal_path: reconstruct_edge_causal_path(
-                    net,
-                    &parent_edge,
-                    &root_entity,
-                    eidx,
+                onset_sec,
+                affected_agents: net.flow_per_sec[eidx] * (hf - onset_sec).max(0.0),
+                causal_path: causal_path(
+                    wave,
+                    Some(waves[wave].root),
+                    |w| waves[w].parent,
+                    |w| net.edge_ids[waves[w].edge],
                 ),
             });
         }
@@ -867,7 +947,7 @@ fn simulate_threshold_redistribution(
     disruptions: &[CascadeDisruption],
     config: &CascadeConfig,
     horizons: &[u64],
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &dyn Fn(usize) -> bool,
 ) -> Option<Vec<CascadePrediction>> {
     let m = net.edge_ids.len();
     let resolved = expand_disruptions(net, disruptions);
@@ -914,7 +994,7 @@ fn simulate_threshold_redistribution(
             if wave_time > hf {
                 break;
             }
-            if should_stop() {
+            if should_stop(0) {
                 return None;
             }
             let mut any_new_trip = false;
@@ -953,6 +1033,8 @@ fn simulate_threshold_redistribution(
                         if onset[sib].is_none() {
                             onset[sib] = Some((wave_time + 30.0).min(hf));
                             parent_edge[sib] = Some(eidx);
+                            // An edge overloaded from the start has no disruption above it.
+                            root_entity[sib] = root_entity[eidx].or(Some(net.edge_ids[eidx]));
                         }
                     }
                     any_new_trip = true;
@@ -1129,7 +1211,7 @@ mod tests {
                 horizons_sec: vec![2_592_000],
                 ..Default::default()
             };
-            assert_eq!(simulate_cascade_until(&net, &cut, &config, &|| true), None, "{model:?}");
+            assert_eq!(simulate_cascade_until(&net, &cut, &config, &|_| true), None, "{model:?}");
         }
     }
 
@@ -1205,6 +1287,48 @@ mod tests {
             let expected = 600.0 - 10.0 * (p.entity_id - 1) as f64;
             assert!((p.predicted_delay_sec - expected).abs() < 1e-9, "{p:?}");
         }
+    }
+
+    /// Every junction offers a short way with a buffer and a long way without, sized so that
+    /// each of the `2^30` ways through arrives later and larger than the last.
+    #[test]
+    fn waves_that_multiply_are_reported_to_the_caller_as_they_do() {
+        let ways = |i: u64| [(1.0, (1u64 << i) as f64), (1.0 + (1u64 << i) as f64, 0.0)];
+        let specs: Vec<_> = (0..30u64)
+            .flat_map(|i| ways(i).map(|way| (i, way)))
+            .zip(1..)
+            .map(|((i, (base_cost_sec, headway_buffer_sec)), edge_id)| CascadeEdgeSpec {
+                edge_id,
+                source_node_id: i,
+                target_node_id: i + 1,
+                base_cost_sec,
+                capacity_per_hr: 1800.0,
+                flow_per_hr: 900.0,
+                storage_limit: 100.0,
+                headway_buffer_sec,
+            })
+            .collect();
+        let late = [CascadeDisruption {
+            target_id: 2,
+            target_kind: CascadeEntityKind::Edge,
+            kind: DisruptionKind::AddedDelaySec,
+            value: (1u64 << 32) as f64,
+            start_ms: 0,
+            duration_ms: 0,
+        }];
+        let config = CascadeConfig {
+            model: CascadeModel::HeadwayKnockon,
+            horizons_sec: vec![1 << 40],
+            ..Default::default()
+        };
+        let most = std::cell::Cell::new(0);
+        let out = simulate_cascade_until(&CascadeNetwork::from_edges(&[], &specs), &late, &config, &|held| {
+            most.set(held);
+            held > 100_000
+        });
+        assert_eq!(out, None);
+        // One wave looked at queues at most two, so it cannot have run far past the limit.
+        assert!(most.get() < 100_000 + 2 * STOP_CHECK_EVERY, "{}", most.get());
     }
 
     #[test]
