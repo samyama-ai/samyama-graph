@@ -495,20 +495,10 @@ impl RemoteClient {
             "signals": signals,
             "kinematics": kinematics,
         });
-        let key = self.idempotency_keys.then(new_idempotency_key);
-        let replay = if key.is_some() {
-            Replay::Safe
-        } else {
-            Replay::Unsafe
-        };
+        // The server keeps no idempotency record for this route, so sending a
+        // batch again would store its samples twice.
         let response = self
-            .send_with_retry(replay, || {
-                let req = self.http_client.post(&url).json(&body);
-                match &key {
-                    Some(k) => req.header(IDEMPOTENCY_KEY, k),
-                    None => req,
-                }
-            })
+            .send_with_retry(Replay::Unsafe, || self.http_client.post(&url).json(&body))
             .await?;
         let status = response.status();
         if status.is_success() {

@@ -300,6 +300,7 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
         let _e = g.create_edge(a, b, "SEA_LANE").unwrap();
         a
     };
+    let vessel = store.write().await.create_node_with_labels([Label::new("Vessel")]).as_u64();
 
     // 1. RESP `GRAPH.SIGNAL.ADD` for NODE scalar ticks and KINEMATIC ticks.
     let handler = CommandHandler::new(None);
@@ -328,7 +329,7 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
                 bulk("GRAPH.SIGNAL.ADD"),
                 bulk("default"),
                 bulk("KINEMATIC"),
-                bulk("9001"),
+                bulk(&vessel.to_string()),
                 bulk("1"),
                 bulk("0.25"),
                 bulk("19.5"),
@@ -341,14 +342,14 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
         .await;
     assert_eq!(kreply, RespValue::Integer(1));
 
-    // 2. HTTP `POST /api/signals/ingest` with NDJSON coalescing repeated updates on vessel 9001.
+    // 2. HTTP `POST /api/signals/ingest` with NDJSON coalescing repeated updates on the vessel.
     let app = HttpServer::new(Arc::clone(&store), 0).router();
     let seq_before = store.read().await.signals.current_sequence();
 
     let ndjson_payload = [
         r#"{"entity_type":"node","entity_id":1,"channel":"temperature_c","timestamp_ms":1700000003000,"value":-17.9}"#,
-        r#"{"entity_id":9001,"carrier_edge_id":1,"progress_alpha":0.40,"velocity":20.0,"heading_deg":271.0,"updated_at_ms":1700000003000}"#,
-        r#"{"entity_id":9001,"carrier_edge_id":1,"progress_alpha":0.55,"velocity":20.5,"heading_deg":272.0,"updated_at_ms":1700000004000}"#,
+        &format!(r#"{{"entity_id":{vessel},"carrier_edge_id":1,"progress_alpha":0.40,"velocity":20.0,"heading_deg":271.0,"updated_at_ms":1700000003000}}"#),
+        &format!(r#"{{"entity_id":{vessel},"carrier_edge_id":1,"progress_alpha":0.55,"velocity":20.5,"heading_deg":272.0,"updated_at_ms":1700000004000}}"#),
     ]
     .join("\n");
 
@@ -370,7 +371,7 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
     assert_eq!(report["ingested_signals"], 1);
     assert_eq!(report["ingested_kinematics"], 2);
 
-    // 3. HTTP `GET /api/signals/delta?since_seq=<seq_before>` coalesces vessel 9001 to 1 latest entry.
+    // 3. HTTP `GET /api/signals/delta?since_seq=<seq_before>` coalesces the vessel to 1 latest entry.
     let dresp = app
         .clone()
         .oneshot(
@@ -388,7 +389,7 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
     assert_eq!(delta["signals"].as_array().unwrap().len(), 1);
     assert_eq!(delta["kinematics"].as_array().unwrap().len(), 1);
     let k0 = &delta["kinematics"][0];
-    assert_eq!(k0["entity_id"], 9001);
+    assert_eq!(k0["entity_id"], vessel);
     assert!((k0["progress_alpha"].as_f64().unwrap() - 0.55).abs() < 1e-5);
 
     // 4. Sampled NDJSON checkpoint export & restore into a fresh SignalOverlayStore.
@@ -405,7 +406,7 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
         SignalScalar::Float(-17.9)
     );
     assert!(
-        (restored.kinematic_state(9001).unwrap().progress_alpha - 0.55).abs() < 1e-5
+        (restored.kinematic_state(vessel).unwrap().progress_alpha - 0.55).abs() < 1e-5
     );
 
     // 5. RBAC enforcement: Read-only credential rejected on `/api/signals/ingest`, allowed on `/api/signals/delta`.
@@ -452,4 +453,233 @@ async fn http_ndjson_json_delta_coalescing_resp_and_checkpoint_roundtrip() {
         .await
         .unwrap();
     assert_eq!(allowed.status(), StatusCode::OK);
+}
+
+const CH: &str = "speed";
+
+fn tick(id: u64, ts: i64, v: f64) -> SignalTickInput {
+    SignalTickInput {
+        entity_type: "node".to_string(),
+        entity_id: id,
+        channel: CH.to_string(),
+        timestamp_ms: ts,
+        value: SignalScalar::Float(v),
+    }
+}
+
+async fn post(app: &axum::Router, content_type: &str, body: String) -> (StatusCode, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/signals/ingest")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// The latest sample is the one with the greatest timestamp, in whatever order
+/// the samples came and after the ring has dropped its oldest slots.
+#[test]
+fn the_latest_sample_is_the_one_with_the_greatest_timestamp() {
+    let n = SignalEntity::Node(samyama::graph::NodeId::new(1));
+    let last = |s: &SignalOverlayStore| s.last_sample(n, CH).unwrap().timestamp_ms;
+    let store = SignalOverlayStore::with_ring_capacity(4);
+    for ts in [100, 50, 60] {
+        store.record_signal(n, CH, ts, SignalScalar::Integer(ts)).unwrap();
+    }
+    assert_eq!(last(&store), 100, "50, 60 arrived late and are rising");
+    // 100 leaves the ring of four with the next two pushes.
+    store.record_signal(n, CH, 70, SignalScalar::Integer(70)).unwrap();
+    assert_eq!(last(&store), 100);
+    store.record_signal(n, CH, 65, SignalScalar::Integer(65)).unwrap();
+    assert_eq!(last(&store), 70);
+
+    // A position fix that arrives late does not move the entity back.
+    let e = samyama::graph::EdgeId::new(1);
+    store.update_kinematic(9, e, 0.8, 1.0, 0.0, 2_000).unwrap();
+    store.update_kinematic(9, e, 0.2, 1.0, 0.0, 1_000).unwrap();
+    assert_eq!(store.kinematic_state(9).unwrap().updated_at_ms, 2_000);
+}
+
+/// A poller that asks from the last `to_sequence` it was given misses nothing,
+/// however the writers interleave.
+#[test]
+fn polling_deltas_under_concurrent_writers_loses_no_value() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const WRITERS: u64 = 8;
+    const PER_WRITER: i64 = 20_000;
+    let store = SignalOverlayStore::new();
+    let done = AtomicBool::new(false);
+    let mut seen: HashMap<u64, i64> = HashMap::new();
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let store = &store;
+                scope.spawn(move || {
+                    // A new entity every tick: a tick missed once is missed for good.
+                    for i in 0..PER_WRITER {
+                        let id = w * PER_WRITER as u64 + i as u64;
+                        store.ingest_batch(&[tick(id, i, i as f64)], &[]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let (store, done, seen) = (&store, &done, &mut seen);
+        let poller = scope.spawn(move || {
+            let mut since = 0;
+            loop {
+                let last = done.load(Ordering::Acquire);
+                let frame = store.drain_delta_frame(since);
+                since = frame.to_sequence;
+                for d in frame.signals {
+                    seen.insert(d.entity_id, d.timestamp_ms);
+                }
+                if last {
+                    break;
+                }
+            }
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        poller.join().unwrap();
+    });
+    assert_eq!(seen.len() as i64, WRITERS as i64 * PER_WRITER, "ticks were never delivered");
+}
+
+/// Ids are reused, so what a deleted node or relationship recorded must go
+/// with it, and must come back with it on ROLLBACK.
+#[test]
+fn a_reused_id_does_not_answer_for_the_entity_deleted_before_it() {
+    let mut g = GraphStore::new();
+    let a = g.create_node_with_labels([Label::new("S")]);
+    let b = g.create_node_with_labels([Label::new("S")]);
+    let bus = g.create_node_with_labels([Label::new("Bus")]);
+    let e = g.create_edge(a, b, "R").unwrap();
+    let flow = SignalEntity::Edge(e);
+    g.signals.record_signal(flow, CH, 1, SignalScalar::Integer(1)).unwrap();
+    g.signals.record_signal(SignalEntity::Node(bus), CH, 1, SignalScalar::Integer(7)).unwrap();
+    g.signals.update_kinematic(bus.as_u64(), e, 0.5, 1.0, 0.0, 1).unwrap();
+
+    g.begin_session_transaction().unwrap();
+    g.delete_edge(e).unwrap();
+    g.delete_node("default", bus).unwrap();
+    g.rollback_session_transaction().unwrap();
+    assert!(g.signals.last_sample(flow, CH).is_some(), "ROLLBACK lost a series");
+    assert!(g.signals.kinematic_state(bus.as_u64()).is_some(), "ROLLBACK lost a position");
+
+    g.delete_edge(e).unwrap();
+    assert!(g.signals.kinematic_state(bus.as_u64()).is_none(), "on a deleted relationship");
+    let e2 = g.create_edge(b, a, "R").unwrap();
+    assert_eq!(e2, e, "the test needs the id reused");
+    assert!(g.signals.last_sample(SignalEntity::Edge(e2), CH).is_none());
+
+    g.delete_node("default", bus).unwrap();
+    let next = g.create_node_with_labels([Label::new("Bus")]);
+    assert_eq!(next, bus, "the test needs the id reused");
+    assert!(g.signals.last_sample(SignalEntity::Node(next), CH).is_none());
+
+    g.signals.record_signal(SignalEntity::Node(a), CH, 1, SignalScalar::Integer(1)).unwrap();
+    let before = g.signals.current_sequence();
+    g.clear();
+    let first = g.create_node_with_labels([Label::new("S")]);
+    assert_eq!(first, a);
+    assert!(g.signals.last_sample(SignalEntity::Node(first), CH).is_none(), "clear() kept it");
+    assert!(g.signals.current_sequence() >= before, "a poller's position went backwards");
+}
+
+/// The result cache keys on the data epoch, which a tick does not move.
+#[test]
+fn a_cached_answer_is_not_served_after_a_new_tick() {
+    let mut g = GraphStore::new();
+    let n = g.create_node_with_labels([Label::new("S")]);
+    let engine = QueryEngine::new();
+    let q = "MATCH (s:S) RETURN signal.last(s, 'speed') AS v";
+    let plain = "MATCH (s:S) RETURN id(s) AS v";
+    let read = |g: &GraphStore| {
+        let (batch, _) = engine.execute_cached(q, g).unwrap();
+        batch.records[0].get("v").cloned()
+    };
+    let float = |v: f64| Some(Value::Property(PropertyValue::Float(v)));
+    g.signals.record_signal(SignalEntity::Node(n), CH, 1, SignalScalar::Float(1.0)).unwrap();
+    assert_eq!(read(&g), float(1.0));
+    engine.execute_cached(plain, &g).unwrap();
+    g.signals.record_signal(SignalEntity::Node(n), CH, 2, SignalScalar::Float(2.0)).unwrap();
+    assert_eq!(read(&g), float(2.0), "the cache answered from before the tick");
+    assert!(engine.execute_cached(plain, &g).unwrap().1, "a query that reads no signal lost its entry");
+}
+
+/// Both request forms apply the same limits, and a tick for something that is
+/// not in the graph is 404 and stores nothing.
+#[tokio::test]
+async fn both_ingest_forms_apply_the_same_checks() {
+    let mut g = GraphStore::new();
+    let a = g.create_node_with_labels([Label::new("S")]).as_u64();
+    let store = Arc::new(RwLock::new(g));
+    let app = HttpServer::new(Arc::clone(&store), 0).router();
+    let line = |id: u64, ch: &str, v: &str| {
+        format!(r#"{{"entity_id":{id},"channel":"{ch}","timestamp_ms":1,"value":{v}}}"#)
+    };
+    let kin = |id: u64| {
+        format!(r#"{{"entity_id":{id},"carrier_edge_id":77,"progress_alpha":0.5,"updated_at_ms":1}}"#)
+    };
+    for (signals, kinematics, want) in [
+        (vec![line(a, "bad channel!", "1")], vec![], 400),
+        (vec![line(a, "c", "1e13")], vec![], 400),
+        (vec![line(a, "c", "1"); 10_001], vec![], 400),
+        (vec![line(a, "c", "1"), line(4242, "c", "1")], vec![], 404),
+        (vec![], vec![kin(a)], 404),
+        (vec![], vec![kin(4242)], 404),
+    ] {
+        let json = format!(
+            r#"{{"signals":[{}],"kinematics":[{}]}}"#,
+            signals.join(","),
+            kinematics.join(",")
+        );
+        let nd = signals.iter().chain(&kinematics).cloned().collect::<Vec<_>>().join("\n");
+        for (ct, body) in [("application/json", json), ("application/x-ndjson", nd)] {
+            let shown = body.chars().take(120).collect::<String>();
+            let (status, answer) = post(&app, ct, body).await;
+            assert_eq!(status.as_u16(), want, "{ct}: {shown} -> {answer}");
+        }
+    }
+    {
+        let g = store.read().await;
+        assert_eq!(g.signals.total_signal_ticks() + g.signals.total_kinematic_ticks(), 0);
+    }
+    // `1.0` is an integer to JSON Schema, and to a client with one number type.
+    let float_ids = format!(r#"{{"entity_id":{a}.0,"channel":"c","timestamp_ms":5.0,"value":1}}"#);
+    for (ct, body) in [
+        ("application/json", format!(r#"{{"signals":[{float_ids}]}}"#)),
+        ("application/x-ndjson", float_ids.clone()),
+        ("application/json", format!(r#"{{"signals":[{}]}}"#, float_ids.replace("5.0", "5.5"))),
+        ("application/json", "[]".to_string()),
+        ("application/json", format!(r#"{{"signals":[["node",{a},"c",1,1]]}}"#)),
+        ("application/x-ndjson", format!(r#"["node",{a},"c",1,1]"#)),
+    ] {
+        let want = if body.contains("5.0") { 200 } else { 400 };
+        let (status, answer) = post(&app, ct, body).await;
+        assert_eq!(status.as_u16(), want, "{ct}: {answer}");
+    }
+
+    let reply = CommandHandler::new(None)
+        .handle_command(
+            &RespValue::Array(
+                ["GRAPH.SIGNAL.ADD", "default", "NODE", "4242", "c", "1", "1"].map(bulk).to_vec(),
+            ),
+            &store,
+            None,
+        )
+        .await;
+    assert!(matches!(reply, RespValue::Error(_)), "RESP stored a tick for no node: {reply:?}");
 }

@@ -76,7 +76,7 @@ pub use node_id_set::NodeIdSet;
 pub use property::{PropertyMap, PropertyValue};
 pub use signals::{
     DirtyKinematicDelta, DirtySignalDelta, KinematicState, KinematicTickInput, SignalDeltaFrame,
-    SignalEntity, SignalIngestReport, SignalOverlayStore, SignalRingBuffer, SignalSample,
+    SignalEntity, SignalIngestError, SignalIngestReport, SignalOverlayStore, SignalRingBuffer, SignalSample,
     SignalScalar, SignalTickInput, SignalWindowOp,
 };
 pub use store::{EntityRef, GraphDiff, LabelChange, PropertyChange, RollbackConflict, RollbackStats};

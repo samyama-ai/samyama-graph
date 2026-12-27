@@ -1622,14 +1622,15 @@ impl CommandHandler {
             };
 
             let guard = crate::store_lock::read(store).await;
-            match guard.signals.update_kinematic(
+            let tick = crate::graph::signals::KinematicTickInput {
                 entity_id,
-                crate::graph::EdgeId::new(carrier_edge_id),
+                carrier_edge_id,
                 progress_alpha,
                 velocity,
                 heading_deg,
                 updated_at_ms,
-            ) {
+            };
+            match guard.ingest_signals(&[], &[tick]) {
                 Ok(_) => RespValue::Integer(1),
                 Err(e) => RespValue::Error(format!("ERR {e}")),
             }
@@ -1688,7 +1689,7 @@ impl CommandHandler {
             }
 
             let guard = crate::store_lock::read(store).await;
-            match guard.signals.ingest_batch(&batch, &[]) {
+            match guard.ingest_signals(&batch, &[]) {
                 Ok(report) => RespValue::Integer(report.ingested_signals as i64),
                 Err(e) => RespValue::Error(format!("ERR {e}")),
             }

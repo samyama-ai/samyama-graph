@@ -2048,10 +2048,10 @@ fn extract_signal_entity(
 fn extract_kinematic_entity_id(val: &Value, who: &str) -> ExecutionResult<u64> {
     match val {
         Value::Node(id, _) | Value::NodeRef(id) => Ok(id.as_u64()),
-        Value::Edge(id, _) | Value::EdgeRef(id, ..) => Ok(id.as_u64()),
+        // Not a relationship: its id would be read as a node's.
         Value::Property(PropertyValue::Integer(i)) if *i >= 0 => Ok(*i as u64),
         other => Err(ExecutionError::TypeError(format!(
-            "`{who}()` expects a node, relationship, or non-negative entity id; got {other:?}"
+            "`{who}()` expects a node or a non-negative node id; got {other:?}"
         ))),
     }
 }

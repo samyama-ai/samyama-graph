@@ -1598,8 +1598,10 @@ paths:
       description: >
         Appends high-frequency scalar telemetry ticks and 1D barycentric edge-progress
         coordinates into the shard-striped Entity Signal & Kinematic Overlay Store without
-        mutating topology CSR segments. Accepts `application/json` (and streaming
-        `application/x-ndjson` line-delimited ticks).
+        mutating topology CSR segments. Accepts `application/json`, or
+        `application/x-ndjson` with one tick a line and the same limits. Every node and
+        relationship named must exist; otherwise the answer is 404 and nothing of the
+        batch is stored. Signals are held in memory and are empty after a restart.
       requestBody:
         required: true
         content:
@@ -1684,6 +1686,12 @@ paths:
                 type: object
         '400':
           $ref: '#/components/responses/BadRequest'
+        '404':
+          description: A tick names a node or relationship that does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: Forbidden
           content:

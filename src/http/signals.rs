@@ -16,11 +16,12 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::graph::signals::{KinematicTickInput, SignalScalar, SignalTickInput};
+use crate::graph::signals::{
+    KinematicTickInput, SignalIngestError, SignalOverlayStore, SignalScalar, SignalTickInput,
+};
 use crate::http::server::{AppState, Subject};
 
 const MAX_JS_SAFE_INT_U64: u64 = 9_007_199_254_740_991;
-const MAX_JS_SAFE_INT_I64: i64 = 9_007_199_254_740_991;
 const MAX_BATCH_ITEMS: usize = 10_000;
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -62,21 +63,15 @@ fn default_entity_type() -> String {
     "node".to_string()
 }
 
-fn is_valid_channel(ch: &str) -> bool {
-    !ch.is_empty()
-        && ch.len() <= 128
-        && ch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-' | '/'))
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpSignalTick {
     #[serde(default = "default_entity_type")]
     entity_type: String,
+    #[serde(deserialize_with = "crate::graph::signals::json_u64")]
     entity_id: u64,
     channel: String,
+    #[serde(deserialize_with = "crate::graph::signals::json_i64")]
     timestamp_ms: i64,
     value: SignalScalar,
 }
@@ -88,28 +83,6 @@ impl HttpSignalTick {
                 "invalid signal entity_type {:?}: expected \"node\" or \"edge\"",
                 self.entity_type
             ));
-        }
-        if self.entity_id > MAX_JS_SAFE_INT_U64 {
-            return Err(format!(
-                "signal entity_id {} exceeds maximum {}",
-                self.entity_id, MAX_JS_SAFE_INT_U64
-            ));
-        }
-        if !is_valid_channel(&self.channel) {
-            return Err(format!(
-                "invalid signal channel {:?}: expected 1..=128 ASCII [A-Za-z0-9_.:/-] chars",
-                self.channel
-            ));
-        }
-        if !(-MAX_JS_SAFE_INT_I64..=MAX_JS_SAFE_INT_I64).contains(&self.timestamp_ms) {
-            return Err(format!(
-                "signal timestamp_ms {} out of range",
-                self.timestamp_ms
-            ));
-        }
-        let vf = self.value.as_f64();
-        if !self.value.is_finite() || !(-1_000_000_000_000.0..=1_000_000_000_000.0).contains(&vf) {
-            return Err(format!("signal value {} out of range", vf));
         }
         Ok(SignalTickInput {
             entity_type: self.entity_type,
@@ -124,50 +97,29 @@ impl HttpSignalTick {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpKinematicTick {
+    #[serde(deserialize_with = "crate::graph::signals::json_u64")]
     entity_id: u64,
+    #[serde(deserialize_with = "crate::graph::signals::json_u64")]
     carrier_edge_id: u64,
     progress_alpha: f32,
     #[serde(default)]
     velocity: f32,
     #[serde(default)]
     heading_deg: f32,
+    #[serde(deserialize_with = "crate::graph::signals::json_i64")]
     updated_at_ms: i64,
 }
 
 impl HttpKinematicTick {
-    fn into_core(self) -> Result<KinematicTickInput, String> {
-        if self.entity_id > MAX_JS_SAFE_INT_U64 || self.carrier_edge_id > MAX_JS_SAFE_INT_U64 {
-            return Err("kinematic entity_id or carrier_edge_id exceeds maximum".to_string());
-        }
-        if !self.progress_alpha.is_finite() || !(0.0..=1.0).contains(&self.progress_alpha) {
-            return Err(format!(
-                "kinematic progress_alpha must lie in [0.0, 1.0], got {}",
-                self.progress_alpha
-            ));
-        }
-        if !self.velocity.is_finite() || !(-1_000_000.0..=1_000_000.0).contains(&self.velocity) {
-            return Err(format!("kinematic velocity {} out of range", self.velocity));
-        }
-        if !self.heading_deg.is_finite() || !(-360.0..=360.0).contains(&self.heading_deg) {
-            return Err(format!(
-                "kinematic heading_deg {} out of range",
-                self.heading_deg
-            ));
-        }
-        if !(-MAX_JS_SAFE_INT_I64..=MAX_JS_SAFE_INT_I64).contains(&self.updated_at_ms) {
-            return Err(format!(
-                "kinematic updated_at_ms {} out of range",
-                self.updated_at_ms
-            ));
-        }
-        Ok(KinematicTickInput {
+    fn into_core(self) -> KinematicTickInput {
+        KinematicTickInput {
             entity_id: self.entity_id,
             carrier_edge_id: self.carrier_edge_id,
             progress_alpha: self.progress_alpha,
             velocity: self.velocity,
             heading_deg: self.heading_deg,
             updated_at_ms: self.updated_at_ms,
-        })
+        }
     }
 }
 
@@ -177,9 +129,31 @@ struct IngestJsonBody {
     #[serde(default = "default_graph")]
     graph: String,
     #[serde(default)]
-    signals: Vec<HttpSignalTick>,
+    signals: Vec<JsonObject>,
     #[serde(default)]
-    kinematics: Vec<HttpKinematicTick>,
+    kinematics: Vec<JsonObject>,
+}
+
+/// Read as an object first: serde also fills a struct from an array, so `[]`
+/// passed for a request with nothing in it.
+type JsonObject = serde_json::Map<String, serde_json::Value>;
+
+fn from_object<T: serde::de::DeserializeOwned>(object: JsonObject) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::Object(object))
+        .map_err(|e| format!("invalid JSON signal ingest payload: {e}"))
+}
+
+async fn store_batch(
+    state: &AppState,
+    signals: &[SignalTickInput],
+    kinematics: &[KinematicTickInput],
+) -> Response {
+    let store = crate::store_lock::read(&state.store).await;
+    match store.ingest_signals(signals, kinematics) {
+        Ok(report) => (StatusCode::OK, Json(json!(report))).into_response(),
+        Err(e @ SignalIngestError::Invalid(_)) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e @ SignalIngestError::NotFound(_)) => json_error(StatusCode::NOT_FOUND, e.to_string()),
+    }
 }
 
 /// `POST /api/signals/ingest`
@@ -237,9 +211,8 @@ pub async fn ingest_signals_handler(
         if text.trim().is_empty() {
             return json_error(StatusCode::BAD_REQUEST, "NDJSON body must not be empty");
         }
-        let store = crate::store_lock::read(&state.store).await;
-        match store.signals.ingest_ndjson(text) {
-            Ok(report) => (StatusCode::OK, Json(json!(report))).into_response(),
+        match SignalOverlayStore::parse_ndjson(text, MAX_BATCH_ITEMS) {
+            Ok((signals, kinematics)) => store_batch(&state, &signals, &kinematics).await,
             Err(e) => json_error(StatusCode::BAD_REQUEST, e),
         }
     } else if media_type == "application/json" {
@@ -249,14 +222,12 @@ pub async fn ingest_signals_handler(
                 "unexpected query parameters on application/json POST /api/signals/ingest",
             );
         }
-        let req: IngestJsonBody = match serde_json::from_slice(&body) {
+        let parsed = serde_json::from_slice::<JsonObject>(&body)
+            .map_err(|e| format!("invalid JSON signal ingest payload: {e}"))
+            .and_then(from_object::<IngestJsonBody>);
+        let req = match parsed {
             Ok(parsed) => parsed,
-            Err(e) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid JSON signal ingest payload: {e}"),
-                )
-            }
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
         };
         if req.signals.len() > MAX_BATCH_ITEMS || req.kinematics.len() > MAX_BATCH_ITEMS {
             return json_error(
@@ -269,23 +240,19 @@ pub async fn ingest_signals_handler(
         }
         let mut signals = Vec::with_capacity(req.signals.len());
         for s in req.signals {
-            match s.into_core() {
+            match from_object::<HttpSignalTick>(s).and_then(HttpSignalTick::into_core) {
                 Ok(tick) => signals.push(tick),
                 Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
             }
         }
         let mut kinematics = Vec::with_capacity(req.kinematics.len());
         for k in req.kinematics {
-            match k.into_core() {
-                Ok(tick) => kinematics.push(tick),
+            match from_object::<HttpKinematicTick>(k) {
+                Ok(tick) => kinematics.push(tick.into_core()),
                 Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
             }
         }
-        let store = crate::store_lock::read(&state.store).await;
-        match store.signals.ingest_batch(&signals, &kinematics) {
-            Ok(report) => (StatusCode::OK, Json(json!(report))).into_response(),
-            Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-        }
+        store_batch(&state, &signals, &kinematics).await
     } else {
         json_error(
             StatusCode::BAD_REQUEST,

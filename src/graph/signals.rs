@@ -12,12 +12,17 @@
 //! into 64-way cache-line-padded shards with fixed-capacity circular ring
 //! buffers and coalesced dirty-entity delta frames (`VIS-14`), requiring zero
 //! `&mut GraphStore` locks and triggering zero CSR segment compactions.
+//!
+//! The overlay is **in memory only**: it is not in the WAL or in snapshots, and
+//! is empty after a restart. [`SignalOverlayStore::export_checkpoint_ndjson`]
+//! and [`SignalOverlayStore::ingest_ndjson`] let a caller save and restore it;
+//! nothing calls them for you.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use super::types::{EdgeId, NodeId};
@@ -32,6 +37,18 @@ pub const DEFAULT_RING_CAPACITY: usize = 256;
 pub const MIN_RING_CAPACITY: usize = 4;
 /// Maximum allowed circular ring capacity.
 pub const MAX_RING_CAPACITY: usize = 65_536;
+
+/// Largest id and timestamp magnitude accepted: `2^53 - 1`, what a JSON number
+/// carries exactly. It also keeps time arithmetic inside `i64`.
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+/// Longest signal channel name, in bytes.
+const MAX_CHANNEL_LEN: usize = 128;
+/// Largest signal value magnitude.
+const MAX_SIGNAL_VALUE: f64 = 1e12;
+/// Largest kinematic speed magnitude.
+const MAX_VELOCITY: f32 = 1e6;
+/// Deleted relationships remembered before positions on them are dropped.
+const MAX_PENDING_CARRIERS: usize = 65_536;
 
 /// Cache-line-aligned wrapper preventing false sharing across cores during
 /// concurrent multi-threaded telemetry ingestion.
@@ -173,6 +190,8 @@ pub struct SignalRingBuffer {
     head: usize,
     len: usize,
     last_dirty_seq: u64,
+    /// The stored sample with the greatest timestamp, the later push on a tie.
+    latest: Option<SignalSample>,
 }
 
 impl SignalRingBuffer {
@@ -187,6 +206,7 @@ impl SignalRingBuffer {
             head: 0,
             len: 0,
             last_dirty_seq: 0,
+            latest: None,
         }
     }
 
@@ -205,45 +225,36 @@ impl SignalRingBuffer {
         self.buf.len()
     }
 
-    /// Push a sample in O(1) without heap allocation.
+    /// Push a sample without heap allocation: O(1), except when it arrives late
+    /// and takes the slot of the latest one, which scans the ring once.
     #[inline]
     pub fn push(&mut self, sample: SignalSample, seq: u64) {
         let cap = self.buf.len();
         if cap == 0 {
             return;
         }
+        let evicted = (self.len == cap).then(|| self.buf[self.head]);
         self.buf[self.head] = sample;
         self.head = (self.head + 1) % cap;
         if self.len < cap {
             self.len += 1;
         }
-        self.last_dirty_seq = seq;
+        match self.latest {
+            Some(l) if sample.timestamp_ms < l.timestamp_ms => {
+                if evicted.is_some_and(|e| e.timestamp_ms == l.timestamp_ms) {
+                    self.latest = self.iter_chronological().max_by_key(|s| s.timestamp_ms);
+                }
+            }
+            _ => self.latest = Some(sample),
+        }
+        // Writers reach the shard lock out of sequence order.
+        self.last_dirty_seq = self.last_dirty_seq.max(seq);
     }
 
-    /// Return the sample with the maximum timestamp (fast O(1) when monotonic,
-    /// fallback scan only if out-of-order samples were pushed).
+    /// The stored sample with the greatest timestamp.
     #[inline]
     pub fn latest(&self) -> Option<SignalSample> {
-        if self.len == 0 {
-            return None;
-        }
-        let cap = self.buf.len();
-        let newest_idx = (self.head + cap - 1) % cap;
-        let newest = self.buf[newest_idx];
-        if self.len == 1 {
-            return Some(newest);
-        }
-        let prev_idx = (self.head + cap - 2) % cap;
-        if newest.timestamp_ms >= self.buf[prev_idx].timestamp_ms {
-            return Some(newest);
-        }
-        let mut best = newest;
-        for s in self.iter_chronological() {
-            if s.timestamp_ms > best.timestamp_ms {
-                best = s;
-            }
-        }
-        Some(best)
+        self.latest
     }
 
     /// Iterate stored samples from oldest insertion slot to newest insertion slot.
@@ -413,14 +424,133 @@ struct SignalShard {
     kinematics: FxHashMap<u64, KinematicEntry>,
 }
 
+impl SignalShard {
+    fn push_signal(&mut self, key: u64, channel: &str, sample: SignalSample, seq: u64, cap: usize) {
+        let channels = self.series.entry(key).or_default();
+        if let Some(ring) = channels.get_mut(channel) {
+            ring.push(sample, seq);
+        } else {
+            let mut ring = SignalRingBuffer::with_capacity(cap);
+            ring.push(sample, seq);
+            channels.insert(channel.to_string(), ring);
+        }
+    }
+
+    /// Keep the newer fix: one that arrives late does not move the entity back.
+    fn put_kinematic(&mut self, entity_id: u64, state: KinematicState, seq: u64) {
+        match self.kinematics.get_mut(&entity_id) {
+            Some(e) if e.state.updated_at_ms > state.updated_at_ms => {}
+            Some(e) => {
+                e.state = state;
+                e.last_dirty_seq = e.last_dirty_seq.max(seq);
+            }
+            None => {
+                self.kinematics.insert(entity_id, KinematicEntry { state, last_dirty_seq: seq });
+            }
+        }
+    }
+}
+
+fn check_id(what: &str, id: u64) -> Result<(), String> {
+    if id > MAX_SAFE_INT {
+        return Err(format!("{what} {id} exceeds maximum {MAX_SAFE_INT}"));
+    }
+    Ok(())
+}
+
+fn check_timestamp(what: &str, ts: i64) -> Result<(), String> {
+    if ts.unsigned_abs() > MAX_SAFE_INT {
+        return Err(format!("{what} {ts} is outside ±{MAX_SAFE_INT}"));
+    }
+    Ok(())
+}
+
+/// The one set of limits for a signal tick, whatever door it came through.
+fn check_signal(channel: &str, timestamp_ms: i64, value: SignalScalar) -> Result<(), String> {
+    let allowed = |c: u8| c.is_ascii_alphanumeric() || b"_.:/-".contains(&c);
+    if channel.is_empty() || channel.len() > MAX_CHANNEL_LEN || !channel.bytes().all(allowed) {
+        return Err(format!(
+            "invalid signal channel {channel:?}: expected 1..={MAX_CHANNEL_LEN} ASCII [A-Za-z0-9_.:/-] chars"
+        ));
+    }
+    check_timestamp("signal timestamp_ms", timestamp_ms)?;
+    let v = value.as_f64();
+    if !(-MAX_SIGNAL_VALUE..=MAX_SIGNAL_VALUE).contains(&v) {
+        return Err(format!("signal value {v} is outside ±{MAX_SIGNAL_VALUE}"));
+    }
+    Ok(())
+}
+
+/// The one set of limits for a kinematic tick. `contains` is false for NaN.
+fn check_kinematic(k: &KinematicTickInput) -> Result<(), String> {
+    check_id("kinematic entity_id", k.entity_id)?;
+    check_id("kinematic carrier_edge_id", k.carrier_edge_id)?;
+    if !(0.0..=1.0).contains(&k.progress_alpha) {
+        return Err(format!(
+            "kinematic progress_alpha must lie in [0.0, 1.0], got {}",
+            k.progress_alpha
+        ));
+    }
+    if !(-MAX_VELOCITY..=MAX_VELOCITY).contains(&k.velocity) {
+        return Err(format!("kinematic velocity {} is outside ±{MAX_VELOCITY}", k.velocity));
+    }
+    if !(-360.0..=360.0).contains(&k.heading_deg) {
+        return Err(format!("kinematic heading_deg {} is outside ±360", k.heading_deg));
+    }
+    check_timestamp("kinematic updated_at_ms", k.updated_at_ms)
+}
+
+/// The limits, over a whole batch.
+pub(crate) fn check_batch(
+    signals: &[SignalTickInput],
+    kinematics: &[KinematicTickInput],
+) -> Result<(), String> {
+    for tick in signals {
+        check_id("signal entity_id", tick.entity_id)?;
+        check_signal(&tick.channel, tick.timestamp_ms, tick.value)?;
+    }
+    kinematics.iter().try_for_each(check_kinematic)
+}
+
+/// Why a batch was refused. Nothing of a refused batch is stored.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SignalIngestError {
+    /// A tick is malformed or outside the limits.
+    #[error("{0}")]
+    Invalid(String),
+    /// A tick names a node or relationship the graph does not have.
+    #[error("{0}")]
+    NotFound(String),
+}
+
+/// An integer field as JSON Schema defines one: `5.0` is the integer 5, and
+/// clients whose numbers are all floating point send it that way.
+pub(crate) fn json_i64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    match SignalScalar::deserialize(d)? {
+        SignalScalar::Integer(i) => Ok(i),
+        SignalScalar::Float(f) if f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT as f64 => Ok(f as i64),
+        SignalScalar::Float(f) => Err(serde::de::Error::custom(format!(
+            "expected an integer within ±{MAX_SAFE_INT}, got {f}"
+        ))),
+    }
+}
+
+/// [`json_i64`] for an id, which is not negative.
+pub(crate) fn json_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let i = json_i64(d)?;
+    u64::try_from(i).map_err(|_| serde::de::Error::custom(format!("expected an id, got {i}")))
+}
+
 /// Wire format for one scalar telemetry tick in `POST /api/signals/ingest`,
 /// NDJSON checkpoints, and SDK ingestion calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalTickInput {
     #[serde(default = "default_entity_type")]
     pub entity_type: String,
+    #[serde(deserialize_with = "json_u64")]
     pub entity_id: u64,
     pub channel: String,
+    #[serde(deserialize_with = "json_i64")]
     pub timestamp_ms: i64,
     pub value: SignalScalar,
 }
@@ -432,13 +562,16 @@ fn default_entity_type() -> String {
 /// Wire format for one 1D barycentric kinematic update tick.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct KinematicTickInput {
+    #[serde(deserialize_with = "json_u64")]
     pub entity_id: u64,
+    #[serde(deserialize_with = "json_u64")]
     pub carrier_edge_id: u64,
     pub progress_alpha: f32,
     #[serde(default)]
     pub velocity: f32,
     #[serde(default)]
     pub heading_deg: f32,
+    #[serde(deserialize_with = "json_i64")]
     pub updated_at_ms: i64,
 }
 
@@ -471,8 +604,8 @@ pub struct DirtyKinematicDelta {
     pub updated_at_ms: i64,
 }
 
-/// Coalesced delta frame between `from_sequence` (exclusive) and `to_sequence`
-/// (inclusive) for `/api/subscribe` / `/api/signals/delta` (`VIS-14`).
+/// Coalesced delta frame after `from_sequence`, holding every write up to
+/// `to_sequence` (a value may already be newer, and then comes again next time), for `/api/subscribe` / `/api/signals/delta` (`VIS-14`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignalDeltaFrame {
     pub from_sequence: u64,
@@ -495,6 +628,16 @@ pub struct SignalOverlayStore {
     shards: Box<[CachePadded<RwLock<SignalShard>>; NUM_SHARDS]>,
     ring_capacity: usize,
     sequence: AtomicU64,
+    /// Held shared from taking a sequence number until its data is in the
+    /// shards, so that whoever holds it exclusively sees a sequence number with
+    /// no write below it still on its way.
+    in_flight: RwLock<()>,
+    /// Bumped after every change is visible; see [`Self::generation`].
+    generation: AtomicU64,
+    /// Relationships deleted since positions were last checked against them.
+    /// Dropping the positions on one is a scan, so many deletes share one.
+    dead_carriers: Mutex<FxHashSet<u64>>,
+    has_dead_carriers: AtomicBool,
     total_signal_ticks: AtomicU64,
     total_kinematic_ticks: AtomicU64,
     notify_tx: tokio::sync::watch::Sender<u64>,
@@ -536,16 +679,120 @@ impl SignalOverlayStore {
             shards,
             ring_capacity: cap,
             sequence: AtomicU64::new(0),
+            in_flight: RwLock::new(()),
+            generation: AtomicU64::new(0),
+            dead_carriers: Mutex::new(FxHashSet::default()),
+            has_dead_carriers: AtomicBool::new(false),
             total_signal_ticks: AtomicU64::new(0),
             total_kinematic_ticks: AtomicU64::new(0),
             notify_tx,
         }
     }
 
-    /// Monotonic overlay sequence number bumped on every signal or kinematic write.
-    #[inline]
+    /// The sequence number of the last write, with every write up to it visible.
+    /// Waits for writes in progress. It never goes back while the store lives.
     pub fn current_sequence(&self) -> u64 {
+        let _settled = self.in_flight.write().unwrap_or_else(|p| p.into_inner());
         self.sequence.load(Ordering::Acquire)
+    }
+
+    /// Moves after every change to what this store answers, deletes included.
+    /// An answer computed under one value and still under it afterwards may be
+    /// cached for as long as the value stays.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether anything was ever recorded; a graph that uses no signals pays
+    /// two loads for a delete.
+    pub(crate) fn is_used(&self) -> bool {
+        self.total_signal_ticks() > 0 || self.total_kinematic_ticks() > 0
+    }
+
+    fn shard_write(&self, idx: usize) -> std::sync::RwLockWriteGuard<'_, SignalShard> {
+        self.shards[idx].0.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Run `write` under a sequence number of its own, then announce it. In
+    /// this order a sequence number is never seen before its data.
+    fn commit(&self, write: impl FnOnce(u64)) -> u64 {
+        self.drop_dead_carriers();
+        let seq = {
+            let _writing = self.in_flight.read().unwrap_or_else(|p| p.into_inner());
+            let seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            write(seq);
+            seq
+        };
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify_tx.send_if_modified(|announced| {
+            let newer = seq > *announced;
+            if newer {
+                *announced = seq;
+            }
+            newer
+        });
+        seq
+    }
+
+    /// Drop what `entity` recorded. Its id is reused, and the next entity to
+    /// take it must not answer for this one.
+    pub(crate) fn forget(&self, entity: SignalEntity) {
+        if !self.is_used() {
+            return;
+        }
+        let key = entity.packed_key();
+        self.shard_write(shard_index(key)).series.remove(&key);
+        match entity {
+            SignalEntity::Node(id) => {
+                let id = id.as_u64();
+                self.shard_write(shard_index(id)).kinematics.remove(&id);
+            }
+            SignalEntity::Edge(id) if self.total_kinematic_ticks() > 0 => {
+                let full = {
+                    let mut dead = self.dead_carriers.lock().unwrap_or_else(|p| p.into_inner());
+                    dead.insert(id.as_u64());
+                    self.has_dead_carriers.store(true, Ordering::Release);
+                    dead.len() >= MAX_PENDING_CARRIERS
+                };
+                if full {
+                    self.drop_dead_carriers();
+                }
+            }
+            SignalEntity::Edge(_) => {}
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drop everything, keeping the sequence number: a poller's position must
+    /// not be ahead of the store.
+    pub(crate) fn clear(&self) {
+        if !self.is_used() {
+            return;
+        }
+        for idx in 0..NUM_SHARDS {
+            *self.shard_write(idx) = SignalShard::default();
+        }
+        self.dead_carriers.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Drop positions on relationships deleted since the last call. Runs before
+    /// any position is read or written, so none is seen on a deleted one.
+    fn drop_dead_carriers(&self) {
+        if !self.has_dead_carriers.load(Ordering::Acquire) {
+            return;
+        }
+        let mut dead = self.dead_carriers.lock().unwrap_or_else(|p| p.into_inner());
+        if !dead.is_empty() {
+            for idx in 0..NUM_SHARDS {
+                self.shard_write(idx)
+                    .kinematics
+                    .retain(|_, e| !dead.contains(&e.state.carrier_edge_id.as_u64()));
+            }
+            dead.clear();
+        }
+        self.has_dead_carriers.store(false, Ordering::Release);
     }
 
     /// Total scalar telemetry ticks ingested since store creation.
@@ -565,13 +812,6 @@ impl SignalOverlayStore {
         self.notify_tx.subscribe()
     }
 
-    #[inline]
-    fn next_sequence_and_notify(&self) -> u64 {
-        let seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.notify_tx.send(seq);
-        seq
-    }
-
     /// Record a single scalar measurement on `entity` and `channel` without
     /// acquiring `&mut GraphStore` or disturbing CSR adjacency segments.
     pub fn record_signal(
@@ -581,30 +821,15 @@ impl SignalOverlayStore {
         timestamp_ms: i64,
         value: SignalScalar,
     ) -> Result<u64, String> {
-        if channel.trim().is_empty() {
-            return Err("signal channel name must not be empty".to_string());
-        }
-        if !value.is_finite() {
-            return Err("signal value must be finite".to_string());
-        }
-        let seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        check_signal(channel, timestamp_ms, value)?;
+        check_id("signal entity_id", entity.raw_id())?;
         let key = entity.packed_key();
-        let idx = shard_index(key);
-        let mut guard = self.shards[idx]
-            .0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entity_map = guard.series.entry(key).or_default();
-        if let Some(ring) = entity_map.get_mut(channel) {
-            ring.push(SignalSample { timestamp_ms, value }, seq);
-        } else {
-            let mut ring = SignalRingBuffer::with_capacity(self.ring_capacity);
-            ring.push(SignalSample { timestamp_ms, value }, seq);
-            entity_map.insert(channel.to_string(), ring);
-        }
-        drop(guard);
-        self.total_signal_ticks.fetch_add(1, Ordering::Relaxed);
-        let _ = self.notify_tx.send(seq);
+        let sample = SignalSample { timestamp_ms, value };
+        let seq = self.commit(|seq| {
+            self.total_signal_ticks.fetch_add(1, Ordering::Relaxed);
+            self.shard_write(shard_index(key))
+                .push_signal(key, channel, sample, seq, self.ring_capacity);
+        });
         Ok(seq)
     }
 
@@ -618,16 +843,14 @@ impl SignalOverlayStore {
         heading_deg: f32,
         updated_at_ms: i64,
     ) -> Result<u64, String> {
-        if !progress_alpha.is_finite() || !(0.0..=1.0).contains(&progress_alpha) {
-            return Err(format!(
-                "kinematic progress_alpha must lie in [0.0, 1.0], got {progress_alpha}"
-            ));
-        }
-        if !velocity.is_finite() || !heading_deg.is_finite() {
-            return Err("kinematic velocity and heading_deg must be finite".to_string());
-        }
-        let seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        let idx = shard_index(entity_id);
+        check_kinematic(&KinematicTickInput {
+            entity_id,
+            carrier_edge_id: carrier_edge_id.as_u64(),
+            progress_alpha,
+            velocity,
+            heading_deg,
+            updated_at_ms,
+        })?;
         let state = KinematicState {
             carrier_edge_id,
             progress_alpha,
@@ -635,20 +858,10 @@ impl SignalOverlayStore {
             heading_deg: heading_deg.rem_euclid(360.0),
             updated_at_ms,
         };
-        let mut guard = self.shards[idx]
-            .0
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.kinematics.insert(
-            entity_id,
-            KinematicEntry {
-                state,
-                last_dirty_seq: seq,
-            },
-        );
-        drop(guard);
-        self.total_kinematic_ticks.fetch_add(1, Ordering::Relaxed);
-        let _ = self.notify_tx.send(seq);
+        let seq = self.commit(|seq| {
+            self.total_kinematic_ticks.fetch_add(1, Ordering::Relaxed);
+            self.shard_write(shard_index(entity_id)).put_kinematic(entity_id, state, seq);
+        });
         Ok(seq)
     }
 
@@ -672,18 +885,10 @@ impl SignalOverlayStore {
         }
 
         // 1. Validate all inputs before mutating any shard.
+        check_batch(signals, kinematics)?;
         let mut parsed_signals: Vec<(usize, u64, &str, SignalSample)> =
             Vec::with_capacity(signals.len());
         for tick in signals {
-            if tick.channel.trim().is_empty() {
-                return Err("signal channel name must not be empty".to_string());
-            }
-            if !tick.value.is_finite() {
-                return Err(format!(
-                    "signal value for channel {:?} on entity {} must be finite",
-                    tick.channel, tick.entity_id
-                ));
-            }
             let entity = SignalEntity::parse(&tick.entity_type, tick.entity_id)?;
             let key = entity.packed_key();
             parsed_signals.push((
@@ -700,18 +905,6 @@ impl SignalOverlayStore {
         let mut parsed_kinematics: Vec<(usize, u64, KinematicState)> =
             Vec::with_capacity(kinematics.len());
         for k in kinematics {
-            if !k.progress_alpha.is_finite() || !(0.0..=1.0).contains(&k.progress_alpha) {
-                return Err(format!(
-                    "kinematic progress_alpha for entity {} must lie in [0.0, 1.0], got {}",
-                    k.entity_id, k.progress_alpha
-                ));
-            }
-            if !k.velocity.is_finite() || !k.heading_deg.is_finite() {
-                return Err(format!(
-                    "kinematic velocity and heading_deg for entity {} must be finite",
-                    k.entity_id
-                ));
-            }
             parsed_kinematics.push((
                 shard_index(k.entity_id),
                 k.entity_id,
@@ -726,36 +919,20 @@ impl SignalOverlayStore {
         }
 
         // 2. Partition by shard so each shard write lock is acquired once.
-        let seq = self.next_sequence_and_notify();
-        if parsed_signals.len() + parsed_kinematics.len() <= 8 {
-            for (sidx, key, ch, sample) in parsed_signals {
-                let mut guard = self.shards[sidx]
-                    .0
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let entity_map = guard.series.entry(key).or_default();
-                if let Some(ring) = entity_map.get_mut(ch) {
-                    ring.push(sample, seq);
-                } else {
-                    let mut ring = SignalRingBuffer::with_capacity(self.ring_capacity);
-                    ring.push(sample, seq);
-                    entity_map.insert(ch.to_string(), ring);
+        let seq = self.commit(|seq| {
+            self.total_signal_ticks
+                .fetch_add(signals.len() as u64, Ordering::Relaxed);
+            self.total_kinematic_ticks
+                .fetch_add(kinematics.len() as u64, Ordering::Relaxed);
+            if parsed_signals.len() + parsed_kinematics.len() <= 8 {
+                for (sidx, key, ch, sample) in parsed_signals {
+                    self.shard_write(sidx).push_signal(key, ch, sample, seq, self.ring_capacity);
                 }
+                for (sidx, eid, state) in parsed_kinematics {
+                    self.shard_write(sidx).put_kinematic(eid, state, seq);
+                }
+                return;
             }
-            for (sidx, eid, state) in parsed_kinematics {
-                let mut guard = self.shards[sidx]
-                    .0
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.kinematics.insert(
-                    eid,
-                    KinematicEntry {
-                        state,
-                        last_dirty_seq: seq,
-                    },
-                );
-            }
-        } else {
             let mut sig_buckets: Vec<Vec<(u64, &str, SignalSample)>> =
                 (0..NUM_SHARDS).map(|_| Vec::new()).collect();
             for (sidx, key, ch, sample) in parsed_signals {
@@ -770,40 +947,15 @@ impl SignalOverlayStore {
                 if sig_buckets[sidx].is_empty() && kin_buckets[sidx].is_empty() {
                     continue;
                 }
-                let mut guard = self.shards[sidx]
-                    .0
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut shard = self.shard_write(sidx);
                 for &(key, ch, sample) in &sig_buckets[sidx] {
-                    let entity_map = guard.series.entry(key).or_default();
-                    if let Some(ring) = entity_map.get_mut(ch) {
-                        ring.push(sample, seq);
-                    } else {
-                        let mut ring = SignalRingBuffer::with_capacity(self.ring_capacity);
-                        ring.push(sample, seq);
-                        entity_map.insert(ch.to_string(), ring);
-                    }
+                    shard.push_signal(key, ch, sample, seq, self.ring_capacity);
                 }
                 for &(eid, state) in &kin_buckets[sidx] {
-                    guard.kinematics.insert(
-                        eid,
-                        KinematicEntry {
-                            state,
-                            last_dirty_seq: seq,
-                        },
-                    );
+                    shard.put_kinematic(eid, state, seq);
                 }
             }
-        }
-
-        if !signals.is_empty() {
-            self.total_signal_ticks
-                .fetch_add(signals.len() as u64, Ordering::Relaxed);
-        }
-        if !kinematics.is_empty() {
-            self.total_kinematic_ticks
-                .fetch_add(kinematics.len() as u64, Ordering::Relaxed);
-        }
+        });
 
         Ok(SignalIngestReport {
             ingested_signals: signals.len(),
@@ -862,6 +1014,7 @@ impl SignalOverlayStore {
 
     /// Read the latest 1D barycentric kinematic state for `entity_id`.
     pub fn kinematic_state(&self, entity_id: u64) -> Option<KinematicState> {
+        self.drop_dead_carriers();
         let idx = shard_index(entity_id);
         let guard = self.shards[idx]
             .0
@@ -875,9 +1028,16 @@ impl SignalOverlayStore {
     ///
     /// If an entity received 1,000 updates between `since_sequence` and now,
     /// only its latest value/coordinate is emitted once in the delta frame.
+    ///
+    /// Every write up to `to_sequence` is in the frame, so polling again from
+    /// `to_sequence` misses nothing. A `since_sequence` past the end is from
+    /// before a restart and is answered with everything, from 0. What a deleted
+    /// entity recorded just stops coming; there is no frame for its removal.
     pub fn drain_delta_frame(&self, since_sequence: u64) -> SignalDeltaFrame {
+        self.drop_dead_carriers();
         let to_sequence = self.current_sequence();
-        if since_sequence >= to_sequence {
+        let since_sequence = if since_sequence > to_sequence { 0 } else { since_sequence };
+        if since_sequence == to_sequence {
             return SignalDeltaFrame {
                 from_sequence: since_sequence,
                 to_sequence,
@@ -897,7 +1057,7 @@ impl SignalOverlayStore {
             for (&packed_key, channels) in &guard.series {
                 let entity = SignalEntity::from_packed_key(packed_key);
                 for (channel, ring) in channels {
-                    if ring.last_dirty_seq > since_sequence && ring.last_dirty_seq <= to_sequence {
+                    if ring.last_dirty_seq > since_sequence {
                         if let Some(latest) = ring.latest() {
                             signals.push(DirtySignalDelta {
                                 entity_type: entity.entity_type_str().to_string(),
@@ -911,7 +1071,7 @@ impl SignalOverlayStore {
                 }
             }
             for (&entity_id, entry) in &guard.kinematics {
-                if entry.last_dirty_seq > since_sequence && entry.last_dirty_seq <= to_sequence {
+                if entry.last_dirty_seq > since_sequence {
                     kinematics.push(DirtyKinematicDelta {
                         entity_id,
                         carrier_edge_id: entry.state.carrier_edge_id.as_u64(),
@@ -944,6 +1104,7 @@ impl SignalOverlayStore {
     /// samples per channel plus every current kinematic state) for durable
     /// checkpoint/restore without per-tick WAL amplification.
     pub fn export_checkpoint_ndjson(&self, max_samples_per_series: usize) -> String {
+        self.drop_dead_carriers();
         let cap = max_samples_per_series.max(1);
         let mut lines = Vec::new();
         for shard in self.shards.iter() {
@@ -989,6 +1150,16 @@ impl SignalOverlayStore {
     /// [`KinematicTickInput`]; lines containing `"channel"` parse as
     /// [`SignalTickInput`]. Blank lines are skipped.
     pub fn ingest_ndjson(&self, body: &str) -> Result<SignalIngestReport, String> {
+        let (signals, kinematics) = Self::parse_ndjson(body, usize::MAX)?;
+        self.ingest_batch(&signals, &kinematics)
+    }
+
+    /// The parsing half of [`Self::ingest_ndjson`], refusing more than
+    /// `max_items` ticks of either kind.
+    pub(crate) fn parse_ndjson(
+        body: &str,
+        max_items: usize,
+    ) -> Result<(Vec<SignalTickInput>, Vec<KinematicTickInput>), String> {
         let mut signals = Vec::new();
         let mut kinematics = Vec::new();
 
@@ -999,6 +1170,9 @@ impl SignalOverlayStore {
             }
             let val: serde_json::Value = serde_json::from_str(line)
                 .map_err(|e| format!("invalid NDJSON on line {}: {e}", idx + 1))?;
+            if !val.is_object() {
+                return Err(format!("NDJSON line {} is not an object", idx + 1));
+            }
             let is_kinematic = val
                 .get("kind")
                 .and_then(|k| k.as_str())
@@ -1013,8 +1187,11 @@ impl SignalOverlayStore {
                     .map_err(|e| format!("invalid signal tick on line {}: {e}", idx + 1))?;
                 signals.push(s);
             }
+            if signals.len() > max_items || kinematics.len() > max_items {
+                return Err(format!("batch exceeds maximum {max_items} items"));
+            }
         }
 
-        self.ingest_batch(&signals, &kinematics)
+        Ok((signals, kinematics))
     }
 }

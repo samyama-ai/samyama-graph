@@ -13,12 +13,13 @@ use tokio::net::TcpListener;
 #[tokio::test]
 async fn embedded_and_remote_clients_ingest_signals_and_poll_coalesced_deltas() {
     let embedded = EmbeddedClient::new();
-    let n1 = {
+    let (n1, train) = {
         let mut g = embedded.store_write().await;
         let a = g.create_node_with_labels([Label::new("Station")]);
         let b = g.create_node_with_labels([Label::new("Station")]);
         g.create_edge(a, b, "TRACK").unwrap();
-        a.as_u64()
+        let train = g.create_node_with_labels([Label::new("Train")]);
+        (a.as_u64(), train.as_u64())
     };
 
     let rep = embedded
@@ -32,7 +33,7 @@ async fn embedded_and_remote_clients_ingest_signals_and_poll_coalesced_deltas() 
                 value: SignalScalar::Float(24.0),
             }],
             &[KinematicTickInput {
-                entity_id: 501,
+                entity_id: train,
                 carrier_edge_id: 1,
                 progress_alpha: 0.35,
                 velocity: 72.0,
@@ -69,7 +70,7 @@ async fn embedded_and_remote_clients_ingest_signals_and_poll_coalesced_deltas() 
                 value: SignalScalar::Float(31.5),
             }],
             &[KinematicTickInput {
-                entity_id: 501,
+                entity_id: train,
                 carrier_edge_id: 1,
                 progress_alpha: 0.70,
                 velocity: 75.0,

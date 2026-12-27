@@ -245,6 +245,10 @@ struct ResultKey {
     /// `GraphStore::features`' generation: a `feature.get` answered before
     /// the latest materialization is not served after it (ML-07).
     features: u64,
+    /// The signal overlay's generation, or 0 for a query that cannot read it.
+    /// Ticks arrive many times a second; a query that reads none of them keeps
+    /// its entry.
+    signals: u64,
     /// The user-function registry's generation (LANG-10, #1674): an answer
     /// computed before a function was replaced or removed is not served after.
     udf: u64,
@@ -788,12 +792,21 @@ impl QueryEngine {
         let query = self.parse_to_run(query_str)?;
         let mut effective = query.params.clone();
         effective.extend(params.clone());
+        let params_key = canonical_params(&effective);
+        // `signal.*` is the only way in. A registered procedure is handed the
+        // store and may read what it likes, so with one present nothing is
+        // assumed.
+        let mentions = |text: &str| text.to_ascii_lowercase().contains("signal");
+        let reads_signals =
+            crate::udf::generation() != 0 || mentions(query_str) || mentions(&params_key);
+        let signals_now = || if reads_signals { store.signals.generation() } else { 0 };
         let key = ResultKey {
             query: query_str.split_whitespace().collect::<Vec<_>>().join(" "),
-            params: canonical_params(&effective),
+            params: params_key,
             epoch: store.epoch(),
             projections: store.graph_projections.generation(),
             features: store.features.generation(),
+            signals: signals_now(),
             udf: crate::udf::generation(),
             rag_policy: executor::rag_policy::active_fingerprint(),
         };
@@ -824,6 +837,7 @@ impl QueryEngine {
         if store.epoch() == key.epoch
             && store.graph_projections.generation() == key.projections
             && store.features.generation() == key.features
+            && signals_now() == key.signals
             && crate::udf::generation() == key.udf
         {
             self.insert_with_budget(key, batch.clone());

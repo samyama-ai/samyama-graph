@@ -429,9 +429,8 @@ impl EmbeddedClient {
         reject_foreign_graph(graph)?;
         let guard = self.store.read().await;
         guard
-            .signals
-            .ingest_batch(signals, kinematics)
-            .map_err(SamyamaError::QueryError)
+            .ingest_signals(signals, kinematics)
+            .map_err(|e| SamyamaError::QueryError(e.to_string()))
     }
 
     /// Poll a coalesced dirty-entity telemetry and kinematic delta frame since
