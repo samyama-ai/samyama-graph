@@ -2267,6 +2267,7 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
 
 /// Request body for `POST /api/tiers` (`#1656`, `#2420`, `PERF-11`).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TierUpdateRequest {
     pub hot_budget_bytes: Option<usize>,
     #[serde(default)]
@@ -2324,6 +2325,7 @@ pub async fn post_tiers_handler(
     State(state): State<AppState>,
     Json(req): Json<TierUpdateRequest>,
 ) -> impl IntoResponse {
+    // persistence: runtime hot-cache LRU budget / eviction tunes ephemeral RAM residency only; startup flags configure persistent tiering (#1656, #2420).
     let mut store_guard = crate::store_lock::write(&state.store).await;
     if store_guard.cold_string_cache().is_none() {
         if let Some(budget) = req.hot_budget_bytes.filter(|&b| b > 0) {
