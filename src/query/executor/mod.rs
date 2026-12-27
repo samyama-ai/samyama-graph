@@ -566,7 +566,13 @@ impl<'a> QueryExecutor<'a> {
         }
         if query.explain {
             let mut batch =
-                Self::explain_plan_with_stats(&mut plan, Some(self.store), self.row_budget, &query.hints);
+                Self::explain_plan_with_stats(
+                    &mut plan,
+                    Some(self.store),
+                    self.row_budget,
+                    &query.hints,
+                    self.planner.cross_paradigm_section(query, self.store),
+                );
             batch.plan_hash = plan_hash;
             return whole(batch, sink);
         }
@@ -665,6 +671,7 @@ impl<'a> QueryExecutor<'a> {
         store: Option<&GraphStore>,
         row_budget: u64,
         hints: &[crate::query::ast::PlanHint],
+        cross_paradigm: Option<String>,
     ) -> RecordBatch {
         use crate::graph::PropertyValue;
         use crate::query::executor::planner::PLAN_DIAGNOSTICS;
@@ -728,6 +735,11 @@ impl<'a> QueryExecutor<'a> {
                 1 => "Forceable plans: 1 -- CYPHER plan=1 runs it\n".to_string(),
                 k => format!("Forceable plans: {k} -- CYPHER plan=1 .. plan={k} runs each\n"),
             });
+        }
+
+        // After the plan and its alternatives: these orders are priced, not run.
+        if let Some(section) = cross_paradigm {
+            plan_text.push_str(&section);
         }
 
         // The `USING` hints, each with what it did (LANG-13). Listing them
@@ -998,7 +1010,13 @@ impl<'a> MutQueryExecutor<'a> {
         if query.explain {
             let store_ref: &GraphStore = self.store;
             let mut batch =
-                QueryExecutor::explain_plan_with_stats(&mut plan, Some(store_ref), self.row_budget, &query.hints);
+                QueryExecutor::explain_plan_with_stats(
+                    &mut plan,
+                    Some(store_ref),
+                    self.row_budget,
+                    &query.hints,
+                    self.planner.cross_paradigm_section(query, store_ref),
+                );
             batch.plan_hash = plan_hash;
             return Ok(batch);
         }
