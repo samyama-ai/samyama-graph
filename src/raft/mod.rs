@@ -46,12 +46,17 @@ pub mod network;
 pub mod state_machine;
 pub mod storage;
 pub mod cluster;
+pub mod runtime;
 
 pub use node::{NodeId, RaftNode};
 pub use network::RaftNetwork;
 pub use state_machine::{GraphStateMachine, Request, Response};
 pub use storage::RaftStorage;
 pub use cluster::{ClusterConfig, ClusterManager};
+pub use runtime::{
+    ClusterMemberOverview, ClusterStatusSnapshot, FaultConfig, FaultInjector, RaftRuntimeOptions,
+    TcpRaftRuntime,
+};
 
 use openraft::Config;
 // Arc removed - was unused import causing compiler warning

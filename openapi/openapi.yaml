@@ -1106,6 +1106,65 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/cluster/status:
+    get:
+      operationId: getClusterStatus
+      summary: Raft cluster status and voter overview
+      description: >
+        Reports this node's Raft consensus role (`LEADER`, `FOLLOWER`,
+        `CANDIDATE`, or `STANDALONE`), current term, leader ID, `commit_index`,
+        `last_applied`, active fault configuration, and all voting members
+        (`#1625`, `#1652`).
+      responses:
+        '200':
+          description: Cluster status snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/cluster/fault:
+    post:
+      operationId: postClusterFault
+      summary: Configure or clear user-space cluster fault injection
+      description: >
+        Sets or clears asymmetric network partitions (`isolate_all`,
+        `isolated_peers`), logical clock skew (`clock_skew_ms`, e.g. `±300000`
+        for `±5 min`), and disk stalls (`disk_stall_ms`) for Jepsen-style
+        failover and linearizability verification (`#1652`). Requires `Admin`
+        role when authentication is enabled; returns `409` on a standalone
+        server started without `--node-id` and `--raft-addr`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                isolate_all:
+                  type: boolean
+                isolated_peers:
+                  type: array
+                  items:
+                    type: integer
+                clock_skew_ms:
+                  type: integer
+                disk_stall_ms:
+                  type: integer
+      responses:
+        '200':
+          description: Updated fault configuration
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Server is running in standalone mode
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /metrics:
     get:
       operationId: getMetrics

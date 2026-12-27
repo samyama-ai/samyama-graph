@@ -125,6 +125,15 @@ impl RespServer {
         self
     }
 
+    /// Route autocommit RESP writes through Raft consensus (`#1625`).
+    pub fn with_raft_runtime(
+        self,
+        rt: Arc<crate::raft::runtime::TcpRaftRuntime>,
+    ) -> Self {
+        self.handler.set_raft_runtime(rt);
+        self
+    }
+
     /// Access the shared tenant registry (for wiring HTTP routes).
     pub fn tenant_manager(&self) -> Arc<crate::persistence::TenantManager> {
         self.handler.tenant_manager()

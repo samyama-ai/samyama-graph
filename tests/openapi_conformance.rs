@@ -203,6 +203,11 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
+        ("GET", "/api/cluster/status") => vec![bare("cluster status", "/api/cluster/status")],
+        ("POST", "/api/cluster/fault") => vec![
+            json("clear faults on standalone", "/api/cluster/fault", r#"{}"#),
+            json("broken JSON", "/api/cluster/fault", BROKEN),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),

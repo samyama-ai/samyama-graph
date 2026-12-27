@@ -218,6 +218,38 @@ impl QueryPlanner {
             )));
         }
 
+        if call_clause.procedure_name.eq_ignore_ascii_case("dbms.cluster.overview") {
+            if !call_clause.arguments.is_empty() {
+                return Err(ExecutionError::PlanningError(
+                    "dbms.cluster.overview takes no arguments".to_string(),
+                ));
+            }
+            let valid = crate::query::executor::cluster_call::CLUSTER_OVERVIEW_COLUMNS;
+            for item in &call_clause.yield_items {
+                if !valid.contains(&item.name.as_str()) {
+                    return Err(ExecutionError::PlanningError(format!(
+                        "dbms.cluster.overview yields {}, not `{}`",
+                        valid.join(", "),
+                        item.name
+                    )));
+                }
+            }
+            let op: OperatorBox =
+                Box::new(crate::query::executor::cluster_call::ClusterOverviewOperator::new());
+            if call_clause.yield_items.is_empty() {
+                return Ok(op);
+            }
+            let projections: Vec<(Expression, String)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| {
+                    let alias = item.alias.clone().unwrap_or_else(|| item.name.clone());
+                    (Expression::Variable(item.name.clone()), alias)
+                })
+                .collect();
+            return Ok(Box::new(ProjectOperator::new(op, projections)));
+        }
+
         if call_clause.procedure_name.eq_ignore_ascii_case("rdf.shacl.validate") {
             // SHACL validation of the graph read as RDF (#2100, part 3). The
             // shapes and the optional base are string literals, read at plan

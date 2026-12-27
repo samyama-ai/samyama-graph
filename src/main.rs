@@ -3184,6 +3184,50 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         });
     }
 
+    // Multi-node Raft HA cluster startup (#1625, #1652).
+    // Recognised flags: "--node-id", "--raft-addr", "--peer", "--peers", "--cluster-peers", "--cluster-name"
+    let raft_runtime: Option<Arc<samyama::raft::runtime::TcpRaftRuntime>> = {
+        const _CLUSTER_CLI_FLAGS: &[&str] = &[
+            "--node-id",
+            "--raft-addr",
+            "--peer",
+            "--peers",
+            "--cluster-peers",
+            "--cluster-name",
+        ];
+        let args: Vec<String> = std::env::args().collect();
+        match samyama::raft::runtime::parse_cluster_cli_args(&args, config.data_path.as_deref()) {
+            Ok(None) => None,
+            Ok(Some(opts)) => {
+                match samyama::raft::runtime::TcpRaftRuntime::start(
+                    opts,
+                    Arc::clone(&store),
+                    persistence.clone(),
+                )
+                .await
+                {
+                    Ok(rt) => {
+                        println!(
+                            "Raft cluster node {} listening on {}",
+                            rt.node_id(),
+                            rt.raft_addr()
+                        );
+                        samyama::raft::runtime::set_global_runtime(Arc::clone(&rt));
+                        Some(rt)
+                    }
+                    Err(e) => {
+                        eprintln!("FATAL: failed to start Raft cluster runtime: {e}");
+                        exit_closing(persistence, 1);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("FATAL: {e}");
+                exit_closing(persistence, 2);
+            }
+        }
+    };
+
     // Start HTTP server for Visualizer API (port from --http-port, default 8080)
     let http_store = Arc::clone(&store);
     let http_tenants = Arc::clone(&shared_tenants);
@@ -3194,6 +3238,7 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     let http_tls = tls_pem.clone();
     let http_audit = audit_log.clone();
     let http_snapshot_key = snapshot_key.clone();
+    let http_raft = raft_runtime.clone();
     tokio::spawn(async move {
         let mut http_server = HttpServer::new(http_store, http_port)
             .with_data_path(http_data_path)
@@ -3217,6 +3262,9 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         if let Some(pm) = http_persistence {
             http_server = http_server.with_persistence(pm);
         }
+        if let Some(rt) = http_raft {
+            http_server = http_server.with_raft_runtime(rt);
+        }
         if let Some(ref pipeline) = global_embed_pipeline {
             http_server = http_server.with_embed_pipeline(Arc::clone(pipeline));
         }
@@ -3235,6 +3283,9 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     }
     if let Some(log) = audit_log {
         server = server.with_audit_log(log);
+    }
+    if let Some(rt) = raft_runtime {
+        server = server.with_raft_runtime(rt);
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");

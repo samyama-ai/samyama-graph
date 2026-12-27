@@ -670,6 +670,7 @@ pub async fn query_handler(
     State(state): State<AppState>,
     subject: Option<Extension<Subject>>,
     audit_enabled: Option<Extension<AuditEnabled>>,
+    raft_ext: Option<Extension<crate::http::cluster::RaftHandle>>,
     headers: axum::http::HeaderMap,
     Json(mut payload): Json<QueryRequest>,
 ) -> axum::response::Response {
@@ -738,9 +739,19 @@ pub async fn query_handler(
         query_hash: crate::http::server::query_hash(&payload.query),
     };
     let audit_log = audit_enabled.map(|Extension(enabled)| enabled.0);
-    let mut res = run_query(State(state), subject, headers, Json(payload), audit_log)
-        .await
-        .into_response();
+    let raft_runtime = raft_ext
+        .and_then(|Extension(h)| h.0)
+        .or_else(crate::raft::runtime::active_runtime);
+    let mut res = run_query(
+        State(state),
+        subject,
+        headers,
+        Json(payload),
+        audit_log,
+        raft_runtime,
+    )
+    .await
+    .into_response();
     res.extensions_mut().insert(audit);
     res
 }
@@ -751,6 +762,7 @@ async fn run_query(
     headers: axum::http::HeaderMap,
     Json(payload): Json<QueryRequest>,
     audit_log: Option<std::sync::Arc<crate::http::server::AuditLog>>,
+    raft_runtime: Option<std::sync::Arc<crate::raft::runtime::TcpRaftRuntime>>,
 ) -> impl IntoResponse {
     // A capability grant's caveats (#2216), before anything else looks at the
     // statement: a subgraph is a graph name like any other to a grant, and a
@@ -883,7 +895,43 @@ async fn run_query(
     let mut stats = QueryStats { is_write, ..QueryStats::default() };
     let asked = std::time::Instant::now();
     let mut agent_change = None;
-    let (result, full_props) = if is_write {
+    let (result, full_props) = if is_write && payload.agent_id.is_none() && raft_runtime.is_some() {
+        let Some(ref raft) = raft_runtime else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "missing raft runtime" })),
+            )
+                .into_response();
+        };
+        let started = std::time::Instant::now();
+        match raft
+            .propose_cypher_write(&payload.graph, &payload.query, &params)
+            .await
+        {
+            Ok(batch) => {
+                stats.elapsed_ms = ms(started.elapsed());
+                let store_guard = crate::store_lock::read(&state.store).await;
+                snapshot_version = store_guard.current_version;
+                snapshot_hash = want_hash
+                    .then(|| crate::snapshot::content_hash::cached_content_hash(&store_guard));
+                let props = merged_node_properties(&batch.records, &store_guard);
+                (Ok(batch), props)
+            }
+            Err(err_msg) => {
+                let status = if err_msg.contains("Raft quorum unavailable")
+                    || err_msg.contains("node is shut down")
+                    || err_msg.contains("not leader")
+                    || err_msg.contains("stepped down")
+                    || err_msg.contains("term changed")
+                {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (status, Json(json!({ "error": err_msg }))).into_response();
+            }
+        }
+    } else if is_write {
         // `mutate` records the changes and persists them: a write here used to reach
         // memory only, and returned 200 all the same (#1094).
         let (result, version, props) = state
@@ -963,27 +1011,29 @@ async fn run_query(
         // the key carries the dialect. Bypassing is the conservative half of that:
         // a slower answer rather than a Cypher answer to a GQL question.
         let use_cache = use_cache && requested_dialect(&payload) == crate::query::Dialect::Cypher;
-        let result = crate::query::executor::rag_policy::with(rag.clone(), || if use_cache {
-            match state.engine.execute_cached_with_params_within(
-                &payload.query,
-                &*store_guard,
-                &params,
-                time_limit,
-            ) {
-                Ok((batch, hit)) => {
-                    served_from_cache = hit;
-                    Ok(batch)
+        let result = crate::raft::runtime::with_scoped_runtime(raft_runtime.as_ref(), || {
+            crate::query::executor::rag_policy::with(rag.clone(), || if use_cache {
+                match state.engine.execute_cached_with_params_within(
+                    &payload.query,
+                    &*store_guard,
+                    &params,
+                    time_limit,
+                ) {
+                    Ok((batch, hit)) => {
+                        served_from_cache = hit;
+                        Ok(batch)
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            }
-        } else {
-            state.engine.execute_within_with_dialect(
-                &payload.query,
-                &*store_guard,
-                &params,
-                time_limit,
-                requested_dialect(&payload),
-            )
+            } else {
+                state.engine.execute_within_with_dialect(
+                    &payload.query,
+                    &*store_guard,
+                    &params,
+                    time_limit,
+                    requested_dialect(&payload),
+                )
+            })
         });
         stats.elapsed_ms = ms(started.elapsed());
         // Read while the guard is still held: taken afterwards it could name a
