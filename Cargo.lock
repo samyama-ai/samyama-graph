@@ -4352,6 +4352,7 @@ dependencies = [
  "rumqttc",
  "rust-embed",
  "rustc-hash 2.1.3",
+ "rustls",
  "samyama-gpu",
  "samyama-graph-algorithms",
  "samyama-optimization",

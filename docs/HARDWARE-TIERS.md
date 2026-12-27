@@ -107,7 +107,7 @@ passed", never "the tier is complete".
 | Tier | Runs in CI on | What that shows |
 |---|---|---|
 | Server tier | `test (ubuntu-24.04)`: the full workspace on x86-64 Linux | the suite passes; not on a 16-core, 64 GB host |
-| Workstation tier | `platforms (macos-15)`, an Apple Silicon runner, and `platforms (windows-2022)` | the suite passes on macOS ARM64 and Windows. That job runs on every push and on pull requests into `main`, not on pull requests into `dev`. No GPU runner |
+| Workstation tier | `platforms (macos-15)`, an Apple Silicon runner, and `platforms (windows-2022)` | the suite passes on macOS ARM64 and Windows. That job runs on pushes to `main`, on pull requests into `main`, and on a pull request into `dev` that touches a surface the platforms can tell apart (persistence, snapshots, the storage layer, the vector files, the manifests). It does not run in the merge queue (#2698). No GPU runner |
 | Edge tier | nowhere on edge hardware. `test (ubuntu-24.04-arm)` runs the suite on ARM64 Linux, the Pi's architecture | ARM64 correctness only. It is a server-class runner: no thermal throttling, no SD-card I/O, no 4 GB limit. The spec requires a self-hosted Pi runner, not emulation |
 | Micro tier | nowhere | — |
 | Browser tier | nowhere; nothing to build | — |

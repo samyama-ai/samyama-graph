@@ -8,6 +8,14 @@ description = "CLI for Samyama Graph Database"
 license = "Apache-2.0"
 repository = "https://github.com/samyama-ai/samyama-graph"
 
+# docs.rs (#1757): its build image's GCC 15 rejects RocksDB 8.10's C++
+# (librocksdb-sys 0.16: "'uint64_t' has not been declared"), so docs.rs built no
+# docs for this crate from 1.14.0 on. The header the C++ leaves out is added on
+# docs.rs only; local and CI builds are untouched. Drop this once rocksdb moves
+# to a RocksDB that includes <cstdint> itself (9.x).
+[package.metadata.docs.rs]
+cargo-args = ["--config", 'env.CXXFLAGS="-include cstdint"']
+
 [[bin]]
 name = "samyama-cli"
 path = "src/main.rs"
