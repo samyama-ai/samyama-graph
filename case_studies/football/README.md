@@ -93,7 +93,7 @@ Source: [DataHub World Cup Datasets](https://datahub.io/football/worldcup)
 **License:** Open Data Commons Public Domain Dedication and License (PDDL).
 Data is freely available for any use.
 
-Snapshot built by [`examples/football_loader.rs`](../../examples/football_loader.rs)
+Snapshot built by [`crates/samyama-examples/examples/football_loader.rs`](../../crates/samyama-examples/examples/football_loader.rs)
 and published as `football.sgsnap` on release
 [`kg-snapshots-v8`](https://github.com/samyama-ai/samyama-graph/releases/tag/kg-snapshots-v8)
 (sha256 pinned in [`case.env`](case.env)).
