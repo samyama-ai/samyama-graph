@@ -271,6 +271,23 @@ Nodes are `(:__Node__:<label> {id, ...})`; Cypher works through
 `structured_query`, and `get_schema_str` feeds text-to-Cypher retrievers.
 It does not answer vector queries: give the index a vector store beside it.
 
+**Graphiti (Zep Bi-Temporal Agent Memory).** `SamyamaDriver` (`samyama_graphiti` /
+`samyama_integrations.graphiti`) is an Apache-2.0 drop-in `GraphDriver` for
+`graphiti-core`, supporting both multi-tenant remote servers and zero-server
+in-process `.sgsnap` embedded mode with HNSW cosine vector search, BM25
+full-text search, hybrid RRF fusion, and bi-temporal contradiction invalidation:
+
+```python
+from samyama_graphiti import SamyamaDriver
+
+# Zero-server embedded mode with portable .sgsnap persistence:
+driver = SamyamaDriver.embedded(path="agent_mem.sgsnap", vector_dimensions=1536)
+await driver.build_indices_and_constraints()
+
+# Or drop-in swap from FalkorDriver / Neo4jDriver with Graphiti(graph_driver=driver):
+remote_driver = SamyamaDriver(url="http://localhost:8080", database="agent_prod")
+```
+
 The client sends query text without a parameter map, so both adapters write
 `$name` parameters into the query as escaped literals, and every label and
 property name as a backticked name. In embedded mode there is one graph,

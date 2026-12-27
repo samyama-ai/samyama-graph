@@ -15,6 +15,7 @@ import pytest
 
 # Imported, not importorskip'd: CI installs both, and a skip there would be a
 # green tick over a check that never ran (#1097).
+from samyama_integrations.graphiti import SamyamaDriver, normalize_graphiti_cypher
 from samyama_integrations.langchain import SamyamaCypherTool, SamyamaGraph
 from samyama_integrations.llamaindex import SamyamaPropertyGraphStore
 
@@ -118,3 +119,32 @@ def test_get_triplets_with_no_filter_returns_nothing_without_a_query():
     store = SamyamaPropertyGraphStore(client)
     assert store.get_triplets() == []
     assert client.writes == []
+
+
+def test_graphiti_driver_routes_tenants_and_normalizes_neo4j_ddl():
+    import asyncio
+
+    client = FakeClient()
+    driver = SamyamaDriver(client=client, database="mem_tenant", vector_dimensions=8)
+    assert driver.database == "mem_tenant"
+    with pytest.raises(ValueError):
+        SamyamaDriver(url="http://localhost:8080", client=client)
+    with pytest.raises(ValueError):
+        SamyamaDriver.embedded(client=client, database="non_default")
+
+    assert (
+        normalize_graphiti_cypher(
+            "CREATE INDEX entity_uuid IF NOT EXISTS FOR (n:Entity) ON (n.uuid)"
+        )
+        == "CREATE INDEX ON `Entity`(`uuid`)"
+    )
+
+    async def _exercise():
+        await driver.build_indices_and_constraints()
+        cloned = driver.clone("mem_tenant_2")
+        async with cloned.session() as s:
+            await s.run("MATCH (n:Entity {uuid: $u}) RETURN n", u="o'brien")
+
+    asyncio.run(_exercise())
+    assert any(g == "mem_tenant" and "CREATE VECTOR INDEX" in c for c, g in client.writes)
+    assert client.writes[-1] == ("MATCH (n:Entity {uuid: 'o\\'brien'}) RETURN n", "mem_tenant_2")
