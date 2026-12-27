@@ -1494,6 +1494,21 @@ impl SamyamaClient {
     }
 }
 
+/// `samyama mcp` with the arguments after `mcp`, on this process's stdin and
+/// stdout, until stdin ends. Returns the exit status. For `samyama_cli`
+/// (#2523); the native binary runs the same function.
+#[pyfunction]
+fn _mcp_serve_stdio(py: Python<'_>, args: Vec<String>) -> i32 {
+    py.detach(|| {
+        samyama_engine::mcp::launch::main(
+            &args,
+            std::io::stdin().lock(),
+            std::io::stdout().lock(),
+            &mut std::io::stderr(),
+        )
+    })
+}
+
 /// Python module for the Samyama Graph Database
 #[pymodule]
 fn samyama(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1509,6 +1524,7 @@ fn samyama(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().get_type::<RequestTimeoutError>(),
     )?;
     m.add_class::<Branch>()?;
+    m.add_function(wrap_pyfunction!(_mcp_serve_stdio, m)?)?;
     m.add("RollbackConflict", m.py().get_type::<RollbackConflict>())?;
     Ok(())
 }

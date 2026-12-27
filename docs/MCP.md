@@ -12,6 +12,16 @@ The same server runs two ways:
 The Python generator in `sdk/python/samyama_mcp` still exists; this server is
 the one that needs nothing but the binary.
 
+The Python package has the same server, compiled in, for a machine without the
+binary (#2523):
+
+```bash
+uvx samyama mcp --snapshot g.sgsnap
+```
+
+It takes the options below and gives the same answers. `samyama mcp --url
+http://host:8080` connects a stdio client to a running server's `/mcp` instead.
+
 ## Connecting a client
 
 A client that starts servers over stdio (Claude Desktop, Claude Code, an IDE)

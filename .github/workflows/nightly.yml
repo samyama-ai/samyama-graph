@@ -267,6 +267,8 @@ jobs:
         working-directory: sdk/python
         # `-p no:randomly` is not needed, but `--strict-markers` and a zero
         # tolerance for skips are: every suite named here must actually run.
+        # `shell: bash` is, for its pipefail: `| tee` hid a failing pytest.
+        shell: bash
         run: |
           .venv/bin/python -m pytest -q -rs \
             tests/test_embedded.py tests/test_vector.py \
@@ -352,8 +354,26 @@ jobs:
         working-directory: sdk/python
         run: |
           python -m venv .venv
-          .venv/bin/pip install --quiet maturin pytest
+          .venv/bin/pip install --quiet maturin pytest fastmcp pyyaml
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+      # `samyama mcp` from the package against the native binary (#2523), and
+      # both against the Python generator (#2215). Here because this job is the
+      # one with the extension and the binary; without either they skip.
+      - name: The package's MCP server answers as the native one does
+        working-directory: sdk/python
+        env:
+          SAMYAMA_BIN: ${{ github.workspace }}/target/release/samyama
+        # Named, for its pipefail: without it `| tee` hides a failing pytest.
+        shell: bash
+        run: |
+          .venv/bin/python -m pytest -q -rs \
+            tests/test_mcp_stdio_wheel.py tests/test_mcp_parity.py \
+            | tee /tmp/mcp.out
+          if grep -qE '[0-9]+ skipped' /tmp/mcp.out; then
+            echo "::error::an MCP suite skipped, so nothing was compared"
+            exit 1
+          fi
 
       - name: Every SDK against the server
         run: |

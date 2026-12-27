@@ -3330,6 +3330,7 @@ name = "samyama-python"
 version = "1.20.0"
 dependencies = [
  "pyo3",
+ "samyama",
  "samyama-sdk",
  "serde_json",
  "tokio",
