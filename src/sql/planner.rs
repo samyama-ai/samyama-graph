@@ -196,7 +196,6 @@ fn match_col_eq_lit(
 ) -> Option<(String, PropertyValue)> {
     let prop = match col_side {
         SqlExpr::CompoundIdentifier(q, c) if q.eq_ignore_ascii_case(alias) => c.clone(),
-        SqlExpr::Identifier(c) => c.clone(),
         _ => return None,
     };
     if prop == "_node_id" || !store.property_index.has_index(label, &prop) {
@@ -310,42 +309,24 @@ fn try_lower_adr017_degree_aggregate(
     }
     let first_is_id = matches!(
         &sel.projection[0],
-        SelectItem::Expr { expr: SqlExpr::CompoundIdentifier(q, c), .. }
-            if q.eq_ignore_ascii_case(n_alias) && c == "_node_id"
+        SqlExpr::CompoundIdentifier(q, c) if q == n_alias && c == "_node_id"
     );
-    if !first_is_id {
+    let second_is_count = matches!(
+        &sel.projection[1],
+        SqlExpr::Function { name, args, distinct: false, filter: None, over: None }
+            if name.eq_ignore_ascii_case("COUNT")
+                && match args.as_slice() {
+                    [SqlExpr::Wildcard] => true,
+                    [SqlExpr::CompoundIdentifier(q, c)] => {
+                        q == e_alias && matches!(c.as_str(), "_edge_id" | "_src_id" | "_dst_id")
+                    }
+                    _ => false,
+                }
+    );
+    if !first_is_id || !second_is_count {
         return None;
     }
-    let count_alias = match &sel.projection[1] {
-        SelectItem::Expr {
-            expr:
-                SqlExpr::Function {
-                    name,
-                    args,
-                    distinct: false,
-                    filter: None,
-                    over: None,
-                },
-            alias,
-            default_name,
-        } if name.eq_ignore_ascii_case("COUNT") && args.len() == 1 => {
-            let valid_arg = match &args[0] {
-                SqlExpr::Wildcard => true,
-                SqlExpr::CompoundIdentifier(q, c)
-                    if q.eq_ignore_ascii_case(e_alias)
-                        && (c == "_edge_id" || c == "_src_id" || c == "_dst_id") =>
-                {
-                    true
-                }
-                _ => false,
-            };
-            if !valid_arg {
-                return None;
-            }
-            alias.clone().unwrap_or_else(|| default_name.clone())
-        }
-        _ => return None,
-    };
+    let count_alias = sel.output_columns.get(1)?.clone();
 
     // Note: SQL `INNER JOIN` excludes degree-0 nodes, whereas `AdjacencyCountAggregate` emits
     // degree 0 for isolated nodes; the executor filters `count > 0` on `INNER JOIN` so SQL

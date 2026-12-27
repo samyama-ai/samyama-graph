@@ -5,6 +5,8 @@
 //! at parse/bind time with structured `src/query/error_code.rs` diagnostics.
 
 use crate::query::ast::Query as CypherQuery;
+use crate::sql::binder::BoundQuery;
+use crate::sql::SqlError;
 
 /// Top-level statement accepted by `src/sql/`.
 #[derive(Debug, Clone)]
@@ -299,4 +301,156 @@ pub enum SqlExpr {
         filter: Option<Box<SqlExpr>>,
         over: Option<WindowSpec>,
     },
+    /// A subquery after binding. The binder replaces `InSubquery`, `Exists` and
+    /// `ScalarSubquery` with this, so names are resolved once and not per row.
+    BoundSubquery {
+        kind: SubqueryKind,
+        query: Box<BoundQuery>,
+        negated: bool,
+        /// `(alias, column)` pairs of the enclosing `SELECT` this subquery reads.
+        refs: Vec<(String, String)>,
+    },
+    /// The value of the `SELECT`'s n-th window function for the current row.
+    WindowRef(usize),
+}
+
+/// What a [`SqlExpr::BoundSubquery`] yields.
+#[derive(Debug, Clone)]
+pub enum SubqueryKind {
+    Exists,
+    Scalar,
+    In(Box<SqlExpr>),
+}
+
+impl SqlExpr {
+    /// Direct sub-expressions. Expressions inside a subquery belong to that query.
+    pub(crate) fn children(&self) -> Vec<&SqlExpr> {
+        match self {
+            SqlExpr::UnaryOp { expr, .. }
+            | SqlExpr::IsNull { expr, .. }
+            | SqlExpr::IsBool { expr, .. }
+            | SqlExpr::Cast { expr, .. }
+            | SqlExpr::Extract { expr, .. }
+            | SqlExpr::InSubquery { expr, .. } => vec![expr],
+            SqlExpr::BinaryOp { left, right, .. } => vec![left, right],
+            SqlExpr::InList { expr, list, .. } => {
+                std::iter::once(expr.as_ref()).chain(list).collect()
+            }
+            SqlExpr::Between { expr, low, high, .. } => vec![expr, low, high],
+            SqlExpr::Like { expr, pattern, .. } => vec![expr, pattern],
+            SqlExpr::Case {
+                operand,
+                conditions,
+                else_result,
+            } => operand
+                .as_deref()
+                .into_iter()
+                .chain(conditions.iter().flat_map(|(c, t)| [c, t]))
+                .chain(else_result.as_deref())
+                .collect(),
+            SqlExpr::Function {
+                args, filter, over, ..
+            } => {
+                let mut out: Vec<&SqlExpr> = args.iter().chain(filter.as_deref()).collect();
+                if let Some(w) = over {
+                    out.extend(&w.partition_by);
+                    out.extend(w.order_by.iter().map(|o| &o.expr));
+                }
+                out
+            }
+            SqlExpr::BoundSubquery {
+                kind: SubqueryKind::In(target),
+                ..
+            } => vec![target],
+            SqlExpr::Null
+            | SqlExpr::Bool(_)
+            | SqlExpr::Int(_)
+            | SqlExpr::Float(_)
+            | SqlExpr::Str(_)
+            | SqlExpr::Identifier(_)
+            | SqlExpr::CompoundIdentifier(..)
+            | SqlExpr::Parameter(_)
+            | SqlExpr::Wildcard
+            | SqlExpr::Exists { .. }
+            | SqlExpr::ScalarSubquery(_)
+            | SqlExpr::BoundSubquery { .. }
+            | SqlExpr::WindowRef(_) => Vec::new(),
+        }
+    }
+
+    /// Rebuild this node with `f` applied to each of [`SqlExpr::children`].
+    pub(crate) fn map_children(
+        mut self,
+        f: &mut dyn FnMut(SqlExpr) -> Result<SqlExpr, SqlError>,
+    ) -> Result<SqlExpr, SqlError> {
+        let mut on = |slot: &mut SqlExpr| -> Result<(), SqlError> {
+            *slot = f(std::mem::replace(slot, SqlExpr::Null))?;
+            Ok(())
+        };
+        match &mut self {
+            SqlExpr::UnaryOp { expr, .. }
+            | SqlExpr::IsNull { expr, .. }
+            | SqlExpr::IsBool { expr, .. }
+            | SqlExpr::Cast { expr, .. }
+            | SqlExpr::Extract { expr, .. }
+            | SqlExpr::InSubquery { expr, .. } => on(expr)?,
+            SqlExpr::BinaryOp { left, right, .. } => {
+                on(left)?;
+                on(right)?;
+            }
+            SqlExpr::InList { expr, list, .. } => {
+                on(expr)?;
+                list.iter_mut().try_for_each(on)?;
+            }
+            SqlExpr::Between { expr, low, high, .. } => {
+                on(expr)?;
+                on(low)?;
+                on(high)?;
+            }
+            SqlExpr::Like { expr, pattern, .. } => {
+                on(expr)?;
+                on(pattern)?;
+            }
+            SqlExpr::Case {
+                operand,
+                conditions,
+                else_result,
+            } => {
+                if let Some(o) = operand {
+                    on(o)?;
+                }
+                for (c, t) in conditions {
+                    on(c)?;
+                    on(t)?;
+                }
+                if let Some(e) = else_result {
+                    on(e)?;
+                }
+            }
+            SqlExpr::Function {
+                args, filter, over, ..
+            } => {
+                for a in args {
+                    on(a)?;
+                }
+                if let Some(e) = filter {
+                    on(e)?;
+                }
+                if let Some(w) = over {
+                    for p in &mut w.partition_by {
+                        on(p)?;
+                    }
+                    for o in &mut w.order_by {
+                        on(&mut o.expr)?;
+                    }
+                }
+            }
+            SqlExpr::BoundSubquery {
+                kind: SubqueryKind::In(target),
+                ..
+            } => on(target)?,
+            _ => {}
+        }
+        Ok(self)
+    }
 }

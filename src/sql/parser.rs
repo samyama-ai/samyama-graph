@@ -490,10 +490,26 @@ const RESERVED_ALIAS_STOPPERS: &[&str] = &[
     "OR",
 ];
 
+/// The tallest expression or set-operation tree a statement may build.
+///
+/// A chain such as `1+1+1+...` has no brackets, so the nesting limit does not see
+/// it, but it builds a tree as tall as the chain is long. Binding, evaluating and
+/// dropping that tree all recurse, and a stack overflow aborts the server.
+/// `AND`/`OR` chains are built balanced, so they cost only the log of their length.
+const MAX_TREE_HEIGHT: usize = 128;
+
 struct Parser<'a> {
     input: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    /// Recursive parse calls now open, bounded by `limit`.
+    depth: usize,
+    /// The Cypher parser's limit (#1475), so one setting governs both.
+    limit: usize,
+    /// Height of the tree the last parse call returned.
+    height: usize,
+    /// Height of the tallest tree in the query being parsed.
+    query_height: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -502,7 +518,85 @@ impl<'a> Parser<'a> {
             input,
             tokens,
             pos: 0,
+            depth: 0,
+            limit: crate::query::parser::nesting_limit(),
+            height: 0,
+            query_height: 0,
         }
+    }
+
+    /// Run `f` one level deeper, or refuse before the stack runs out. An overflow
+    /// aborts the process, so it cannot be caught at the request boundary.
+    fn nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        if self.depth >= self.limit {
+            return Err(syntax_err(
+                self.input,
+                self.peek().start,
+                format!("SQL query nests more than {} levels deep", self.limit),
+                Some("raise SAMYAMA_MAX_NESTING_DEPTH if a workload genuinely needs more"),
+            ));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
+    /// Record a node whose tallest child is `child` high.
+    fn grow(&mut self, child: usize) -> Result<(), SqlError> {
+        self.height = child + 1;
+        if self.height > MAX_TREE_HEIGHT {
+            return Err(syntax_err(
+                self.input,
+                self.peek().start,
+                format!("SQL expression chains more than {MAX_TREE_HEIGHT} operators"),
+                Some("use `IN (...)`, a CTE, or bound parameters instead of a long operator chain"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Join the terms of an associative operator into a balanced tree.
+    fn balanced(op: SqlBinaryOp, mut terms: Vec<SqlExpr>) -> SqlExpr {
+        while terms.len() > 1 {
+            let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+            let mut it = terms.into_iter();
+            while let Some(left) = it.next() {
+                next.push(match it.next() {
+                    Some(right) => SqlExpr::BinaryOp {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    },
+                    None => left,
+                });
+            }
+            terms = next;
+        }
+        terms.pop().unwrap_or(SqlExpr::Null)
+    }
+
+    /// `term (kw term)*`, for `AND` and `OR`.
+    fn parse_logical(
+        &mut self,
+        kw: &str,
+        op: SqlBinaryOp,
+        term: fn(&mut Self) -> Result<SqlExpr, SqlError>,
+    ) -> Result<SqlExpr, SqlError> {
+        let mut terms = vec![term(self)?];
+        let mut tallest = self.height;
+        while self.eat_kw(kw) {
+            terms.push(term(self)?);
+            tallest = tallest.max(self.height);
+        }
+        let levels = terms.len().next_power_of_two().trailing_zeros() as usize;
+        if levels > 0 {
+            self.grow(tallest + levels - 1)?;
+        }
+        Ok(Self::balanced(op, terms))
     }
 
     fn peek(&self) -> &Token {
@@ -709,6 +803,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<SqlQuery, SqlError> {
+        let enclosing = std::mem::take(&mut self.query_height);
+        let query = self.nested(Self::parse_query_body)?;
+        self.height = self.query_height;
+        self.query_height = enclosing.max(self.height + 1);
+        Ok(query)
+    }
+
+    fn parse_query_body(&mut self) -> Result<SqlQuery, SqlError> {
         self.check_not_write_or_ddl()?;
         let mut ctes = Vec::new();
         if self.eat_kw("WITH") {
@@ -843,26 +945,30 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `UNION` and `EXCEPT` from left to right, over `INTERSECT`, which binds tighter.
     fn parse_set_expr(&mut self) -> Result<SetExpr, SqlError> {
-        let mut left = self.parse_set_primary()?;
-        loop {
-            let op = if self.eat_kw("UNION") {
-                Some(SetOp::Union)
-            } else if self.eat_kw("INTERSECT") {
-                Some(SetOp::Intersect)
-            } else if self.eat_kw("EXCEPT") {
-                Some(SetOp::Except)
-            } else {
-                None
-            };
-            let Some(op) = op else { break };
-            let all = if self.eat_kw("ALL") {
-                true
-            } else {
+        self.parse_set_chain(
+            &[("UNION", SetOp::Union), ("EXCEPT", SetOp::Except)],
+            |p| p.parse_set_chain(&[("INTERSECT", SetOp::Intersect)], Self::parse_set_primary),
+        )
+    }
+
+    fn parse_set_chain(
+        &mut self,
+        ops: &[(&str, SetOp)],
+        operand: fn(&mut Self) -> Result<SetExpr, SqlError>,
+    ) -> Result<SetExpr, SqlError> {
+        let mut left = operand(self)?;
+        while let Some(op) = ops.iter().find(|(kw, _)| self.peek_kw(kw)).map(|(_, op)| *op) {
+            self.advance();
+            let all = self.eat_kw("ALL");
+            if !all {
                 let _ = self.eat_kw("DISTINCT");
-                false
-            };
-            let right = self.parse_set_primary()?;
+            }
+            let tallest = self.height;
+            let right = operand(self)?;
+            self.grow(tallest.max(self.height))?;
+            self.query_height = self.height;
             left = SetExpr::SetOperation {
                 op,
                 all,
@@ -876,7 +982,9 @@ impl<'a> Parser<'a> {
     fn parse_set_primary(&mut self) -> Result<SetExpr, SqlError> {
         self.check_not_write_or_ddl()?;
         if self.peek_kw("SELECT") {
-            Ok(SetExpr::Select(Box::new(self.parse_select()?)))
+            let select = self.parse_select()?;
+            self.height = self.query_height;
+            Ok(SetExpr::Select(Box::new(select)))
         } else {
             let tok = self.peek();
             Err(syntax_err(
@@ -978,9 +1086,7 @@ impl<'a> Parser<'a> {
                 .to_string(),
         };
 
-        let alias = if self.eat_kw("AS") {
-            Some(self.parse_ident("column alias")?)
-        } else if self.can_start_implicit_alias() {
+        let alias = if self.eat_kw("AS") || self.can_start_implicit_alias() {
             Some(self.parse_ident("column alias")?)
         } else {
             None
@@ -1136,7 +1242,7 @@ impl<'a> Parser<'a> {
             self.advance();
         }
 
-        let columns = parse_graph_table_columns(self.input, match_tok.start, &columns_raw)?;
+        let columns = parse_graph_table_columns(self.input, match_tok.start, columns_raw)?;
         if columns.is_empty() {
             return Err(syntax_err(
                 self.input,
@@ -1212,47 +1318,26 @@ impl<'a> Parser<'a> {
     // ---- Expression Precedence Climbing ----
 
     fn parse_expr(&mut self) -> Result<SqlExpr, SqlError> {
-        self.parse_or()
+        let expr = self.nested(Self::parse_or)?;
+        self.query_height = self.query_height.max(self.height);
+        Ok(expr)
     }
 
     fn parse_or(&mut self) -> Result<SqlExpr, SqlError> {
-        let mut left = self.parse_and()?;
-        while self.eat_kw("OR") {
-            let right = self.parse_and()?;
-            left = SqlExpr::BinaryOp {
-                left: Box::new(left),
-                op: SqlBinaryOp::Or,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_logical("OR", SqlBinaryOp::Or, Self::parse_and)
     }
 
     fn parse_and(&mut self) -> Result<SqlExpr, SqlError> {
-        let mut left = self.parse_not()?;
-        while self.eat_kw("AND") {
-            let right = self.parse_not()?;
-            left = SqlExpr::BinaryOp {
-                left: Box::new(left),
-                op: SqlBinaryOp::And,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_logical("AND", SqlBinaryOp::And, Self::parse_not)
     }
 
     fn parse_not(&mut self) -> Result<SqlExpr, SqlError> {
         if self.eat_kw("NOT") {
             if self.eat_kw("EXISTS") {
-                self.expect_kind(&TokKind::LParen, "'(' after NOT EXISTS")?;
-                let sub = self.parse_query()?;
-                self.expect_kind(&TokKind::RParen, "')'")?;
-                return Ok(SqlExpr::Exists {
-                    subquery: Box::new(sub),
-                    negated: true,
-                });
+                return self.parse_exists(true);
             }
-            let inner = self.parse_not()?;
+            let inner = self.nested(Self::parse_not)?;
+            self.grow(self.height)?;
             return Ok(SqlExpr::UnaryOp {
                 op: SqlUnaryOp::Not,
                 expr: Box::new(inner),
@@ -1261,11 +1346,25 @@ impl<'a> Parser<'a> {
         self.parse_comparison()
     }
 
+    fn parse_exists(&mut self, negated: bool) -> Result<SqlExpr, SqlError> {
+        self.expect_kind(&TokKind::LParen, "'(' after EXISTS")?;
+        let sub = self.parse_query()?;
+        self.expect_kind(&TokKind::RParen, "')'")?;
+        self.grow(self.height)?;
+        Ok(SqlExpr::Exists {
+            subquery: Box::new(sub),
+            negated,
+        })
+    }
+
     fn parse_comparison(&mut self) -> Result<SqlExpr, SqlError> {
         let mut expr = self.parse_additive()?;
 
         loop {
+            // Height of `expr` so far; each branch below puts a node on top of it.
+            let mut tallest = self.height;
             if self.eat_kw("IS") {
+                self.grow(tallest)?;
                 let negated = self.eat_kw("NOT");
                 if self.eat_kw("NULL") {
                     expr = SqlExpr::IsNull {
@@ -1320,6 +1419,7 @@ impl<'a> Parser<'a> {
                 if self.peek_kw("SELECT") || self.peek_kw("WITH") {
                     let sub = self.parse_query()?;
                     self.expect_kind(&TokKind::RParen, "')'")?;
+                    self.grow(tallest.max(self.height))?;
                     expr = SqlExpr::InSubquery {
                         expr: Box::new(expr),
                         subquery: Box::new(sub),
@@ -1330,12 +1430,14 @@ impl<'a> Parser<'a> {
                     if !self.eat_kind(&TokKind::RParen) {
                         loop {
                             list.push(self.parse_expr()?);
+                            tallest = tallest.max(self.height);
                             if !self.eat_kind(&TokKind::Comma) {
                                 break;
                             }
                         }
                         self.expect_kind(&TokKind::RParen, "')'")?;
                     }
+                    self.grow(tallest)?;
                     expr = SqlExpr::InList {
                         expr: Box::new(expr),
                         list,
@@ -1347,8 +1449,10 @@ impl<'a> Parser<'a> {
 
             if self.eat_kw("BETWEEN") {
                 let low = self.parse_additive()?;
+                tallest = tallest.max(self.height);
                 self.expect_kw("AND")?;
                 let high = self.parse_additive()?;
+                self.grow(tallest.max(self.height))?;
                 expr = SqlExpr::Between {
                     expr: Box::new(expr),
                     low: Box::new(low),
@@ -1364,6 +1468,7 @@ impl<'a> Parser<'a> {
                     self.advance(); // LIKE
                 }
                 let pattern = self.parse_additive()?;
+                self.grow(tallest.max(self.height))?;
                 expr = SqlExpr::Like {
                     expr: Box::new(expr),
                     pattern: Box::new(pattern),
@@ -1385,6 +1490,7 @@ impl<'a> Parser<'a> {
             if let Some(op) = bin_op {
                 self.advance();
                 let right = self.parse_additive()?;
+                self.grow(tallest.max(self.height))?;
                 expr = SqlExpr::BinaryOp {
                     left: Box::new(expr),
                     op,
@@ -1410,7 +1516,9 @@ impl<'a> Parser<'a> {
             };
             let Some(op) = op else { break };
             self.advance();
+            let tallest = self.height;
             let right = self.parse_multiplicative()?;
+            self.grow(tallest.max(self.height))?;
             left = SqlExpr::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -1431,7 +1539,9 @@ impl<'a> Parser<'a> {
             };
             let Some(op) = op else { break };
             self.advance();
+            let tallest = self.height;
             let right = self.parse_unary()?;
+            self.grow(tallest.max(self.height))?;
             left = SqlExpr::BinaryOp {
                 left: Box::new(left),
                 op,
@@ -1443,14 +1553,16 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<SqlExpr, SqlError> {
         if self.eat_kind(&TokKind::Minus) {
-            let inner = self.parse_unary()?;
+            let inner = self.nested(Self::parse_unary)?;
+            self.grow(self.height)?;
             return Ok(SqlExpr::UnaryOp {
                 op: SqlUnaryOp::Minus,
                 expr: Box::new(inner),
             });
         }
         if self.eat_kind(&TokKind::Plus) {
-            let inner = self.parse_unary()?;
+            let inner = self.nested(Self::parse_unary)?;
+            self.grow(self.height)?;
             return Ok(SqlExpr::UnaryOp {
                 op: SqlUnaryOp::Plus,
                 expr: Box::new(inner),
@@ -1459,6 +1571,7 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_primary()?;
         while self.eat_kind(&TokKind::DoubleColon) {
             let target_type = self.parse_data_type()?;
+            self.grow(self.height)?;
             expr = SqlExpr::Cast {
                 expr: Box::new(expr),
                 target_type,
@@ -1505,6 +1618,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<SqlExpr, SqlError> {
+        self.height = 1;
         if self.eat_kw("NULL") {
             return Ok(SqlExpr::Null);
         }
@@ -1515,13 +1629,7 @@ impl<'a> Parser<'a> {
             return Ok(SqlExpr::Bool(false));
         }
         if self.eat_kw("EXISTS") {
-            self.expect_kind(&TokKind::LParen, "'(' after EXISTS")?;
-            let sub = self.parse_query()?;
-            self.expect_kind(&TokKind::RParen, "')'")?;
-            return Ok(SqlExpr::Exists {
-                subquery: Box::new(sub),
-                negated: false,
-            });
+            return self.parse_exists(false);
         }
         if self.eat_kw("CASE") {
             return self.parse_case();
@@ -1532,6 +1640,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("AS")?;
             let target_type = self.parse_data_type()?;
             self.expect_kind(&TokKind::RParen, "')' closing CAST")?;
+            self.grow(self.height)?;
             return Ok(SqlExpr::Cast {
                 expr: Box::new(expr),
                 target_type,
@@ -1543,6 +1652,7 @@ impl<'a> Parser<'a> {
             self.expect_kw("FROM")?;
             let expr = self.parse_expr()?;
             self.expect_kind(&TokKind::RParen, "')' closing EXTRACT")?;
+            self.grow(self.height)?;
             return Ok(SqlExpr::Extract {
                 field: field.to_ascii_uppercase(),
                 expr: Box::new(expr),
@@ -1573,6 +1683,7 @@ impl<'a> Parser<'a> {
                 if self.peek_kw("SELECT") || self.peek_kw("WITH") {
                     let sub = self.parse_query()?;
                     self.expect_kind(&TokKind::RParen, "')' closing scalar subquery")?;
+                    self.grow(self.height)?;
                     Ok(SqlExpr::ScalarSubquery(Box::new(sub)))
                 } else {
                     let inner = self.parse_expr()?;
@@ -1626,11 +1737,14 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let mut tallest = self.height;
         let mut conditions = Vec::new();
         while self.eat_kw("WHEN") {
             let cond = self.parse_expr()?;
+            tallest = tallest.max(self.height);
             self.expect_kw("THEN")?;
             let val = self.parse_expr()?;
+            tallest = tallest.max(self.height);
             conditions.push((cond, val));
         }
         if conditions.is_empty() {
@@ -1647,6 +1761,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_kw("END")?;
+        self.grow(tallest.max(self.height))?;
         Ok(SqlExpr::Case {
             operand,
             conditions,
@@ -1655,6 +1770,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_call(&mut self, name: String) -> Result<SqlExpr, SqlError> {
+        let mut tallest = self.height;
         let mut distinct = false;
         let mut args = Vec::new();
         if !self.eat_kind(&TokKind::RParen) {
@@ -1668,6 +1784,7 @@ impl<'a> Parser<'a> {
                 }
                 loop {
                     args.push(self.parse_expr()?);
+                    tallest = tallest.max(self.height);
                     if !self.eat_kind(&TokKind::Comma) {
                         break;
                     }
@@ -1680,6 +1797,7 @@ impl<'a> Parser<'a> {
             self.expect_kind(&TokKind::LParen, "'(' after FILTER")?;
             self.expect_kw("WHERE")?;
             let pred = self.parse_expr()?;
+            tallest = tallest.max(self.height);
             self.expect_kind(&TokKind::RParen, "')' closing FILTER (WHERE ...)")?;
             Some(Box::new(pred))
         } else {
@@ -1693,6 +1811,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("BY")?;
                 loop {
                     partition_by.push(self.parse_expr()?);
+                    tallest = tallest.max(self.height);
                     if !self.eat_kind(&TokKind::Comma) {
                         break;
                     }
@@ -1703,6 +1822,7 @@ impl<'a> Parser<'a> {
                 self.expect_kw("BY")?;
                 loop {
                     order_by.push(self.parse_order_by_item()?);
+                    tallest = tallest.max(self.height);
                     if !self.eat_kind(&TokKind::Comma) {
                         break;
                     }
@@ -1717,6 +1837,7 @@ impl<'a> Parser<'a> {
             None
         };
 
+        self.grow(tallest)?;
         Ok(SqlExpr::Function {
             name,
             args,
@@ -1730,11 +1851,11 @@ impl<'a> Parser<'a> {
 /// Scan `input` from `lparen_offset` (the `(` of `GRAPH_TABLE(...)`), locate the top-level
 /// `COLUMNS (...)` clause inside `GRAPH_TABLE`, and return:
 /// `(match_and_where_slice, columns_inner_slice, graph_table_close_paren_end)`.
-fn extract_graph_table_segments<'a>(
-    input: &'a str,
+fn extract_graph_table_segments(
+    input: &str,
     lparen_offset: usize,
     match_offset: usize,
-) -> Result<(&'a str, &'a str, usize), SqlError> {
+) -> Result<(&str, &str, usize), SqlError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = match_offset;

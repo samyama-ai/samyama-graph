@@ -25,7 +25,7 @@ pub mod executor;
 pub mod parser;
 pub mod planner;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::graph::GraphStore;
 use crate::query::error_code;
@@ -88,6 +88,7 @@ impl std::error::Error for SqlError {}
 #[derive(Debug, Clone)]
 pub struct SqlEngine {
     row_budget: u64,
+    server_timeout_secs: u64,
     time_limit: Option<Duration>,
 }
 
@@ -101,6 +102,7 @@ impl SqlEngine {
     pub fn new() -> Self {
         Self {
             row_budget: budget::configured_budget(),
+            server_timeout_secs: crate::query::configured_timeout_secs(),
             time_limit: None,
         }
     }
@@ -110,6 +112,8 @@ impl SqlEngine {
         self
     }
 
+    /// The tenant's own limit. The server's `SAMYAMA_QUERY_TIMEOUT` applies as well,
+    /// and the shorter wins, as for a Cypher query.
     pub fn with_time_limit(mut self, time_limit: Option<Duration>) -> Self {
         self.time_limit = time_limit;
         self
@@ -139,10 +143,10 @@ impl SqlEngine {
         store: &GraphStore,
         params: &BoundParams,
     ) -> Result<RecordBatch, SqlError> {
+        let deadline = crate::query::deadline_from(self.server_timeout_secs, self.time_limit);
         let parsed = parse_sql(sql)?;
         let catalog = VirtualCatalog::from_store(store);
         let bound = bind_statement(&parsed, store, &catalog)?;
-        let deadline = self.time_limit.map(|d| Instant::now() + d);
         let ctx = SqlExecContext {
             store,
             catalog: &catalog,

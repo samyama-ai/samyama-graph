@@ -11,6 +11,7 @@
 //!    grouping on a non-unique property never lowers directly to a terminal
 //!    `LogicalPlanNode::AdjacencyCountAggregate` without post-aggregation.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -83,8 +84,8 @@ impl VirtualCatalog {
         for et in store.all_edge_types() {
             let edge_type = et.clone();
             let mut prop_types: BTreeMap<String, &'static str> = BTreeMap::new();
-            for edge in store.get_edges_by_type(&edge_type).into_iter().take(64) {
-                for (k, v) in store.edge_properties_merged(edge.id) {
+            for id in store.sample_edge_ids_by_type(&edge_type, 64) {
+                for (k, v) in store.edge_properties_merged(id) {
                     let inferred = infer_sql_type_name(&v);
                     prop_types
                         .entry(k)
@@ -309,11 +310,39 @@ impl BoundRelation {
         }
     }
 
-    pub fn has_closed_schema(&self) -> bool {
-        !matches!(
-            self,
-            BoundRelation::NodeView { .. } | BoundRelation::EdgeView { .. }
-        )
+    /// The declared spelling of column `col`, or `None`.
+    fn declared_column(&self, col: &str) -> Option<String> {
+        let cols = self.declared_columns();
+        cols.iter()
+            .find(|c| *c == col)
+            .or_else(|| cols.iter().find(|c| c.eq_ignore_ascii_case(col)))
+            .cloned()
+    }
+
+    /// Whether any node or edge of this view has property `col`.
+    ///
+    /// A view declares the properties of its first 64 members, so one that starts
+    /// later is not declared. Refusing it would hide data; accepting any name would
+    /// turn a typo into a column of `NULL`s. Reads the whole view only when the
+    /// property is on none of it.
+    fn has_undeclared_property(&self, col: &str, store: &GraphStore) -> bool {
+        match self {
+            BoundRelation::NodeView { label, .. } => store
+                .node_ids_by_label(label, None)
+                .into_iter()
+                .any(|id| store.node_property(id, col).is_some_and(|v| !v.is_null())),
+            BoundRelation::EdgeView { edge_type, .. } => store
+                .sample_edge_ids_by_type(edge_type, usize::MAX)
+                .into_iter()
+                .any(|id| store.edge_property(id, col).is_some_and(|v| !v.is_null())),
+            _ => false,
+        }
+    }
+
+    /// The spelling of column `col` on this relation, or `None` if it has none.
+    fn find_column(&self, col: &str, store: &GraphStore) -> Option<String> {
+        self.declared_column(col)
+            .or_else(|| self.has_undeclared_property(col, store).then(|| col.to_string()))
     }
 }
 
@@ -333,14 +362,17 @@ pub struct BoundTableWithJoins {
 #[derive(Debug, Clone)]
 pub struct BoundSelect {
     pub distinct: bool,
-    pub projection: Vec<SelectItem>,
+    /// One expression per output column, then any `ORDER BY` expression that is not
+    /// itself an output column. Names are resolved, wildcards expanded.
+    pub projection: Vec<SqlExpr>,
     pub output_columns: Vec<String>,
+    /// The window functions that [`SqlExpr::WindowRef`] in `projection` index.
+    pub windows: Vec<SqlExpr>,
     pub from: Vec<BoundTableWithJoins>,
     pub selection: Option<SqlExpr>,
     pub group_by: Vec<SqlExpr>,
     pub having: Option<SqlExpr>,
     pub has_aggregates: bool,
-    pub has_windows: bool,
     pub adr017_guard: Adr017GroupingGuard,
 }
 
@@ -376,6 +408,7 @@ pub struct BoundCte {
 pub struct BoundQuery {
     pub ctes: Vec<BoundCte>,
     pub body: BoundSetExpr,
+    /// Each expression is the 1-based position of a column of `body`.
     pub order_by: Vec<OrderByItem>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
@@ -464,56 +497,52 @@ pub fn is_window_only_function_name(upper: &str) -> bool {
     matches!(upper, "ROW_NUMBER" | "RANK" | "DENSE_RANK")
 }
 
+/// What a query can see while it is bound.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    store: &'a GraphStore,
+    catalog: &'a VirtualCatalog,
+    ctes: &'a HashMap<String, Vec<String>>,
+    /// Relations of the enclosing queries, the nearest last.
+    outer: &'a [BoundRelation],
+    /// Collects each `(alias, column)` read from `outer`.
+    outer_refs: &'a RefCell<Vec<(String, String)>>,
+}
+
+/// The relations of one `SELECT` (or of one `JOIN ... ON`) inside a [`Scope`].
+struct Frame<'a> {
+    scope: Scope<'a>,
+    locals: &'a [BoundRelation],
+    /// `USING` columns: lower-case name and the merged expression it stands for.
+    using: &'a [(String, SqlExpr)],
+}
+
 /// Bind a parsed [`SqlStatement`] against `store` and a [`VirtualCatalog`].
 pub fn bind_statement(
     stmt: &SqlStatement,
     store: &GraphStore,
     catalog: &VirtualCatalog,
 ) -> Result<BoundStatement, SqlError> {
-    let empty_ctes = HashMap::new();
-    let empty_outer = Vec::new();
+    let scope = Scope {
+        store,
+        catalog,
+        ctes: &HashMap::new(),
+        outer: &[],
+        outer_refs: &RefCell::default(),
+    };
     match stmt {
-        SqlStatement::Explain(q) => Ok(BoundStatement::Explain(Box::new(bind_query(
-            q,
-            store,
-            catalog,
-            &empty_ctes,
-            &empty_outer,
-        )?))),
-        SqlStatement::Query(q) => Ok(BoundStatement::Query(bind_query(
-            q,
-            store,
-            catalog,
-            &empty_ctes,
-            &empty_outer,
-        )?)),
+        SqlStatement::Explain(q) => Ok(BoundStatement::Explain(Box::new(bind_query(q, scope)?))),
+        SqlStatement::Query(q) => Ok(BoundStatement::Query(bind_query(q, scope)?)),
     }
 }
 
-/// Bind a subquery during runtime evaluation when outer correlated qualifiers are in scope.
-pub fn bind_query_with_outer(
-    q: &SqlQuery,
-    store: &GraphStore,
-    catalog: &VirtualCatalog,
-    outer_relations: &[BoundRelation],
-) -> Result<BoundQuery, SqlError> {
-    let empty_ctes = HashMap::new();
-    bind_query(q, store, catalog, &empty_ctes, outer_relations)
-}
-
-fn bind_query(
-    q: &SqlQuery,
-    store: &GraphStore,
-    catalog: &VirtualCatalog,
-    inherited_ctes: &HashMap<String, Vec<String>>,
-    outer_relations: &[BoundRelation],
-) -> Result<BoundQuery, SqlError> {
-    let mut visible_ctes = inherited_ctes.clone();
+fn bind_query(q: &SqlQuery, scope: Scope<'_>) -> Result<BoundQuery, SqlError> {
+    let mut visible_ctes = scope.ctes.clone();
     let mut bound_ctes = Vec::with_capacity(q.ctes.len());
 
     for cte in &q.ctes {
         let key = cte.name.to_ascii_lowercase();
-        let bound_sub = bind_query(&cte.query, store, catalog, &visible_ctes, outer_relations)?;
+        let bound_sub = bind_query(&cte.query, Scope { ctes: &visible_ctes, ..scope })?;
         let out_cols = if cte.columns.is_empty() {
             bound_sub.body.output_columns().to_vec()
         } else {
@@ -538,53 +567,87 @@ fn bind_query(
         });
     }
 
-    let body = bind_set_expr(&q.body, store, catalog, &visible_ctes, outer_relations)?;
-
-    // Validate ORDER BY expressions cleanly
-    for item in &q.order_by {
-        validate_expr(
-            &item.expr,
-            store,
-            catalog,
-            &visible_ctes,
-            outer_relations,
-            true,
-            true,
-        )?;
-    }
+    let scope = Scope { ctes: &visible_ctes, ..scope };
+    let (body, order_by) = match &q.body {
+        SetExpr::Select(sel) => {
+            let (bound, order_by) = bind_select(sel, &q.order_by, scope)?;
+            (BoundSetExpr::Select(Box::new(bound)), order_by)
+        }
+        SetExpr::SetOperation { .. } => {
+            let body = bind_set_expr(&q.body, scope)?;
+            let cols = body.output_columns();
+            let order_by = q
+                .order_by
+                .iter()
+                .map(|item| match output_position(&item.expr, cols)? {
+                    Some(pos) => Ok(at_position(item, pos)),
+                    None => Err(SqlError::new(
+                        error_code::VARIABLE_NOT_BOUND,
+                        format!(
+                            "`ORDER BY` after a set operation must name an output column ({}) or its position",
+                            cols.join(", ")
+                        ),
+                    )),
+                })
+                .collect::<Result<_, _>>()?;
+            (body, order_by)
+        }
+    };
 
     Ok(BoundQuery {
         ctes: bound_ctes,
         body,
-        order_by: q.order_by.clone(),
+        order_by,
         limit: q.limit,
         offset: q.offset,
     })
 }
 
-fn bind_set_expr(
-    body: &SetExpr,
-    store: &GraphStore,
-    catalog: &VirtualCatalog,
-    ctes: &HashMap<String, Vec<String>>,
-    outer_relations: &[BoundRelation],
-) -> Result<BoundSetExpr, SqlError> {
+/// The 1-based output column an `ORDER BY` expression names or numbers.
+fn output_position(expr: &SqlExpr, cols: &[String]) -> Result<Option<usize>, SqlError> {
+    Ok(match expr {
+        SqlExpr::Int(n) => Some(checked_position(*n, cols.len(), "ORDER BY")?),
+        SqlExpr::Identifier(name) => cols
+            .iter()
+            .position(|c| c == name)
+            .or_else(|| cols.iter().position(|c| c.eq_ignore_ascii_case(name)))
+            .map(|i| i + 1),
+        _ => None,
+    })
+}
+
+fn checked_position(n: i64, len: usize, clause: &str) -> Result<usize, SqlError> {
+    usize::try_from(n)
+        .ok()
+        .filter(|p| (1..=len).contains(p))
+        .ok_or_else(|| {
+            SqlError::new(
+                error_code::BAD_ARGUMENT,
+                format!("`{clause}` position {n} is not between 1 and {len}"),
+            )
+        })
+}
+
+fn at_position(item: &OrderByItem, pos: usize) -> OrderByItem {
+    OrderByItem {
+        expr: SqlExpr::Int(pos as i64),
+        ..item.clone()
+    }
+}
+
+fn bind_set_expr(body: &SetExpr, scope: Scope<'_>) -> Result<BoundSetExpr, SqlError> {
     match body {
-        SetExpr::Select(sel) => Ok(BoundSetExpr::Select(Box::new(bind_select(
-            sel,
-            store,
-            catalog,
-            ctes,
-            outer_relations,
-        )?))),
+        SetExpr::Select(sel) => Ok(BoundSetExpr::Select(Box::new(
+            bind_select(sel, &[], scope)?.0,
+        ))),
         SetExpr::SetOperation {
             op,
             all,
             left,
             right,
         } => {
-            let b_left = bind_set_expr(left, store, catalog, ctes, outer_relations)?;
-            let b_right = bind_set_expr(right, store, catalog, ctes, outer_relations)?;
+            let b_left = bind_set_expr(left, scope)?;
+            let b_right = bind_set_expr(right, scope)?;
             if b_left.output_columns().len() != b_right.output_columns().len() {
                 return Err(SqlError::new(
                     error_code::CLAUSE_CONFLICT,
@@ -608,66 +671,373 @@ fn bind_set_expr(
     }
 }
 
+/// `outer` without the relations whose alias a local relation reuses.
+fn visible_outer(outer: &[BoundRelation], locals: &[BoundRelation]) -> Vec<BoundRelation> {
+    outer
+        .iter()
+        .filter(|o| !locals.iter().any(|l| l.alias().eq_ignore_ascii_case(o.alias())))
+        .cloned()
+        .collect()
+}
+
+fn unknown_column(col: &str) -> SqlError {
+    SqlError::new(
+        error_code::VARIABLE_NOT_BOUND,
+        format!("unknown column '{col}' (inspect `INFORMATION_SCHEMA.COLUMNS`)"),
+    )
+}
+
+fn column_of(rel: &BoundRelation, col: &str, store: &GraphStore) -> Result<SqlExpr, SqlError> {
+    let Some(name) = rel.find_column(col, store) else {
+        return Err(SqlError::new(
+            error_code::VARIABLE_NOT_BOUND,
+            format!(
+                "column '{col}' does not exist on '{}' (available columns: {})",
+                rel.alias(),
+                rel.declared_columns().join(", ")
+            ),
+        ));
+    };
+    Ok(SqlExpr::CompoundIdentifier(rel.alias().to_string(), name))
+}
+
+/// Resolve an unqualified name among one `SELECT`'s own relations.
+fn resolve_local(
+    col: &str,
+    locals: &[BoundRelation],
+    using: &[(String, SqlExpr)],
+    store: &GraphStore,
+) -> Result<Option<SqlExpr>, SqlError> {
+    if let Some((_, merged)) = using.iter().find(|(name, _)| name.eq_ignore_ascii_case(col)) {
+        return Ok(Some(merged.clone()));
+    }
+    let hits = |found: &dyn Fn(&BoundRelation) -> Option<String>| -> Vec<SqlExpr> {
+        locals
+            .iter()
+            .filter_map(|r| Some(SqlExpr::CompoundIdentifier(r.alias().to_string(), found(r)?)))
+            .collect()
+    };
+    let mut candidates = hits(&|r| r.declared_column(col));
+    if candidates.is_empty() {
+        candidates = hits(&|r| r.has_undeclared_property(col, store).then(|| col.to_string()));
+    }
+    if candidates.len() > 1 {
+        return Err(SqlError::new(
+            error_code::SEMANTIC,
+            format!("column '{col}' is ambiguous: qualify it with a table alias"),
+        ));
+    }
+    Ok(candidates.pop())
+}
+
+impl Frame<'_> {
+    /// Resolve every name in `expr` to `alias.column` and bind its subqueries.
+    ///
+    /// An own column wins over a `SELECT` alias from `aliases`, and both over a
+    /// column of an enclosing query.
+    fn resolve(&self, expr: SqlExpr, aliases: &[(String, SqlExpr)]) -> Result<SqlExpr, SqlError> {
+        let store = self.scope.store;
+        match expr {
+            SqlExpr::Identifier(col) => {
+                if let Some(local) = resolve_local(&col, self.locals, self.using, store)? {
+                    return Ok(local);
+                }
+                if let Some((_, e)) = aliases.iter().find(|(a, _)| a.eq_ignore_ascii_case(&col)) {
+                    return Ok(e.clone());
+                }
+                for rel in self.scope.outer.iter().rev() {
+                    if let Some(name) = rel.find_column(&col, store) {
+                        return Ok(self.outer_column(rel, name));
+                    }
+                }
+                Err(unknown_column(&col))
+            }
+            SqlExpr::CompoundIdentifier(qual, col) => {
+                let named = |r: &&BoundRelation| r.alias().eq_ignore_ascii_case(&qual);
+                if let Some(rel) = self.locals.iter().find(named) {
+                    return column_of(rel, &col, store);
+                }
+                let Some(rel) = self.scope.outer.iter().rev().find(named) else {
+                    return Err(SqlError::new(
+                        error_code::VARIABLE_NOT_BOUND,
+                        format!("unknown table qualifier '{qual}' in `{qual}.{col}`"),
+                    ));
+                };
+                match column_of(rel, &col, store)? {
+                    SqlExpr::CompoundIdentifier(_, name) => Ok(self.outer_column(rel, name)),
+                    other => Ok(other),
+                }
+            }
+            SqlExpr::Exists { subquery, negated } => {
+                self.subquery(SubqueryKind::Exists, &subquery, negated)
+            }
+            SqlExpr::ScalarSubquery(subquery) => {
+                self.subquery(SubqueryKind::Scalar, &subquery, false)
+            }
+            SqlExpr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                let target = Box::new(self.resolve(*expr, aliases)?);
+                self.subquery(SubqueryKind::In(target), &subquery, negated)
+            }
+            other => other.map_children(&mut |e| self.resolve(e, aliases)),
+        }
+    }
+
+    fn outer_column(&self, rel: &BoundRelation, name: String) -> SqlExpr {
+        let alias = rel.alias().to_string();
+        self.scope.outer_refs.borrow_mut().push((alias.clone(), name.clone()));
+        SqlExpr::CompoundIdentifier(alias, name)
+    }
+
+    fn subquery(
+        &self,
+        kind: SubqueryKind,
+        query: &SqlQuery,
+        negated: bool,
+    ) -> Result<SqlExpr, SqlError> {
+        let mut outer = self.scope.outer.to_vec();
+        outer.extend_from_slice(self.locals);
+        let seen = RefCell::default();
+        let bound = bind_query(
+            query,
+            Scope {
+                outer: &outer,
+                outer_refs: &seen,
+                ..self.scope
+            },
+        )?;
+        let width = bound.body.output_columns().len();
+        if width != 1 && !matches!(kind, SubqueryKind::Exists) {
+            let what = match kind {
+                SubqueryKind::Scalar => "scalar subquery",
+                _ => "`IN (SELECT ...)` subquery",
+            };
+            return Err(SqlError::new(
+                error_code::CLAUSE_CONFLICT,
+                format!("{what} must project exactly 1 column, got {width}"),
+            ));
+        }
+        // What the subquery reads from here stays with it; what it reads from
+        // further out this query reads too.
+        let (refs, further): (Vec<_>, Vec<_>) = seen
+            .into_inner()
+            .into_iter()
+            .partition(|(q, _)| self.locals.iter().any(|r| r.alias() == q));
+        self.scope.outer_refs.borrow_mut().extend(further);
+        Ok(SqlExpr::BoundSubquery {
+            kind,
+            query: Box::new(bound),
+            negated,
+            refs,
+        })
+    }
+
+    /// Every column of `SELECT *`, a `USING` column once.
+    fn wildcard(&self) -> Vec<(String, SqlExpr)> {
+        let mut out: Vec<(String, SqlExpr)> = Vec::new();
+        let mut merged_done: HashSet<&str> = HashSet::new();
+        for rel in self.locals {
+            for c in rel.declared_columns() {
+                match self.using.iter().find(|(name, _)| name.eq_ignore_ascii_case(&c)) {
+                    Some((name, merged)) => {
+                        if merged_done.insert(name) {
+                            out.push((c, merged.clone()));
+                        }
+                    }
+                    None => {
+                        let e = SqlExpr::CompoundIdentifier(rel.alias().to_string(), c.clone());
+                        out.push((c, e));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Turn `USING (cols)` into the equivalent `ON`, and record the merged columns.
+fn bind_using(
+    cols: &[String],
+    join_type: SqlJoinType,
+    left: &[BoundRelation],
+    right: &BoundRelation,
+    using: &mut Vec<(String, SqlExpr)>,
+    store: &GraphStore,
+) -> Result<SqlExpr, SqlError> {
+    let mut on: Option<SqlExpr> = None;
+    for col in cols {
+        let l = resolve_local(col, left, using, store)?.ok_or_else(|| unknown_column(col))?;
+        let r = column_of(right, col, store)?;
+        // Only a right or full join has rows where the left side is missing.
+        let merged = match join_type {
+            SqlJoinType::RightOuter | SqlJoinType::FullOuter => SqlExpr::Function {
+                name: "COALESCE".to_string(),
+                args: vec![l.clone(), r.clone()],
+                distinct: false,
+                filter: None,
+                over: None,
+            },
+            _ => l.clone(),
+        };
+        using.retain(|(name, _)| !name.eq_ignore_ascii_case(col));
+        using.push((col.clone(), merged));
+        let eq = SqlExpr::BinaryOp {
+            left: Box::new(l),
+            op: SqlBinaryOp::Eq,
+            right: Box::new(r),
+        };
+        on = Some(match on {
+            None => eq,
+            Some(prev) => SqlExpr::BinaryOp {
+                left: Box::new(prev),
+                op: SqlBinaryOp::And,
+                right: Box::new(eq),
+            },
+        });
+    }
+    Ok(on.unwrap_or(SqlExpr::Bool(true)))
+}
+
+/// Refuse a column that is neither grouped nor inside an aggregate: a group has
+/// many values of it, so any one shown would be arbitrary.
+fn check_grouped(
+    expr: &SqlExpr,
+    keys: &[String],
+    group_by: &[SqlExpr],
+    locals: &[BoundRelation],
+) -> Result<(), SqlError> {
+    if keys.contains(&format!("{expr:?}")) {
+        return Ok(());
+    }
+    let column = |qual: &str, col: &str| -> Result<(), SqlError> {
+        // Grouping by the row's identity leaves one row per group.
+        let fixed = group_by.iter().any(|g| {
+            matches!(g, SqlExpr::CompoundIdentifier(q, c)
+                if q == qual && (c == col || c == "_node_id" || c == "_edge_id"))
+        });
+        if fixed || !locals.iter().any(|r| r.alias() == qual) {
+            return Ok(());
+        }
+        Err(SqlError::new(
+            error_code::AGGREGATE_MISUSE,
+            format!("column `{qual}.{col}` must appear in `GROUP BY` or inside an aggregate function"),
+        ))
+    };
+    match expr {
+        SqlExpr::CompoundIdentifier(q, c) => column(q, c)?,
+        SqlExpr::BoundSubquery { refs, .. } => {
+            for (q, c) in refs {
+                column(q, c)?;
+            }
+        }
+        SqlExpr::Function { name, over: None, .. }
+            if is_aggregate_function_name(&name.to_ascii_uppercase()) =>
+        {
+            return Ok(());
+        }
+        _ => {}
+    }
+    expr.children()
+        .into_iter()
+        .try_for_each(|c| check_grouped(c, keys, group_by, locals))
+}
+
+/// Move each window function of `expr` into `windows`, leaving a reference, so it
+/// can stand anywhere inside a larger expression.
+fn extract_windows(expr: SqlExpr, windows: &mut Vec<SqlExpr>) -> Result<SqlExpr, SqlError> {
+    if matches!(expr, SqlExpr::Function { over: Some(_), .. }) {
+        windows.push(expr);
+        return Ok(SqlExpr::WindowRef(windows.len() - 1));
+    }
+    expr.map_children(&mut |e| extract_windows(e, windows))
+}
+
 fn bind_select(
     sel: &SelectStmt,
-    store: &GraphStore,
-    catalog: &VirtualCatalog,
-    ctes: &HashMap<String, Vec<String>>,
-    outer_relations: &[BoundRelation],
-) -> Result<BoundSelect, SqlError> {
-    let mut local_relations: Vec<BoundRelation> = Vec::new();
+    order_by: &[OrderByItem],
+    scope: Scope<'_>,
+) -> Result<(BoundSelect, Vec<OrderByItem>), SqlError> {
+    let mut locals: Vec<BoundRelation> = Vec::new();
+    let mut using: Vec<(String, SqlExpr)> = Vec::new();
     let mut seen_aliases: HashSet<String> = HashSet::new();
     let mut bound_from = Vec::with_capacity(sel.from.len());
 
     for twj in &sel.from {
-        let rel = bind_table_factor(&twj.relation, store, catalog, ctes, outer_relations)?;
+        // `ON` sees only the relations of its own join chain, not of an earlier
+        // comma-separated item.
+        let first = locals.len();
+        let rel = bind_table_factor(&twj.relation, scope)?;
         register_relation_alias(&rel, &mut seen_aliases)?;
-        local_relations.push(rel.clone());
+        locals.push(rel.clone());
 
         let mut joins = Vec::with_capacity(twj.joins.len());
         for j in &twj.joins {
-            let jrel = bind_table_factor(&j.relation, store, catalog, ctes, outer_relations)?;
+            let jrel = bind_table_factor(&j.relation, scope)?;
             register_relation_alias(&jrel, &mut seen_aliases)?;
-            local_relations.push(jrel.clone());
-
-            let mut scope_rels = outer_relations.to_vec();
-            scope_rels.extend(local_relations.iter().cloned());
-            if let JoinConstraint::On(pred) = &j.constraint {
-                validate_expr(pred, store, catalog, ctes, &scope_rels, false, false)?;
-                check_column_references(pred, &local_relations, outer_relations)?;
-            }
+            let constraint = match &j.constraint {
+                JoinConstraint::None => {
+                    locals.push(jrel.clone());
+                    JoinConstraint::None
+                }
+                JoinConstraint::Using(cols) => {
+                    let on = bind_using(
+                        cols,
+                        j.join_type,
+                        &locals[first..],
+                        &jrel,
+                        &mut using,
+                        scope.store,
+                    )?;
+                    locals.push(jrel.clone());
+                    JoinConstraint::On(on)
+                }
+                JoinConstraint::On(pred) => {
+                    locals.push(jrel.clone());
+                    let outer = visible_outer(scope.outer, &locals);
+                    let frame = Frame {
+                        scope: Scope { outer: &outer, ..scope },
+                        locals: &locals[first..],
+                        using: &using,
+                    };
+                    let pred = frame.resolve(pred.clone(), &[])?;
+                    validate_expr(&pred, false, false)?;
+                    JoinConstraint::On(pred)
+                }
+            };
             joins.push(BoundJoin {
                 join_type: j.join_type,
                 relation: jrel,
-                constraint: j.constraint.clone(),
+                constraint,
             });
         }
 
         bound_from.push(BoundTableWithJoins { relation: rel, joins });
     }
 
-    let mut scope_rels = outer_relations.to_vec();
-    scope_rels.extend(local_relations.iter().cloned());
+    let outer = visible_outer(scope.outer, &locals);
+    let frame = Frame {
+        scope: Scope { outer: &outer, ..scope },
+        locals: &locals,
+        using: &using,
+    };
 
-    if let Some(where_expr) = &sel.selection {
-        // Aggregates are illegal inside `WHERE` — must use `HAVING`.
-        validate_expr(where_expr, store, catalog, ctes, &scope_rels, false, false)?;
-        check_column_references(where_expr, &local_relations, outer_relations)?;
-    }
+    let selection = match &sel.selection {
+        Some(e) => {
+            let e = frame.resolve(e.clone(), &[])?;
+            // Aggregates are illegal inside `WHERE` — must use `HAVING`.
+            validate_expr(&e, false, false)?;
+            Some(e)
+        }
+        None => None,
+    };
 
-    for g in &sel.group_by {
-        validate_expr(g, store, catalog, ctes, &scope_rels, false, false)?;
-    }
-
-    if let Some(having_expr) = &sel.having {
-        validate_expr(having_expr, store, catalog, ctes, &scope_rels, true, false)?;
-    }
-
+    let mut projection = Vec::new();
     let mut output_columns = Vec::new();
     let mut explicit_aliases: HashSet<String> = HashSet::new();
     let mut used_col_names: HashSet<String> = HashSet::new();
-    let mut has_aggregates = sel.having.is_some();
-    let mut has_windows = false;
 
     let alloc_unique_col = |base: String, used: &mut HashSet<String>| -> String {
         if used.insert(base.clone()) {
@@ -686,29 +1056,26 @@ fn bind_select(
     for item in &sel.projection {
         match item {
             SelectItem::Wildcard => {
-                if local_relations.is_empty() {
+                if locals.is_empty() {
                     return Err(SqlError::new(
                         error_code::SEMANTIC,
                         "`SELECT *` requires a `FROM` clause",
                     ));
                 }
-                for rel in &local_relations {
-                    for c in rel.declared_columns() {
-                        output_columns.push(alloc_unique_col(c, &mut used_col_names));
-                    }
+                for (name, expr) in frame.wildcard() {
+                    output_columns.push(alloc_unique_col(name, &mut used_col_names));
+                    projection.push(expr);
                 }
             }
             SelectItem::QualifiedWildcard(qual) => {
-                let Some(rel) = local_relations
-                    .iter()
-                    .find(|r| r.alias().eq_ignore_ascii_case(qual))
-                else {
+                let Some(rel) = locals.iter().find(|r| r.alias().eq_ignore_ascii_case(qual)) else {
                     return Err(SqlError::new(
                         error_code::VARIABLE_NOT_BOUND,
                         format!("unknown table or alias '{qual}' in `{qual}.*`"),
                     ));
                 };
                 for c in rel.declared_columns() {
+                    projection.push(SqlExpr::CompoundIdentifier(rel.alias().to_string(), c.clone()));
                     output_columns.push(alloc_unique_col(c, &mut used_col_names));
                 }
             }
@@ -717,14 +1084,9 @@ fn bind_select(
                 alias,
                 default_name,
             } => {
-                validate_expr(expr, store, catalog, ctes, &scope_rels, true, true)?;
-                check_column_references(expr, &local_relations, outer_relations)?;
-                if expr_contains_aggregate(expr) {
-                    has_aggregates = true;
-                }
-                if expr_contains_window(expr) {
-                    has_windows = true;
-                }
+                let expr = frame.resolve(expr.clone(), &[])?;
+                validate_expr(&expr, true, true)?;
+                projection.push(expr);
                 let col_name = if let Some(explicit) = alias {
                     if !explicit_aliases.insert(explicit.clone())
                         || !used_col_names.insert(explicit.clone())
@@ -744,26 +1106,88 @@ fn bind_select(
             }
         }
     }
+    let aliases: Vec<(String, SqlExpr)> = output_columns
+        .iter()
+        .cloned()
+        .zip(projection.iter().cloned())
+        .collect();
 
-    let adr017_guard = classify_adr017_grouping(
-        &sel.group_by,
-        has_aggregates,
-        &local_relations,
-        store,
-    );
+    let mut group_by = Vec::with_capacity(sel.group_by.len());
+    for g in &sel.group_by {
+        let g = match g {
+            SqlExpr::Int(n) => {
+                projection[checked_position(*n, output_columns.len(), "GROUP BY")? - 1].clone()
+            }
+            other => frame.resolve(other.clone(), &aliases)?,
+        };
+        validate_expr(&g, false, false)?;
+        group_by.push(g);
+    }
 
-    Ok(BoundSelect {
+    let having = match &sel.having {
+        Some(h) => {
+            let h = frame.resolve(h.clone(), &aliases)?;
+            validate_expr(&h, true, false)?;
+            Some(h)
+        }
+        None => None,
+    };
+
+    let mut positions = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        let pos = match output_position(&item.expr, &output_columns)? {
+            Some(pos) => pos,
+            None => {
+                let e = frame.resolve(item.expr.clone(), &aliases)?;
+                validate_expr(&e, true, true)?;
+                let text = format!("{e:?}");
+                match projection.iter().position(|p| format!("{p:?}") == text) {
+                    Some(i) => i + 1,
+                    None if sel.distinct => {
+                        return Err(SqlError::new(
+                            error_code::CLAUSE_CONFLICT,
+                            "with `SELECT DISTINCT`, each `ORDER BY` expression must be in the select list",
+                        ));
+                    }
+                    None => {
+                        projection.push(e);
+                        projection.len()
+                    }
+                }
+            }
+        };
+        positions.push(at_position(item, pos));
+    }
+
+    let has_aggregates = having.is_some() || projection.iter().any(expr_contains_aggregate);
+    if has_aggregates || !group_by.is_empty() {
+        let keys: Vec<String> = group_by.iter().map(|g| format!("{g:?}")).collect();
+        for e in projection.iter().chain(&having) {
+            check_grouped(e, &keys, &group_by, &locals)?;
+        }
+    }
+
+    let mut windows = Vec::new();
+    let projection = projection
+        .into_iter()
+        .map(|e| extract_windows(e, &mut windows))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let adr017_guard = classify_adr017_grouping(&group_by, has_aggregates, &locals, scope.store);
+
+    let bound = BoundSelect {
         distinct: sel.distinct,
-        projection: sel.projection.clone(),
+        projection,
         output_columns,
+        windows,
         from: bound_from,
-        selection: sel.selection.clone(),
-        group_by: sel.group_by.clone(),
-        having: sel.having.clone(),
+        selection,
+        group_by,
+        having,
         has_aggregates,
-        has_windows,
         adr017_guard,
-    })
+    };
+    Ok((bound, positions))
 }
 
 fn register_relation_alias(
@@ -785,14 +1209,12 @@ fn register_relation_alias(
 
 fn bind_table_factor(
     tf: &TableFactor,
-    store: &GraphStore,
-    catalog: &VirtualCatalog,
-    ctes: &HashMap<String, Vec<String>>,
-    outer_relations: &[BoundRelation],
+    scope: Scope<'_>,
 ) -> Result<BoundRelation, SqlError> {
+    let Scope { store, catalog, ctes, .. } = scope;
     match tf {
         TableFactor::Subquery { query, alias } => {
-            let bound = bind_query(query, store, catalog, ctes, outer_relations)?;
+            let bound = bind_query(query, scope)?;
             let cols = if alias.columns.is_empty() {
                 bound.body.output_columns().to_vec()
             } else {
@@ -999,413 +1421,102 @@ fn classify_adr017_grouping(
     // Check whether any `GROUP BY` key functionally determines a unique node identity
     // (`_node_id` or a property with an active `UNIQUE` constraint on `(Label, prop)`).
     for key in group_by {
-        match key {
-            SqlExpr::CompoundIdentifier(qual, col) => {
-                if let Some(BoundRelation::NodeView { label, alias, .. }) = local_relations
-                    .iter()
-                    .find(|r| r.alias().eq_ignore_ascii_case(qual))
-                {
-                    if col == "_node_id" || store.property_index.has_unique_constraint(label, col) {
-                        return Adr017GroupingGuard::UniqueNodeIdentity {
-                            qualifier: alias.clone(),
-                            label: label.clone(),
-                            key_column: col.clone(),
-                        };
-                    }
-                }
+        let SqlExpr::CompoundIdentifier(qual, col) = key else {
+            continue;
+        };
+        if let Some(BoundRelation::NodeView { label, alias, .. }) = local_relations
+            .iter()
+            .find(|r| r.alias().eq_ignore_ascii_case(qual))
+        {
+            if col == "_node_id" || store.property_index.has_unique_constraint(label, col) {
+                return Adr017GroupingGuard::UniqueNodeIdentity {
+                    qualifier: alias.clone(),
+                    label: label.clone(),
+                    key_column: col.clone(),
+                };
             }
-            SqlExpr::Identifier(col) => {
-                let node_views: Vec<(&Label, &String)> = local_relations
-                    .iter()
-                    .filter_map(|r| match r {
-                        BoundRelation::NodeView { label, alias, .. } => Some((label, alias)),
-                        _ => None,
-                    })
-                    .collect();
-                if node_views.len() == 1 {
-                    let (label, alias) = node_views[0];
-                    if col == "_node_id" || store.property_index.has_unique_constraint(label, col) {
-                        return Adr017GroupingGuard::UniqueNodeIdentity {
-                            qualifier: alias.clone(),
-                            label: label.clone(),
-                            key_column: col.clone(),
-                        };
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
     Adr017GroupingGuard::NonUniquePropertyRequiresHashGroup
 }
 
+/// Refuse unknown functions, and aggregates and windows where they may not stand.
 fn validate_expr(
     expr: &SqlExpr,
-    store: &GraphStore,
-    catalog: &VirtualCatalog,
-    ctes: &HashMap<String, Vec<String>>,
-    scope_rels: &[BoundRelation],
     allow_aggregates: bool,
     allow_windows: bool,
 ) -> Result<(), SqlError> {
-    match expr {
-        SqlExpr::Null
-        | SqlExpr::Bool(_)
-        | SqlExpr::Int(_)
-        | SqlExpr::Float(_)
-        | SqlExpr::Str(_)
-        | SqlExpr::Identifier(_)
-        | SqlExpr::CompoundIdentifier(_, _)
-        | SqlExpr::Parameter(_)
-        | SqlExpr::Wildcard => Ok(()),
-        SqlExpr::UnaryOp { expr, .. } | SqlExpr::IsNull { expr, .. } | SqlExpr::IsBool { expr, .. } => {
-            validate_expr(expr, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)
+    let SqlExpr::Function {
+        name,
+        args,
+        filter,
+        over,
+        ..
+    } = expr
+    else {
+        return expr
+            .children()
+            .into_iter()
+            .try_for_each(|c| validate_expr(c, allow_aggregates, allow_windows));
+    };
+    let upper = name.to_ascii_uppercase();
+    if !KNOWN_FUNCTIONS.contains(&upper.as_str()) {
+        return Err(SqlError::new(
+            error_code::UNKNOWN_FUNCTION,
+            format!("unknown SQL function '{name}'"),
+        ));
+    }
+    let is_agg = is_aggregate_function_name(&upper) && over.is_none();
+    let is_win = over.is_some() || is_window_only_function_name(&upper);
+    if is_window_only_function_name(&upper) && over.is_none() {
+        return Err(SqlError::new(
+            error_code::AGGREGATE_MISUSE,
+            format!("window function '{upper}()' requires an `OVER (...)` clause"),
+        ));
+    }
+    if is_agg && !allow_aggregates {
+        return Err(SqlError::new(
+            error_code::AGGREGATE_MISUSE,
+            format!(
+                "aggregate function '{upper}(...)' is not allowed here; filter aggregated groups in `HAVING` instead of `WHERE`/`JOIN ON`"
+            ),
+        ));
+    }
+    if is_win && !allow_windows {
+        return Err(SqlError::new(
+            error_code::AGGREGATE_MISUSE,
+            format!(
+                "window function '{upper}(...) OVER (...)' is only permitted in `SELECT` or `ORDER BY`"
+            ),
+        ));
+    }
+    for arg in args {
+        // Nested aggregates inside aggregates are forbidden (`SUM(COUNT(*))`), and
+        // neither may stand inside a window function's arguments.
+        let plain = !is_agg && !is_win;
+        validate_expr(arg, allow_aggregates && plain, allow_windows && plain)?;
+    }
+    if let Some(f) = filter {
+        if !is_agg && over.is_none() {
+            return Err(SqlError::new(
+                error_code::AGGREGATE_MISUSE,
+                format!("`FILTER (WHERE ...)` is only valid on aggregate functions, not '{upper}'"),
+            ));
         }
-        SqlExpr::Cast { expr, .. } | SqlExpr::Extract { expr, .. } => {
-            validate_expr(expr, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)
-        }
-        SqlExpr::BinaryOp { left, right, .. } => {
-            validate_expr(left, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            validate_expr(right, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)
-        }
-        SqlExpr::InList { expr, list, .. } => {
-            validate_expr(expr, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            for item in list {
-                validate_expr(item, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            }
-            Ok(())
-        }
-        SqlExpr::InSubquery { expr, subquery, .. } => {
-            validate_expr(expr, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            let bound = bind_query(subquery, store, catalog, ctes, scope_rels)?;
-            if bound.body.output_columns().len() != 1 {
-                return Err(SqlError::new(
-                    error_code::CLAUSE_CONFLICT,
-                    format!(
-                        "`IN (SELECT ...)` subquery must project exactly 1 column, got {}",
-                        bound.body.output_columns().len()
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        SqlExpr::Between {
-            expr, low, high, ..
-        } => {
-            validate_expr(expr, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            validate_expr(low, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            validate_expr(high, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            validate_expr(expr, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            validate_expr(pattern, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)
-        }
-        SqlExpr::Exists { subquery, .. } => {
-            let _ = bind_query(subquery, store, catalog, ctes, scope_rels)?;
-            Ok(())
-        }
-        SqlExpr::ScalarSubquery(subquery) => {
-            let bound = bind_query(subquery, store, catalog, ctes, scope_rels)?;
-            if bound.body.output_columns().len() != 1 {
-                return Err(SqlError::new(
-                    error_code::CLAUSE_CONFLICT,
-                    format!(
-                        "scalar subquery must project exactly 1 column, got {}",
-                        bound.body.output_columns().len()
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        SqlExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                validate_expr(op, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            }
-            for (c, t) in conditions {
-                validate_expr(c, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-                validate_expr(t, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            }
-            if let Some(el) = else_result {
-                validate_expr(el, store, catalog, ctes, scope_rels, allow_aggregates, allow_windows)?;
-            }
-            Ok(())
-        }
-        SqlExpr::Function {
-            name,
-            args,
-            filter,
-            over,
-            ..
-        } => {
-            let upper = name.to_ascii_uppercase();
-            if !KNOWN_FUNCTIONS.contains(&upper.as_str()) {
-                return Err(SqlError::new(
-                    error_code::UNKNOWN_FUNCTION,
-                    format!("unknown SQL function '{name}'"),
-                ));
-            }
-            let is_agg = is_aggregate_function_name(&upper) && over.is_none();
-            let is_win = over.is_some() || is_window_only_function_name(&upper);
-            if is_window_only_function_name(&upper) && over.is_none() {
-                return Err(SqlError::new(
-                    error_code::AGGREGATE_MISUSE,
-                    format!("window function '{upper}()' requires an `OVER (...)` clause"),
-                ));
-            }
-            if is_agg && !allow_aggregates {
-                return Err(SqlError::new(
-                    error_code::AGGREGATE_MISUSE,
-                    format!(
-                        "aggregate function '{upper}(...)' is not allowed here; filter aggregated groups in `HAVING` instead of `WHERE`/`JOIN ON`"
-                    ),
-                ));
-            }
-            if is_win && !allow_windows {
-                return Err(SqlError::new(
-                    error_code::AGGREGATE_MISUSE,
-                    format!(
-                        "window function '{upper}(...) OVER (...)' is only permitted in `SELECT` or `ORDER BY`"
-                    ),
-                ));
-            }
-            for arg in args {
-                // Nested aggregates inside aggregates are forbidden (`SUM(COUNT(*))`).
-                validate_expr(
-                    arg,
-                    store,
-                    catalog,
-                    ctes,
-                    scope_rels,
-                    allow_aggregates && !is_agg,
-                    false,
-                )?;
-            }
-            if let Some(f) = filter {
-                if !is_agg && over.is_none() {
-                    return Err(SqlError::new(
-                        error_code::AGGREGATE_MISUSE,
-                        format!("`FILTER (WHERE ...)` is only valid on aggregate functions, not '{upper}'"),
-                    ));
-                }
-                validate_expr(f, store, catalog, ctes, scope_rels, false, false)?;
-            }
-            if let Some(w) = over {
-                for p in &w.partition_by {
-                    validate_expr(p, store, catalog, ctes, scope_rels, false, false)?;
-                }
-                for o in &w.order_by {
-                    validate_expr(&o.expr, store, catalog, ctes, scope_rels, false, false)?;
-                }
-            }
-            Ok(())
+        validate_expr(f, false, false)?;
+    }
+    if let Some(w) = over {
+        for e in w.partition_by.iter().chain(w.order_by.iter().map(|o| &o.expr)) {
+            validate_expr(e, false, false)?;
         }
     }
+    Ok(())
 }
 
-fn check_column_references(
-    expr: &SqlExpr,
-    local_relations: &[BoundRelation],
-    outer_relations: &[BoundRelation],
-) -> Result<(), SqlError> {
-    match expr {
-        SqlExpr::CompoundIdentifier(qual, col) => {
-            let rel = local_relations
-                .iter()
-                .chain(outer_relations.iter())
-                .find(|r| r.alias().eq_ignore_ascii_case(qual));
-            let Some(rel) = rel else {
-                return Err(SqlError::new(
-                    error_code::VARIABLE_NOT_BOUND,
-                    format!("unknown table qualifier '{qual}' in `{qual}.{col}`"),
-                ));
-            };
-            if rel.has_closed_schema()
-                && !rel
-                    .declared_columns()
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(col))
-            {
-                return Err(SqlError::new(
-                    error_code::VARIABLE_NOT_BOUND,
-                    format!(
-                        "column '{col}' does not exist on '{}' (available columns: {})",
-                        rel.alias(),
-                        rel.declared_columns().join(", ")
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        SqlExpr::Identifier(col) => {
-            if !local_relations.is_empty() && local_relations.iter().all(|r| r.has_closed_schema()) {
-                let exists_in_local = local_relations.iter().any(|r| {
-                    r.declared_columns()
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(col))
-                });
-                let exists_in_outer = outer_relations.iter().any(|r| {
-                    !r.has_closed_schema()
-                        || r.declared_columns()
-                            .iter()
-                            .any(|c| c.eq_ignore_ascii_case(col))
-                });
-                if !exists_in_local && !exists_in_outer {
-                    return Err(SqlError::new(
-                        error_code::VARIABLE_NOT_BOUND,
-                        format!("unknown column '{col}'"),
-                    ));
-                }
-            }
-            Ok(())
-        }
-        SqlExpr::UnaryOp { expr, .. }
-        | SqlExpr::IsNull { expr, .. }
-        | SqlExpr::IsBool { expr, .. }
-        | SqlExpr::Cast { expr, .. }
-        | SqlExpr::Extract { expr, .. } => {
-            check_column_references(expr, local_relations, outer_relations)
-        }
-        SqlExpr::BinaryOp { left, right, .. } => {
-            check_column_references(left, local_relations, outer_relations)?;
-            check_column_references(right, local_relations, outer_relations)
-        }
-        SqlExpr::InList { expr, list, .. } => {
-            check_column_references(expr, local_relations, outer_relations)?;
-            for i in list {
-                check_column_references(i, local_relations, outer_relations)?;
-            }
-            Ok(())
-        }
-        SqlExpr::InSubquery { expr, .. } => {
-            check_column_references(expr, local_relations, outer_relations)
-        }
-        SqlExpr::Between {
-            expr, low, high, ..
-        } => {
-            check_column_references(expr, local_relations, outer_relations)?;
-            check_column_references(low, local_relations, outer_relations)?;
-            check_column_references(high, local_relations, outer_relations)
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            check_column_references(expr, local_relations, outer_relations)?;
-            check_column_references(pattern, local_relations, outer_relations)
-        }
-        SqlExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                check_column_references(op, local_relations, outer_relations)?;
-            }
-            for (c, t) in conditions {
-                check_column_references(c, local_relations, outer_relations)?;
-                check_column_references(t, local_relations, outer_relations)?;
-            }
-            if let Some(el) = else_result {
-                check_column_references(el, local_relations, outer_relations)?;
-            }
-            Ok(())
-        }
-        SqlExpr::Function {
-            args, filter, over, ..
-        } => {
-            for a in args {
-                if !matches!(a, SqlExpr::Wildcard) {
-                    check_column_references(a, local_relations, outer_relations)?;
-                }
-            }
-            if let Some(f) = filter {
-                check_column_references(f, local_relations, outer_relations)?;
-            }
-            if let Some(w) = over {
-                for p in &w.partition_by {
-                    check_column_references(p, local_relations, outer_relations)?;
-                }
-                for o in &w.order_by {
-                    check_column_references(&o.expr, local_relations, outer_relations)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
+/// Whether `expr` calls an aggregate that is not a window function.
 pub fn expr_contains_aggregate(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Function { name, over, args, filter, .. } => {
-            if over.is_none() && is_aggregate_function_name(&name.to_ascii_uppercase()) {
-                return true;
-            }
-            args.iter().any(expr_contains_aggregate)
-                || filter.as_deref().is_some_and(expr_contains_aggregate)
-        }
-        SqlExpr::UnaryOp { expr, .. }
-        | SqlExpr::IsNull { expr, .. }
-        | SqlExpr::IsBool { expr, .. }
-        | SqlExpr::Cast { expr, .. }
-        | SqlExpr::Extract { expr, .. } => expr_contains_aggregate(expr),
-        SqlExpr::BinaryOp { left, right, .. } => {
-            expr_contains_aggregate(left) || expr_contains_aggregate(right)
-        }
-        SqlExpr::InList { expr, list, .. } => {
-            expr_contains_aggregate(expr) || list.iter().any(expr_contains_aggregate)
-        }
-        SqlExpr::Between {
-            expr, low, high, ..
-        } => {
-            expr_contains_aggregate(expr)
-                || expr_contains_aggregate(low)
-                || expr_contains_aggregate(high)
-        }
-        SqlExpr::Like { expr, pattern, .. } => {
-            expr_contains_aggregate(expr) || expr_contains_aggregate(pattern)
-        }
-        SqlExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(expr_contains_aggregate)
-                || conditions
-                    .iter()
-                    .any(|(c, t)| expr_contains_aggregate(c) || expr_contains_aggregate(t))
-                || else_result.as_deref().is_some_and(expr_contains_aggregate)
-        }
-        _ => false,
-    }
-}
-
-pub fn expr_contains_window(expr: &SqlExpr) -> bool {
-    match expr {
-        SqlExpr::Function { over, args, .. } => {
-            over.is_some() || args.iter().any(expr_contains_window)
-        }
-        SqlExpr::UnaryOp { expr, .. }
-        | SqlExpr::IsNull { expr, .. }
-        | SqlExpr::IsBool { expr, .. }
-        | SqlExpr::Cast { expr, .. }
-        | SqlExpr::Extract { expr, .. } => expr_contains_window(expr),
-        SqlExpr::BinaryOp { left, right, .. } => {
-            expr_contains_window(left) || expr_contains_window(right)
-        }
-        SqlExpr::Case {
-            operand,
-            conditions,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(expr_contains_window)
-                || conditions
-                    .iter()
-                    .any(|(c, t)| expr_contains_window(c) || expr_contains_window(t))
-                || else_result.as_deref().is_some_and(expr_contains_window)
-        }
-        _ => false,
-    }
+    matches!(expr, SqlExpr::Function { name, over: None, .. }
+        if is_aggregate_function_name(&name.to_ascii_uppercase()))
+        || expr.children().into_iter().any(expr_contains_aggregate)
 }

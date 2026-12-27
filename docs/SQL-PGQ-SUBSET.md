@@ -1,6 +1,6 @@
 # Read-Only `SQL/PGQ`-Style Subset Specification (`ADR-044`, `LANG-08`)
 
-> **Conformance Notice:** Neither ISO/IEC 9075-16:2023 (`SQL/PGQ`) nor ISO/IEC 39075:2024 (`GQL`) publishes an official conformance test suite. This document defines Samyama's **documented, test-evidenced read-only `SQL/PGQ`-style `GRAPH_TABLE` and virtual-view subset** (`src/sql/`), verified against OpenCypher / GPML via Samyama's automated differential equivalence corpus (`tests/sql_pgq_differential.rs`) and machine-readable compatibility classifier (`src/compat.rs`).
+> **Conformance Notice:** Neither ISO/IEC 9075-16:2023 (`SQL/PGQ`) nor ISO/IEC 39075:2024 (`GQL`) publishes an official conformance test suite. This document defines Samyama's **documented, test-evidenced read-only `SQL/PGQ`-style `GRAPH_TABLE` and virtual-view subset** (`src/sql/`), verified against OpenCypher / GPML via Samyama's automated differential equivalence corpus (`tests/sql_pgq_differential.rs`), against rows from SQLite (`tests/sql_semantics.rs`), and machine-readable compatibility classifier (`src/compat.rs`).
 
 ---
 
@@ -18,8 +18,10 @@ with_clause     ::= "WITH" cte ( "," cte )*
                        use GRAPH_TABLE variable-length / shortest-path patterns. *)
 cte             ::= ident [ "(" ident ( "," ident )* ")" ] "AS" "(" query ")"
 
-set_expr        ::= select_stmt
-                  | set_expr ( "UNION" | "INTERSECT" | "EXCEPT" ) [ "ALL" | "DISTINCT" ] select_stmt
+set_expr        ::= intersect_expr
+                  | set_expr ( "UNION" | "EXCEPT" ) [ "ALL" | "DISTINCT" ] intersect_expr
+intersect_expr  ::= select_stmt
+                  | intersect_expr "INTERSECT" [ "ALL" | "DISTINCT" ] select_stmt
 
 select_stmt     ::= "SELECT" [ "ALL" | "DISTINCT" ] select_item ( "," select_item )*
                     [ "FROM" table_ref ( "," table_ref )* ]
@@ -74,10 +76,11 @@ The `MATCH <gpml_pattern> [WHERE <gpml_predicate>] COLUMNS (<gpml_expr> AS <alia
 
 1. **Virtual Node-Label Views (`FROM <Label>` or `FROM nodes.<Label>`):**
    - `_node_id BIGINT NOT NULL` (internal `NodeId`).
-   - One nullable column per property key stored on `<Label>` in `ColumnStore` / merged properties.
+   - One nullable column per property key found on the first 64 nodes of `<Label>`.
 2. **Virtual Edge-Type Views (`FROM <EDGE_TYPE>` or `FROM edges.<EDGE_TYPE>`):**
    - `_edge_id BIGINT NOT NULL`, `_src_id BIGINT NOT NULL`, `_dst_id BIGINT NOT NULL`.
-   - One nullable column per edge property key stored on `<EDGE_TYPE>`.
+   - One nullable column per property key found on the first 64 edges of `<EDGE_TYPE>`.
+   - A property that starts later is not in `SELECT *` or `INFORMATION_SCHEMA.COLUMNS`, but can be read by name. A name that no node or edge of the view has is an unknown-column error, also when the view is empty.
 3. **Catalog Introspection (`INFORMATION_SCHEMA`):**
    - `INFORMATION_SCHEMA.TABLES`: `(table_catalog, table_schema, table_name, table_type)` reporting `'VIRTUAL NODE VIEW'` and `'VIRTUAL EDGE VIEW'`.
    - `INFORMATION_SCHEMA.COLUMNS`: `(table_catalog, table_schema, table_name, column_name, ordinal_position, data_type, is_nullable)`.
@@ -107,8 +110,17 @@ The `MATCH <gpml_pattern> [WHERE <gpml_predicate>] COLUMNS (<gpml_expr> AS <alia
 2. **Three-Valued `NULL` Logic & Default `ORDER BY` Null Ordering:**
    - Comparisons with `NULL` (`=`, `<>`, `<`, `IN (..., NULL)`) yield `UNKNOWN`; `WHERE`, `JOIN ON`, and `HAVING` retain only `TRUE`.
    - `ORDER BY ... ASC` defaults to `NULLS LAST`; `ORDER BY ... DESC` defaults to `NULLS FIRST` (overridable via explicit `NULLS FIRST` / `NULLS LAST`).
-3. **Budget & RBAC Governance:**
-   - `POST /api/sql` and `GRAPH.SQL` require at minimum the `Read` RBAC role (`--auth-file`) and enforce `SAMYAMA_ROW_BUDGET` (`budget.rs`) and tenant query timeouts.
+3. **Name Resolution:**
+   - A name is looked up in the query's own relations first, then in the enclosing queries. A `SELECT` alias never changes another item of the same `SELECT` list.
+   - An unqualified name that two joined relations have is an error, unless `USING` merged it.
+   - `ORDER BY` prefers an output column over a base column; `GROUP BY` and `HAVING` prefer a base column over an output column.
+   - In a grouped query, a column outside an aggregate must be a `GROUP BY` key, or its relation must be grouped by `_node_id` or `_edge_id`.
+   - `ORDER BY` puts values of mixed types in the order boolean, number, text and temporal, the rest.
+4. **Budget, Limits & RBAC Governance:**
+   - `POST /api/sql` and `GRAPH.SQL` require at minimum the `Read` RBAC role (`--auth-file`).
+   - The query stops at `SAMYAMA_QUERY_TIMEOUT` (default 120 s) or the tenant's limit, whichever is shorter.
+   - `SAMYAMA_ROW_BUDGET` (`budget.rs`) bounds joins and `GRAPH_TABLE` patterns. It does not bound a scan: every scanned row is held in memory, and `LIMIT` is applied last.
+   - A statement may nest 32 levels deep (`SAMYAMA_MAX_NESTING_DEPTH`) and chain 128 operators or set operations. `AND` and `OR` lists have no such limit.
 
 ---
 
@@ -120,8 +132,9 @@ The `MATCH <gpml_pattern> [WHERE <gpml_predicate>] COLUMNS (<gpml_expr> AS <alia
 | SQL DML & Session Writes (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, `SET`, `CALL`, `BEGIN`, `COMMIT`) | `Samyama.ClientError.Statement.WriteInReadTransaction` | Mutate the property graph via OpenCypher (`CREATE`, `MERGE`, `SET`, `DELETE`) or `/api/import/*` |
 | `WITH RECURSIVE`, `NATURAL JOIN`, `EXPLAIN ANALYZE`, `SHOW` / `DESCRIBE` | `Samyama.ClientError.Statement.NotSupported` | Use `GRAPH_TABLE (... MATCH TRAIL / ANY SHORTEST ...)`, explicit `JOIN ... ON`, `EXPLAIN SELECT`, or `INFORMATION_SCHEMA` |
 | Unbounded `WALK` inside `GRAPH_TABLE` without `ANY` / `ANY SHORTEST` (`#1648`) | `Samyama.ClientError.Statement.InvalidPattern` | Bound the hop quantifier (`*1..5`), switch restrictor to `TRAIL`/`ACYCLIC`/`SIMPLE`, or add `ANY SHORTEST` |
-| Aggregate in `WHERE` / `JOIN ON`, or window function without `OVER (...)` | `Samyama.ClientError.Statement.AggregationError` | Move aggregate predicates to `HAVING` and supply `OVER (...)` for window functions |
-| Unknown virtual table / graph name | `Samyama.ClientError.Statement.SemanticError` | Inspect `INFORMATION_SCHEMA.TABLES` or pass `current_graph` / `default` |
+| Statement nested or chained past the limits in section 4 | `Samyama.ClientError.Statement.SyntaxError` | Use `IN (...)`, a CTE, or bound parameters |
+| Aggregate in `WHERE` / `JOIN ON`, ungrouped column in a grouped query, or window function without `OVER (...)` | `Samyama.ClientError.Statement.AggregationError` | Move aggregate predicates to `HAVING` and supply `OVER (...)` for window functions |
+| Unknown virtual table / graph name, or ambiguous column | `Samyama.ClientError.Statement.SemanticError` | Inspect `INFORMATION_SCHEMA.TABLES` or pass `current_graph` / `default` |
 | Unknown column / unbound `$param` | `Samyama.ClientError.Statement.VariableNotBound` | Inspect `INFORMATION_SCHEMA.COLUMNS` or supply the missing parameter |
 | `UNION` / `CTE` column-count mismatch or duplicate alias | `Samyama.ClientError.Statement.ClauseConflict` | Align projected column counts and disambiguate table/column aliases |
 | Amplifying `CROSS JOIN` / `GRAPH_TABLE` exceeding row budget | `Samyama.ClientError.Statement.RowBudgetExceeded` | Add selective join/pattern predicates or adjust `SAMYAMA_ROW_BUDGET` |

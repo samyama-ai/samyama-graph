@@ -74,8 +74,8 @@ struct SqlRow {
     node_ids: HashMap<String, NodeId>,
     /// Optional underlying `EdgeId` for virtual edge-view aliases.
     edge_ids: HashMap<String, EdgeId>,
-    /// Projected output alias bindings available during `HAVING` / `ORDER BY` / window passes.
-    projected: Vec<(String, Value)>,
+    /// Values of the `SELECT`'s window functions, by [`SqlExpr::WindowRef`] index.
+    windows: Vec<Value>,
 }
 
 impl SqlRow {
@@ -95,20 +95,42 @@ impl SqlRow {
             cells,
             node_ids,
             edge_ids,
-            projected: Vec::new(),
+            windows: Vec::new(),
         }
     }
 
-    fn null_padded(alias: &str, cols: &[String]) -> SqlRow {
-        let cells = cols
+    /// This row with the enclosing query's row behind it. An inner alias hides an
+    /// outer one of the same name, as SQL scoping requires.
+    fn with_outer(mut self, outer: Option<&SqlRow>) -> SqlRow {
+        let Some(outer) = outer else { return self };
+        let own: HashSet<String> =
+            self.cells.iter().map(|(q, _, _)| q.to_ascii_lowercase()).collect();
+        let hidden = |q: &str| own.contains(&q.to_ascii_lowercase());
+        self.cells
+            .extend(outer.cells.iter().filter(|(q, _, _)| !hidden(q)).cloned());
+        for (k, v) in outer.node_ids.iter().filter(|(k, _)| !hidden(k)) {
+            self.node_ids.insert(k.clone(), *v);
+        }
+        for (k, v) in outer.edge_ids.iter().filter(|(k, _)| !hidden(k)) {
+            self.edge_ids.insert(k.clone(), *v);
+        }
+        self
+    }
+
+    fn null_padded(rels: &[&BoundRelation]) -> SqlRow {
+        let cells = rels
             .iter()
-            .map(|c| (alias.to_string(), c.clone(), Value::Null))
+            .flat_map(|r| {
+                r.declared_columns()
+                    .into_iter()
+                    .map(|c| (r.alias().to_string(), c, Value::Null))
+            })
             .collect();
         SqlRow {
             cells,
             node_ids: HashMap::new(),
             edge_ids: HashMap::new(),
-            projected: Vec::new(),
+            windows: Vec::new(),
         }
     }
 
@@ -140,45 +162,12 @@ impl SqlRow {
                 None => Some(Value::Null),
             };
         }
-        None
-    }
-
-    fn lookup_unqualified(&self, col: &str, store: &GraphStore) -> Value {
-        // 1. Check projected aliases first (for `HAVING` / `ORDER BY`)
-        for (name, val) in &self.projected {
-            if name == col || name.eq_ignore_ascii_case(col) {
-                return normalize_null(val.clone());
-            }
-        }
-        // 2. Exact match in cells
-        for (_, c, v) in &self.cells {
-            if c == col {
-                return normalize_null(v.clone());
-            }
-        }
-        // 3. Case-insensitive match in cells
-        for (_, c, v) in &self.cells {
-            if c.eq_ignore_ascii_case(col) {
-                return normalize_null(v.clone());
-            }
-        }
-        // 4. Sparse property lookup if single virtual node/edge view
-        if self.node_ids.len() == 1 {
-            if let Some(&nid) = self.node_ids.values().next() {
-                if let Some(pv) = store.node_property(nid, col) {
-                    return prop_to_val(pv);
-                }
-            }
-        }
-        if self.edge_ids.len() == 1 {
-            if let Some(&eid) = self.edge_ids.values().next() {
-                let props = store.edge_properties_merged(eid);
-                if let Some(pv) = props.get(col) {
-                    return prop_to_val(pv.clone());
-                }
-            }
-        }
-        Value::Null
+        // The binder has checked the name, so on an outer join's padded row, which
+        // has no id to look a sparse property up by, the value is `NULL`.
+        self.cells
+            .iter()
+            .any(|(q, _, _)| q.eq_ignore_ascii_case(qual))
+            .then_some(Value::Null)
     }
 }
 
@@ -290,7 +279,7 @@ fn table_data_to_record_batch(td: TableData) -> RecordBatch {
     batch.records.reserve(td.rows.len());
     for row in td.rows {
         let mut rec = Record::new();
-        for (col, val) in td.columns.iter().zip(row.into_iter()) {
+        for (col, val) in td.columns.iter().zip(row) {
             rec.bind(col.clone(), normalize_null(val));
         }
         batch.push(rec);
@@ -312,20 +301,15 @@ fn eval_query(
         cte_results.insert(cte.name.to_ascii_lowercase(), data);
     }
 
-    // Special case: when `body` is a single `BoundSelect` and `ORDER BY` references base-table
-    // columns not present in `SELECT`, evaluate `ORDER BY` before discarding base columns!
     let mut td = match &q.body {
-        BoundSetExpr::Select(sel) if !q.order_by.is_empty() && !sel.distinct => {
-            eval_select_with_order(sel, &q.order_by, ctx, &cte_results, outer_row)?
-        }
-        _ => {
-            let mut base = eval_set_expr(&q.body, ctx, &cte_results, outer_row)?;
-            if !q.order_by.is_empty() {
-                sort_table_data(&mut base, &q.order_by, ctx, &cte_results, outer_row)?;
-            }
-            base
-        }
+        // Not cut to the output columns yet: the rest are sort keys.
+        BoundSetExpr::Select(sel) => eval_select(sel, ctx, &cte_results, outer_row)?,
+        body => eval_set_expr(body, ctx, &cte_results, outer_row)?,
     };
+    if !q.order_by.is_empty() {
+        sort_rows(&mut td.rows, &q.order_by);
+    }
+    trim_to_output(&mut td);
 
     // Apply OFFSET and LIMIT
     if let Some(off) = q.offset {
@@ -345,7 +329,7 @@ fn eval_set_expr(
     outer_row: Option<&SqlRow>,
 ) -> Result<TableData, SqlError> {
     match body {
-        BoundSetExpr::Select(sel) => eval_select_with_order(sel, &[], ctx, ctes, outer_row),
+        BoundSetExpr::Select(sel) => eval_select(sel, ctx, ctes, outer_row),
         BoundSetExpr::SetOperation {
             op,
             all,
@@ -379,7 +363,7 @@ fn apply_set_operation(
             } else {
                 let mut seen = HashSet::new();
                 let mut out = Vec::new();
-                for r in left.into_iter().chain(right.into_iter()) {
+                for r in left.into_iter().chain(right) {
                     let key = canonical_row_key(&r);
                     if seen.insert(key) {
                         out.push(r);
@@ -454,9 +438,18 @@ fn apply_set_operation(
     }
 }
 
-fn eval_select_with_order(
+/// Drop the sort-key columns that follow the declared output columns.
+fn trim_to_output(td: &mut TableData) {
+    let width = td.columns.len();
+    for row in &mut td.rows {
+        row.truncate(width);
+    }
+}
+
+/// Evaluate a `SELECT`. Each row holds the output columns, then any sort keys the
+/// binder appended for `ORDER BY`.
+fn eval_select(
     sel: &BoundSelect,
-    trailing_order: &[OrderByItem],
     ctx: &SqlExecContext<'_>,
     ctes: &HashMap<String, TableData>,
     outer_row: Option<&SqlRow>,
@@ -466,11 +459,7 @@ fn eval_select_with_order(
 
     // Fast-path: `ADR-017` unique `_node_id` degree aggregate (`LogicalPlanNode::AdjacencyCountAggregate`)
     if let Some(adj) = &lowered.adjacency_degree_agg {
-        let mut td = execute_adr017_degree_fast_path(adj, &sel.output_columns, ctx)?;
-        if !trailing_order.is_empty() {
-            sort_table_data(&mut td, trailing_order, ctx, ctes, outer_row)?;
-        }
-        return Ok(td);
+        return execute_adr017_degree_fast_path(adj, &sel.output_columns, ctx);
     }
 
     let node_scan_map: HashMap<String, &LoweredNodeScan> = lowered
@@ -486,12 +475,13 @@ fn eval_select_with_order(
         let mut acc: Option<Vec<SqlRow>> = None;
         for twj in &sel.from {
             let mut cur = scan_relation(&twj.relation, &node_scan_map, ctx, ctes, outer_row)?;
+            let mut left_rels = vec![&twj.relation];
             for join in &twj.joins {
                 let right = scan_relation(&join.relation, &node_scan_map, ctx, ctes, outer_row)?;
                 cur = execute_join(
                     cur,
                     right,
-                    &twj.relation,
+                    &left_rels,
                     &join.relation,
                     join.join_type,
                     &join.constraint,
@@ -499,23 +489,24 @@ fn eval_select_with_order(
                     ctes,
                     outer_row,
                 )?;
+                left_rels.push(&join.relation);
             }
             acc = Some(match acc {
                 None => cur,
                 Some(prev) => execute_cross_product(prev, cur, ctx)?,
             });
         }
-        let mut rows = acc.unwrap_or_default();
-        if let Some(outer) = outer_row {
-            rows = rows.into_iter().map(|r| outer.combine(&r)).collect();
-        }
-        rows
+        acc.unwrap_or_default()
+            .into_iter()
+            .map(|r| r.with_outer(outer_row))
+            .collect()
     };
 
     // 2. Apply `WHERE` filter (3VL: keep only `Truth::True`)
     if let Some(where_expr) = &sel.selection {
         let mut filtered = Vec::with_capacity(base_rows.len());
         for row in base_rows {
+            ctx.check_deadline()?;
             let val = eval_scalar_expr(where_expr, &row, ctx, ctes)?;
             if Truth::from_value(&val)? == Truth::True {
                 filtered.push(row);
@@ -524,36 +515,25 @@ fn eval_select_with_order(
         base_rows = filtered;
     }
 
-    // 3. `GROUP BY` / Aggregation + `HAVING`
+    // 3. `GROUP BY` / Aggregation + `HAVING`, window functions, projection
     // Note (`ADR-017` guard): non-unique property `GROUP BY` ALWAYS passes through this full
     // relational hash-group aggregator so rows from multiple nodes sharing a property value
     // are collapsed into one group.
-    let is_grouped = !sel.group_by.is_empty() || sel.has_aggregates;
-    let mut working_rows: Vec<(SqlRow, Vec<Value>)> = if is_grouped {
-        evaluate_grouped_select(sel, base_rows, ctx, ctes)?
+    let mut rows = if !sel.group_by.is_empty() || sel.has_aggregates {
+        evaluate_grouped_select(sel, base_rows, ctx, ctes, outer_row)?
     } else {
         evaluate_ungrouped_select(sel, base_rows, ctx, ctes)?
     };
 
-    // 4. Window functions (`OVER (PARTITION BY ... ORDER BY ...)`)
-    if sel.has_windows && !working_rows.is_empty() {
-        evaluate_window_functions(sel, &mut working_rows, ctx, ctes)?;
-    }
-
-    // 5. `SELECT DISTINCT`
+    // 4. `SELECT DISTINCT`. The binder adds no sort key to a distinct select.
     if sel.distinct {
         let mut seen = HashSet::new();
-        working_rows.retain(|(_, vals)| seen.insert(canonical_row_key(vals)));
-    }
-
-    // 6. Trailing `ORDER BY` (evaluated while both projected aliases and base `SqlRow` are live!)
-    if !trailing_order.is_empty() {
-        sort_working_rows(&mut working_rows, &sel.output_columns, trailing_order, ctx, ctes)?;
+        rows.retain(|vals| seen.insert(canonical_row_key(vals)));
     }
 
     Ok(TableData {
         columns: sel.output_columns.clone(),
-        rows: working_rows.into_iter().map(|(_, vals)| vals).collect(),
+        rows,
     })
 }
 
@@ -897,7 +877,7 @@ fn execute_cross_product(
 fn execute_join(
     left: Vec<SqlRow>,
     right: Vec<SqlRow>,
-    left_rel_root: &BoundRelation,
+    left_rels: &[&BoundRelation],
     right_rel: &BoundRelation,
     join_type: SqlJoinType,
     constraint: &JoinConstraint,
@@ -911,12 +891,12 @@ fn execute_join(
 
     // Attempt O(N + M) hash-join probe when the join condition is an equality on columns!
     if let Some((left_key_expr, right_key_expr, residual)) =
-        extract_equi_join_keys(constraint, right_rel.alias())
+        extract_equi_join_keys(constraint, left_rels, right_rel.alias())
     {
         return execute_hash_join(
             left,
             right,
-            left_rel_root,
+            left_rels,
             right_rel,
             join_type,
             &left_key_expr,
@@ -929,8 +909,8 @@ fn execute_join(
     }
 
     // Nested-loop fallback with row-budget enforcement and full 3VL support
-    let left_null = build_left_null_prototype(&left, left_rel_root);
-    let right_null = SqlRow::null_padded(right_rel.alias(), &right_rel.declared_columns());
+    let left_null = SqlRow::null_padded(left_rels);
+    let right_null = SqlRow::null_padded(&[right_rel]);
     let mut right_matched = vec![false; right.len()];
     let mut out = Vec::new();
     let mut produced = 0u64;
@@ -939,12 +919,15 @@ fn execute_join(
         ctx.check_deadline()?;
         let mut l_matched = false;
         for (ri, r) in right.iter().enumerate() {
+            ctx.check_deadline()?;
             let combined = l.combine(r);
-            let row_with_outer = match outer_row {
-                Some(o) => o.combine(&combined),
-                None => combined.clone(),
+            let matches = match constraint {
+                JoinConstraint::On(pred) => {
+                    join_predicate_holds(pred, &combined, outer_row, ctx, ctes)?
+                }
+                // The binder turns `USING` into `ON`.
+                JoinConstraint::Using(_) | JoinConstraint::None => true,
             };
-            let matches = eval_join_constraint(constraint, l, r, &row_with_outer, ctx, ctes)?;
             if matches {
                 produced += 1;
                 ctx.charge_amplified_rows(produced, "NestedLoopJoin")?;
@@ -973,7 +956,7 @@ fn execute_join(
 fn execute_hash_join(
     left: Vec<SqlRow>,
     right: Vec<SqlRow>,
-    left_rel_root: &BoundRelation,
+    left_rels: &[&BoundRelation],
     right_rel: &BoundRelation,
     join_type: SqlJoinType,
     left_key_expr: &SqlExpr,
@@ -995,8 +978,8 @@ fn execute_hash_join(
         }
     }
 
-    let left_null = build_left_null_prototype(&left, left_rel_root);
-    let right_null = SqlRow::null_padded(right_rel.alias(), &right_rel.declared_columns());
+    let left_null = SqlRow::null_padded(left_rels);
+    let right_null = SqlRow::null_padded(&[right_rel]);
     let mut right_matched = vec![false; right.len()];
     let mut out = Vec::new();
     let mut produced = 0u64;
@@ -1013,12 +996,8 @@ fn execute_hash_join(
                     let pass = match residual {
                         None => true,
                         Some(pred) => {
-                            let scope_row = match outer_row {
-                                Some(o) => o.combine(&combined),
-                                None => combined.clone(),
-                            };
-                            let pv = eval_scalar_expr(pred, &scope_row, ctx, ctes)?;
-                            Truth::from_value(&pv)? == Truth::True
+                            ctx.check_deadline()?;
+                            join_predicate_holds(pred, &combined, outer_row, ctx, ctes)?
                         }
                     };
                     if pass {
@@ -1047,38 +1026,35 @@ fn execute_hash_join(
     Ok(out)
 }
 
-fn build_left_null_prototype(left: &[SqlRow], left_rel_root: &BoundRelation) -> SqlRow {
-    if let Some(first) = left.first() {
-        SqlRow {
-            cells: first
-                .cells
-                .iter()
-                .map(|(q, c, _)| (q.clone(), c.clone(), Value::Null))
-                .collect(),
-            ..Default::default()
-        }
-    } else {
-        SqlRow::null_padded(left_rel_root.alias(), &left_rel_root.declared_columns())
-    }
+fn join_predicate_holds(
+    pred: &SqlExpr,
+    combined: &SqlRow,
+    outer_row: Option<&SqlRow>,
+    ctx: &SqlExecContext<'_>,
+    ctes: &HashMap<String, TableData>,
+) -> Result<bool, SqlError> {
+    let v = match outer_row {
+        Some(_) => eval_scalar_expr(pred, &combined.clone().with_outer(outer_row), ctx, ctes)?,
+        None => eval_scalar_expr(pred, combined, ctx, ctes)?,
+    };
+    Ok(Truth::from_value(&v)? == Truth::True)
 }
 
+/// Split `ON` into a left key, a right key and what is left to check per match.
 fn extract_equi_join_keys(
     constraint: &JoinConstraint,
+    left_rels: &[&BoundRelation],
     right_alias: &str,
 ) -> Option<(SqlExpr, SqlExpr, Option<SqlExpr>)> {
     match constraint {
-        JoinConstraint::Using(cols) if cols.len() == 1 => Some((
-            SqlExpr::Identifier(cols[0].clone()),
-            SqlExpr::CompoundIdentifier(right_alias.to_string(), cols[0].clone()),
-            None,
-        )),
-        JoinConstraint::On(expr) => split_equi_on(expr, right_alias),
+        JoinConstraint::On(expr) => split_equi_on(expr, left_rels, right_alias),
         _ => None,
     }
 }
 
 fn split_equi_on(
     expr: &SqlExpr,
+    left_rels: &[&BoundRelation],
     right_alias: &str,
 ) -> Option<(SqlExpr, SqlExpr, Option<SqlExpr>)> {
     match expr {
@@ -1088,11 +1064,11 @@ fn split_equi_on(
             right,
         } => {
             if expr_mentions_only_right(right, right_alias)
-                && !expr_mentions_qualifier(left, right_alias)
+                && expr_reads_only(left, left_rels)
             {
                 Some(((**left).clone(), (**right).clone(), None))
             } else if expr_mentions_only_right(left, right_alias)
-                && !expr_mentions_qualifier(right, right_alias)
+                && expr_reads_only(right, left_rels)
             {
                 Some(((**right).clone(), (**left).clone(), None))
             } else {
@@ -1104,7 +1080,7 @@ fn split_equi_on(
             op: SqlBinaryOp::And,
             right,
         } => {
-            if let Some((lk, rk, res)) = split_equi_on(left, right_alias) {
+            if let Some((lk, rk, res)) = split_equi_on(left, left_rels, right_alias) {
                 let merged_res = match res {
                     None => (**right).clone(),
                     Some(prev) => SqlExpr::BinaryOp {
@@ -1114,7 +1090,7 @@ fn split_equi_on(
                     },
                 };
                 Some((lk, rk, Some(merged_res)))
-            } else if let Some((lk, rk, res)) = split_equi_on(right, right_alias) {
+            } else if let Some((lk, rk, res)) = split_equi_on(right, left_rels, right_alias) {
                 let merged_res = match res {
                     None => (**left).clone(),
                     Some(prev) => SqlExpr::BinaryOp {
@@ -1139,101 +1115,34 @@ fn expr_mentions_only_right(expr: &SqlExpr, right_alias: &str) -> bool {
     }
 }
 
-fn expr_mentions_qualifier(expr: &SqlExpr, alias: &str) -> bool {
+/// Whether `expr` can be evaluated on a row of `rels` alone. A column of an
+/// enclosing query or a subquery cannot, and goes through the nested loop.
+fn expr_reads_only(expr: &SqlExpr, rels: &[&BoundRelation]) -> bool {
     match expr {
-        SqlExpr::CompoundIdentifier(q, _) => q.eq_ignore_ascii_case(alias),
-        SqlExpr::Identifier(_) => true, // conservative when unqualified
-        SqlExpr::UnaryOp { expr, .. }
-        | SqlExpr::IsNull { expr, .. }
-        | SqlExpr::IsBool { expr, .. }
-        | SqlExpr::Cast { expr, .. }
-        | SqlExpr::Extract { expr, .. } => expr_mentions_qualifier(expr, alias),
-        SqlExpr::BinaryOp { left, right, .. } => {
-            expr_mentions_qualifier(left, alias) || expr_mentions_qualifier(right, alias)
+        SqlExpr::CompoundIdentifier(q, _) => {
+            rels.iter().any(|r| r.alias().eq_ignore_ascii_case(q))
         }
-        SqlExpr::Function { args, .. } => args.iter().any(|a| expr_mentions_qualifier(a, alias)),
-        _ => false,
-    }
-}
-
-fn eval_join_constraint(
-    constraint: &JoinConstraint,
-    left_row: &SqlRow,
-    right_row: &SqlRow,
-    combined_scope: &SqlRow,
-    ctx: &SqlExecContext<'_>,
-    ctes: &HashMap<String, TableData>,
-) -> Result<bool, SqlError> {
-    match constraint {
-        JoinConstraint::None => Ok(true),
-        JoinConstraint::On(pred) => {
-            let v = eval_scalar_expr(pred, combined_scope, ctx, ctes)?;
-            Ok(Truth::from_value(&v)? == Truth::True)
-        }
-        JoinConstraint::Using(cols) => {
-            for col in cols {
-                let lv = left_row.lookup_unqualified(col, ctx.store);
-                let rv = right_row.lookup_unqualified(col, ctx.store);
-                if compare_values_3vl(&lv, &rv) != Some(Ordering::Equal) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+        SqlExpr::BoundSubquery { .. } => false,
+        other => other.children().into_iter().all(|c| expr_reads_only(c, rels)),
     }
 }
 
 fn evaluate_ungrouped_select(
     sel: &BoundSelect,
-    rows: Vec<SqlRow>,
+    mut rows: Vec<SqlRow>,
     ctx: &SqlExecContext<'_>,
     ctes: &HashMap<String, TableData>,
-) -> Result<Vec<(SqlRow, Vec<Value>)>, SqlError> {
-    let mut out = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        let mut projected_vals = Vec::with_capacity(sel.output_columns.len());
-        let mut col_idx = 0usize;
-        for item in &sel.projection {
-            match item {
-                SelectItem::Wildcard => {
-                    for (_, _, val) in &row.cells {
-                        let v = normalize_null(val.clone());
-                        if let Some(cname) = sel.output_columns.get(col_idx) {
-                            row.projected.push((cname.clone(), v.clone()));
-                        }
-                        projected_vals.push(v);
-                        col_idx += 1;
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    for (q, _, val) in &row.cells {
-                        if q.eq_ignore_ascii_case(qual) {
-                            let v = normalize_null(val.clone());
-                            if let Some(cname) = sel.output_columns.get(col_idx) {
-                                row.projected.push((cname.clone(), v.clone()));
-                            }
-                            projected_vals.push(v);
-                            col_idx += 1;
-                        }
-                    }
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let v = if expr_contains_window(expr) {
-                        Value::Null // filled in step 4 window pass
-                    } else {
-                        eval_scalar_expr(expr, &row, ctx, ctes)?
-                    };
-                    if let Some(cname) = sel.output_columns.get(col_idx) {
-                        row.projected.push((cname.clone(), v.clone()));
-                    }
-                    projected_vals.push(v);
-                    col_idx += 1;
-                }
-            }
-        }
-        out.push((row, projected_vals));
-    }
-    Ok(out)
+) -> Result<Vec<Vec<Value>>, SqlError> {
+    evaluate_windows(&sel.windows, &mut rows, ctx, ctes)?;
+    rows.iter()
+        .map(|row| {
+            ctx.check_deadline()?;
+            sel.projection
+                .iter()
+                .map(|e| eval_scalar_expr(e, row, ctx, ctes))
+                .collect()
+        })
+        .collect()
 }
 
 fn evaluate_grouped_select(
@@ -1241,25 +1150,20 @@ fn evaluate_grouped_select(
     rows: Vec<SqlRow>,
     ctx: &SqlExecContext<'_>,
     ctes: &HashMap<String, TableData>,
-) -> Result<Vec<(SqlRow, Vec<Value>)>, SqlError> {
-    // Resolve `GROUP BY` expressions (supporting `GROUP BY 1` ordinal or `SELECT` alias!)
-    let resolved_group_exprs: Vec<SqlExpr> = sel
-        .group_by
-        .iter()
-        .map(|g| resolve_group_or_order_expr(g, &sel.projection, &sel.output_columns))
-        .collect();
-
+    outer_row: Option<&SqlRow>,
+) -> Result<Vec<Vec<Value>>, SqlError> {
     // Partition `rows` into ordered groups; in SQL `GROUP BY`, `NULL` equals `NULL`!
     let mut group_index: HashMap<Vec<CanonKey>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<Value>, Vec<SqlRow>)> = Vec::new();
 
-    if resolved_group_exprs.is_empty() {
+    if sel.group_by.is_empty() {
         // Global aggregate (`SELECT COUNT(*) FROM ...`): always produces 1 group even if `rows` is empty!
         groups.push((Vec::new(), rows));
     } else {
         for row in rows {
-            let mut key_vals = Vec::with_capacity(resolved_group_exprs.len());
-            for gexpr in &resolved_group_exprs {
+            ctx.check_deadline()?;
+            let mut key_vals = Vec::with_capacity(sel.group_by.len());
+            for gexpr in &sel.group_by {
                 key_vals.push(eval_scalar_expr(gexpr, &row, ctx, ctes)?);
             }
             let canon = canonical_row_key(&key_vals);
@@ -1273,102 +1177,38 @@ fn evaluate_grouped_select(
         }
     }
 
-    let mut out = Vec::with_capacity(groups.len());
-    for (group_key_vals, group_rows) in groups {
-        let mut rep_row = group_rows.first().cloned().unwrap_or_default();
-
-        // Bind any non-window `SELECT` items first so `HAVING` / `ORDER BY` can reference aliases
-        let mut projected_vals = Vec::with_capacity(sel.output_columns.len());
-        let mut col_idx = 0usize;
-        for item in &sel.projection {
-            match item {
-                SelectItem::Wildcard => {
-                    for (_, _, val) in &rep_row.cells {
-                        let v = normalize_null(val.clone());
-                        projected_vals.push(v);
-                        col_idx += 1;
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    for (q, _, val) in &rep_row.cells {
-                        if q.eq_ignore_ascii_case(qual) {
-                            let v = normalize_null(val.clone());
-                            projected_vals.push(v);
-                            col_idx += 1;
-                        }
-                    }
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let v = if expr_contains_window(expr) {
-                        Value::Null
-                    } else {
-                        eval_group_expr(
-                            expr,
-                            &resolved_group_exprs,
-                            &group_key_vals,
-                            &group_rows,
-                            &rep_row,
-                            ctx,
-                            ctes,
-                        )?
-                    };
-                    if let Some(cname) = sel.output_columns.get(col_idx) {
-                        rep_row.projected.push((cname.clone(), v.clone()));
-                    }
-                    projected_vals.push(v);
-                    col_idx += 1;
-                }
-            }
-        }
-
+    // One row per group stands for it. The binder has checked that nothing but
+    // grouped and enclosing-query columns is read from it.
+    let mut kept = Vec::with_capacity(groups.len());
+    let mut reps = Vec::with_capacity(groups.len());
+    for (key_vals, rows) in groups {
+        ctx.check_deadline()?;
+        let rep = rows
+            .first()
+            .cloned()
+            .unwrap_or_else(|| outer_row.cloned().unwrap_or_default());
         if let Some(having) = &sel.having {
-            let hval = eval_group_expr(
-                having,
-                &resolved_group_exprs,
-                &group_key_vals,
-                &group_rows,
-                &rep_row,
-                ctx,
-                ctes,
-            )?;
-            if Truth::from_value(&hval)? != Truth::True {
+            let v = eval_group_expr(having, &sel.group_by, &key_vals, &rows, &rep, ctx, ctes)?;
+            if Truth::from_value(&v)? != Truth::True {
                 continue;
             }
         }
-
-        out.push((rep_row, projected_vals));
+        kept.push((key_vals, rows));
+        reps.push(rep);
     }
 
-    Ok(out)
-}
+    evaluate_windows(&sel.windows, &mut reps, ctx, ctes)?;
 
-fn resolve_group_or_order_expr(
-    expr: &SqlExpr,
-    projection: &[SelectItem],
-    output_columns: &[String],
-) -> SqlExpr {
-    // Ordinal shorthand `GROUP BY 1` or `ORDER BY 2`
-    if let SqlExpr::Int(pos) = expr {
-        if *pos >= 1 {
-            let idx = (*pos as usize) - 1;
-            if let Some(SelectItem::Expr { expr: pexpr, .. }) = projection.get(idx) {
-                return pexpr.clone();
-            }
-        }
-    }
-    // Alias reference `GROUP BY alias`
-    if let SqlExpr::Identifier(ident) = expr {
-        for (i, cname) in output_columns.iter().enumerate() {
-            if cname == ident || cname.eq_ignore_ascii_case(ident) {
-                if let Some(SelectItem::Expr { expr: pexpr, .. }) = projection.get(i) {
-                    if !expr_contains_aggregate(pexpr) && !expr_contains_window(pexpr) {
-                        return pexpr.clone();
-                    }
-                }
-            }
-        }
-    }
-    expr.clone()
+    kept.iter()
+        .zip(&reps)
+        .map(|((key_vals, rows), rep)| {
+            ctx.check_deadline()?;
+            sel.projection
+                .iter()
+                .map(|e| eval_group_expr(e, &sel.group_by, key_vals, rows, rep, ctx, ctes))
+                .collect()
+        })
+        .collect()
 }
 
 fn eval_group_expr(
@@ -1400,7 +1240,7 @@ fn eval_group_expr(
                 args,
                 *distinct,
                 filter.as_deref(),
-                group_rows,
+                &group_rows.iter().collect::<Vec<_>>(),
                 ctx,
                 ctes,
             )
@@ -1552,7 +1392,7 @@ fn eval_aggregate_function(
     args: &[SqlExpr],
     distinct: bool,
     filter: Option<&SqlExpr>,
-    group_rows: &[SqlRow],
+    group_rows: &[&SqlRow],
     ctx: &SqlExecContext<'_>,
     ctes: &HashMap<String, TableData>,
 ) -> Result<Value, SqlError> {
@@ -1591,6 +1431,7 @@ fn eval_aggregate_function(
     }
 
     for r in group_rows {
+        ctx.check_deadline()?;
         if let Some(f) = filter {
             let fv = eval_scalar_expr(f, r, ctx, ctes)?;
             if Truth::from_value(&fv)? != Truth::True {
@@ -1713,74 +1554,59 @@ fn eval_aggregate_function(
     }
 }
 
-fn evaluate_window_functions(
-    sel: &BoundSelect,
-    working_rows: &mut [(SqlRow, Vec<Value>)],
+/// Fill `windows` of every row, one value per window function.
+fn evaluate_windows(
+    windows: &[SqlExpr],
+    rows: &mut [SqlRow],
     ctx: &SqlExecContext<'_>,
     ctes: &HashMap<String, TableData>,
 ) -> Result<(), SqlError> {
-    let mut col_offset = 0usize;
-    for item in &sel.projection {
-        match item {
-            SelectItem::Wildcard => {
-                if let Some((first_row, _)) = working_rows.first() {
-                    col_offset += first_row.cells.len();
-                }
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                if let Some((first_row, _)) = working_rows.first() {
-                    col_offset += first_row
-                        .cells
-                        .iter()
-                        .filter(|(q, _, _)| q.eq_ignore_ascii_case(qual))
-                        .count();
-                }
-            }
-            SelectItem::Expr { expr, .. } => {
-                if let SqlExpr::Function {
-                    name,
-                    args,
-                    distinct,
-                    filter,
-                    over: Some(win),
-                } = expr
-                {
-                    compute_window_column(
-                        &name.to_ascii_uppercase(),
-                        args,
-                        *distinct,
-                        filter.as_deref(),
-                        win,
-                        col_offset,
-                        &sel.output_columns,
-                        working_rows,
-                        ctx,
-                        ctes,
-                    )?;
-                }
-                col_offset += 1;
-            }
+    for w in windows {
+        let SqlExpr::Function {
+            name,
+            args,
+            distinct,
+            filter,
+            over: Some(spec),
+        } = w
+        else {
+            continue;
+        };
+        let values = compute_window(
+            &name.to_ascii_uppercase(),
+            args,
+            *distinct,
+            filter.as_deref(),
+            spec,
+            rows,
+            ctx,
+            ctes,
+        )?;
+        for (row, v) in rows.iter_mut().zip(values) {
+            row.windows.push(v);
         }
     }
     Ok(())
 }
 
+/// One window function's value for each of `rows`, in their order.
 #[allow(clippy::too_many_arguments)]
-fn compute_window_column(
+fn compute_window(
     upper_name: &str,
     args: &[SqlExpr],
     distinct: bool,
     filter: Option<&SqlExpr>,
     win: &WindowSpec,
-    target_col: usize,
-    output_columns: &[String],
-    working_rows: &mut [(SqlRow, Vec<Value>)],
+    rows: &[SqlRow],
     ctx: &SqlExecContext<'_>,
     ctes: &HashMap<String, TableData>,
-) -> Result<(), SqlError> {
+) -> Result<Vec<Value>, SqlError> {
+    let mut out = vec![Value::Null; rows.len()];
+
     // Partition row indices by `PARTITION BY`
     let mut partitions: HashMap<Vec<CanonKey>, Vec<usize>> = HashMap::new();
-    for (idx, (row, _)) in working_rows.iter().enumerate() {
+    for (idx, row) in rows.iter().enumerate() {
+        ctx.check_deadline()?;
         let mut pvals = Vec::with_capacity(win.partition_by.len());
         for pexpr in &win.partition_by {
             pvals.push(eval_scalar_expr(pexpr, row, ctx, ctes)?);
@@ -1791,167 +1617,72 @@ fn compute_window_column(
             .push(idx);
     }
 
-    let cname = output_columns
-        .get(target_col)
-        .cloned()
-        .unwrap_or_else(|| upper_name.to_ascii_lowercase());
-
     for indices in partitions.into_values() {
         // Compute order keys for each row in this partition
         let mut keyed: Vec<(usize, Vec<Value>)> = Vec::with_capacity(indices.len());
-        for &ri in &indices {
+        for ri in indices {
             let mut ovals = Vec::with_capacity(win.order_by.len());
             for o in &win.order_by {
-                ovals.push(eval_scalar_expr(&o.expr, &working_rows[ri].0, ctx, ctes)?);
+                ovals.push(eval_scalar_expr(&o.expr, &rows[ri], ctx, ctes)?);
             }
             keyed.push((ri, ovals));
         }
-        if !win.order_by.is_empty() {
-            keyed.sort_by(|a, b| compare_order_tuples(&a.1, &b.1, &win.order_by));
-        }
+        keyed.sort_by(|a, b| compare_order_tuples(&a.1, &b.1, &win.order_by));
 
-        match upper_name {
-            "ROW_NUMBER" => {
-                for (pos, (ri, _)) in keyed.iter().enumerate() {
-                    let v = Value::Property(PropertyValue::Integer((pos + 1) as i64));
-                    working_rows[*ri].1[target_col] = v.clone();
-                    working_rows[*ri].0.projected.push((cname.clone(), v));
-                }
+        // Walk runs of peers (rows with equal `ORDER BY` keys; without `ORDER BY`
+        // the whole partition). The frame is standard SQL's `RANGE BETWEEN UNBOUNDED
+        // PRECEDING AND CURRENT ROW`, so every peer has the same value.
+        let mut start = 0usize;
+        let mut dense = 0i64;
+        while start < keyed.len() {
+            ctx.check_deadline()?;
+            let peers = canonical_row_key(&keyed[start].1);
+            let mut end = start + 1;
+            while end < keyed.len() && canonical_row_key(&keyed[end].1) == peers {
+                end += 1;
             }
-            "RANK" | "DENSE_RANK" => {
-                let mut rank = 1i64;
-                let mut dense = 1i64;
-                for (pos, (ri, okeys)) in keyed.iter().enumerate() {
-                    if pos > 0 && canonical_row_key(okeys) != canonical_row_key(&keyed[pos - 1].1) {
-                        rank = (pos + 1) as i64;
-                        dense += 1;
-                    }
-                    let val_int = if upper_name == "RANK" { rank } else { dense };
-                    let v = Value::Property(PropertyValue::Integer(val_int));
-                    working_rows[*ri].1[target_col] = v.clone();
-                    working_rows[*ri].0.projected.push((cname.clone(), v));
+            dense += 1;
+            let shared = match upper_name {
+                "ROW_NUMBER" => None,
+                "RANK" => Some(int_value(start as i64 + 1)),
+                "DENSE_RANK" => Some(int_value(dense)),
+                _ => {
+                    let frame: Vec<&SqlRow> = keyed[..end].iter().map(|(ri, _)| &rows[*ri]).collect();
+                    Some(eval_aggregate_function(
+                        upper_name, args, distinct, filter, &frame, ctx, ctes,
+                    )?)
                 }
-            }
-            _ => {
-                // Aggregate over window: running frame when `ORDER BY` is present, else whole partition!
-                if win.order_by.is_empty() {
-                    let part_rows: Vec<SqlRow> =
-                        keyed.iter().map(|(ri, _)| working_rows[*ri].0.clone()).collect();
-                    let v = eval_aggregate_function(
-                        upper_name,
-                        args,
-                        distinct,
-                        filter,
-                        &part_rows,
-                        ctx,
-                        ctes,
-                    )?;
-                    for (ri, _) in &keyed {
-                        working_rows[*ri].1[target_col] = v.clone();
-                        working_rows[*ri].0.projected.push((cname.clone(), v.clone()));
-                    }
-                } else {
-                    // Standard SQL `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`:
-                    // include all peers with identical `ORDER BY` keys.
-                    let mut end = 0usize;
-                    for pos in 0..keyed.len() {
-                        if end <= pos {
-                            end = pos + 1;
-                            while end < keyed.len()
-                                && canonical_row_key(&keyed[end].1)
-                                    == canonical_row_key(&keyed[pos].1)
-                            {
-                                end += 1;
-                            }
-                        }
-                        let frame_rows: Vec<SqlRow> = keyed[..end]
-                            .iter()
-                            .map(|(ri, _)| working_rows[*ri].0.clone())
-                            .collect();
-                        let v = eval_aggregate_function(
-                            upper_name,
-                            args,
-                            distinct,
-                            filter,
-                            &frame_rows,
-                            ctx,
-                            ctes,
-                        )?;
-                        let ri = keyed[pos].0;
-                        working_rows[ri].1[target_col] = v.clone();
-                        working_rows[ri].0.projected.push((cname.clone(), v));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn sort_working_rows(
-    working_rows: &mut [(SqlRow, Vec<Value>)],
-    output_columns: &[String],
-    order_by: &[OrderByItem],
-    ctx: &SqlExecContext<'_>,
-    ctes: &HashMap<String, TableData>,
-) -> Result<(), SqlError> {
-    let mut keys: Vec<Vec<Value>> = Vec::with_capacity(working_rows.len());
-    for (row, vals) in working_rows.iter() {
-        let mut ovals = Vec::with_capacity(order_by.len());
-        for item in order_by {
-            let v = match &item.expr {
-                SqlExpr::Int(pos) if *pos >= 1 && (*pos as usize) <= output_columns.len() => {
-                    vals[(*pos as usize) - 1].clone()
-                }
-                SqlExpr::Identifier(ident) => {
-                    if let Some(i) = output_columns
-                        .iter()
-                        .position(|c| c == ident || c.eq_ignore_ascii_case(ident))
-                    {
-                        vals[i].clone()
-                    } else {
-                        eval_scalar_expr(&item.expr, row, ctx, ctes)?
-                    }
-                }
-                other => eval_scalar_expr(other, row, ctx, ctes)?,
             };
-            ovals.push(v);
+            for (pos, (ri, _)) in keyed.iter().enumerate().take(end).skip(start) {
+                out[*ri] = shared.clone().unwrap_or_else(|| int_value(pos as i64 + 1));
+            }
+            start = end;
         }
-        keys.push(ovals);
     }
-
-    let mut order_indices: Vec<usize> = (0..working_rows.len()).collect();
-    order_indices.sort_by(|&a, &b| compare_order_tuples(&keys[a], &keys[b], order_by));
-
-    let snapshot = working_rows.to_vec();
-    for (dst, &src) in order_indices.iter().enumerate() {
-        working_rows[dst] = snapshot[src].clone();
-    }
-    Ok(())
+    Ok(out)
 }
 
-fn sort_table_data(
-    td: &mut TableData,
-    order_by: &[OrderByItem],
-    ctx: &SqlExecContext<'_>,
-    ctes: &HashMap<String, TableData>,
-    outer_row: Option<&SqlRow>,
-) -> Result<(), SqlError> {
-    let mut working: Vec<(SqlRow, Vec<Value>)> = td
-        .rows
-        .iter()
-        .map(|vals| {
-            let mut r = outer_row.cloned().unwrap_or_default();
-            for (c, v) in td.columns.iter().zip(vals.iter()) {
-                r.projected.push((c.clone(), v.clone()));
-            }
-            (r, vals.clone())
+fn int_value(n: i64) -> Value {
+    Value::Property(PropertyValue::Integer(n))
+}
+
+/// Sort `rows` by the 1-based column positions in `order_by`.
+fn sort_rows(rows: &mut Vec<Vec<Value>>, order_by: &[OrderByItem]) {
+    let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = std::mem::take(rows)
+        .into_iter()
+        .map(|row| {
+            let key = order_by
+                .iter()
+                .map(|item| match item.expr {
+                    SqlExpr::Int(pos) => row.get(pos as usize - 1).cloned().unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })
+                .collect();
+            (key, row)
         })
         .collect();
-    sort_working_rows(&mut working, &td.columns, order_by, ctx, ctes)?;
-    td.rows = working.into_iter().map(|(_, vals)| vals).collect();
-    Ok(())
+    keyed.sort_by(|a, b| compare_order_tuples(&a.0, &b.0, order_by));
+    rows.extend(keyed.into_iter().map(|(_, row)| row));
 }
 
 fn compare_order_tuples(a: &[Value], b: &[Value], specs: &[OrderByItem]) -> Ordering {
@@ -2008,7 +1739,14 @@ fn eval_scalar_expr(
                 format!("missing bound SQL parameter '${p}'"),
             )),
         },
-        SqlExpr::Identifier(col) => Ok(row.lookup_unqualified(col, ctx.store)),
+        SqlExpr::WindowRef(i) => Ok(row.windows.get(*i).cloned().unwrap_or(Value::Null)),
+        SqlExpr::Identifier(_)
+        | SqlExpr::InSubquery { .. }
+        | SqlExpr::Exists { .. }
+        | SqlExpr::ScalarSubquery(_) => Err(SqlError::new(
+            error_code::PLANNING,
+            format!("SQL expression was not bound: {expr:?}"),
+        )),
         SqlExpr::CompoundIdentifier(qual, col) => row
             .lookup_qualified(qual, col, ctx.store)
             .ok_or_else(|| {
@@ -2081,26 +1819,37 @@ fn eval_scalar_expr(
             }
             Ok(eval_in_values(&tv, &lvals, *negated).to_value())
         }
-        SqlExpr::InSubquery {
-            expr: target,
-            subquery,
+        SqlExpr::BoundSubquery {
+            kind,
+            query,
             negated,
+            ..
         } => {
-            let tv = eval_scalar_expr(target, row, ctx, ctes)?;
-            let bound = bind_subquery_for_eval(subquery, row, ctx)?;
-            let td = eval_query(&bound, ctx, ctes, Some(row))?;
-            let lvals: Vec<Value> = td
-                .rows
-                .into_iter()
-                .map(|mut r| {
-                    if r.is_empty() {
-                        Value::Null
-                    } else {
-                        r.swap_remove(0)
-                    }
-                })
-                .collect();
-            Ok(eval_in_values(&tv, &lvals, *negated).to_value())
+            // Evaluated first, so an error in it does not depend on the subquery.
+            let target = match kind {
+                SubqueryKind::In(target) => Some(eval_scalar_expr(target, row, ctx, ctes)?),
+                _ => None,
+            };
+            let td = eval_query(query, ctx, ctes, Some(row))?;
+            if let Some(target) = target {
+                let list: Vec<Value> = td.rows.into_iter().flatten().collect();
+                return Ok(eval_in_values(&target, &list, *negated).to_value());
+            }
+            if matches!(kind, SubqueryKind::Exists) {
+                return Ok(Value::Property(PropertyValue::Boolean(
+                    td.rows.is_empty() == *negated,
+                )));
+            }
+            if td.rows.len() > 1 {
+                return Err(SqlError::new(
+                    error_code::RUNTIME,
+                    format!(
+                        "scalar subquery returned {} rows (expected at most 1)",
+                        td.rows.len()
+                    ),
+                ));
+            }
+            Ok(td.rows.into_iter().flatten().next().unwrap_or(Value::Null))
         }
         SqlExpr::Between {
             expr: target,
@@ -2129,32 +1878,6 @@ fn eval_scalar_expr(
             let matched = sql_like_match(&s, &pat, *case_insensitive);
             let res = if *negated { !matched } else { matched };
             Ok(Value::Property(PropertyValue::Boolean(res)))
-        }
-        SqlExpr::Exists { subquery, negated } => {
-            let bound = bind_subquery_for_eval(subquery, row, ctx)?;
-            let td = eval_query(&bound, ctx, ctes, Some(row))?;
-            let non_empty = !td.rows.is_empty();
-            let res = if *negated { !non_empty } else { non_empty };
-            Ok(Value::Property(PropertyValue::Boolean(res)))
-        }
-        SqlExpr::ScalarSubquery(subquery) => {
-            let bound = bind_subquery_for_eval(subquery, row, ctx)?;
-            let td = eval_query(&bound, ctx, ctes, Some(row))?;
-            if td.rows.len() > 1 {
-                return Err(SqlError::new(
-                    error_code::RUNTIME,
-                    format!(
-                        "scalar subquery returned {} rows (expected at most 1)",
-                        td.rows.len()
-                    ),
-                ));
-            }
-            Ok(td
-                .rows
-                .into_iter()
-                .next()
-                .and_then(|mut r| if r.is_empty() { None } else { Some(r.swap_remove(0)) })
-                .unwrap_or(Value::Null))
         }
         SqlExpr::Case {
             operand,
@@ -2203,70 +1926,12 @@ fn eval_scalar_expr(
             }
             apply_scalar_function(&name.to_ascii_uppercase(), avals)
         }
-        SqlExpr::Function { over: Some(_), .. } => Ok(Value::Null),
+        // The binder moves these to `BoundSelect::windows`.
+        SqlExpr::Function { over: Some(_), .. } => Err(SqlError::new(
+            error_code::AGGREGATE_MISUSE,
+            "window function is not allowed here",
+        )),
     }
-}
-
-fn bind_subquery_for_eval(
-    sub: &SqlQuery,
-    outer_row: &SqlRow,
-    ctx: &SqlExecContext<'_>,
-) -> Result<BoundQuery, SqlError> {
-    // Synthesize outer scope relations from `outer_row`'s live qualifiers so correlated
-    // references (`WHERE k._src_id = p._node_id`) validate identically to top-level binding.
-    let mut cols_by_qual: Vec<(String, Vec<String>)> = Vec::new();
-    for (q, c, _) in &outer_row.cells {
-        if let Some((_, cols)) = cols_by_qual
-            .iter_mut()
-            .find(|(existing, _)| existing.eq_ignore_ascii_case(q))
-        {
-            if !cols.iter().any(|x| x.eq_ignore_ascii_case(c)) {
-                cols.push(c.clone());
-            }
-        } else {
-            cols_by_qual.push((q.clone(), vec![c.clone()]));
-        }
-    }
-    let outer_rels: Vec<BoundRelation> = cols_by_qual
-        .into_iter()
-        .map(|(q, cols)| {
-            let qkey = q.to_ascii_lowercase();
-            if outer_row.node_ids.contains_key(&qkey) {
-                BoundRelation::NodeView {
-                    label: crate::graph::Label::new(q.clone()),
-                    alias: q,
-                    columns: cols
-                        .into_iter()
-                        .map(|name| VirtualColumn {
-                            name,
-                            sql_type: "VARCHAR",
-                            nullable: true,
-                        })
-                        .collect(),
-                }
-            } else if outer_row.edge_ids.contains_key(&qkey) {
-                BoundRelation::EdgeView {
-                    edge_type: crate::graph::EdgeType::new(q.clone()),
-                    alias: q,
-                    columns: cols
-                        .into_iter()
-                        .map(|name| VirtualColumn {
-                            name,
-                            sql_type: "VARCHAR",
-                            nullable: true,
-                        })
-                        .collect(),
-                }
-            } else {
-                BoundRelation::CteRef {
-                    cte_name: qkey,
-                    alias: q,
-                    columns: cols,
-                }
-            }
-        })
-        .collect();
-    bind_query_with_outer(sub, ctx.store, ctx.catalog, &outer_rels)
 }
 
 fn apply_unary_op(op: SqlUnaryOp, v: Value) -> Result<Value, SqlError> {
@@ -2291,7 +1956,9 @@ fn apply_unary_op(op: SqlUnaryOp, v: Value) -> Result<Value, SqlError> {
             }
             match v {
                 Value::Property(PropertyValue::Integer(i)) => {
-                    Ok(Value::Property(PropertyValue::Integer(i.wrapping_neg())))
+                    Ok(int_value(i.checked_neg().ok_or_else(|| {
+                        SqlError::new(error_code::RUNTIME, "integer negation overflow")
+                    })?))
                 }
                 Value::Property(PropertyValue::Float(f)) => {
                     Ok(Value::Property(PropertyValue::Float(-f)))
@@ -2378,7 +2045,10 @@ fn apply_binary_op(op: SqlBinaryOp, left: Value, right: Value) -> Result<Value, 
                                 "division by zero in SQL expression",
                             ));
                         }
-                        Ok(Value::Property(PropertyValue::Integer(a / b)))
+                        // `i64::MIN / -1` has no i64 result, and `/` panics on it.
+                        Ok(int_value(a.checked_div(*b).ok_or_else(|| {
+                            SqlError::new(error_code::RUNTIME, "integer division overflow")
+                        })?))
                     }
                     SqlBinaryOp::Mod => {
                         if *b == 0 {
@@ -2387,7 +2057,8 @@ fn apply_binary_op(op: SqlBinaryOp, left: Value, right: Value) -> Result<Value, 
                                 "modulo by zero in SQL expression",
                             ));
                         }
-                        Ok(Value::Property(PropertyValue::Integer(a % b)))
+                        // `%` panics on `i64::MIN % -1`, which is 0.
+                        Ok(int_value(a.wrapping_rem(*b)))
                     }
                     _ => Ok(Value::Null),
                 },
@@ -2779,7 +2450,9 @@ fn apply_scalar_function(upper: &str, args: Vec<Value>) -> Result<Value, SqlErro
             }
             match &args[0] {
                 Value::Property(PropertyValue::Integer(i)) => {
-                    Ok(Value::Property(PropertyValue::Integer(i.abs())))
+                    Ok(int_value(i.checked_abs().ok_or_else(|| {
+                        SqlError::new(error_code::RUNTIME, "ABS integer overflow")
+                    })?))
                 }
                 Value::Property(PropertyValue::Float(f)) => {
                     Ok(Value::Property(PropertyValue::Float(f.abs())))
@@ -3064,11 +2737,11 @@ fn compare_values_3vl(a: &Value, b: &Value) -> Option<Ordering> {
         (
             Value::Property(PropertyValue::Integer(ia)),
             Value::Property(PropertyValue::Float(fb)),
-        ) => (*ia as f64).partial_cmp(fb),
+        ) => cmp_int_float(*ia, *fb),
         (
             Value::Property(PropertyValue::Float(fa)),
             Value::Property(PropertyValue::Integer(ib)),
-        ) => fa.partial_cmp(&(*ib as f64)),
+        ) => cmp_int_float(*ib, *fa).map(Ordering::reverse),
         (
             Value::Property(PropertyValue::Boolean(ba)),
             Value::Property(PropertyValue::Boolean(bb)),
@@ -3105,12 +2778,54 @@ fn temporal_or_str_text(p: &PropertyValue) -> String {
     }
 }
 
-/// Total ordering for `ORDER BY`, `MIN`, `MAX`, `GREATEST`, `LEAST`.
-fn compare_values_total(a: &Value, b: &Value) -> Ordering {
-    if let Some(ord) = compare_values_3vl(a, b) {
-        return ord;
+/// Compare exactly. Through `f64`, 2^53 + 1 would equal 2^53, and an order with
+/// such ties is not transitive.
+fn cmp_int_float(i: i64, f: f64) -> Option<Ordering> {
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if f.is_nan() {
+        return None;
     }
-    value_to_string(a).cmp(&value_to_string(b))
+    if f >= TWO_63 {
+        return Some(Ordering::Less);
+    }
+    if f < -TWO_63 {
+        return Some(Ordering::Greater);
+    }
+    let whole = f.trunc();
+    Some(i.cmp(&(whole as i64)).then_with(|| {
+        if f > whole {
+            Ordering::Less
+        } else if f < whole {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }))
+}
+
+/// Total ordering for `ORDER BY`, `MIN`, `MAX`, `GREATEST`, `LEAST`.
+///
+/// Values of different kinds order by kind, in Cypher's order (boolean, number,
+/// text and temporal, the rest), and only like kinds by value. Comparing a number
+/// with a string as text put 10 < '5' < 9 < 10, and `sort_by` may panic on a cycle.
+fn compare_values_total(a: &Value, b: &Value) -> Ordering {
+    fn kind(v: &Value) -> u8 {
+        match v {
+            Value::Property(PropertyValue::Boolean(_)) => 0,
+            Value::Property(PropertyValue::Integer(_)) => 1,
+            // `NaN` compares with nothing, so it goes after every number.
+            Value::Property(PropertyValue::Float(f)) => 1 + u8::from(f.is_nan()),
+            Value::Property(p) if is_temporal_or_str(p) => 3,
+            Value::Null | Value::Property(PropertyValue::Null) => 6,
+            Value::Property(_) => 4,
+            _ => 5,
+        }
+    }
+    kind(a).cmp(&kind(b)).then_with(|| match (a, b) {
+        (Value::Property(pa), Value::Property(pb)) if kind(a) == 4 => pa.cmp(pb),
+        _ if kind(a) == 5 => value_to_string(a).cmp(&value_to_string(b)),
+        _ => compare_values_3vl(a, b).unwrap_or(Ordering::Equal),
+    })
 }
 
 /// Canonical hash/equality key where `NULL == NULL` and `Int(5) == Float(5.0)`
@@ -3141,6 +2856,8 @@ impl CanonKey {
                 }
             }
             Value::Property(PropertyValue::String(s)) => CanonKey::Str(s.clone()),
+            // `=` compares a temporal with text, so a hash join has to as well.
+            Value::Property(p) if is_temporal_or_str(p) => CanonKey::Str(temporal_or_str_text(p)),
             Value::Property(PropertyValue::Array(xs)) => CanonKey::List(
                 xs.iter()
                     .map(|p| CanonKey::from_value(&prop_to_val(p.clone())))
