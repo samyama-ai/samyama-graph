@@ -3280,6 +3280,7 @@ dependencies = [
  "rocksdb",
  "rust-embed",
  "rustc-hash 2.1.3",
+ "rustls",
  "samyama-graph-algorithms",
  "samyama-optimization",
  "seccompiler",

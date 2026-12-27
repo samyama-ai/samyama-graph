@@ -323,8 +323,8 @@ pub fn derive(data_dir: &Path, percentile: u8) -> Result<Derived, String> {
             continue;
         }
         for &next in adj.get(&cur).into_iter().flatten() {
-            if !distance.contains_key(&next) {
-                distance.insert(next, d + 1);
+            if let std::collections::hash_map::Entry::Vacant(slot) = distance.entry(next) {
+                slot.insert(d + 1);
                 levels[d].push(next);
                 queue.push_back(next);
             }
@@ -463,7 +463,7 @@ pub fn derive(data_dir: &Path, percentile: u8) -> Result<Derived, String> {
         .ok_or("no replied-to posts by the anchor or its immediate friends")?;
     // The provenance line below states this as fact. State it only if it holds.
     if !posts_with_replies.contains(&post_id) {
-        return Err(format!("chosen postId {post_id} has no replies -- IS7 would measure nothing").into());
+        return Err(format!("chosen postId {post_id} has no replies -- IS7 would measure nothing"));
     }
 
     let mut comment_creator: HashMap<i64, i64> = HashMap::new();
