@@ -33,13 +33,20 @@ fn kinds(q: &Query) -> Vec<&'static str> {
 
 #[test]
 fn every_parse_error_carries_a_stable_code() {
-    let pest = err("MATCH ((");
-    assert!(matches!(pest, ParseError::PestError(_)));
+    // Balanced on purpose: an unclosed bracket is refused before the grammar
+    // runs (#2626), so it no longer produces a pest error -- see below.
+    let pest = err("RETURN 1 +");
+    assert!(matches!(pest, ParseError::PestError(_)), "{pest:?}");
     assert_eq!(pest.code(), codes::SYNTAX);
     assert!(!pest.is_semantic());
     assert!(pest
         .to_string()
         .starts_with(&format!("[{}] Parse error", codes::SYNTAX)));
+
+    let unclosed = err("MATCH ((");
+    assert!(matches!(unclosed, ParseError::Coded { .. }), "{unclosed:?}");
+    assert_eq!(unclosed.code(), codes::SYNTAX);
+    assert!(unclosed.to_string().contains("2 brackets open"), "{unclosed}");
 
     let semantic = ParseError::SemanticError("x".into());
     assert_eq!(semantic.code(), codes::SEMANTIC);

@@ -25,7 +25,10 @@ static GLOBAL: samyama::allocator::Shipped = samyama::allocator::SHIPPED;
 #[path = "../benches/ldbc_common/mod.rs"]
 mod ldbc_common;
 
-#[path = "../benches/common/bench_setup.rs"]
+// Shared with the engine crate's own benches, so it stays there (#1757).
+// Each program uses only part of it; the rest is not dead, just not used here.
+#[allow(dead_code)]
+#[path = "../../../benches/common/bench_setup.rs"]
 mod bench_setup;
 
 use samyama::graph::GraphStore;
