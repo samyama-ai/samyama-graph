@@ -89,6 +89,7 @@ pub mod projection_ops;
 pub mod structure_ops;
 pub mod point_ops;
 pub mod shacl_call;
+pub mod bitemporal_ops;
 pub mod rag_ops;
 pub mod claim_ops;
 pub mod udf_ops;
@@ -1219,6 +1220,19 @@ fn substitute_params(query: &mut Query, params: &HashMap<String, crate::graph::P
                     substitute_expr(&mut item.expression, p)?;
                 }
             }
+        }
+    }
+    for (_, bt) in &mut query.bitemporal_matches {
+        match &mut bt.valid {
+            Some(crate::query::ast::BiTemporalValidBound::Point(e)) => substitute_expr(e, p)?,
+            Some(crate::query::ast::BiTemporalValidBound::Between { start, end }) => {
+                substitute_expr(start, p)?;
+                substitute_expr(end, p)?;
+            }
+            None => {}
+        }
+        if let Some(se) = &mut bt.system {
+            substitute_expr(se, p)?;
         }
     }
     resolve_row_count(&mut query.deferred_skip, &mut query.skip, p)?;

@@ -240,6 +240,21 @@ impl QueryPlanner {
             });
         }
 
+        if let Some(ddl) = &query.exclusive_temporal_ddl {
+            return Ok(ExecutionPlan {
+                root: Box::new(
+                    crate::query::executor::bitemporal_ops::ExclusiveTemporalDdlOperator::new(
+                        ddl.clone(),
+                    ),
+                ),
+                output_columns: vec![],
+                is_write: true,
+                candidates_evaluated: 0,
+                chosen_plan_cost: 0.0,
+                candidate_costs: Vec::new(),
+            });
+        }
+
         if let Some(clause) = &query.drop_fulltext_index_clause {
             return Ok(ExecutionPlan {
                 root: Box::new(DropFullTextIndexOperator::new(clause.index_name.clone())),
@@ -791,7 +806,12 @@ impl QueryPlanner {
                     continue;
                 }
             }
-            if Self::can_pushdown_match(match_clause, &known_vars)
+            let has_bitemporal_index_spec = query
+                .bitemporal_matches
+                .iter()
+                .any(|(idx, _)| *idx == match_idx);
+            if !has_bitemporal_index_spec
+                && Self::can_pushdown_match(match_clause, &known_vars)
                 && !Self::prefers_anchored_join(match_clause, &known_vars)
                 && operator.is_some()
             {
@@ -855,7 +875,19 @@ impl QueryPlanner {
                 }
             }
 
-            let match_op = self.dispatch_plan_match(match_clause, per_match_where[match_idx].as_ref(), store)?;
+            let match_op = if let Some(bt_op) =
+                crate::query::executor::bitemporal_ops::try_plan_bitemporal_match(
+                    match_idx,
+                    match_clause,
+                    &query.bitemporal_matches,
+                    per_match_where[match_idx].as_ref(),
+                    store,
+                )?
+            {
+                bt_op
+            } else {
+                self.dispatch_plan_match(match_clause, per_match_where[match_idx].as_ref(), store)?
+            };
 
             let clause_vars = pre_match_var_sets[match_idx].clone();
 

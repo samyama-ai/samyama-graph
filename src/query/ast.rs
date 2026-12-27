@@ -117,6 +117,10 @@ pub struct Query {
     pub drop_fulltext_index_clause: Option<DropFullTextIndexClause>,
     /// `CREATE POINT INDEX` / `DROP POINT INDEX` (#1618).
     pub point_index_ddl: Option<PointIndexDdl>,
+    /// Declarative `EXCLUSIVE TEMPORAL` rule DDL (#2653).
+    pub exclusive_temporal_ddl: Option<ExclusiveTemporalDdl>,
+    /// Per-`match_clauses` bi-temporal `AS OF` / `VALID BETWEEN` index specs (#2653).
+    pub bitemporal_matches: Vec<(usize, BiTemporalClause)>,
     /// CREATE INDEX clause (optional)
     pub create_index_clause: Option<CreateIndexClause>,
     /// DROP INDEX clause (optional)
@@ -261,6 +265,31 @@ pub struct CreateFullTextIndexClause {
 pub enum PointIndexDdl {
     Create { name: String, label: Label, property: String },
     Drop { name: String },
+}
+
+/// Valid-time selector on a bi-temporal `MATCH` clause (#2653).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BiTemporalValidBound {
+    /// Point-in-time `AS OF [VALID] <at>`: `valid_from <= at < valid_to`.
+    Point(Expression),
+    /// Window overlap `VALID BETWEEN <start> AND <end>`: `valid_from <= end AND valid_to > start`.
+    Between { start: Expression, end: Expression },
+}
+
+/// Bi-temporal `AS OF` / `VALID BETWEEN` clause attached to a `MATCH` (#2653).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BiTemporalClause {
+    pub valid: Option<BiTemporalValidBound>,
+    pub system: Option<Expression>,
+}
+
+/// Declarative `EXCLUSIVE TEMPORAL [STRICT | SUPERSEDE] ON (:L1)-[:REL]->(:L2)` (#2653).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExclusiveTemporalDdl {
+    pub source_label: Option<Label>,
+    pub edge_type: String,
+    pub target_label: Option<Label>,
+    pub strict: bool,
 }
 
 /// The named graph projection statements (ALGO-05, #1681). See
@@ -1477,6 +1506,7 @@ impl Query {
             || self.create_fulltext_index_clause.is_some()
             || self.drop_fulltext_index_clause.is_some()
             || self.point_index_ddl.is_some()
+            || self.exclusive_temporal_ddl.is_some()
             || self.create_constraint_clause.is_some()
             || self.create_hierarchy_index_clause.is_some()
             || self.drop_hierarchy_index.is_some()
@@ -1612,6 +1642,8 @@ impl Query {
             create_fulltext_index_clause: None,
             drop_fulltext_index_clause: None,
             point_index_ddl: None,
+            exclusive_temporal_ddl: None,
+            bitemporal_matches: Vec::new(),
             create_index_clause: None,
             drop_index_clause: None,
             create_constraint_clause: None,

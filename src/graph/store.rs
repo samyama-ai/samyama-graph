@@ -1595,6 +1595,10 @@ pub struct GraphStore {
     /// In memory only; see `crate::graph::feature`.
     pub features: Arc<crate::graph::feature::FeatureRegistry>,
 
+    /// Native 2D bi-temporal (`Valid Time x System Time`) interval index,
+    /// historical superseded belief column, and `EXCLUSIVE TEMPORAL` rules (#2653).
+    pub bitemporal: Arc<super::bitemporal::BiTemporalStore>,
+
     /// Per-label retention rules (#2217). Persisted through the index
     /// catalog; see [`crate::graph::retention`].
     retention: crate::graph::retention::RetentionRules,
@@ -1761,6 +1765,7 @@ impl GraphStore {
             icon_style_source: "none",
             graph_projections: Arc::new(crate::graph::projection::GraphProjections::new()),
             features: Arc::new(crate::graph::feature::FeatureRegistry::new()),
+            bitemporal: Arc::new(super::bitemporal::BiTemporalStore::new()),
             retention: Default::default(),
             subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
@@ -3104,7 +3109,14 @@ NodeDeleted { id, .. } => {
         }
         // Column, row map, statistics cache and journal. This wrote the column
         // itself as well, and journalled the edge a second time.
+        let is_temporal_key = matches!(
+            key_str.as_str(),
+            "valid_from" | "valid_to" | "system_from" | "system_to"
+        );
         self.set_edge_property_sparse(edge_id, key_str, val);
+        if is_temporal_key && self.bitemporal.has_exclusive_rules() {
+            self.enforce_exclusive_temporal_on_edge(edge_id)?;
+        }
         Ok(())
     }
 
@@ -6000,6 +6012,29 @@ NodeDeleted { id, .. } => {
     /// Get edge count for a specific type (fast, O(1))
     pub fn edge_type_count(&self, edge_type: &EdgeType) -> usize {
         self.edge_type_index.get(edge_type).map(|s| s.len()).unwrap_or(0)
+    }
+
+    /// Return all live `EdgeId`s carrying `edge_type` (for lazy bi-temporal indexing, #2653).
+    pub fn edge_ids_of_type(&self, edge_type: &EdgeType) -> Vec<EdgeId> {
+        self.edge_type_index
+            .get(edge_type)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Register a declarative `EXCLUSIVE TEMPORAL` rule (#2653).
+    pub fn register_exclusive_temporal_rule(
+        &mut self,
+        rule: super::bitemporal::ExclusiveTemporalRule,
+    ) {
+        self.invalidate_statistics_cache();
+        self.bitemporal.register_exclusive_rule(rule);
+    }
+
+    /// Enforce any registered `EXCLUSIVE TEMPORAL` rule on `edge_id` (#2653).
+    pub fn enforce_exclusive_temporal_on_edge(&mut self, edge_id: EdgeId) -> GraphResult<()> {
+        self.invalidate_statistics_cache();
+        super::bitemporal::enforce_exclusive_temporal_on_store_edge(self, edge_id)
     }
 
     /// Get all label names in the graph
