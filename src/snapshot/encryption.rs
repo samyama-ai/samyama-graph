@@ -350,7 +350,8 @@ fn decode_raw_or_hex(raw: &[u8], expected_bytes: &[usize], path: &Path) -> Resul
             }
         }
     }
-    if hex.len() % 2 != 0 || !expected_bytes.iter().any(|&b| b * 2 == hex.len()) {
+    // Sliced by byte below, so anything but ASCII is refused here.
+    if !hex.is_ascii() || hex.len() % 2 != 0 || !expected_bytes.iter().any(|&b| b * 2 == hex.len()) {
         let wanted: Vec<String> = expected_bytes.iter().map(|b| format!("{b}")).collect();
         return Err(format!(
             "{} holds {} bytes; expected {} raw bytes (or twice that in hexadecimal)",
@@ -384,7 +385,7 @@ pub fn read_hybrid_public_key(path: &Path) -> Result<HybridPublicKey, String> {
 }
 
 /// Read either a 32-byte symmetric key or a 2,432-byte hybrid `X25519 + ML-KEM-768`
-/// private key for decryption (`--decrypt-key` / `--snapshot-key`).
+/// private key for decryption (`snapshot-decrypt --decrypt-key`).
 pub fn read_decryption_key(path: &Path) -> Result<SnapshotDecryptionKey, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let decoded = decode_raw_or_hex(&raw, &[KEY_BYTES, HYBRID_PRIVATE_KEY_BYTES], path)?;
@@ -932,7 +933,7 @@ impl<R: Read> DecryptingReader<R> {
                             SnapshotDecryptionKey::Symmetric(_) => {
                                 return Err(
                                     "this snapshot's DEK is wrapped with hybrid X25519+ML-KEM-768 \
-                                     (kek_alg_id=0x01); supply the hybrid private key via --decrypt-key / --snapshot-key"
+                                     (kek_alg_id=0x01); decrypt it first with `samyama snapshot-decrypt --decrypt-key <private key>`"
                                         .to_string(),
                                 )
                             }
