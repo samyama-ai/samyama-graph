@@ -815,43 +815,126 @@ pub fn nesting_limit() -> usize {
         .unwrap_or(MAX_NESTING_DEPTH)
 }
 
-/// The nesting depth of `(`, `[` and `{` in `input`, ignoring bracket
-/// characters inside string literals.
+/// What a scan of `input`'s brackets found: how deep they nest, and how many
+/// were opened and never closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BracketScan {
+    /// Deepest simultaneous nesting of `(`, `[` and `{`.
+    pub(crate) max_depth: usize,
+    /// Brackets still open at the end of the input.
+    pub(crate) unclosed: usize,
+    /// The innermost bracket left open, and its byte offset: the one a closer
+    /// was expected for next.
+    pub(crate) innermost_open: Option<(char, usize)>,
+}
+
+/// Scan `input`'s brackets, ignoring those inside string literals and comments.
 ///
 /// Iterative on purpose. A recursive depth check would be the defect it exists
 /// to prevent.
 ///
 /// String awareness is not decoration: `RETURN '((((...'` is a perfectly good
-/// query whose brackets are data, and counting them would refuse it.
-fn max_nesting_depth(input: &str) -> usize {
+/// query whose brackets are data, and counting them would refuse it. The same
+/// goes for comments -- `// TODO: handle [x` is a comment, not a bracket -- and
+/// the grammar has both forms (`COMMENT` in `cypher.pest`).
+fn scan_brackets(input: &str) -> BracketScan {
+    // Keep the common nesting depths on the stack. Queries above this depth
+    // already fail the guard below, but spill so the scan can still identify
+    // an unclosed bracket accurately before returning that error.
+    const INLINE_DEPTH: usize = MAX_NESTING_DEPTH;
+    let mut inline_bracket = [0u8; INLINE_DEPTH];
+    let mut inline_offset = [0usize; INLINE_DEPTH];
+    let mut overflow: Vec<(u8, usize)> = Vec::new();
     let mut depth = 0usize;
     let mut max = 0usize;
-    let mut in_string: Option<char> = None;
+    let mut in_string = 0u8;
     let mut escaped = false;
-    for c in input.chars() {
-        if let Some(quote) = in_string {
+    let bytes = input.as_bytes();
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let c = bytes[at];
+        if in_string != 0 {
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == b'\\' {
                 escaped = true;
-            } else if c == quote {
-                in_string = None;
+            } else if c == in_string {
+                in_string = 0;
             }
+            at += 1;
             continue;
         }
-        match c {
-            '\'' | '"' | '`' => in_string = Some(c),
-            '(' | '[' | '{' => {
-                depth += 1;
-                if depth > max {
-                    max = depth;
+        if c == b'/' && at + 1 < bytes.len() {
+            match bytes[at + 1] {
+                // `// ...` to end of line.
+                b'/' => {
+                    at += 2;
+                    while at < bytes.len() && bytes[at] != b'\n' {
+                        at += 1;
+                    }
+                    continue;
                 }
+                // `/* ... */`, which does not nest in this grammar.
+                b'*' => {
+                    at += 2;
+                    let mut closed = false;
+                    while at + 1 < bytes.len() {
+                        if bytes[at] == b'*' && bytes[at + 1] == b'/' {
+                            at += 2;
+                            closed = true;
+                            break;
+                        }
+                        at += 1;
+                    }
+                    if !closed {
+                        at = bytes.len();
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+        }
+        match c {
+            b'\'' | b'"' | b'`' => in_string = c,
+            b'(' | b'[' | b'{' => {
+                if depth < INLINE_DEPTH {
+                    inline_bracket[depth] = c;
+                    inline_offset[depth] = at;
+                } else {
+                    overflow.push((c, at));
+                }
+                depth += 1;
+                max = max.max(depth);
+            }
+            b')' | b']' | b'}' => {
+                if depth > INLINE_DEPTH {
+                    overflow.pop();
+                }
+                depth = depth.saturating_sub(1);
+            }
             _ => {}
         }
+        at += 1;
     }
-    max
+    let innermost_open = match depth {
+        0 => None,
+        d if d > INLINE_DEPTH => overflow.last().copied(),
+        d => Some((inline_bracket[d - 1], inline_offset[d - 1])),
+    }
+    .map(|(bracket, at)| (bracket as char, at));
+    BracketScan {
+        max_depth: max,
+        unclosed: depth,
+        innermost_open,
+    }
+}
+
+/// 1-based line and column (in characters) of byte offset `at` in `input`.
+fn line_col(input: &str, at: usize) -> (usize, usize) {
+    let before = &input[..at];
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, col)
 }
 
 pub fn parse_query(input: &str) -> ParseResult<Query> {
@@ -868,8 +951,36 @@ pub(crate) fn parse_query_unvalidated(input: &str) -> ParseResult<Query> {
 
 fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
     // Before any recursion, including pest's own. See `MAX_NESTING_DEPTH`.
-    let depth = max_nesting_depth(input);
+    let scan = scan_brackets(input);
+    let depth = scan.max_depth;
     let limit = nesting_limit();
+
+    // A bracket opened and never closed cannot parse, whatever follows it, and
+    // finding that out through the grammar is the expensive way: pest
+    // backtracks over every way the unterminated list or subscript might have
+    // continued, and the cost grows with the number of open brackets. Twelve
+    // of them took the `cypher` fuzz target past its 10 s timeout on a 114-byte
+    // input (#2626), which the depth limit above does not catch because 12 is
+    // well inside it. Outside strings and comments the imbalance is decidable
+    // in one pass, so it is decided here.
+    if let Some((bracket, at)) = scan.innermost_open {
+        let closer = match bracket {
+            '(' => ')',
+            '[' => ']',
+            _ => '}',
+        };
+        let (line, col) = line_col(input, at);
+        return Err(ParseError::Coded {
+            code: crate::query::error_code::SYNTAX,
+            message: format!(
+                "query leaves {} bracket{} open: expected '{closer}' to close the \
+                 '{bracket}' at line {line}, column {col}",
+                scan.unclosed,
+                if scan.unclosed == 1 { "" } else { "s" }
+            ),
+        });
+    }
+
     if depth > limit {
         return Err(ParseError::Coded {
             code: crate::query::error_code::SYNTAX,
