@@ -1259,14 +1259,6 @@ pub fn check_embedded_catalog_limits(
     catalog: &verify::QueryCatalog,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let bytes = verify::embedded_catalog_bytes(catalog)?;
-    let max = crate::http::queries::MAX_CATALOG_BYTES;
-    if bytes.len() > max {
-        return Err(format!(
-            "embedded catalog is {} bytes; at most {max} bytes are allowed",
-            bytes.len()
-        )
-        .into());
-    }
     crate::http::queries::parse_catalog(&bytes)?;
     Ok(bytes)
 }
@@ -1285,15 +1277,7 @@ pub(crate) fn validate_header_catalog_fields(
         );
     }
     if let Some(cat) = &header.catalog {
-        let bytes = verify::embedded_catalog_bytes(cat)?;
-        let max = crate::http::queries::MAX_CATALOG_BYTES;
-        if bytes.len() > max {
-            return Err(format!(
-                "embedded catalog in snapshot header is {} bytes; at most {max} bytes are allowed",
-                bytes.len()
-            )
-            .into());
-        }
+        crate::http::queries::check_catalog_size(cat)?;
     }
     Ok(())
 }
@@ -1380,6 +1364,20 @@ pub(crate) fn serialize_header_preserving_unknown(
         canonical.push('}');
     }
     Ok((header, canonical))
+}
+
+#[cfg(test)]
+mod header_key_order {
+    /// A field missing from the list would be written twice by [`super::edit_header`].
+    #[test]
+    fn header_key_order_names_every_field_that_is_always_written() {
+        let mut out = Vec::new();
+        super::export_tenant(&crate::graph::GraphStore::new(), &mut out).unwrap();
+        let header = serde_json::to_value(super::peek_header(&out[..]).unwrap()).unwrap();
+        for key in header.as_object().unwrap().keys() {
+            assert!(super::HEADER_KEY_ORDER.contains(&key.as_str()), "{key}");
+        }
+    }
 }
 
 /// Rewrite a snapshot's header to embed `catalog`, or to remove an embedded

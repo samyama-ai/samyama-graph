@@ -19,9 +19,11 @@
 //! A catalog is uploaded content that anyone who may read can then run, so an
 //! entry whose query writes is refused at import.
 //!
-//! v1 keeps catalogs in memory, one per graph: a restart drops them, and a
-//! client must handle `no_catalog`. Importing a snapshot replaces the graph's
-//! data and so drops its catalog too (`restore_snapshot_handler`).
+//! On a persistent server (non-`--ephemeral`), loaded catalogs are saved to
+//! RocksDB per graph/tenant and restored at start-up with the same shape and
+//! read-only checks as `POST /api/queries/import` (#2679). Importing a snapshot
+//! replaces the graph's data and so drops its previous catalog too
+//! (`restore_snapshot_handler`), unless a new catalog is imported with it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -89,7 +91,7 @@ fn no_catalog(graph: &str) -> Response {
         "no_catalog",
         format!(
             "graph '{graph}' has no query catalog loaded. Load one with \
-             POST /api/queries/import; catalogs are held in memory and a restart drops them."
+             POST /api/queries/import (or the `queries` part of POST /api/snapshot/import)."
         ),
     )
 }
@@ -116,6 +118,7 @@ fn status_of(e: &TemplateError) -> StatusCode {
 pub fn parse_catalog(bytes: &[u8]) -> Result<QueryCatalog, String> {
     let catalog: QueryCatalog = serde_json::from_slice(bytes)
         .map_err(|e| format!("not a query catalog (.sgqueries): {e}"))?;
+    check_catalog_size(&catalog)?;
     let mut seen = std::collections::HashSet::new();
     for entry in &catalog.entries {
         if !seen.insert(entry.id.as_str()) {
@@ -128,6 +131,25 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<QueryCatalog, String> {
         refuse_writing_entry(entry)?;
     }
     Ok(catalog)
+}
+
+/// Refuse a catalog over [`MAX_CATALOG_BYTES`] as compact JSON, the form a
+/// snapshot header stores.
+///
+/// Every way a catalog is loaded measures it this one way, so a catalog that
+/// was accepted can always be exported and imported again (#2680): indented
+/// JSON is larger, and an uploaded file may leave out fields that are written
+/// back with their defaults.
+pub(crate) fn check_catalog_size(catalog: &QueryCatalog) -> Result<(), String> {
+    let size = serde_json::to_vec(catalog)
+        .map_err(|e| format!("could not serialise the catalog: {e}"))?
+        .len();
+    if size > MAX_CATALOG_BYTES {
+        return Err(format!(
+            "the catalog is {size} bytes as compact JSON; at most {MAX_CATALOG_BYTES} are allowed"
+        ));
+    }
+    Ok(())
 }
 
 /// Replace `graph`'s catalog. Returns the import summary.
@@ -163,6 +185,81 @@ pub fn drop_catalog(catalogs: &Catalogs, graph: &str) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .remove(graph)
         .is_some()
+}
+
+/// Replace `graph`'s catalog and persist the uploaded bytes + SHA-256 when
+/// `persistence` is enabled (#2679).
+pub fn install_persisted(
+    catalogs: &Catalogs,
+    persistence: Option<&crate::persistence::PersistenceManager>,
+    graph: &str,
+    bytes: &[u8],
+    catalog: QueryCatalog,
+) -> Result<J, String> {
+    if let Some(pm) = persistence {
+        let sha256 = queries_sha256(bytes);
+        pm.save_query_catalog(graph, &sha256, bytes)
+            .map_err(|e| format!("failed to persist query catalog for '{graph}': {e}"))?;
+    }
+    Ok(install(catalogs, graph, bytes, catalog))
+}
+
+/// Drop `graph`'s catalog from memory and delete its persisted copy when
+/// `persistence` is enabled (#2679).
+pub fn drop_catalog_persisted(
+    catalogs: &Catalogs,
+    persistence: Option<&crate::persistence::PersistenceManager>,
+    graph: &str,
+) -> Result<bool, String> {
+    if let Some(pm) = persistence {
+        pm.delete_query_catalog(graph)
+            .map_err(|e| format!("failed to delete persisted query catalog for '{graph}': {e}"))?;
+    }
+    Ok(drop_catalog(catalogs, graph))
+}
+
+/// Restore every persisted tenant's `.sgqueries` catalog at server start-up,
+/// running the same size, SHA-256, shape, and read-only checks as
+/// `POST /api/queries/import` (#2679). Any invalid catalog is logged and
+/// skipped without preventing the server from starting.
+pub fn restore_persisted_catalogs(
+    catalogs: &Catalogs,
+    persistence: &crate::persistence::PersistenceManager,
+) -> usize {
+    let stored = match persistence.load_all_query_catalogs() {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("could not load persisted query catalogs: {e}");
+            return 0;
+        }
+    };
+    let mut restored = 0usize;
+    for (graph, stored_sha256, bytes) in stored {
+        let actual_sha256 = queries_sha256(&bytes);
+        if actual_sha256 != stored_sha256 {
+            tracing::warn!(
+                "skipping persisted query catalog for '{}': sha256 mismatch (stored {}, got {})",
+                graph,
+                stored_sha256,
+                actual_sha256
+            );
+            continue;
+        }
+        match parse_catalog(&bytes) {
+            Ok(catalog) => {
+                install(catalogs, &graph, &bytes, catalog);
+                restored += 1;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "skipping invalid persisted query catalog for '{}': {}",
+                    graph,
+                    e
+                );
+            }
+        }
+    }
+    restored
 }
 
 /// An entry as the list shows it: enough to draw its parameter form.
@@ -265,9 +362,19 @@ pub async fn import_handler(
         );
     }
     match parse_catalog(&bytes) {
-        Ok(catalog) => {
-            Json(install(&state.query_catalogs, &graph, &bytes, catalog)).into_response()
-        }
+        Ok(catalog) => match install_persisted(
+            &state.query_catalogs,
+            state.persistence.as_deref(),
+            &graph,
+            &bytes,
+            catalog,
+        ) {
+            Ok(summary) => Json(summary).into_response(),
+            Err(e) => {
+                crate::persistence::health::mark_degraded(e.clone());
+                plain(StatusCode::INTERNAL_SERVER_ERROR, "persistence_error", e)
+            }
+        },
         Err(e) => plain(StatusCode::BAD_REQUEST, "invalid_catalog", e),
     }
 }

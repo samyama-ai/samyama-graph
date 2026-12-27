@@ -554,11 +554,11 @@ fn cmd_snapshot_icons(argv: &[String]) -> i32 {
 ///
 /// Embeds a query catalog (`samyama.queries/1`, #2680) into `snapshot`'s
 /// header, or removes one (`--clear`), rewriting only the header as
-/// `snapshot-icons` does. Refuses a catalog over `MAX_CATALOG_BYTES` (8 MiB),
+/// `snapshot-icons` does. Refuses a catalog over 8 MiB as compact JSON,
 /// a catalog with writing or non-parameterized entries, or a snapshot whose
 /// header already links a separate `queries` sidecar.
 fn cmd_snapshot_catalog(argv: &[String]) -> i32 {
-    use samyama::http::queries::{parse_catalog, MAX_CATALOG_BYTES};
+    use samyama::http::queries::parse_catalog;
     const USAGE: &str =
         "usage: samyama snapshot-catalog <snapshot.sgsnap> --from <catalog.sgqueries> | --clear";
     let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
@@ -585,20 +585,6 @@ fn cmd_snapshot_catalog(argv: &[String]) -> i32 {
             return 64;
         }
         Some(Some(path)) => {
-            let meta = match std::fs::metadata(path) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("could not read {path}: {e}");
-                    return 66;
-                }
-            };
-            if meta.len() > MAX_CATALOG_BYTES as u64 {
-                eprintln!(
-                    "could not embed {path}: {} bytes; a catalog may be at most {MAX_CATALOG_BYTES}",
-                    meta.len()
-                );
-                return 65;
-            }
             let bytes = match std::fs::read(path) {
                 Ok(b) => b,
                 Err(e) => {
@@ -606,13 +592,6 @@ fn cmd_snapshot_catalog(argv: &[String]) -> i32 {
                     return 66;
                 }
             };
-            if bytes.len() > MAX_CATALOG_BYTES {
-                eprintln!(
-                    "could not embed {path}: {} bytes; a catalog may be at most {MAX_CATALOG_BYTES}",
-                    bytes.len()
-                );
-                return 65;
-            }
             let catalog = match parse_catalog(&bytes) {
                 Ok(c) => c,
                 Err(e) => {
@@ -621,14 +600,7 @@ fn cmd_snapshot_catalog(argv: &[String]) -> i32 {
                 }
             };
             let canonical = match samyama::snapshot::verify::embedded_catalog_bytes(&catalog) {
-                Ok(b) if b.len() <= MAX_CATALOG_BYTES => b,
-                Ok(b) => {
-                    eprintln!(
-                        "could not embed {path}: {} bytes; a catalog may be at most {MAX_CATALOG_BYTES}",
-                        b.len()
-                    );
-                    return 65;
-                }
+                Ok(b) => b,
                 Err(e) => {
                     eprintln!("could not serialise {path}: {e}");
                     return 65;

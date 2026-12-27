@@ -1786,7 +1786,8 @@ paths:
       operationId: importQueryCatalog
       summary: Load a .sgqueries catalog for a graph
       description: >
-        Replaces the graph's catalog. Held in memory: a restart drops it.
+        Replaces the graph's catalog. Saved with the graph, so it survives a
+        restart, unless the server runs with `--ephemeral`.
         Refused whole if any entry's query writes, is assembled by string
         substitution, or declares parameters that do not match it. Needs write
         permission.

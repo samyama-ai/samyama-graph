@@ -4467,7 +4467,7 @@ pub async fn restore_snapshot_handler(
     let embedded_raw = peeked.as_ref().and_then(|h| h.catalog.clone());
 
     // An embedded catalog (#2680) is validated with the exact same checks and
-    // 8 MiB ceiling as `POST /api/queries/import` before anything is written to
+    // size limit as `POST /api/queries/import` before anything is written to
     // the graph. If a `queries` multipart part is also uploaded alongside an
     // embedded catalog and differs from it, refuse with 409 `catalog_mismatch`
     // and write nothing, just as for a linked sidecar.
@@ -4475,19 +4475,7 @@ pub async fn restore_snapshot_handler(
         None => None,
         Some(cat) => {
             let bytes = match crate::snapshot::verify::embedded_catalog_bytes(&cat) {
-                Ok(b) if b.len() <= super::queries::MAX_CATALOG_BYTES => b,
-                Ok(b) => {
-                    return super::queries::refusal(
-                        axum::http::StatusCode::BAD_REQUEST,
-                        "invalid_catalog",
-                        format!(
-                            "embedded catalog in snapshot header is {} bytes; at most {} are allowed",
-                            b.len(),
-                            super::queries::MAX_CATALOG_BYTES
-                        ),
-                        Default::default(),
-                    )
-                }
+                Ok(b) => b,
                 Err(e) => {
                     return super::queries::refusal(
                         axum::http::StatusCode::BAD_REQUEST,
@@ -4703,35 +4691,17 @@ pub async fn restore_snapshot_handler(
             };
 
             // The graph's data was replaced, so its catalog's questions are
-            // about a graph that is gone (#2026). The sidecar, checked above,
-            // takes its place.
+            // about a graph that is gone (#2026). Persist the replacement (or
+            // drop) alongside the rows so a restart sees the same catalog
+            // state (#2679).
             let graph = default_graph();
-            super::queries::drop_catalog(&state.query_catalogs, &graph);
-            let queries = if let Some((bytes, c)) = embedded_catalog {
-                let summary =
-                    super::queries::install(&state.query_catalogs, &graph, &bytes, c);
-                json!({
-                    "embedded": true,
-                    "loaded": true,
-                    "sha256": summary["sha256"],
-                })
-            } else {
-                let loaded = sidecar.map(|(bytes, c)| {
-                    super::queries::install(&state.query_catalogs, &graph, bytes, c)
-                });
-                json!({
-                    "linked": queries_link.is_some(),
-                    "expected_file": queries_link.as_ref().map(|l| &l.file),
-                    "sha256": queries_link.as_ref().map(|l| &l.sha256),
-                    "loaded": loaded.is_some(),
-                })
-            };
-
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
                     // The rows are in memory but not on disk. Said so here
                     // rather than answered "ok": a restart would lose them.
                     crate::persistence::health::mark_degraded(e.to_string());
+                    // The old catalog's questions are about the replaced graph.
+                    super::queries::drop_catalog(&state.query_catalogs, &graph);
                     return (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({
@@ -4746,6 +4716,62 @@ pub async fn restore_snapshot_handler(
                         .into_response();
                 }
             }
+
+            // The snapshot's own catalog, embedded (#2680) or linked (#1154):
+            // both are saved the same way.
+            let embedded = embedded_catalog.is_some();
+            let incoming = match &embedded_catalog {
+                Some((bytes, c)) => Some((bytes.as_slice(), c)),
+                None => sidecar.as_ref().map(|(bytes, c)| (&bytes[..], c)),
+            };
+            let saved = match incoming {
+                Some((bytes, c)) => super::queries::install_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                    bytes,
+                    c.clone(),
+                )
+                .map(Some),
+                None => super::queries::drop_catalog_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                )
+                .map(|_| None),
+            };
+            let installed = match saved {
+                Ok(summary) => summary,
+                Err(e) => {
+                    super::queries::drop_catalog(&state.query_catalogs, &graph);
+                    crate::persistence::health::mark_degraded(e.clone());
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": format!(
+                                "the snapshot was imported but its query catalog could not be saved: {e}"
+                            ),
+                            "nodes_imported": stats.node_count,
+                            "edges_imported": stats.edge_count,
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let queries = if embedded {
+                json!({
+                    "embedded": true,
+                    "loaded": true,
+                    "sha256": installed.as_ref().map(|s| &s["sha256"]),
+                })
+            } else {
+                json!({
+                    "linked": queries_link.is_some(),
+                    "expected_file": queries_link.as_ref().map(|l| &l.file),
+                    "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                    "loaded": installed.is_some(),
+                })
+            };
 
             Json(json!({
                 "status": "ok",
