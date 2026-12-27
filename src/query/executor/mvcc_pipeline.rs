@@ -1,6 +1,9 @@
 //! Vectorized `(NodeId, EdgeId)` ID-only late-materialization pipeline across
 //! MVCC version chains (`PERF-09` / `PERF-10`, `#2590`).
 //!
+//! Not called by the planner: the engine's queries do not run through this module
+//! yet. It is the pipeline and its eager comparator, reachable from Rust only.
+//!
 //! # First-Principles Design
 //!
 //! In an MVCC property graph (`GraphStore` + `ColumnStore`), calling
@@ -12,7 +15,7 @@
 //! 2. **Full MVCC undo-chain replay**: every `NodeUndo` delta newer than
 //!    `snapshot_version` is replayed across all modified keys of intermediate nodes.
 //!
-//! [`execute_id_late_pipeline`] pins a lock-free [`SnapshotEpochPin`](crate::graph::store::SnapshotEpochPin)
+//! [`execute_id_late_pipeline`] pins a [`SnapshotEpochPin`](crate::graph::store::SnapshotEpochPin)
 //! on `&GraphStore` (preventing `gc_auto` / `gc_versions` from truncating needed
 //! undo deltas without blocking concurrent writers), executes intermediate
 //! `Scan`, `Expand`, `ExpandInto`, `LeapfrogIntersect`, topology filters, and
@@ -125,7 +128,7 @@ impl MvccPipelineMetrics {
 }
 
 /// Execute `stages` using the **ID-only late-materialization pipeline** under a
-/// lock-free [`SnapshotEpochPin`](crate::graph::store::SnapshotEpochPin) (`#2590`).
+/// [`SnapshotEpochPin`](crate::graph::store::SnapshotEpochPin) (`#2590`).
 pub fn execute_id_late_pipeline(
     store: &GraphStore,
     stages: &[MvccPipelineStage],
@@ -147,17 +150,8 @@ pub fn execute_id_late_pipeline(
     for stage in stages {
         match stage {
             MvccPipelineStage::ScanLabel { label } => {
-                // Seed IDs from label bitmap + O(1) MVCC birth/label check (zero property gather!)
-                let mut candidates = store.node_ids_by_label(label, None);
-                candidates.sort_unstable_by_key(|id| id.as_u64());
-                let mut visible = Vec::with_capacity(candidates.len());
-                for id in candidates {
-                    let (has_lbl, undo_steps) = store.node_has_label_at_version(id, label, snap);
-                    metrics.mvcc_undo_entries_walked += undo_steps;
-                    if has_lbl {
-                        visible.push(id);
-                    }
-                }
+                let (visible, undo_steps) = store.node_ids_by_label_at_version(label, snap);
+                metrics.mvcc_undo_entries_walked += undo_steps;
                 metrics.intermediate_tuples_traversed += visible.len();
                 batch = IdTupleBatch::with_single_node_col(visible);
             }
@@ -446,18 +440,14 @@ pub fn execute_eager_mvcc_baseline(
     for stage in stages {
         match stage {
             MvccPipelineStage::ScanLabel { label } => {
-                let mut candidates = store.node_ids_by_label(label, None);
-                candidates.sort_unstable_by_key(|id| id.as_u64());
+                let (members, steps) = store.node_ids_by_label_at_version(label, snap);
+                metrics.mvcc_undo_entries_walked += steps;
                 let mut next = Vec::new();
-                for id in candidates {
-                    let (_, steps) = store.node_has_label_at_version(id, label, snap);
-                    metrics.mvcc_undo_entries_walked += steps;
+                for id in members {
                     metrics.full_node_materializations += 1;
                     if let Some(mat_node) = store.get_node_at_version(id, snap) {
                         metrics.column_gathers += mat_node.properties.len().max(1);
-                        if mat_node.has_label(label) {
-                            next.push(vec![mat_node]);
-                        }
+                        next.push(vec![mat_node]);
                     }
                 }
                 metrics.intermediate_tuples_traversed += next.len();

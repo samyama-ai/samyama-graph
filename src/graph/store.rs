@@ -1251,7 +1251,8 @@ impl NodeUndo {
     }
 }
 
-/// Lock-free registry of active read-only MVCC snapshot epoch pins (`#2590`).
+/// Registry of active read-only MVCC snapshot epoch pins (`#2590`), behind a
+/// mutex held only to add, drop or read a count.
 ///
 /// Allows ID-vector late-materialization pipelines holding `&GraphStore` to
 /// pin their `snapshot_version` against `gc_versions` / `gc_auto` without
@@ -1537,7 +1538,7 @@ pub struct GraphStore {
     /// checkpoint is held.
     checkpoints: checkpoint::Checkpoints,
 
-    /// Lock-free read-only MVCC snapshot epoch pins (#2590).
+    /// Read-only MVCC snapshot epoch pins (#2590).
     snapshot_pins: Arc<SnapshotPinRegistry>,
 
     /// Free node IDs for reuse
@@ -2831,7 +2832,7 @@ NodeDeleted { id, .. } => {
         Some(node)
     }
 
-    /// Acquire a shared, lock-free pin on the store's current MVCC version
+    /// Acquire a shared pin on the store's current MVCC version
     /// (`self.current_version`) so `gc_auto` / `gc_versions` retains undo deltas
     /// newer than this snapshot until the returned [`SnapshotEpochPin`] drops,
     /// without acquiring `&mut self` or blocking writers (`#2590`).
@@ -2839,7 +2840,7 @@ NodeDeleted { id, .. } => {
         self.pin_snapshot_version(self.current_version)
     }
 
-    /// Acquire a shared, lock-free pin on an explicit MVCC `version` (`#2590`).
+    /// Acquire a shared pin on an explicit MVCC `version` (`#2590`).
     pub fn pin_snapshot_version(&self, version: u64) -> SnapshotEpochPin {
         self.snapshot_pins.acquire(version)
     }
@@ -2875,6 +2876,34 @@ NodeDeleted { id, .. } => {
             .and_then(|h| h.born)
             .unwrap_or(1);
         version >= born
+    }
+
+    /// Nodes that carried `label` at MVCC `version`, in ascending id (`#2590`), and
+    /// the undo entries walked to find out.
+    ///
+    /// The label index holds current members only, so nodes that have lost the
+    /// label since are found through the histories that record a label change.
+    pub fn node_ids_by_label_at_version(
+        &self,
+        label: &Label,
+        version: u64,
+    ) -> (Vec<NodeId>, usize) {
+        let mut candidates = self.node_ids_by_label(label, None);
+        candidates.extend(
+            self.node_history
+                .iter()
+                .filter(|(_, h)| h.has_label_undo)
+                .map(|(id, _)| *id),
+        );
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut walked = 0;
+        candidates.retain(|&id| {
+            let (had, steps) = self.node_has_label_at_version(id, label, version);
+            walked += steps;
+            had
+        });
+        (candidates, walked)
     }
 
     /// Resolve a single node label membership `(id, label)` at MVCC `version`
@@ -7145,7 +7174,7 @@ NodeDeleted { id, .. } => {
         // Old versions are invisible to every reader left, so dropping them
         // changes no data a query can see.
         self.bump_epoch_for_housekeeping();
-        // Never past a pinned checkpoint or an active lock-free SnapshotEpochPin (#2093, #2590).
+        // Never past a pinned checkpoint or an active SnapshotEpochPin (#2093, #2590).
         let min_version = match self.checkpoints.oldest() {
             Some(pinned) => min_version.min(pinned),
             None => min_version,
