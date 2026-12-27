@@ -10,12 +10,19 @@ SAMYAMA_FSYNC=1 and checks, against the scripts' own output:
 2. ops/bpftrace/samyama-tail-latency.bt attributes an injected disk stall:
    strace delays every fsync/fdatasync by 300 ms, and the script must report
    the write's persist span as slow with most of it in `fsync`. A CPU-bound
-   read must be reported as slow with most of it `oncpu`.
+   read must be reported as slow with most of it `oncpu`. A read queued
+   behind an open HTTP transaction (which holds the store's write lock until
+   it commits) must be reported as slow with most of it `lock`.
 3. ops/bpftrace/samyama-mmap-faults.bt reports the page faults of a large
    write against its query and persist spans.
+4. ops/bpftrace/samyama-lock-convoy.bt reports each read that waited behind
+   an open transaction as a `WAIT read` line, behind a writer that held the
+   lock for the whole wait, with the transaction's begin handler among the
+   holders' stacks.
 
 The assertions are ratios within one measurement (fsync / span, oncpu /
-span), never absolute times, so a slower runner moves both sides.
+span, lock / span, wait / writer_held), never absolute times, so a slower
+runner moves both sides.
 """
 from __future__ import annotations
 
@@ -28,6 +35,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -35,6 +43,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BT = ROOT / "ops/bpftrace"
 DELAY_US = 300_000
+HOLD_S = 3.0
+READERS = 3
 
 
 def free_port() -> int:
@@ -43,12 +53,29 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def query(port: int, q: str) -> None:
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/query", method="POST",
-                                 data=json.dumps({"query": q}).encode(),
+def post(port: int, path: str, body: dict | None = None) -> dict:
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="POST",
+                                 data=json.dumps(body or {}).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
-        r.read()
+        return json.loads(r.read() or b"{}")
+
+
+def query(port: int, q: str) -> None:
+    post(port, "/api/query", {"query": q})
+
+
+def convoy(port: int) -> None:
+    """READERS reads queued behind an HTTP transaction that holds the store's
+    write lock for HOLD_S seconds before it commits."""
+    tx = post(port, "/api/tx/begin")["tx"]
+    readers = [threading.Thread(target=query, args=(port, "MATCH (n) RETURN count(n) AS queued")) for _ in range(READERS)]
+    for r in readers:
+        r.start()
+    time.sleep(HOLD_S)
+    post(port, f"/api/tx/{tx}/commit")
+    for r in readers:
+        r.join(timeout=60)
 
 
 class Trace:
@@ -158,6 +185,39 @@ def main() -> int:
             problems.append("mmap-faults: no fault line for the 100,000-node write's persist span")
         if "ERROR" in out:
             problems.append("mmap-faults: bpftrace reported an error")
+
+        # 4. Lock convoy: reads queued behind an open transaction, seen by
+        # both scripts at once. Last, so that the allocator's state the
+        # page-fault check sees is the one it was written against.
+        t = Trace(BT / "samyama-tail-latency.bt", server.pid, "100")
+        c = Trace(BT / "samyama-lock-convoy.bt", server.pid, "100")
+        convoy(http)
+        out = t.stop()
+        print(out[:3000])
+        queued = [fields(l) for l in out.splitlines() if l.startswith("SLOW query") and "queued" in l]
+        if len(queued) < READERS:
+            problems.append(f"tail-latency: {len(queued)} slow query lines for {READERS} reads queued "
+                            f"{HOLD_S} s behind an open transaction")
+        for q in queued:
+            if q.get("lock", 0) < 0.8 * q["total"]:
+                problems.append(f"tail-latency: a read queued behind the store's lock was attributed {q}")
+        if "ERROR" in out:
+            problems.append("tail-latency: bpftrace reported an error")
+
+        out = c.stop()
+        print(out[:4000])
+        waits = [fields(l) for l in out.splitlines() if l.startswith("WAIT read")]
+        if len(waits) < READERS:
+            problems.append(f"lock-convoy: {len(waits)} WAIT read lines for {READERS} reads queued "
+                            f"{HOLD_S} s behind an open transaction")
+        for w in waits:
+            if w.get("writer_held", 0) < w["total"]:
+                problems.append(f"lock-convoy: a read queued behind a writer was not shown behind one: {w}")
+        holders = out.split("@convoy_holders", 1)[1] if "@convoy_holders" in out else ""
+        if "begin_handler" not in holders:
+            problems.append("lock-convoy: the open transaction's begin handler is not among the holders' stacks")
+        if "ERROR" in out:
+            problems.append("lock-convoy: bpftrace reported an error")
     finally:
         server.terminate()
         server.wait(timeout=30)
@@ -166,8 +226,8 @@ def main() -> int:
     if problems:
         print("FAIL  CH-OBS bpftrace:\n  " + "\n  ".join(problems))
         return 1
-    print("PASS  CH-OBS bpftrace: every probe listed; fsync stall and CPU-bound read attributed; "
-          "page faults attributed to the write's spans")
+    print("PASS  CH-OBS bpftrace: every probe listed; fsync stall, CPU-bound read and lock wait attributed; "
+          "page faults attributed to the write's spans; lock convoy and its holder reported")
     return 0
 
 

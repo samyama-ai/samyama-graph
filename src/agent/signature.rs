@@ -1,7 +1,7 @@
 //! Declarative contracts and bounded repair for structured agent output.
 
 use super::{AgentError, AgentResult};
-use crate::graph::GraphStore;
+use crate::graph::{GraphStore, NodeId};
 use crate::nlq::client::{NLQClient, ResponseSchema, TokenUsage};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -95,12 +95,13 @@ impl SignatureRunner {
     }
 
     /// Invoke a signature and return only output that passes its schema,
-    /// deserialization, and invariants. `store` is reserved for invariants
-    /// that require graph context; the initial invariant set is self-contained.
+    /// deserialization, and invariants, including those that read the graph
+    /// to decide -- a provenance citation is checked against `store`, so a
+    /// cited node that does not exist fails the attempt (#2130).
     pub async fn invoke<I, O>(
         &self,
         client: &NLQClient,
-        _store: &GraphStore,
+        store: &GraphStore,
         signature: &SignatureSpec,
         input: &I,
     ) -> AgentResult<SignatureOutcome<O>>
@@ -108,14 +109,39 @@ impl SignatureRunner {
         I: Serialize,
         O: DeserializeOwned,
     {
-        self.invoke_without_store(client, signature, input).await
+        self.run(client, Some(store), signature, input).await
     }
 
     /// Invoke a signature that has no graph-backed invariant. This keeps
     /// callers such as NLQ and enrichment from constructing a dummy store.
+    ///
+    /// A signature that *does* carry one is refused here, before the first
+    /// model call: the alternative is a citation check that passes because
+    /// nobody could run it.
     pub async fn invoke_without_store<I, O>(
         &self,
         client: &NLQClient,
+        signature: &SignatureSpec,
+        input: &I,
+    ) -> AgentResult<SignatureOutcome<O>>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        if let Some(invariant) = signature.invariants.iter().find(|i| needs_store(i)) {
+            return Err(AgentError::ConfigError(format!(
+                "signature {} has an invariant that reads the graph ({invariant:?}); \
+                 call invoke with a store",
+                signature.id,
+            )));
+        }
+        self.run(client, None, signature, input).await
+    }
+
+    async fn run<I, O>(
+        &self,
+        client: &NLQClient,
+        store: Option<&GraphStore>,
         signature: &SignatureSpec,
         input: &I,
     ) -> AgentResult<SignatureOutcome<O>>
@@ -152,11 +178,12 @@ impl SignatureRunner {
             completion_tokens = add_reported(completion_tokens, completion.usage.completion_tokens);
             latency = latency.saturating_add(completion.latency);
 
-            let validation =
-                parse_and_validate::<O>(&completion.text, signature).map_err(|mut feedback| {
+            let validation = parse_and_validate::<O>(&completion.text, signature, store).map_err(
+                |mut feedback| {
                     feedback.attempt = attempt;
                     feedback
-                });
+                },
+            );
             match validation {
                 Ok(output) => {
                     return Ok(SignatureOutcome {
@@ -241,6 +268,7 @@ fn build_prompt(signature: &SignatureSpec, input: &Value) -> String {
 fn parse_and_validate<O: DeserializeOwned>(
     text: &str,
     signature: &SignatureSpec,
+    store: Option<&GraphStore>,
 ) -> Result<O, RepairFeedback> {
     let value: Value = serde_json::from_str(text).map_err(|error| RepairFeedback {
         attempt: 0,
@@ -261,7 +289,7 @@ fn parse_and_validate<O: DeserializeOwned>(
         }
     })?;
     for invariant in &signature.invariants {
-        validate_invariant(&value, invariant).map_err(|cause| RepairFeedback {
+        validate_invariant(&value, invariant, store).map_err(|cause| RepairFeedback {
             attempt: 0,
             error_code: "invariant_violation".into(),
             span: None,
@@ -278,7 +306,22 @@ fn parse_and_validate<O: DeserializeOwned>(
     })
 }
 
-fn validate_invariant(value: &Value, invariant: &OutputInvariant) -> Result<(), String> {
+/// Does this invariant need the graph to decide? Such an invariant is refused
+/// before the first model call when no store was supplied, rather than being
+/// skipped: a citation check that quietly passes because the caller used
+/// [`SignatureRunner::invoke_without_store`] is worse than no check at all.
+fn needs_store(invariant: &OutputInvariant) -> bool {
+    matches!(
+        invariant,
+        OutputInvariant::NonEmptyProvenanceCitations { .. }
+    )
+}
+
+fn validate_invariant(
+    value: &Value,
+    invariant: &OutputInvariant,
+    store: Option<&GraphStore>,
+) -> Result<(), String> {
     match invariant {
         OutputInvariant::ValidCypherParseable { field }
         | OutputInvariant::ValidCypherReadOnly { field } => {
@@ -333,14 +376,30 @@ fn validate_invariant(value: &Value, invariant: &OutputInvariant) -> Result<(), 
             }
         }
         OutputInvariant::NonEmptyProvenanceCitations { field } => {
-            if !value
+            let items = value
                 .get(field)
                 .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-            {
-                return Err(format!(
-                    "field `{field}` must contain at least one provenance citation"
-                ));
+                .filter(|items| !items.is_empty())
+                .ok_or_else(|| {
+                    format!("field `{field}` must contain at least one provenance citation")
+                })?;
+            // A citation names a node: `nodeId` is the key the engine's own
+            // citation payload carries (`query::executor::hybrid_ops`, AI-08).
+            // A non-empty array proves only that the model wrote something;
+            // what makes a citation a citation is that it resolves.
+            let store = store.ok_or_else(|| {
+                format!("field `{field}` needs the graph to check, and no store was supplied")
+            })?;
+            for (index, item) in items.iter().enumerate() {
+                let id = item
+                    .get("nodeId")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| format!("{field}[{index}].nodeId must be a node id"))?;
+                if store.get_node(NodeId::new(id)).is_none() {
+                    return Err(format!(
+                        "{field}[{index}] cites node {id}, which is not in the graph"
+                    ));
+                }
             }
         }
     }
@@ -641,7 +700,8 @@ mod tests {
             &OutputInvariant::RegisteredToolNamesOnly {
                 field: "calls".into(),
                 allowed: vec!["search".into()]
-            }
+            },
+            None
         )
         .unwrap_err()
         .contains("not registered"));
@@ -650,7 +710,8 @@ mod tests {
             &write,
             &OutputInvariant::ValidCypherReadOnly {
                 field: "query".into()
-            }
+            },
+            None
         )
         .is_err());
         let read = json!({"query":"MATCH (n) RETURN n"});
@@ -658,7 +719,8 @@ mod tests {
             &read,
             &OutputInvariant::ValidCypherReadOnly {
                 field: "query".into()
-            }
+            },
+            None
         )
         .is_ok());
     }
@@ -671,18 +733,112 @@ mod tests {
         };
         assert!(validate_invariant(
             &json!({"calls":[{"args_json":"{\"query\":\"MATCH (n) RETURN n\"}"}]}),
-            &rule
+            &rule,
+            None
         )
         .is_ok());
         assert!(
-            validate_invariant(&json!({"calls":[{"args_json":"not json"}]}), &rule)
+            validate_invariant(&json!({"calls":[{"args_json":"not json"}]}), &rule, None)
                 .unwrap_err()
                 .contains("invalid JSON")
         );
         assert!(
-            validate_invariant(&json!({"calls":[{"args_json":"[]"}]}), &rule)
+            validate_invariant(&json!({"calls":[{"args_json":"[]"}]}), &rule, None)
                 .unwrap_err()
                 .contains("must encode a JSON object")
+        );
+    }
+
+    /// A citation is checked against the graph, not merely counted.
+    ///
+    /// `nodeId` is the key the engine's own citation payload carries
+    /// (`query::executor::hybrid_ops::provenance`, AI-08). A non-empty array
+    /// proves the model wrote something; resolving the id is what makes it a
+    /// citation. Before #2130 this invariant only asserted non-emptiness, so
+    /// a confidently invented node id passed.
+    #[test]
+    fn a_citation_must_name_a_node_that_exists() {
+        let mut store = GraphStore::new();
+        let real = store.create_node("Doc");
+        let rule = OutputInvariant::NonEmptyProvenanceCitations {
+            field: "citations".into(),
+        };
+
+        let cited = json!({"citations": [{"nodeId": real.as_u64()}]});
+        assert!(validate_invariant(&cited, &rule, Some(&store)).is_ok());
+
+        // An id the model invented. `real` is the only node in the store.
+        let invented = json!({"citations": [{"nodeId": real.as_u64() + 404}]});
+        assert!(validate_invariant(&invented, &rule, Some(&store))
+            .unwrap_err()
+            .contains("is not in the graph"));
+
+        // Still refused when empty, and when the id is not an id at all.
+        assert!(validate_invariant(&json!({"citations": []}), &rule, Some(&store)).is_err());
+        assert!(validate_invariant(
+            &json!({"citations": [{"nodeId": "7"}]}),
+            &rule,
+            Some(&store)
+        )
+        .unwrap_err()
+        .contains("must be a node id"));
+    }
+
+    /// Without a store the check is refused, never skipped.
+    #[test]
+    fn a_citation_invariant_without_a_store_is_an_error_not_a_pass() {
+        let rule = OutputInvariant::NonEmptyProvenanceCitations {
+            field: "citations".into(),
+        };
+        let value = json!({"citations": [{"nodeId": 1}]});
+        assert!(validate_invariant(&value, &rule, None)
+            .unwrap_err()
+            .contains("no store was supplied"));
+        assert!(needs_store(&rule));
+        assert!(!needs_store(&OutputInvariant::ValidCypherReadOnly {
+            field: "q".into()
+        }));
+    }
+
+    /// And the refusal happens before the first model call, so a
+    /// misconfiguration costs no tokens and is never fed to the repair loop.
+    #[tokio::test]
+    async fn invoke_without_store_refuses_a_graph_backed_signature_up_front() {
+        let mut signature = spec();
+        signature.invariants = vec![OutputInvariant::NonEmptyProvenanceCitations {
+            field: "citations".into(),
+        }];
+        use crate::nlq::test_http::MockHttp;
+        use crate::persistence::tenant::{LLMProvider, NLQConfig};
+        // No canned responses: a request would fail the mock, so the empty
+        // request list below is what proves nothing was asked of the model.
+        let server = MockHttp::serve(vec![]);
+        let client = NLQClient::new(&NLQConfig {
+            enabled: true,
+            provider: LLMProvider::Ollama,
+            model: "test".into(),
+            api_key: None,
+            api_base_url: Some(server.base_url.clone()),
+            system_prompt: None,
+        })
+        .unwrap();
+
+        let err = SignatureRunner::default()
+            .invoke_without_store::<_, Value>(&client, &signature, &json!({"question": "q"}))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, AgentError::ConfigError(_)),
+            "a configuration error, not a model failure: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("call invoke with a store"),
+            "{err}"
+        );
+        assert!(
+            server.requests().is_empty(),
+            "refused before the first model call, so it costs no tokens"
         );
     }
 
@@ -698,17 +854,17 @@ mod tests {
     #[test]
     fn parses_output_and_returns_structured_repair_diagnostics() {
         let s = spec();
-        let failure = parse_and_validate::<Value>("not json", &s).unwrap_err();
+        let failure = parse_and_validate::<Value>("not json", &s, None).unwrap_err();
         assert_eq!(failure.error_code, "invalid_json");
         let failure =
-            parse_and_validate::<Value>(r#"{"calls":[{"tool":"shell"}]}"#, &s).unwrap_err();
+            parse_and_validate::<Value>(r#"{"calls":[{"tool":"shell"}]}"#, &s, None).unwrap_err();
         assert_eq!(failure.error_code, "invariant_violation");
     }
 
     #[test]
     fn output_schema_rejects_invalid_nested_tool_plan_shape() {
         let failure =
-            parse_and_validate::<Value>(r#"{"calls":[{"tool":42}]}"#, &spec()).unwrap_err();
+            parse_and_validate::<Value>(r#"{"calls":[{"tool":42}]}"#, &spec(), None).unwrap_err();
         assert_eq!(failure.error_code, "schema_violation");
     }
 

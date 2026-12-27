@@ -63,11 +63,26 @@ fn a_key_finds_the_node_that_holds_it() {
 fn a_missing_key_is_none() {
     let (s, _) = store_with(&[10]);
     assert_eq!(find(&s, 11), None);
-    // Exact equality, as the index keys it.
+    // Not equal to any key: no integer is 10.5.
+    assert_eq!(
+        s.find_node_by_unique(&acct(), "krid", &PropertyValue::Float(10.5))
+            .unwrap(),
+        None
+    );
+}
+
+/// `10.0 = 10` in Cypher, and the unique constraint refuses a second node
+/// holding `10.0` beside a `10`, so the lookup by `10.0` finds the holder of
+/// `10`. This test used to pin the opposite -- "exact equality, as the index
+/// keys it" -- which was the index's behaviour until #1664 made its lookups
+/// answer `=` the way the predicate does.
+#[test]
+fn a_float_key_finds_the_integer_it_equals() {
+    let (s, ids) = store_with(&[10]);
     assert_eq!(
         s.find_node_by_unique(&acct(), "krid", &PropertyValue::Float(10.0))
             .unwrap(),
-        None
+        Some(ids[0])
     );
 }
 
