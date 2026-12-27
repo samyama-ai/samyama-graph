@@ -685,9 +685,9 @@ struct WaveHit {
 /// Follow one disruption's delay downstream until the buffers absorb it or
 /// `last_horizon` is reached.
 ///
-/// Edges are settled in the order the wave first reaches them. An edge takes the
-/// largest delay handed to it by edges settled before it, and is then final, so a
-/// wave returning round a loop -- the two directions of one track are a loop --
+/// Edges are settled in the order the wave first reaches them, and an edge takes the
+/// delay of that first arrival, the larger one if two arrive together. A longer way
+/// round arrives later and brings nothing more, and a wave returning round a loop -- the two directions of one track are a loop --
 /// finds the edge settled and stops. Letting it add its delay again multiplied
 /// the delay on every lap.
 fn knockon_wave(
@@ -745,13 +745,16 @@ fn knockon_wave(
                 end_sec: f64::INFINITY,
                 parent: None,
             });
-            if delay > hit.delay {
-                hit.delay = delay;
-                hit.end_sec = from.end_sec + delay;
-                hit.parent = Some(u_edge);
+            let sooner = arrives < hit.arrival_sec;
+            if sooner || (arrives == hit.arrival_sec && delay > hit.delay) {
+                *hit = WaveHit {
+                    delay,
+                    arrival_sec: arrives,
+                    end_sec: from.end_sec + delay,
+                    parent: Some(u_edge),
+                };
             }
-            if arrives < hit.arrival_sec {
-                hit.arrival_sec = arrives;
+            if sooner {
                 queue.push(Reverse((arrives.to_bits(), next_e)));
             }
         }
@@ -1134,6 +1137,43 @@ mod tests {
             };
             assert_eq!(simulate_cascade_until(&net, &cut, &config, &|| true), None, "{model:?}");
         }
+    }
+
+    /// 2 -> 4 -> 5 reaches the last edge at 120 s. 2 -> 3 -> 4 -> 5 reaches it at 180 s,
+    /// one hop and one amplification later, so it is not what that edge sees first.
+    #[test]
+    fn a_longer_way_round_does_not_add_its_delay() {
+        let specs: Vec<_> = [(1, 2), (2, 3), (2, 4), (3, 4), (4, 5)]
+            .into_iter()
+            .zip(1..)
+            .map(|((source_node_id, target_node_id), edge_id)| CascadeEdgeSpec {
+                edge_id,
+                source_node_id,
+                target_node_id,
+                base_cost_sec: 60.0,
+                capacity_per_hr: 1800.0,
+                flow_per_hr: 900.0,
+                storage_limit: 100.0,
+                headway_buffer_sec: 0.0,
+            })
+            .collect();
+        let late = [CascadeDisruption {
+            target_id: 1,
+            target_kind: CascadeEntityKind::Edge,
+            kind: DisruptionKind::AddedDelaySec,
+            value: 600.0,
+            start_ms: 0,
+            duration_ms: 0,
+        }];
+        let config = CascadeConfig {
+            model: CascadeModel::HeadwayKnockon,
+            horizons_sec: vec![3_600],
+            ..Default::default()
+        };
+        let out = simulate_cascade(&CascadeNetwork::from_edges(&[], &specs), &late, &config);
+        let last = out.iter().find(|p| p.entity_id == 5).unwrap();
+        assert_eq!(last.onset_sec, 120.0);
+        assert!((last.predicted_delay_sec - 600.0 * 1.125 * 1.125).abs() < 1e-9, "{last:?}");
     }
 
     #[test]
