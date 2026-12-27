@@ -61,6 +61,14 @@ exclude = [
     "*.cast",
 ]
 
+# docs.rs (#1757): its build image's GCC 15 rejects RocksDB 8.10's C++
+# (librocksdb-sys 0.16: "'uint64_t' has not been declared"), so docs.rs built no
+# docs for this crate from 1.14.0 on. The header the C++ leaves out is added on
+# docs.rs only; local and CI builds are untouched. Drop this once rocksdb moves
+# to a RocksDB that includes <cstdint> itself (9.x).
+[package.metadata.docs.rs]
+cargo-args = ["--config", 'env.CXXFLAGS="-include cstdint"']
+
 [dependencies]
 # Core dependencies
 serde = { version = "1.0", features = ["derive"] }
@@ -163,6 +171,16 @@ axum = { version = "0.7", features = ["multipart"], optional = true }  # HTTP fr
 # security requirement is the wrong trade, and `cargo deny` fails the build on
 # it -- which is what jammed every pull request earlier today.
 tokio-rustls = { version = "0.26", optional = true }
+# Named directly only to turn on `prefer-post-quantum` (#2457). rustls's own
+# default features include it, but every crate that pulls rustls in here
+# (reqwest, hyper-rustls, tokio-rustls) does so with default features off, so
+# the build had hybrid X25519MLKEM768 (FIPS 203) *after* classical X25519 in
+# the provider's default group order. A rustls server picks the first group the
+# client offers that it supports, and a rustls client offers its first group,
+# so both our outbound HTTPS and our listener talking to a rustls client
+# negotiated classical X25519. The feature only reorders groups that are
+# already compiled in: no new crate. `tests/tls_pqc.rs` fails if it is lost.
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"], optional = true }
 hyper-util = { version = "0.1", features = ["server", "tokio", "http1", "http2"], optional = true }
 hyper = { version = "1", optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }  # Middleware
@@ -244,7 +262,7 @@ rocksdb = ["dep:rocksdb"]
 server = [
     "dep:reqwest", "dep:ring",
     "dep:axum", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:openraft",
-    "dep:rust-embed", "dep:tokio-rustls", "dep:tokio-stream", "dep:tower", "dep:tower-http",
+    "dep:rust-embed", "dep:rustls", "dep:tokio-rustls", "dep:tokio-stream", "dep:tower", "dep:tower-http",
     "tokio/full",
 ]
 # Approximate vector search. Without it an index declared `hnsw` compares every
