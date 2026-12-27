@@ -623,7 +623,13 @@ impl McpServer {
             .get("uri")
             .and_then(J::as_str)
             .ok_or((INVALID_PARAMS, "resources/read needs a uri".to_string()))?;
-        let value = self.resource_value(uri, session, store, engine)?;
+        let mode = self.config.injection_guard;
+        let mut value = self
+            .resource_value(uri, session, store, engine)
+            .map_err(|(code, message)| (code, super::guard::guard_message(message, mode)))?;
+        if value.is_object() {
+            super::guard::guard_answer(&mut value, mode);
+        }
         let (mime, text) = match value {
             // Source text, not a JSON string of it.
             J::String(source) => (TYPESCRIPT, source),
