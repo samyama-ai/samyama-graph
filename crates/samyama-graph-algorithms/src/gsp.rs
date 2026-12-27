@@ -16,8 +16,6 @@
 //!    intervals `[lower_q, point_est, upper_q]` at target coverage $1 - \alpha$ under
 //!    heavy-tailed noise and non-stationary regime shifts.
 
-use std::cmp::Ordering;
-
 use crate::common::GraphView;
 
 /// Configuration for [`gsp_filter`].
@@ -128,62 +126,49 @@ impl Default for GspConformalConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GspConformalForecastRow {
     pub node_id: u64,
+    /// `NaN`, like the two below, for a node with no reading at all.
     pub lower_q: f64,
     pub point_est: f64,
     pub upper_q: f64,
     /// Final adapted ACI miscoverage parameter $\tilde{\alpha}_T$.
     pub effective_alpha: f64,
-    /// Empirical coverage achieved on this node across post-warmup historical steps (`[0.0, 1.0]`).
+    /// Empirical coverage achieved on this node across post-warmup historical steps (`[0.0, 1.0]`),
+    /// against the intervals this function would have emitted; `NaN` when no step was evaluated.
     pub empirical_coverage: f64,
     /// Number of evaluated post-warmup historical steps on this node.
     pub evaluated_steps: usize,
 }
 
-/// Symmetrized undirected degree $d_v = \text{deg}_{\text{out}}(v) + \text{deg}_{\text{in}}(v)$
-/// and $d_v^{-1/2}$ vector for normalized Laplacian SpMV.
-fn build_inv_sqrt_sym_deg(view: &GraphView) -> Vec<f64> {
-    let n = view.node_count;
-    let mut inv_sqrt = vec![0.0_f64; n];
-    for i in 0..n {
-        let deg = (view.out_degree(i) + view.in_degree(i)) as f64;
-        if deg > 0.0 {
-            inv_sqrt[i] = 1.0 / deg.sqrt();
-        }
-    }
-    inv_sqrt
-}
-
-/// Apply shifted normalized Laplacian $\hat{L} = \tilde{L}_{\text{sym}} - I = -D^{-1/2} A_{\text{sym}} D^{-1/2}$
-/// (whose eigenvalues lie in $[-1, 1]$) to `x` into `out` in $O(|E| + |V|)$ time.
+/// Apply the shifted random-walk Laplacian $\hat{L} = L_{\text{rw}} - I = -D^{-1} A_{\text{sym}}$
+/// (whose eigenvalues lie in $[-1, 1]$) to `x` into `out` in $O(|E| + |V|)$ time: minus the
+/// mean over a node's neighbours, both directions, one term per edge.
 ///
-/// For isolated vertices ($d_v = 0$), $\tilde{L}_{\text{sym}} x_v = 0 \implies \hat{L} x_v = -x_v$.
+/// The random-walk form, not the symmetric one: they have the same eigenvalues, but the vector
+/// `L_sym` leaves alone is `sqrt(degree)`, so smoothing with it turned a flat signal into one
+/// that follows the degrees. This one leaves a flat signal flat.
+///
+/// For isolated vertices $L x_v = 0 \implies \hat{L} x_v = -x_v$.
 #[inline]
-fn apply_shifted_norm_laplacian(
-    view: &GraphView,
-    inv_sqrt_deg: &[f64],
-    x: &[f64],
-    out: &mut [f64],
-) {
-    let n = view.node_count;
-    for i in 0..n {
-        let di = inv_sqrt_deg[i];
-        if di == 0.0 {
-            out[i] = -x[i];
+fn apply_shifted_rw_laplacian(view: &GraphView, x: &[f64], out: &mut [f64]) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let degree = view.out_degree(i) + view.in_degree(i);
+        if degree == 0 {
+            *slot = -x[i];
             continue;
         }
-        let mut acc = 0.0_f64;
-        for &nbr in view.successors(i) {
-            acc += inv_sqrt_deg[nbr] * x[nbr];
-        }
-        for &nbr in view.predecessors(i) {
-            acc += inv_sqrt_deg[nbr] * x[nbr];
-        }
-        out[i] = -di * acc;
+        let sum: f64 = view
+            .successors(i)
+            .iter()
+            .chain(view.predecessors(i).iter())
+            .map(|&nbr| x[nbr])
+            .sum();
+        *slot = -sum / (degree as f64);
     }
 }
 
 /// Compute Chebyshev coefficients $c_0, \dots, c_K$ for $g(u) = \frac{1}{1 + \lambda_S (u + 1)}$
-/// on $u \in [-1, 1]$ via 32-node Gauss–Chebyshev quadrature.
+/// on $u \in [-1, 1]$ via 32-node Gauss–Chebyshev quadrature, scaled so the truncated
+/// polynomial is exactly 1 at $u = -1$, as $g$ is: a flat signal passes unchanged.
 fn chebyshev_tikhonov_coeffs(lambda_spatial: f64, order: usize) -> Vec<f64> {
     let k_max = order.clamp(1, 16);
     let m = 32usize;
@@ -199,6 +184,15 @@ fn chebyshev_tikhonov_coeffs(lambda_spatial: f64, order: usize) -> Vec<f64> {
             sum += g_u * ((k as f64) * theta).cos();
         }
         coeffs[k] = (2.0 / (m as f64)) * sum;
+    }
+    // T_k(-1) = (-1)^k. The coefficients of this decreasing g alternate in sign,
+    // so every term of the sum is positive and it cannot vanish.
+    let flat_gain: f64 = 0.5 * coeffs[0]
+        + (1..=k_max)
+            .map(|k| if k % 2 == 0 { coeffs[k] } else { -coeffs[k] })
+            .sum::<f64>();
+    for c in &mut coeffs {
+        *c /= flat_gain;
     }
     coeffs
 }
@@ -243,7 +237,7 @@ fn median_in_place(buf: &mut [f64]) -> f64 {
     if buf.is_empty() {
         return 0.0;
     }
-    buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    buf.sort_by(|a, b| a.total_cmp(b));
     let mid = buf.len() / 2;
     if buf.len() % 2 == 1 {
         buf[mid]
@@ -296,13 +290,23 @@ pub fn gsp_filter(
     series_by_node: &[Vec<f64>],
     config: &GspFilterConfig,
 ) -> Vec<GspFilteredNode> {
+    gsp_filter_until(view, series_by_node, config, &|| false).unwrap_or_default()
+}
+
+/// [`gsp_filter`], asking `should_stop` as it goes and returning `None` once it says yes.
+pub fn gsp_filter_until(
+    view: &GraphView,
+    series_by_node: &[Vec<f64>],
+    config: &GspFilterConfig,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<Vec<GspFilteredNode>> {
     let n = view.node_count;
     if n == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let t_len = series_by_node.iter().map(|s| s.len()).max().unwrap_or(0);
     if t_len == 0 {
-        return (0..n)
+        let empty = (0..n)
             .map(|i| GspFilteredNode {
                 node_id: view.index_to_node[i],
                 raw_last: f64::NAN,
@@ -311,6 +315,7 @@ pub fn gsp_filter(
                 imputed_or_clipped_count: 0,
             })
             .collect();
+        return Some(empty);
     }
 
     // Column-major working matrix `cols[t][i]` for cache-linear CSR SpMVs across `i in 0..n`.
@@ -347,7 +352,13 @@ pub fn gsp_filter(
         }
     }
 
+    // `seen_at[u]` is the last `(step, node)` whose neighbourhood `u` was counted in, so a
+    // neighbour reached by two edges is found without searching the ones already taken.
+    let mut seen_at = vec![usize::MAX; n];
     for t in 0..t_len {
+        if should_stop() {
+            return None;
+        }
         let finite_vals: Vec<f64> = cols[t].iter().copied().filter(|x| x.is_finite()).collect();
         let global_med = if finite_vals.is_empty() {
             0.0
@@ -390,13 +401,12 @@ pub fn gsp_filter(
             let thresh = config.huber_delta_mad.max(1.0) * scale;
             let snapshot = cols[t].clone();
             let mut nbr_buf = Vec::with_capacity(16);
-            let mut seen_nbrs = Vec::with_capacity(16);
             for i in 0..n {
                 nbr_buf.clear();
-                seen_nbrs.clear();
+                let here = t * n + i;
                 for &u in view.successors(i).iter().chain(view.predecessors(i).iter()) {
-                    if u != i && !seen_nbrs.contains(&u) {
-                        seen_nbrs.push(u);
+                    if u != i && seen_at[u] != here {
+                        seen_at[u] = here;
                         nbr_buf.push(snapshot[u]);
                     }
                 }
@@ -430,7 +440,6 @@ pub fn gsp_filter(
     }
 
     // 3. Spatial K-order Chebyshev polynomial CSR SpMV filter per time slice.
-    let inv_sqrt_deg = build_inv_sqrt_sym_deg(view);
     let coeffs = chebyshev_tikhonov_coeffs(config.lambda_spatial, config.chebyshev_order);
     let k_max = coeffs.len() - 1;
 
@@ -441,14 +450,17 @@ pub fn gsp_filter(
         let mut out_col = vec![0.0_f64; n];
 
         for col in &mut cols {
+            if should_stop() {
+                return None;
+            }
             z_prev.copy_from_slice(col);
-            apply_shifted_norm_laplacian(view, &inv_sqrt_deg, &z_prev, &mut z_curr);
+            apply_shifted_rw_laplacian(view, &z_prev, &mut z_curr);
 
             for i in 0..n {
                 out_col[i] = 0.5 * coeffs[0] * z_prev[i] + coeffs[1] * z_curr[i];
             }
             for c_k in coeffs.iter().copied().take(k_max + 1).skip(2) {
-                apply_shifted_norm_laplacian(view, &inv_sqrt_deg, &z_curr, &mut z_next);
+                apply_shifted_rw_laplacian(view, &z_curr, &mut z_next);
                 for i in 0..n {
                     let tk = 2.0 * z_next[i] - z_prev[i];
                     out_col[i] += c_k * tk;
@@ -484,7 +496,7 @@ pub fn gsp_filter(
         });
     }
 
-    results
+    Some(results)
 }
 
 /// High-pass random-walk graph Laplacian spectral residual anomaly detector (`#2655`).
@@ -493,13 +505,23 @@ pub fn gsp_anomalies(
     series_by_node: &[Vec<f64>],
     config: &GspAnomalyConfig,
 ) -> Vec<GspAnomalyRow> {
+    gsp_anomalies_until(view, series_by_node, config, &|| false).unwrap_or_default()
+}
+
+/// [`gsp_anomalies`], asking `should_stop` as it goes and returning `None` once it says yes.
+pub fn gsp_anomalies_until(
+    view: &GraphView,
+    series_by_node: &[Vec<f64>],
+    config: &GspAnomalyConfig,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<Vec<GspAnomalyRow>> {
     let n = view.node_count;
     if n == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let t_len = series_by_node.iter().map(|s| s.len()).max().unwrap_or(0);
     if t_len == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     let mut cols: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; t_len];
@@ -515,6 +537,9 @@ pub fn gsp_anomalies(
     let mut spatial_res_at_t: Vec<Vec<f64>> = vec![Vec::with_capacity(n); t_len];
 
     for t in 0..t_len {
+        if should_stop() {
+            return None;
+        }
         for i in 0..n {
             let x = cols[t][i];
             if !x.is_finite() {
@@ -535,8 +560,17 @@ pub fn gsp_anomalies(
 
     let mut rows = Vec::new();
     for i in 0..n {
-        let temporal_stats = if t_len >= 6 {
-            Some(median_and_mad(&residuals[i]))
+        if i % 1_024 == 1_023 && should_stop() {
+            return None;
+        }
+        // Steps with no reading have no residual; counted as 0 they made a sensor
+        // that reports half the time look perfectly calm.
+        let observed: Vec<f64> = (0..t_len)
+            .filter(|&t| cols[t][i].is_finite())
+            .map(|t| residuals[i][t])
+            .collect();
+        let temporal_stats = if observed.len() >= 6 {
+            Some(median_and_mad(&observed))
         } else {
             None
         };
@@ -570,13 +604,12 @@ pub fn gsp_anomalies(
 
     rows.sort_by(|a, b| {
         b.mad_z_score
-            .partial_cmp(&a.mad_z_score)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&a.mad_z_score)
             .then_with(|| a.node_id.cmp(&b.node_id))
             .then_with(|| a.step_idx.cmp(&b.step_idx))
     });
     rows.truncate(config.limit.max(1));
-    rows
+    Some(rows)
 }
 
 /// Empirical `(1 - alpha_eff)` conformal quantile of nonconformity scores.
@@ -585,7 +618,7 @@ fn conformal_quantile(scores: &[f64], alpha_eff: f64) -> f64 {
         return 1.0;
     }
     let mut sorted = scores.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    sorted.sort_by(|a, b| a.total_cmp(b));
     let m = sorted.len();
     if alpha_eff <= 0.0 {
         return sorted[m - 1] * 1.25 + 1e-6;
@@ -610,35 +643,48 @@ pub fn gsp_conformal_forecast(
     series_by_node: &[Vec<f64>],
     config: &GspConformalConfig,
 ) -> Vec<GspConformalForecastRow> {
+    gsp_conformal_forecast_until(view, series_by_node, config, &|| false).unwrap_or_default()
+}
+
+/// [`gsp_conformal_forecast`], asking `should_stop` as it goes and returning `None` once it says yes.
+pub fn gsp_conformal_forecast_until(
+    view: &GraphView,
+    series_by_node: &[Vec<f64>],
+    config: &GspConformalConfig,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<Vec<GspConformalForecastRow>> {
     let n = view.node_count;
     if n == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let t_len = series_by_node.iter().map(|s| s.len()).max().unwrap_or(0);
     let alpha_target = config.alpha.clamp(0.005, 0.95);
     let gamma = config.gamma_aci.clamp(0.001, 0.5);
-    let win = config.window_size.max(8);
+    // A window longer than the series holds the whole series.
+    let win = config.window_size.clamp(8, t_len.max(8));
     let beta_nbr = config.neighbor_weight.clamp(0.0, 1.0);
     let phi_trend = config.trend_weight.clamp(0.0, 1.0);
 
+    let no_reading = |i: usize| GspConformalForecastRow {
+        node_id: view.index_to_node[i],
+        lower_q: f64::NAN,
+        point_est: f64::NAN,
+        upper_q: f64::NAN,
+        effective_alpha: alpha_target,
+        empirical_coverage: f64::NAN,
+        evaluated_steps: 0,
+    };
+
     if t_len == 0 {
-        return (0..n)
-            .map(|i| GspConformalForecastRow {
-                node_id: view.index_to_node[i],
-                lower_q: 0.0,
-                point_est: 0.0,
-                upper_q: 0.0,
-                effective_alpha: alpha_target,
-                empirical_coverage: 1.0 - alpha_target,
-                evaluated_steps: 0,
-            })
-            .collect();
+        return Some((0..n).map(no_reading).collect());
     }
 
-    // Column-major clean observations (`NaN` forward-filled).
+    // Column-major observations, each gap holding the reading before it. Steps before a node's
+    // first reading stay `NaN`: a stand-in value would be averaged into its neighbours'
+    // forecasts as if it had been measured.
     let mut cols = vec![vec![0.0_f64; n]; t_len];
     for i in 0..n {
-        let mut last = 0.0;
+        let mut last = f64::NAN;
         for t in 0..t_len {
             let v = series_by_node[i].get(t).copied().unwrap_or(last);
             if v.is_finite() {
@@ -651,19 +697,32 @@ pub fn gsp_conformal_forecast(
     // Precompute 1-hop neighbor average per `(t, i)` in O(|E| * T).
     let mut nbr_avg = vec![vec![0.0_f64; n]; t_len];
     for t in 0..t_len {
+        if should_stop() {
+            return None;
+        }
         for i in 0..n {
             nbr_avg[t][i] = neighbor_mean_at(view, &cols[t], i).unwrap_or(cols[t][i]);
         }
     }
 
     // Cross-sectional initial scale when T == 1 so single-snapshot queries still yield sensible intervals.
-    let (_, cross_mad) = median_and_mad(&cols[t_len - 1]);
+    let (_, cross_mad) = {
+        let finite: Vec<f64> = cols[t_len - 1].iter().copied().filter(|x| x.is_finite()).collect();
+        median_and_mad(&finite)
+    };
     let default_half_width = (cross_mad * 1.645).max(1e-3);
 
     let mut out = Vec::with_capacity(n);
     let mut scores_ring = Vec::with_capacity(win);
 
     for i in 0..n {
+        if should_stop() {
+            return None;
+        }
+        let Some(first) = (0..t_len).find(|&t| cols[t][i].is_finite()) else {
+            out.push(no_reading(i));
+            continue;
+        };
         scores_ring.clear();
         // Unclamped Gibbs-Candes ACI online miscoverage state `alpha_t` guarantees exact
         // telescoping finite-sample coverage `|cov - (1 - alpha)| <= (1 + 2*gamma)/(gamma * T)`.
@@ -671,9 +730,16 @@ pub fn gsp_conformal_forecast(
         let mut covered_count = 0usize;
         let mut eval_count = 0usize;
 
-        for t in 1..t_len {
+        for t in first + 1..t_len {
+            if t % 4_096 == 0 && should_stop() {
+                return None;
+            }
+            // Nothing was measured here, so there is nothing to score a forecast against.
+            if !series_by_node[i].get(t).is_some_and(|v| v.is_finite()) {
+                continue;
+            }
             let x_prev = cols[t - 1][i];
-            let raw_trend = if t >= 2 {
+            let raw_trend = if t >= first + 2 {
                 cols[t - 1][i] - cols[t - 2][i]
             } else {
                 0.0
@@ -710,7 +776,9 @@ pub fn gsp_conformal_forecast(
 
                 if t >= config.warmup_steps {
                     eval_count += 1;
-                    if hit {
+                    // Scored against the interval as emitted, which is finite even where
+                    // the update rule above treats it as unbounded.
+                    if abs_err <= conformal_quantile(&scores_ring, alpha_t) {
                         covered_count += 1;
                     }
                 }
@@ -726,7 +794,7 @@ pub fn gsp_conformal_forecast(
 
         // Emit next-step forecast `t = T` -> `T + 1`.
         let x_last = cols[t_len - 1][i];
-        let raw_last_trend = if t_len >= 2 {
+        let raw_last_trend = if t_len >= first + 2 {
             cols[t_len - 1][i] - cols[t_len - 2][i]
         } else {
             0.0
@@ -753,7 +821,7 @@ pub fn gsp_conformal_forecast(
         let empirical_coverage = if eval_count > 0 {
             (covered_count as f64) / (eval_count as f64)
         } else {
-            1.0 - alpha_target
+            f64::NAN
         };
 
         out.push(GspConformalForecastRow {
@@ -767,7 +835,7 @@ pub fn gsp_conformal_forecast(
         });
     }
 
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -799,6 +867,15 @@ mod tests {
             in_sources: out_targets,
             weights: None,
         }
+    }
+
+    #[test]
+    fn every_procedure_ends_when_told_to_stop() {
+        let view = ring_view(16);
+        let series = vec![vec![1.0; 8]; 16];
+        assert_eq!(gsp_filter_until(&view, &series, &GspFilterConfig::default(), &|| true), None);
+        assert_eq!(gsp_anomalies_until(&view, &series, &GspAnomalyConfig::default(), &|| true), None);
+        assert!(gsp_conformal_forecast_until(&view, &series, &GspConformalConfig::default(), &|| true).is_none());
     }
 
     #[test]

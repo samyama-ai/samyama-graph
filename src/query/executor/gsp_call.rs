@@ -1,17 +1,45 @@
 //! OpenCypher `CALL algo.gsp.{filter, anomalies, conformalForecast}` operators (`NDS-03b`, #2655).
 
 use samyama_graph_algorithms::gsp::{
-    gsp_anomalies, gsp_conformal_forecast, gsp_filter, GspAnomalyConfig, GspConformalConfig,
-    GspFilterConfig,
+    gsp_anomalies_until, gsp_conformal_forecast_until, gsp_filter_until, GspAnomalyConfig,
+    GspConformalConfig, GspFilterConfig,
 };
 
-use crate::algo::build_view;
+use crate::algo::{build_view_with, Progress};
 use crate::graph::{GraphStore, NodeId, PropertyValue};
 use crate::query::ast::{Expression, YieldItem};
 
-use super::operator::{OperatorDescription, PhysicalOperator};
+use super::operator::{check_deadline, stopped_error, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
+
+/// The most readings (nodes times steps, gaps included) one call takes in. Every
+/// node's series is held as long as the longest one, several times over.
+const MAX_CELLS: usize = 20_000_000;
+
+/// Stops building the graph view at the query deadline.
+struct UntilDeadline;
+
+impl Progress for UntilDeadline {
+    fn step(&self, _done: usize, _total: usize) -> bool {
+        check_deadline().is_ok()
+    }
+}
+
+/// One node's readings: in order, or each with the time it was taken.
+enum Series {
+    Plain(Vec<f64>),
+    Timed(Vec<(i64, f64)>),
+}
+
+/// Null for a value that was not measured, rather than a `NaN` no client expects.
+fn number(x: f64) -> Value {
+    if x.is_finite() {
+        Value::Property(PropertyValue::Float(x))
+    } else {
+        Value::Null
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GspProcedure {
@@ -225,70 +253,118 @@ impl GspCallOperator {
         })
     }
 
-    /// Extract a node's 1D numeric signal history `[x(0), ..., x(T-1)]` from `PropertyValue`:
-    /// supports scalar `Float`/`Integer`, `Vector(Vec<f32>)`, `[v0, v1, ...]` numeric arrays,
-    /// `[[ts0, v0], [ts1, v1], ...]` timestamped series arrays, and `Null` (`NaN`).
-    fn extract_node_series(store: &GraphStore, nid: NodeId, prop: &str) -> Vec<f64> {
+    /// A node's readings: a number, a vector, a list of numbers, or a list of
+    /// `[time, value]` pairs. `Null` or anything unreadable is a gap (`NaN`).
+    fn node_series(store: &GraphStore, nid: NodeId, prop: &str) -> Series {
+        let as_f64 = |v: &PropertyValue| match v {
+            PropertyValue::Float(f) => *f,
+            PropertyValue::Integer(i) => *i as f64,
+            _ => f64::NAN,
+        };
         match store.node_property(nid, prop) {
-            None | Some(PropertyValue::Null) => vec![f64::NAN],
-            Some(PropertyValue::Float(f)) => vec![f],
-            Some(PropertyValue::Integer(i)) => vec![i as f64],
-            Some(PropertyValue::Vector(v)) => v.iter().map(|&x| x as f64).collect(),
+            Some(PropertyValue::Vector(v)) => Series::Plain(v.iter().map(|&x| x as f64).collect()),
             Some(PropertyValue::Array(items)) => {
-                if items.is_empty() {
-                    return vec![f64::NAN];
-                }
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    match item {
-                        PropertyValue::Float(f) => out.push(f),
-                        PropertyValue::Integer(i) => out.push(i as f64),
-                        PropertyValue::Null => out.push(f64::NAN),
-                        PropertyValue::Array(pair) if pair.len() >= 2 => match &pair[1] {
-                            PropertyValue::Float(f) => out.push(*f),
-                            PropertyValue::Integer(i) => out.push(*i as f64),
-                            _ => out.push(f64::NAN),
-                        },
-                        PropertyValue::Vector(pair) if pair.len() >= 2 => {
-                            out.push(pair[1] as f64);
+                let timed: Vec<(i64, f64)> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        PropertyValue::Array(pair) if pair.len() >= 2 => {
+                            let at = match &pair[0] {
+                                PropertyValue::Integer(t) | PropertyValue::DateTime(t) => *t,
+                                PropertyValue::Float(t) if t.is_finite() => *t as i64,
+                                _ => return None,
+                            };
+                            Some((at, as_f64(&pair[1])))
                         }
-                        _ => out.push(f64::NAN),
-                    }
+                        PropertyValue::Vector(pair) if pair.len() >= 2 => {
+                            Some((pair[0] as i64, pair[1] as f64))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !timed.is_empty() {
+                    Series::Timed(timed)
+                } else {
+                    Series::Plain(items.iter().map(as_f64).collect())
                 }
-                out
             }
-            _ => vec![f64::NAN],
+            Some(v) => Series::Plain(vec![as_f64(&v)]),
+            None => Series::Plain(Vec::new()),
         }
+    }
+
+    /// Every node's readings on one shared set of steps, gaps as `NaN`. A series
+    /// without times may be shorter than the others.
+    ///
+    /// Series that carry times share the steps of all their times, so two sensors
+    /// are compared at the same moment and not at the same position in the list.
+    fn aligned_series(&self, store: &GraphStore, nodes: &[u64]) -> ExecutionResult<Vec<Vec<f64>>> {
+        let mut raw = Vec::with_capacity(nodes.len());
+        let mut times: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        let mut longest_plain = 0usize;
+        for (done, &nid) in nodes.iter().enumerate() {
+            if done % 4_096 == 0 {
+                check_deadline()?;
+            }
+            let series = Self::node_series(store, NodeId::new(nid), &self.property);
+            match &series {
+                Series::Plain(v) => longest_plain = longest_plain.max(v.len()),
+                Series::Timed(v) => times.extend(v.iter().map(|&(at, _)| at)),
+            }
+            raw.push(series);
+        }
+        if !times.is_empty() && longest_plain > 0 {
+            return Err(ExecutionError::RuntimeError(format!(
+                "algo.gsp.*: `{}` holds [time, value] pairs on some nodes and bare values on \
+                 others, so they cannot be lined up; name one kind of node with `label`",
+                self.property
+            )));
+        }
+        let steps = longest_plain.max(times.len()).max(1);
+        if nodes.len().saturating_mul(steps) > MAX_CELLS {
+            return Err(ExecutionError::RuntimeError(format!(
+                "algo.gsp.*: {} nodes over {steps} steps is more than the {MAX_CELLS} readings one \
+                 call takes; narrow it with `label` or store a shorter series",
+                nodes.len()
+            )));
+        }
+        let step_of: std::collections::HashMap<i64, usize> =
+            times.into_iter().enumerate().map(|(step, at)| (at, step)).collect();
+        Ok(raw
+            .into_iter()
+            .map(|series| match series {
+                Series::Plain(v) => v,
+                Series::Timed(v) => {
+                    let mut row = vec![f64::NAN; steps];
+                    for (at, value) in v {
+                        row[step_of[&at]] = value;
+                    }
+                    row
+                }
+            })
+            .collect())
     }
 }
 
 impl PhysicalOperator for GspCallOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if self.rows.is_none() {
-            let view = build_view(
+            let view = build_view_with(
                 store,
                 self.label.as_deref(),
                 self.edge_type.as_deref(),
                 None,
-            );
-            let mut max_t = 1usize;
-            let mut raw_series: Vec<Vec<f64>> = Vec::with_capacity(view.node_count);
-            for &nid_raw in &view.index_to_node {
-                let s = Self::extract_node_series(store, NodeId::new(nid_raw), &self.property);
-                max_t = max_t.max(s.len());
-                raw_series.push(s);
-            }
-            for s in &mut raw_series {
-                if s.len() < max_t {
-                    let pad = s.last().copied().unwrap_or(f64::NAN);
-                    s.resize(max_t, pad);
-                }
-            }
+                &UntilDeadline,
+            )
+            .map_err(|_| stopped_error())?;
+            let raw_series = self.aligned_series(store, &view.index_to_node)?;
+            let should_stop = || check_deadline().is_err();
 
             let mut records = Vec::new();
             match self.proc_kind {
                 GspProcedure::Filter => {
-                    let res = gsp_filter(&view, &raw_series, &self.filter_cfg);
+                    let res =
+                        gsp_filter_until(&view, &raw_series, &self.filter_cfg, &should_stop)
+                            .ok_or_else(stopped_error)?;
                     for row in res {
                         let mut rec = Record::new();
                         for (col, alias) in &self.yields {
@@ -298,11 +374,7 @@ impl PhysicalOperator for GspCallOperator {
                                     Value::Property(PropertyValue::Integer(row.node_id as i64))
                                 }
                                 "raw_last" => {
-                                    if row.raw_last.is_finite() {
-                                        Value::Property(PropertyValue::Float(row.raw_last))
-                                    } else {
-                                        Value::Null
-                                    }
+                                    number(row.raw_last)
                                 }
                                 "filtered_last" => {
                                     Value::Property(PropertyValue::Float(row.filtered_last))
@@ -324,7 +396,9 @@ impl PhysicalOperator for GspCallOperator {
                     }
                 }
                 GspProcedure::Anomalies => {
-                    let res = gsp_anomalies(&view, &raw_series, &self.anomaly_cfg);
+                    let res =
+                        gsp_anomalies_until(&view, &raw_series, &self.anomaly_cfg, &should_stop)
+                            .ok_or_else(stopped_error)?;
                     for row in res {
                         let mut rec = Record::new();
                         for (col, alias) in &self.yields {
@@ -339,9 +413,7 @@ impl PhysicalOperator for GspCallOperator {
                                 "raw_value" => {
                                     Value::Property(PropertyValue::Float(row.raw_value))
                                 }
-                                "neighbor_mean" => {
-                                    Value::Property(PropertyValue::Float(row.neighbor_mean))
-                                }
+                                "neighbor_mean" => number(row.neighbor_mean),
                                 "spectral_residual" => {
                                     Value::Property(PropertyValue::Float(row.spectral_residual))
                                 }
@@ -359,7 +431,9 @@ impl PhysicalOperator for GspCallOperator {
                     }
                 }
                 GspProcedure::ConformalForecast => {
-                    let res = gsp_conformal_forecast(&view, &raw_series, &self.conformal_cfg);
+                    let res =
+                        gsp_conformal_forecast_until(&view, &raw_series, &self.conformal_cfg, &should_stop)
+                            .ok_or_else(stopped_error)?;
                     for row in res {
                         let mut rec = Record::new();
                         for (col, alias) in &self.yields {
@@ -368,17 +442,13 @@ impl PhysicalOperator for GspCallOperator {
                                 "node_id" => {
                                     Value::Property(PropertyValue::Integer(row.node_id as i64))
                                 }
-                                "lower_q" => Value::Property(PropertyValue::Float(row.lower_q)),
-                                "point_est" => {
-                                    Value::Property(PropertyValue::Float(row.point_est))
-                                }
-                                "upper_q" => Value::Property(PropertyValue::Float(row.upper_q)),
+                                "lower_q" => number(row.lower_q),
+                                "point_est" => number(row.point_est),
+                                "upper_q" => number(row.upper_q),
                                 "effective_alpha" => {
                                     Value::Property(PropertyValue::Float(row.effective_alpha))
                                 }
-                                "empirical_coverage" => {
-                                    Value::Property(PropertyValue::Float(row.empirical_coverage))
-                                }
+                                "empirical_coverage" => number(row.empirical_coverage),
                                 "evaluated_steps" => Value::Property(PropertyValue::Integer(
                                     row.evaluated_steps as i64,
                                 )),
