@@ -82,7 +82,7 @@ pub struct PlanDiagramConfig {
     #[serde(default)]
     pub template: DiagramTemplate,
     /// Grid resolution $G$ along both X and Y axes (e.g. `32` or `100`).
-    #[serde(default = "default_grid_size")]
+    #[serde(default = "default_grid_size", deserialize_with = "whole_number")]
     pub grid_size: usize,
     /// Minimum selectivity on log10 axis (default `1e-4`).
     #[serde(default = "default_min_selectivity")]
@@ -100,8 +100,22 @@ pub struct PlanDiagramConfig {
     #[serde(default = "default_true")]
     pub dominated_prefix_pruning: bool,
     /// Maximum candidates per cell (default `64`).
-    #[serde(default = "default_max_candidates")]
+    #[serde(default = "default_max_candidates", deserialize_with = "whole_number")]
     pub max_candidates: usize,
+}
+
+/// A count, written as `32` or `32.0`: JSON Schema calls both an integer.
+fn whole_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let n = serde_json::Number::deserialize(d)?;
+    n.as_u64()
+        .or_else(|| {
+            // Exact below 2^53, far above any size this takes.
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(f))
+                .map(|f| f as u64)
+        })
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| serde::de::Error::custom(format!("expected a whole number, got {n}")))
 }
 
 fn default_grid_size() -> usize {
@@ -778,7 +792,7 @@ pub fn enumerate_multi_order_candidates(
     }
 
     // Best-first / bounded beam expansion across connected edge orderings up to budget.
-    let expansion_budget = (max_candidates * 14).max(256);
+    let expansion_budget = max_candidates.saturating_mul(14).max(256);
     while let Some(state) = worklist.pop() {
         if raw_finished.len() >= max_candidates || stats.prefixes_considered >= expansion_budget {
             break;
@@ -1123,6 +1137,26 @@ fn seed_triple(
 
 /// Generate a complete $G \times G$ 2-D plan-stability diagram (`#2584` Deliverable 1).
 pub fn generate_plan_diagram(cfg: &PlanDiagramConfig) -> Result<PlanDiagram, String> {
+    generate_plan_diagram_until(cfg, None)
+}
+
+/// `Err` once `deadline` is past, naming what to make smaller.
+fn check_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
+    match deadline {
+        Some(d) if std::time::Instant::now() >= d => Err(
+            "the plan diagram did not finish in its time limit; use a smaller grid_size or max_candidates"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// [`generate_plan_diagram`], stopping with an error once `deadline` is past.
+/// Checked before every cell of the sweep and every pass of the reduction.
+pub fn generate_plan_diagram_until(
+    cfg: &PlanDiagramConfig,
+    deadline: Option<std::time::Instant>,
+) -> Result<PlanDiagram, String> {
     let g = cfg.grid_size.clamp(2, 256);
     let (pg, where_clause, catalog, index) = build_template_fixture(cfg.template)?;
 
@@ -1160,6 +1194,7 @@ pub fn generate_plan_diagram(cfg: &PlanDiagramConfig) -> Result<PlanDiagram, Str
 
     for (yi, &yv) in y_ticks.iter().enumerate() {
         for (xi, &xv) in x_ticks.iter().enumerate() {
+            check_deadline(deadline)?;
             let mut var_sel = HashMap::new();
             match cfg.mode {
                 GridMode::Selectivity2d => {
@@ -1301,10 +1336,10 @@ pub fn generate_plan_diagram(cfg: &PlanDiagramConfig) -> Result<PlanDiagram, Str
         cell_rankings,
     };
 
-    diagram.anorexic_reduction_curve = compute_anorexic_curve(
-        &diagram,
-        &[0.0, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50],
-    );
+    diagram.anorexic_reduction_curve = [0.0, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50]
+        .iter()
+        .map(|&lambda| Ok(reduce_until(&diagram, lambda, deadline)?.1))
+        .collect::<Result<_, String>>()?;
     Ok(diagram)
 }
 
@@ -1317,6 +1352,25 @@ pub fn reduce_plan_diagram_at_threshold(
     diagram: &PlanDiagram,
     lambda_threshold: f64,
 ) -> (Vec<Vec<usize>>, AnorexicReductionPoint) {
+    // Without a deadline the reduction has no way to fail.
+    reduce_until(diagram, lambda_threshold, None).unwrap_or_else(|_| {
+        (
+            diagram.plan_grid.clone(),
+            AnorexicReductionPoint {
+                lambda_threshold,
+                reduced_plan_count: diagram.distinct_plans,
+                reduced_entropy_bits: diagram.shannon_entropy_bits,
+                max_observed_cost_increase: 0.0,
+            },
+        )
+    })
+}
+
+fn reduce_until(
+    diagram: &PlanDiagram,
+    lambda_threshold: f64,
+    deadline: Option<std::time::Instant>,
+) -> Result<(Vec<Vec<usize>>, AnorexicReductionPoint), String> {
     let g = diagram.grid_size;
     let mut grid = diagram.plan_grid.clone();
     let mut active: HashSet<usize> = diagram.legend.iter().map(|e| e.plan_id).collect();
@@ -1338,6 +1392,7 @@ pub fn reduce_plan_diagram_at_threshold(
 
             let mut absorbed_any = false;
             for (victim, _) in order {
+                check_deadline(deadline)?;
                 if active.len() <= 1 {
                     break;
                 }
@@ -1409,7 +1464,7 @@ pub fn reduce_plan_diagram_at_threshold(
         })
         .sum();
 
-    (
+    Ok((
         grid,
         AnorexicReductionPoint {
             lambda_threshold,
@@ -1417,7 +1472,7 @@ pub fn reduce_plan_diagram_at_threshold(
             reduced_entropy_bits: entropy,
             max_observed_cost_increase: max_increase,
         },
-    )
+    ))
 }
 
 pub fn compute_anorexic_curve(
@@ -1778,7 +1833,9 @@ fn log_interp(lo: f64, hi: f64, idx: usize, total: usize) -> f64 {
         return lo;
     }
     let lo_clamped = lo.max(1e-9);
-    let hi_clamped = hi.max(lo_clamped);
+    // Not `max(lo)`: with the bounds given high to low the axis runs downward,
+    // rather than repeating one value in every column.
+    let hi_clamped = hi.max(1e-9);
     let t = (idx as f64) / ((total - 1) as f64);
     let log_val = lo_clamped.ln() + t * (hi_clamped.ln() - lo_clamped.ln());
     log_val.exp()

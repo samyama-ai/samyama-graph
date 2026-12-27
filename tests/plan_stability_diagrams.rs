@@ -295,3 +295,85 @@ async fn http_planner_diagram_endpoint_serves_json_and_svg() {
     let svg_str = String::from_utf8_lossy(&svg_bytes);
     assert!(svg_str.starts_with("<svg ") && svg_str.ends_with("</svg>"));
 }
+
+async fn post_diagram(router: axum::Router, body: Value) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/planner/diagram")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let resp = router.oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// One read-only request must not buy unbounded CPU or memory: every size field
+/// is refused past its cap, and the cap is the one `openapi.yaml` states.
+#[tokio::test]
+async fn http_planner_diagram_refuses_sizes_past_its_caps() {
+    let router = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0).router();
+    for (body, field) in [
+        (json!({"grid_size": 1}), "grid_size"),
+        (json!({"grid_size": 101}), "grid_size"),
+        (json!({"grid_size": 2, "max_candidates": 0}), "max_candidates"),
+        (json!({"grid_size": 2, "max_candidates": 65}), "max_candidates"),
+        // Overflowed `max_candidates * 14` before the cap.
+        (json!({"grid_size": 2, "max_candidates": u64::MAX}), "max_candidates"),
+        (json!({"grid_size": 2, "min_selectivity": -1.0}), "min_selectivity"),
+        (json!({"grid_size": 2, "max_hub_density": 1.5}), "max_hub_density"),
+    ] {
+        let (status, reply) = post_diagram(router.clone(), body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let msg = reply["error"].as_str().unwrap_or_default();
+        assert!(msg.contains(field), "{body}: {msg}");
+    }
+    // `2.0` is an integer to JSON Schema, so the documented type covers it.
+    for (body, want) in [
+        (json!({"grid_size": 2, "max_candidates": 64}), StatusCode::OK),
+        (json!({"grid_size": 2.0, "max_candidates": 64.0}), StatusCode::OK),
+        (json!({"grid_size": 2.5}), StatusCode::BAD_REQUEST),
+        (json!({"grid_size": -2}), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = post_diagram(router.clone(), body.clone()).await;
+        assert_eq!(status, want, "{body}");
+    }
+
+    let spec = include_str!("../openapi/openapi.yaml");
+    let route = spec.split("  /api/planner/diagram:").nth(1).expect("route in spec");
+    let route = route.split("\n  /api/").next().expect("route body");
+    for (cap, max) in [("grid_size", 100), ("max_candidates", 64)] {
+        let field = route.split(&format!("{cap}:\n")).nth(1).expect("field in spec");
+        assert!(field.lines().take(4).any(|l| l.trim() == format!("maximum: {max}")), "{cap} maximum");
+    }
+}
+
+/// The sweep is CPU work: on a one-thread runtime another task must still run
+/// while it is computed. Inline in the handler, it gets no turn at all.
+#[tokio::test(flavor = "current_thread")]
+async fn http_planner_diagram_does_not_hold_the_async_runtime() {
+    let router = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0).router();
+    let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ticks.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    let (status, _) = post_diagram(router, json!({"grid_size": 24})).await;
+    let during = ticks.load(std::sync::atomic::Ordering::Relaxed);
+    ticker.abort();
+    assert_eq!(status, StatusCode::OK);
+    assert!(during > 1, "the runtime was blocked for the whole sweep ({during} ticks)");
+}
+
+#[test]
+fn a_sweep_past_its_deadline_stops_with_an_error() {
+    use samyama::query::executor::plan_stability::generate_plan_diagram_until;
+    let cfg = PlanDiagramConfig { grid_size: 100, ..Default::default() };
+    let err = generate_plan_diagram_until(&cfg, Some(std::time::Instant::now()))
+        .expect_err("a deadline already past");
+    assert!(err.contains("grid_size"), "names what to reduce: {err}");
+}

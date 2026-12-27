@@ -43,9 +43,6 @@
   "POST /api/nlq": [
     "ST202"
   ],
-  "POST /api/planner/diagram": [
-    "ST202"
-  ],
   "POST /api/queries/import": [
     "ST202"
   ],
