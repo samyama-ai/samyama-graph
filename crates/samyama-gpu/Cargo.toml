@@ -1,6 +1,7 @@
 [package]
 name = "samyama-gpu"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "GPU-accelerated graph algorithms and vector operations for Samyama Graph"
