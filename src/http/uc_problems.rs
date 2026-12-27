@@ -13,7 +13,7 @@ use samyama_optimization::common::MultiObjectiveProblem;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-/// UC2 — Drug-combination dosing. Mirrors `examples/uc2_combo_dosing.rs`:
+/// UC2 — Drug-combination dosing. Mirrors `crates/samyama-examples/examples/uc2_combo_dosing.rs`:
 /// 6 drugs, 7 genes, 4 pathways, 1 disease, 7 INTERACTS_WITH edges
 /// including a contraindicated pair (D3+D4, severity 1.0). Fitness runs
 /// two Cypher queries per candidate and composes a 3-vector of
