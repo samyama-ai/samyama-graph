@@ -337,23 +337,23 @@ fn degree_summary_captures_power_law_hubs_and_matches_full_recompute() {
     let ts_inc = incremental.get_triple_stats(&tp).expect("Forum->Post triple");
     let ts_rec = recomputed.get_triple_stats(&tp).expect("recomputed Forum->Post");
 
-    assert_eq!(ts_inc.out_degree_summary, ts_rec.out_degree_summary);
-    assert_eq!(ts_inc.in_degree_summary, ts_rec.in_degree_summary);
-    assert_eq!(ts_inc.out_degree_summary.max_degree, 120);
-    assert_eq!(ts_inc.out_degree_summary.top_hubs[0].1, 120);
+    assert_eq!(ts_inc.count, ts_rec.count);
+    let out = incremental.out_degree_summary(&tp).expect("out summary");
+    assert_eq!(out, recomputed.out_degree_summary(&tp).expect("recomputed out"));
+    assert_eq!(incremental.in_degree_summary(&tp), recomputed.in_degree_summary(&tp));
+    assert_eq!(out.max_degree, 120);
+    assert_eq!(out.top_hubs[0].1, 120);
     assert!(
-        ts_inc.out_degree_summary.skew_ratio() > 10.0,
+        out.skew_ratio() > 10.0,
         "2x120 hubs vs 38x2 tail must exhibit >10x skew ratio, got {}",
-        ts_inc.out_degree_summary.skew_ratio()
+        out.skew_ratio()
     );
 
     // Tail mean (excluding top-8 forums, which include the two 120-post hubs + six 2-post forums)
     // is 2.0, whereas unconditioned mean is (240 + 76) / 40 = 7.9!
-    let full_deg = ts_inc
-        .out_degree_summary
+    let full_deg = out
         .conditioned_degree(ts_inc.count, ts_inc.distinct_sources, 40, 1.0);
-    let selective_tail_deg = ts_inc
-        .out_degree_summary
+    let selective_tail_deg = out
         .conditioned_degree(ts_inc.count, ts_inc.distinct_sources, 40, 0.025);
     assert!((full_deg - 7.9).abs() < 1e-6);
     assert!(

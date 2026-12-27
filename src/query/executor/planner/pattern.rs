@@ -610,8 +610,10 @@ impl QueryPlanner {
         let pg = PatternGraph::from_match_clause(&clause);
         let catalog = store.catalog();
         let stats = store.statistics();
-        let sketches = crate::index::sketch::CorrelationSketchSet::build_from_store(store, 512);
-        let ctx = CostModelContext::with_store_stats(catalog, &stats, Some(&sketches));
+        // No correlation sketches: the enumerator gives every conjunct its own
+        // `Filter`, so the pairwise estimate that reads them is never reached
+        // from here, and building them samples 512 nodes of every label.
+        let ctx = CostModelContext::with_store_stats(catalog, &stats, None);
         let config = EnumerationConfig {
             max_candidate_plans: self.config.max_candidate_plans,
         };

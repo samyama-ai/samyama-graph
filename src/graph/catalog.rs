@@ -7,6 +7,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, PoisonError, RwLock};
 use super::types::{Label, EdgeType, NodeId};
 
 /// Which endpoint of a triple a degree is counted on.
@@ -104,16 +105,23 @@ fn degree_log2_bin(degree: usize) -> usize {
 /// Compact hub/tail degree summary for one side (`Source` out-degree or `Target`
 /// in-degree) of a [`TriplePattern`] (#2583).
 ///
-/// Maintained deterministically across incremental writes and single/multi-threaded
-/// `recompute_full` passes: every active node (`degree >= 1`) contributes `1` to
-/// `log2_bins[floor(log2(degree))]`, `max_degree` records the maximum, and
-/// `top_hubs` holds the top-`TOP_HUBS_K` `(NodeId, degree)` pairs ordered by
-/// `(degree DESC, node_id.as_u64() ASC)`.
+/// A pure function of the degree map: every active node (`degree >= 1`)
+/// contributes `1` to `log2_bins[floor(log2(degree))]`, `max_degree` records the
+/// maximum, and `top_hubs` holds the top-`TOP_HUBS_K` `(NodeId, degree)` pairs
+/// ordered by `(degree DESC, node_id.as_u64() ASC)`. Built when the planner
+/// first asks and kept until the catalog changes; writes never touch it. See
+/// [`GraphCatalog::out_degree_summary`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DegreeSummary {
     pub max_degree: usize,
     pub log2_bins: [u32; DEGREE_LOG2_BINS],
     pub top_hubs: Vec<(NodeId, usize)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Degree maps scanned for a summary on this thread.
+    static SUMMARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Default for DegreeSummary {
@@ -133,6 +141,8 @@ impl DegreeSummary {
 
     /// Build deterministically from a complete `NodeId -> degree` map.
     pub fn from_degree_map(map: &HashMap<NodeId, usize>) -> Self {
+        #[cfg(test)]
+        SUMMARY_BUILDS.with(|n| n.set(n.get() + 1));
         let mut summary = Self::new();
         for (&nid, &deg) in map {
             if deg == 0 {
@@ -147,30 +157,8 @@ impl DegreeSummary {
         summary
     }
 
-    /// Incremental O(1) update when `node_id`'s degree advances from `old_deg` to `new_deg` (`new_deg == old_deg + 1`).
-    pub fn on_degree_increment(&mut self, node_id: NodeId, old_deg: usize, new_deg: usize) {
-        if old_deg > 0 {
-            let old_bin = degree_log2_bin(old_deg);
-            self.log2_bins[old_bin] = self.log2_bins[old_bin].saturating_sub(1);
-        }
-        if new_deg > 0 {
-            self.log2_bins[degree_log2_bin(new_deg)] += 1;
-        }
-        if new_deg > self.max_degree {
-            self.max_degree = new_deg;
-        }
-        self.consider_hub(node_id, new_deg);
-    }
-
+    /// Offer a node not seen before in this build.
     fn consider_hub(&mut self, node_id: NodeId, deg: usize) {
-        if deg == 0 {
-            return;
-        }
-        if let Some(pos) = self.top_hubs.iter().position(|(id, _)| *id == node_id) {
-            self.top_hubs[pos].1 = deg;
-            self.sort_hubs();
-            return;
-        }
         if self.top_hubs.len() < TOP_HUBS_K {
             self.top_hubs.push((node_id, deg));
             self.sort_hubs();
@@ -315,10 +303,6 @@ pub struct TripleStats {
     pub distinct_targets: usize,
     /// Maximum outgoing degree for this pattern
     pub max_out_degree: usize,
-    /// Hub/tail outgoing degree distribution summary (#2583)
-    pub out_degree_summary: DegreeSummary,
-    /// Hub/tail incoming degree distribution summary (#2583)
-    pub in_degree_summary: DegreeSummary,
 }
 
 impl TripleStats {
@@ -330,8 +314,6 @@ impl TripleStats {
             distinct_sources: 0,
             distinct_targets: 0,
             max_out_degree: 0,
-            out_degree_summary: DegreeSummary::new(),
-            in_degree_summary: DegreeSummary::new(),
         }
     }
 }
@@ -373,6 +355,29 @@ pub struct GraphCatalog {
     /// Set by anything that can leave a filed degree under the wrong key, and
     /// cleared only by a full recompute. See [`Self::note_degrees_may_be_stale`].
     degrees_stale: bool,
+    /// Degree summaries the planner has asked for, each valid for the
+    /// `generation` it was built at.
+    summaries: SummaryCache,
+}
+
+type SummaryMap = HashMap<TriplePattern, Arc<DegreeSummary>>;
+
+/// Lazily built [`DegreeSummary`] values, one map per side.
+///
+/// Maintaining them on write cost every edge insert two histogram updates, and
+/// every edge delete a scan of both degree maps, for a reader (the opt-in cost
+/// planner) most stores never run.
+#[derive(Debug, Default)]
+struct SummaryCache {
+    /// The catalog generation the maps describe, then the source and target side.
+    built: RwLock<(u64, SummaryMap, SummaryMap)>,
+}
+
+impl Clone for SummaryCache {
+    /// A copy starts empty: the summaries are derived, and the copy may diverge.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl GraphCatalog {
@@ -388,7 +393,46 @@ impl GraphCatalog {
             non_unit_label_types: std::collections::HashSet::new(),
             // An empty catalog describes an empty graph exactly.
             degrees_stale: false,
+            summaries: SummaryCache::default(),
         }
+    }
+
+    /// Out-degree distribution of a triple's sources, built on first use after
+    /// a change to the catalog. `None` for a triple with no edges.
+    pub fn out_degree_summary(&self, pattern: &TriplePattern) -> Option<Arc<DegreeSummary>> {
+        self.degree_summary(pattern, DegreeSide::Source)
+    }
+
+    /// In-degree distribution of a triple's targets; see [`Self::out_degree_summary`].
+    pub fn in_degree_summary(&self, pattern: &TriplePattern) -> Option<Arc<DegreeSummary>> {
+        self.degree_summary(pattern, DegreeSide::Target)
+    }
+
+    fn degree_summary(&self, pattern: &TriplePattern, side: DegreeSide) -> Option<Arc<DegreeSummary>> {
+        let degrees = match side {
+            DegreeSide::Source => &self.source_degrees,
+            DegreeSide::Target => &self.target_degrees,
+        }
+        .get(pattern)?;
+        {
+            // A poisoned lock still holds whole entries: each is inserted
+            // complete, and is only read under a matching generation.
+            let built = self.summaries.built.read().unwrap_or_else(PoisonError::into_inner);
+            let map = if side == DegreeSide::Source { &built.1 } else { &built.2 };
+            if built.0 == self.generation {
+                if let Some(s) = map.get(pattern) {
+                    return Some(s.clone());
+                }
+            }
+        }
+        let summary = Arc::new(DegreeSummary::from_degree_map(degrees));
+        let mut built = self.summaries.built.write().unwrap_or_else(PoisonError::into_inner);
+        if built.0 != self.generation {
+            *built = (self.generation, SummaryMap::new(), SummaryMap::new());
+        }
+        let map = if side == DegreeSide::Source { &mut built.1 } else { &mut built.2 };
+        map.insert(pattern.clone(), summary.clone());
+        Some(summary)
     }
 
     /// Notify the catalog that a label was added to a node
@@ -464,23 +508,19 @@ impl GraphCatalog {
                 };
                 let new_src_degree = src_degree_val;
 
-                let new_tgt_degree = match self.target_degrees.get_mut(key) {
+                match self.target_degrees.get_mut(key) {
                     Some(m) => {
-                        let d = m.entry(target_id).or_insert(0);
-                        *d += 1;
-                        *d
+                        *m.entry(target_id).or_insert(0) += 1;
                     }
                     None => {
-                        let d = self
+                        *self
                             .target_degrees
                             .entry(owned())
                             .or_default()
                             .entry(target_id)
-                            .or_insert(0);
-                        *d += 1;
-                        *d
+                            .or_insert(0) += 1;
                     }
-                };
+                }
 
                 let stats = match self.triple_stats.get_mut(key) {
                     Some(s) => s,
@@ -501,16 +541,10 @@ impl GraphCatalog {
                 stats.avg_out_degree = stats.count as f64 / stats.distinct_sources as f64;
                 stats.avg_in_degree = stats.count as f64 / stats.distinct_targets as f64;
 
-                // Update max out degree & O(1) hub/tail summaries (#2583)
+                // Update max out degree
                 if new_src_degree > stats.max_out_degree {
                     stats.max_out_degree = new_src_degree;
                 }
-                stats
-                    .out_degree_summary
-                    .on_degree_increment(source_id, new_src_degree - 1, new_src_degree);
-                stats
-                    .in_degree_summary
-                    .on_degree_increment(target_id, new_tgt_degree - 1, new_tgt_degree);
             }
         }
         self.edges_counted += 1;
@@ -655,14 +689,10 @@ impl GraphCatalog {
                         stats.avg_in_degree = 0.0;
                     }
 
-                    // Recompute max_out_degree & degree summaries from degree maps
-                    stats.out_degree_summary = src_map
-                        .map(DegreeSummary::from_degree_map)
-                        .unwrap_or_default();
-                    stats.in_degree_summary = tgt_map
-                        .map(DegreeSummary::from_degree_map)
-                        .unwrap_or_default();
-                    stats.max_out_degree = stats.out_degree_summary.max_degree;
+                    // Recompute max_out_degree (need full scan of source degrees)
+                    stats.max_out_degree = src_map
+                        .map(|m| m.values().copied().max().unwrap_or(0))
+                        .unwrap_or(0);
 
                     // Remove empty triple stats
                     if stats.count == 0 {
@@ -803,7 +833,7 @@ impl GraphCatalog {
                 }
                 found = true;
                 if use_hub_tail {
-                    total_fanout += stats.out_degree_summary.conditioned_degree(
+                    total_fanout += self.out_degree_summary(pattern)?.conditioned_degree(
                         stats.count,
                         stats.distinct_sources,
                         label_total,
@@ -824,7 +854,7 @@ impl GraphCatalog {
                 }
                 found = true;
                 if use_hub_tail {
-                    total_fanout += stats.in_degree_summary.conditioned_degree(
+                    total_fanout += self.in_degree_summary(pattern)?.conditioned_degree(
                         stats.count,
                         stats.distinct_targets,
                         label_total,
@@ -1043,6 +1073,8 @@ impl GraphCatalog {
         self.source_degrees.clear();
         self.target_degrees.clear();
         self.generation = 0;
+        // Generation 0 may be the one an earlier summary was built at.
+        self.summaries = SummaryCache::default();
     }
 }
 
@@ -1265,9 +1297,7 @@ impl<'a> Shard<'a> {
             };
             let distinct_sources = acc.source_degrees.len();
             let distinct_targets = acc.target_degrees.len();
-            let out_degree_summary = DegreeSummary::from_degree_map(&acc.source_degrees);
-            let in_degree_summary = DegreeSummary::from_degree_map(&acc.target_degrees);
-            let max_out_degree = out_degree_summary.max_degree;
+            let max_out_degree = acc.source_degrees.values().copied().max().unwrap_or(0);
             let pattern = TriplePattern::new(
                 labels[s as usize].clone(),
                 edge_type,
@@ -1282,8 +1312,6 @@ impl<'a> Shard<'a> {
                     distinct_sources,
                     distinct_targets,
                     max_out_degree,
-                    out_degree_summary,
-                    in_degree_summary,
                 },
             );
             catalog.source_degrees.insert(pattern.clone(), acc.source_degrees);
@@ -1307,6 +1335,54 @@ mod tests {
     use std::slice::from_ref;
 
     // ---- TDD: Tests written first, then implementation verified ----
+
+    /// A write must not scan a triple's degree maps for the planner's sake.
+    #[test]
+    fn edge_writes_build_no_degree_summary() {
+        let (p, k) = (Label::new("P"), EdgeType::new("K"));
+        let mut catalog = GraphCatalog::new();
+        let before = SUMMARY_BUILDS.with(|n| n.get());
+        for t in 1..=20u64 {
+            catalog.on_edge_created(NodeId::new(100), from_ref(&p), &k, NodeId::new(t), from_ref(&p));
+        }
+        catalog.on_edge_deleted(NodeId::new(100), from_ref(&p), &k, NodeId::new(1), from_ref(&p));
+        assert_eq!(SUMMARY_BUILDS.with(|n| n.get()), before);
+    }
+
+    /// Built once per catalog state, and never served for a later one.
+    #[test]
+    fn degree_summaries_are_cached_until_the_catalog_changes() {
+        let (p, k) = (Label::new("P"), EdgeType::new("K"));
+        let tp = TriplePattern::new("P", "K", "P");
+        let mut catalog = GraphCatalog::new();
+        assert!(catalog.out_degree_summary(&tp).is_none());
+        let add = |c: &mut GraphCatalog, t: u64| {
+            c.on_edge_created(NodeId::new(100), from_ref(&p), &k, NodeId::new(t), from_ref(&p))
+        };
+        add(&mut catalog, 1);
+        add(&mut catalog, 2);
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 2);
+        let built = SUMMARY_BUILDS.with(|n| n.get());
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 2);
+        assert_eq!(SUMMARY_BUILDS.with(|n| n.get()), built, "second read is cached");
+        assert_eq!(catalog.in_degree_summary(&tp).unwrap().log2_bins[0], 2);
+
+        add(&mut catalog, 3);
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 3);
+        catalog.on_edge_deleted(NodeId::new(100), from_ref(&p), &k, NodeId::new(3), from_ref(&p));
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 2);
+
+        // Back to the same generation number with different edges.
+        let generation = catalog.generation;
+        catalog.clear();
+        while catalog.generation < generation {
+            add(&mut catalog, 1);
+        }
+        assert_eq!(
+            catalog.out_degree_summary(&tp).unwrap().max_degree,
+            generation as usize
+        );
+    }
 
     /// A graph with enough shape to tell the two recomputes apart if they
     /// differ: several labels, several edge types, multi-label nodes (an edge
@@ -1402,13 +1478,13 @@ mod tests {
                 "avg_in {pattern:?} ({what})"
             );
             assert_eq!(
-                want.out_degree_summary,
-                got.out_degree_summary,
+                expected.out_degree_summary(pattern),
+                actual.out_degree_summary(pattern),
                 "out_degree_summary {pattern:?} ({what})"
             );
             assert_eq!(
-                want.in_degree_summary,
-                got.in_degree_summary,
+                expected.in_degree_summary(pattern),
+                actual.in_degree_summary(pattern),
                 "in_degree_summary {pattern:?} ({what})"
             );
         }

@@ -510,6 +510,12 @@ pub struct CorrelationSketchSet {
     pairs: std::collections::HashMap<(crate::graph::Label, String, String), JointPropertySketch>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whole-store sketch builds on this thread.
+    static STORE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl CorrelationSketchSet {
     pub fn new() -> Self {
         Self::default()
@@ -568,6 +574,8 @@ impl CorrelationSketchSet {
         store: &crate::graph::GraphStore,
         max_sample_per_label: usize,
     ) -> Self {
+        #[cfg(test)]
+        STORE_BUILDS.with(|n| n.set(n.get() + 1));
         let mut set = Self::new();
         let cap = max_sample_per_label.max(1);
         const MAX_PROPS: usize = 6;
@@ -615,6 +623,22 @@ mod tests {
 
     fn int(i: i64) -> PropertyValue {
         PropertyValue::Integer(i)
+    }
+
+    #[test]
+    fn planning_a_match_does_not_sample_the_store() {
+        let mut store = crate::graph::GraphStore::new();
+        for i in 0..4 {
+            let n = store.create_node("P");
+            store.set_node_property("default", n, "a", int(i)).unwrap();
+            store.set_node_property("default", n, "b", int(i)).unwrap();
+        }
+        let before = STORE_BUILDS.with(|n| n.get());
+        let out = crate::query::QueryEngine::new()
+            .execute("CYPHER planner=cost MATCH (p:P) WHERE p.a = 1 AND p.b = 1 RETURN p", &store)
+            .unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(STORE_BUILDS.with(|n| n.get()), before);
     }
 
     #[test]
