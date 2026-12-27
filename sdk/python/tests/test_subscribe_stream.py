@@ -100,3 +100,43 @@ def test_subscribe_deltas_sends_last_event_id_and_enforces_backpressure() -> Non
     assert captured["path"] == "/api/subscribe"
     assert captured["last_event_id"] == "100"
     assert captured["auth"] == "Bearer tok_live"
+
+
+def test_a_consumer_that_leaves_early_does_not_hang() -> None:
+    """Leaving with a full queue used to wait for a reader that waited for room."""
+
+    class _Endless(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for seq in range(1, 1_000):
+                    data = json.dumps({"frame_type": "delta", "mvcc_seq": seq, "server_time_ms": 0})
+                    self.wfile.write(f"event: delta\nid: {seq}\ndata: {data}\n\n".encode())
+                    self.wfile.flush()
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _Endless)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    async def _first() -> int:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        stream = subscribe_deltas(url, node_ids=[7], max_queue_size=1)
+        async for frame in stream:
+            await asyncio.sleep(0.2)  # the reader fills the queue and blocks
+            await stream.aclose()
+            return frame.mvcc_seq
+        raise AssertionError("no frame")
+
+    result: list[int] = []
+    runner = threading.Thread(target=lambda: result.append(asyncio.run(_first())), daemon=True)
+    runner.start()
+    runner.join(timeout=15)
+    server.shutdown()
+    assert result == [1], "leaving the stream hung"

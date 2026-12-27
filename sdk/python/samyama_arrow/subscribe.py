@@ -9,7 +9,9 @@ native extension, and re-exported by ``samyama_aio.subscribe``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
+import threading
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -151,31 +153,45 @@ async def subscribe_deltas(
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=max(1, int(max_queue_size)))
-    stop_flag = False
+    stopped = threading.Event()
     sentinel = object()
+
+    def _put(item: Any) -> None:
+        """Hand ``item`` to the consumer, or give up once it has left."""
+        future = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+        while not stopped.is_set():
+            try:
+                future.result(timeout=0.1)
+                return
+            except concurrent.futures.TimeoutError:
+                continue
+        future.cancel()
 
     def _reader() -> None:
         req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 def _iter_lines() -> Iterable[str]:
-                    while not stop_flag:
+                    while not stopped.is_set():
                         raw = resp.readline()
                         if not raw:
                             break
                         yield raw.decode("utf-8")
 
                 for frame in parse_sse_frames(_iter_lines()):
-                    if stop_flag:
-                        break
-                    asyncio.run_coroutine_threadsafe(queue.put(frame), loop).result()
+                    if stopped.is_set():
+                        return
+                    _put(frame)
         except BaseException as exc:
-            if not stop_flag:
-                asyncio.run_coroutine_threadsafe(queue.put(exc), loop).result()
+            if not stopped.is_set():
+                _put(exc)
         finally:
-            asyncio.run_coroutine_threadsafe(queue.put(sentinel), loop).result()
+            if not stopped.is_set():
+                _put(sentinel)
 
-    worker = loop.run_in_executor(None, _reader)
+    # A daemon thread, not the default executor: a reader waiting on a quiet
+    # stream leaves at its next line, and closing the loop must not wait for it.
+    threading.Thread(target=_reader, name="samyama-subscribe", daemon=True).start()
     try:
         while True:
             item = await queue.get()
@@ -185,5 +201,4 @@ async def subscribe_deltas(
                 raise item
             yield item
     finally:
-        stop_flag = True
-        await asyncio.shield(worker)
+        stopped.set()

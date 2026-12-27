@@ -1306,6 +1306,8 @@ paths:
         (`text/event-stream`) by default or upgrades to RFC 6455 WebSocket (`101 Switching
         Protocols`) when `Upgrade: websocket` is supplied. Supports `Last-Event-ID: <mvcc_seq>`
         resumability (`delta` when retained, `snapshot_reset` when past retention).
+        Either form holds one of the tenant's `max_connections` until it closes, and each
+        evaluation runs under the tenant's `max_query_time_ms`.
       parameters:
         - name: mode
           in: query
@@ -1355,7 +1357,7 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '403':
-          description: Forbidden
+          description: Not permitted, or a WebSocket from a web page whose origin is neither this host nor a `--cors-origin`
           content:
             application/json:
               schema:

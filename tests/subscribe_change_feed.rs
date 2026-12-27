@@ -293,3 +293,167 @@ async fn subscribe_enforces_tenant_rbac_and_refuses_write_queries() {
         .unwrap();
     assert_eq!(r_forbidden.status(), 403);
 }
+
+const WS_HEADERS: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
+     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+
+async fn serve(srv: HttpServer) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, srv.router()).await.expect("serve") });
+    addr
+}
+
+/// Open `/api/subscribe` as a WebSocket and return the status line and the
+/// socket, positioned after the response headers.
+async fn ws_open(
+    addr: std::net::SocketAddr,
+    query: &str,
+    origin: Option<&str>,
+) -> (String, BufReader<TcpStream>) {
+    let mut reader = BufReader::new(TcpStream::connect(addr).await.expect("connect"));
+    let origin = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
+    let req = format!("GET /api/subscribe?{query} HTTP/1.1\r\nHost: {addr}\r\n{origin}{WS_HEADERS}\r\n");
+    reader.get_mut().write_all(req.as_bytes()).await.expect("handshake");
+    let mut status = String::new();
+    reader.read_line(&mut status).await.expect("status line");
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("header");
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    (status, reader)
+}
+
+/// One short server frame: `(opcode, payload)`.
+async fn ws_read(reader: &mut BufReader<TcpStream>) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).await.expect("frame head");
+    let mut len = (head[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        reader.read_exact(&mut ext).await.expect("frame length");
+        len = u16::from_be_bytes(ext) as usize;
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await.expect("frame payload");
+    (head[0] & 0x0F, payload)
+}
+
+fn masked(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let key = [0x11u8, 0x22, 0x33, 0x44];
+    let mut out = vec![0x80 | opcode, 0x80 | payload.len() as u8];
+    out.extend_from_slice(&key);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
+    out
+}
+
+/// CORS does not cover WebSocket: a browser opens one to any host and tells
+/// the server which page asked. A server without credentials must therefore
+/// refuse a page it does not serve and was not told to trust.
+#[tokio::test]
+async fn a_websocket_from_a_foreign_web_page_is_refused() {
+    let store = Arc::new(RwLock::new(GraphStore::new()));
+    let addr = serve(
+        HttpServer::new(store, 0).with_allowed_origins(vec!["https://studio.example".to_string()]),
+    )
+    .await;
+    let q = "node_ids=1&max_frames=1";
+    for foreign in ["https://evil.example", "null"] {
+        let (status, _) = ws_open(addr, q, Some(foreign)).await;
+        assert!(status.starts_with("HTTP/1.1 403"), "{foreign} was let in: {status}");
+    }
+    let own = format!("http://{addr}");
+    for ok in [None, Some(own.as_str()), Some("https://studio.example")] {
+        let (status, _) = ws_open(addr, q, ok).await;
+        assert!(status.starts_with("HTTP/1.1 101"), "{ok:?} was refused: {status}");
+    }
+}
+
+/// An open WebSocket is an open connection: it holds one of the tenant's
+/// `max_connections` until it closes, like an SSE stream or a RESP client.
+#[tokio::test]
+async fn a_websocket_holds_its_tenant_connection_slot_until_it_closes() {
+    use samyama::persistence::{ResourceQuotas, TenantManager};
+    let tm = Arc::new(TenantManager::new());
+    tm.update_quotas(
+        "default",
+        ResourceQuotas { max_connections: Some(1), ..ResourceQuotas::unlimited() },
+    )
+    .unwrap();
+    let store = Arc::new(RwLock::new(GraphStore::new()));
+    let addr = serve(HttpServer::new(store, 0).with_tenant_manager(Arc::clone(&tm))).await;
+    let active = || tm.get_usage("default").unwrap().active_connections;
+
+    let (status, mut first) = ws_open(addr, "node_ids=1", None).await;
+    assert!(status.starts_with("HTTP/1.1 101"), "{status}");
+    assert_eq!(ws_read(&mut first).await.0, 0x1);
+    assert_eq!(active(), 1, "an open WebSocket gave its slot back");
+    let (status, _) = ws_open(addr, "node_ids=1", None).await;
+    assert!(status.starts_with("HTTP/1.1 429"), "a second one passed the cap of 1: {status}");
+
+    drop(first);
+    for _ in 0..100 {
+        if active() == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("a closed WebSocket kept its slot");
+}
+
+/// A subscription's query runs under the tenant's `max_query_time_ms`.
+#[tokio::test]
+async fn a_subscription_query_obeys_the_tenant_time_limit() {
+    use samyama::persistence::{ResourceQuotas, TenantManager};
+    let tm = Arc::new(TenantManager::new());
+    tm.update_quotas(
+        "default",
+        ResourceQuotas { max_query_time_ms: Some(50), ..ResourceQuotas::unlimited() },
+    )
+    .unwrap();
+    let mut g = GraphStore::new();
+    for _ in 0..150 {
+        g.create_node("N");
+    }
+    let store = Arc::new(RwLock::new(g));
+    let addr = serve(HttpServer::new(store, 0).with_tenant_manager(tm)).await;
+    let res = reqwest::Client::new()
+        .post(format!("http://{addr}/api/subscribe"))
+        .json(&serde_json::json!({
+            "query": "MATCH (a:N), (b:N), (c:N) WHERE id(a) + id(b) + id(c) < 0 RETURN count(*) AS n",
+            "max_frames": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400, "3.4 million rows finished inside a 50 ms limit");
+}
+
+/// RFC 6455: a Pong carries the Ping's payload, and frame boundaries are not
+/// read boundaries.
+#[tokio::test]
+async fn a_websocket_answers_pings_however_the_bytes_arrive() {
+    let store = Arc::new(RwLock::new(GraphStore::new()));
+    let addr = serve(HttpServer::new(store, 0)).await;
+    let (_, mut ws) = ws_open(addr, "node_ids=1", None).await;
+    assert_eq!(ws_read(&mut ws).await.0, 0x1);
+
+    // A text frame and two pings in one write, then a ping split in two.
+    let mut joined = masked(0x1, b"hello");
+    joined.extend(masked(0x9, b"one"));
+    joined.extend(masked(0x9, b"two"));
+    ws.get_mut().write_all(&joined).await.unwrap();
+    let split = masked(0x9, b"three");
+    ws.get_mut().write_all(&split[..3]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    ws.get_mut().write_all(&split[3..]).await.unwrap();
+    for want in [&b"one"[..], b"two", b"three"] {
+        let got = tokio::time::timeout(Duration::from_secs(5), ws_read(&mut ws))
+            .await
+            .expect("no pong");
+        assert_eq!(got, (0xA, want.to_vec()));
+    }
+}
