@@ -143,7 +143,7 @@ pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
 /// /api/algorithms/running/{id}/cancel`, #1693): every loop that already
 /// checks the deadline then honours a cancel too, with no second check to
 /// forget. Outside an algorithm call nothing is ever cancelled.
-fn check_deadline() -> ExecutionResult<()> {
+pub(crate) fn check_deadline() -> ExecutionResult<()> {
     if crate::query::running::cancelled() {
         return Err(ExecutionError::RuntimeError(CANCELLED.to_string()));
     }
@@ -194,6 +194,12 @@ fn stop_reason() -> &'static str {
     } else {
         "Query timed out"
     }
+}
+
+/// The error for a procedure whose loop was told to stop: `Query timed out` or
+/// `Query cancelled`, as everywhere else.
+pub(crate) fn stopped_error() -> ExecutionError {
+    ExecutionError::RuntimeError(stop_reason().to_string())
 }
 
 /// The error for an algorithm the deadline or a cancel stopped: `Query timed
