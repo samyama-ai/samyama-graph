@@ -164,8 +164,8 @@ impl People {
         Ok(out)
     }
 
-    /// How many people are three KNOWS from `a`, no single KNOWS used twice.
-    fn three_hops(&self, a: usize) -> usize {
+    /// The people three KNOWS from `a`, no single KNOWS used twice.
+    fn three_hops(&self, a: usize) -> HashSet<usize> {
         let mut found: HashSet<usize> = HashSet::new();
         for &b in &self.knows[a] {
             for &c in &self.knows[b] {
@@ -173,14 +173,20 @@ impl People {
                 found.extend(self.knows[c].iter().copied().filter(|&d| !(c == a && d == b)));
             }
         }
-        found.len()
+        found
     }
 
-    fn city_rows(&self) -> Vec<Vec<Value>> {
+    /// [`Profile::Aggregation`]'s answer, over only the people three KNOWS from `a`.
+    pub fn cities_three_hops_away(&self, a: usize) -> Vec<Vec<Value>> {
+        self.city_rows(self.three_hops(a).into_iter())
+    }
+
+    /// People and their average age for each city, over the people given.
+    fn city_rows(&self, who: impl Iterator<Item = usize>) -> Vec<Vec<Value>> {
         let mut by_city: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
-        for (city, age) in self.cities.iter().zip(&self.ages) {
-            let row = by_city.entry(CITIES[*city]).or_default();
-            *row = (row.0 + 1, row.1 + age);
+        for person in who {
+            let row = by_city.entry(CITIES[self.cities[person]]).or_default();
+            *row = (row.0 + 1, row.1 + self.ages[person]);
         }
         by_city.into_iter().map(|(c, (n, sum))| vec![json!(c), json!(n), json!(sum as f64 / n as f64)]).collect()
     }
@@ -229,8 +235,8 @@ impl Profile {
             Profile::PointRead => {
                 vec![vec![json!(name(uid)), json!(people.ages[uid]), json!(CITIES[people.cities[uid]])]]
             }
-            Profile::ThreeHop => vec![vec![json!(people.three_hops(uid))]],
-            Profile::Aggregation => people.city_rows(),
+            Profile::ThreeHop => vec![vec![json!(people.three_hops(uid).len())]],
+            Profile::Aggregation => people.city_rows(0..people.len()),
         }
     }
 }
@@ -257,26 +263,37 @@ pub fn prepare(server: &Server, people: &People, profile: Profile, count: usize)
     let mut requests = Vec::new();
     for _ in 0..if profile == Profile::Aggregation { 1 } else { count } {
         let uid = rng.below(people.len());
-        // `cache: false`: a cached reply would price the cache, not the engine.
-        let mut body = json!({ "query": profile.cypher(), "cache": false });
-        if profile != Profile::Aggregation {
-            body["params"] = json!({ "uid": uid });
-        }
-        let http = post("/api/query", "application/json", body.to_string().as_bytes());
-        let (status, reply) = connection.send(&http)?;
-        let text = String::from_utf8_lossy(&reply);
-        let parsed: Value = serde_json::from_slice(&reply).map_err(|_| format!("HTTP {status}: {text}"))?;
-        let want = profile.answer(people, uid);
-        if status != 200 || !same_rows(&parsed["records"], &want) {
-            return Err(format!("{} for uid {uid}: HTTP {status}, wanted {want:?}, got {text}", profile.name()));
-        }
-        if parsed["cached"] != json!(false) {
-            return Err(format!("{}: the reply came from the result cache", profile.name()));
-        }
-        let fixed = reply.windows(STATS.len()).rposition(|w| w == STATS).ok_or("a reply without `stats`")?;
-        requests.push(Request { http, reply: reply[..fixed].to_vec() });
+        let asked = (profile != Profile::Aggregation).then_some(uid);
+        let request = check(&mut connection, profile.cypher(), asked, &profile.answer(people, uid));
+        requests.push(request.map_err(|e| format!("{} for uid {uid}: {e}", profile.name()))?);
     }
     Ok(requests)
+}
+
+/// Send `cypher` once and check that it returns the rows `want`.
+pub fn check(
+    connection: &mut Connection,
+    cypher: &str,
+    uid: Option<usize>,
+    want: &[Vec<Value>],
+) -> Result<Request, String> {
+    // `cache: false`: a cached reply would price the cache, not the engine.
+    let mut body = json!({ "query": cypher, "cache": false });
+    if let Some(uid) = uid {
+        body["params"] = json!({ "uid": uid });
+    }
+    let http = post("/api/query", "application/json", body.to_string().as_bytes());
+    let (status, reply) = connection.send(&http)?;
+    let text = String::from_utf8_lossy(&reply);
+    let parsed: Value = serde_json::from_slice(&reply).map_err(|_| format!("HTTP {status}: {text}"))?;
+    if status != 200 || !same_rows(&parsed["records"], want) {
+        return Err(format!("HTTP {status}, wanted {want:?}, got {text}"));
+    }
+    if parsed["cached"] != json!(false) {
+        return Err("the reply came from the result cache".into());
+    }
+    let fixed = reply.windows(STATS.len()).rposition(|w| w == STATS).ok_or("a reply without `stats`")?;
+    Ok(Request { http, reply: reply[..fixed].to_vec() })
 }
 
 /// Equal rows, numbers to within rounding: an average may be summed in any order.
@@ -307,6 +324,14 @@ pub struct Load {
     pub slices: Vec<usize>,
     /// Milliseconds, slowest of each worker's sample merged and sorted.
     pub latencies_ms: Vec<f64>,
+}
+
+impl Request {
+    /// Send it again: whether the right reply came back, or the connection's error.
+    pub fn repeat(&self, connection: &mut Connection) -> Result<bool, String> {
+        let (status, reply) = connection.send(&self.http)?;
+        Ok(status == 200 && reply.starts_with(&self.reply))
+    }
 }
 
 impl Load {
@@ -370,9 +395,8 @@ pub fn drive(server: &Server, requests: &[Request], clients: usize, duration: Du
                     while !stop.load(Relaxed) {
                         let request = &requests[next.fetch_add(1, Relaxed) % requests.len()];
                         let sent = Instant::now();
-                        let right = match connection.send(&request.http) {
-                            Ok((200, reply)) => reply.starts_with(&request.reply),
-                            Ok(_) => false,
+                        let right = match request.repeat(&mut connection) {
+                            Ok(right) => right,
                             Err(_) => {
                                 failed += 1;
                                 break;
@@ -433,6 +457,7 @@ pub fn busiest(loads: &[Load]) -> Option<usize> {
 pub struct Server {
     child: Child,
     pub http_port: u16,
+    log: std::path::PathBuf,
 }
 
 impl Drop for Server {
@@ -453,15 +478,26 @@ impl Server {
     /// Start `binary` in `dir` with nothing persisted, import `snapshot`, and
     /// index the key the queries look people up by.
     pub fn start(binary: &Path, dir: &Path, snapshot: &[u8]) -> Result<Server, String> {
+        let mut server = Server::launch(binary, dir, &["--ephemeral"])?;
+        server.ready(Duration::from_secs(120))?;
+        server.import(snapshot)?;
+        server.query("CREATE INDEX ON :Person(uid)")?;
+        Ok(server)
+    }
+
+    /// Start `binary` in `dir` on free ports, without waiting for it.
+    pub fn launch(binary: &Path, dir: &Path, options: &[&str]) -> Result<Server, String> {
         let http_port = free_port()?;
-        let log = std::fs::File::create(dir.join("server.log")).map_err(|e| e.to_string())?;
+        let log = dir.join("server.log");
+        let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let mut command = Command::new(binary);
         command
-            .args(["--ephemeral", "--port", &free_port()?.to_string(), "--http-port", &http_port.to_string()])
+            .args(options)
+            .args(["--port", &free_port()?.to_string(), "--http-port", &http_port.to_string()])
             .current_dir(dir)
             .stdin(Stdio::null())
-            .stdout(log.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log);
+            .stdout(out.try_clone().map_err(|e| e.to_string())?)
+            .stderr(out);
         // The host's own settings must not reach the server being measured.
         for (key, _) in std::env::vars_os() {
             let k = key.to_string_lossy();
@@ -470,16 +506,52 @@ impl Server {
             }
         }
         let child = command.spawn().map_err(|e| format!("{}: {e}", binary.display()))?;
-        let mut server = Server { child, http_port };
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !matches!(server.once(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n"), Ok((200, _))) {
-            if Instant::now() > deadline || !matches!(server.child.try_wait(), Ok(None)) {
-                let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+        Ok(Server { child, http_port, log })
+    }
+
+    /// Wait until it answers.
+    pub fn ready(&mut self, limit: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+        while !matches!(self.once(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n"), Ok((200, _))) {
+            if Instant::now() > deadline || self.exited().is_some() {
+                let log = std::fs::read_to_string(&self.log).unwrap_or_default();
                 return Err(format!("the server did not start:\n{log}"));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        Ok(())
+    }
 
+    /// How the process ended, if it has.
+    pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// Ask it to finish what it is doing and exit, as an operator would.
+    /// Windows has no such request, so there it is stopped outright.
+    pub fn stop(mut self) -> Result<(), String> {
+        if !cfg!(unix) {
+            return Ok(());
+        }
+        let asked = Command::new("kill").args(["-TERM", &self.pid().to_string()]).status();
+        if !asked.map_err(|e| e.to_string())?.success() {
+            return Err("the server could not be asked to stop".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while self.exited().is_none() {
+            if Instant::now() > deadline {
+                return Err("the server did not stop in 5 minutes".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn import(&self, snapshot: &[u8]) -> Result<(), String> {
         let boundary = "samyama-cost-per-million";
         let mut form = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"people.sgsnap\"\r\n\
@@ -488,19 +560,25 @@ impl Server {
         .into_bytes();
         form.extend_from_slice(snapshot);
         form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        server.expect_ok(&post("/api/snapshot/import", &format!("multipart/form-data; boundary={boundary}"), &form))?;
-        let index = json!({ "query": "CREATE INDEX ON :Person(uid)" }).to_string();
-        server.expect_ok(&post("/api/query", "application/json", index.as_bytes()))?;
-        Ok(server)
+        self.expect_ok(&post("/api/snapshot/import", &format!("multipart/form-data; boundary={boundary}"), &form))?;
+        Ok(())
+    }
+
+    /// Run one statement and return its rows.
+    pub fn query(&self, cypher: &str) -> Result<Value, String> {
+        let body = json!({ "query": cypher, "cache": false }).to_string();
+        let reply = self.expect_ok(&post("/api/query", "application/json", body.as_bytes()))?;
+        let mut reply: Value = serde_json::from_slice(&reply).map_err(|e| e.to_string())?;
+        Ok(reply["records"].take())
     }
 
     fn once(&self, request: &[u8]) -> Result<(u16, Vec<u8>), String> {
         Connection::open(self.http_port)?.send(request)
     }
 
-    fn expect_ok(&self, request: &[u8]) -> Result<(), String> {
+    fn expect_ok(&self, request: &[u8]) -> Result<Vec<u8>, String> {
         match self.once(request)? {
-            (200, _) => Ok(()),
+            (200, body) => Ok(body),
             (status, body) => Err(format!("HTTP {status}: {}", String::from_utf8_lossy(&body))),
         }
     }
@@ -519,10 +597,10 @@ fn post(path: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
 /// One kept-alive HTTP connection. Written out rather than taken from a client
 /// library because it shares the host with the server: every cycle it spends
 /// is one the server is billed for.
-struct Connection(BufReader<TcpStream>);
+pub struct Connection(BufReader<TcpStream>);
 
 impl Connection {
-    fn open(port: u16) -> Result<Connection, String> {
+    pub fn open(port: u16) -> Result<Connection, String> {
         let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(Duration::from_secs(300))).map_err(|e| e.to_string())?;

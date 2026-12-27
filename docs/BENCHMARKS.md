@@ -17,6 +17,7 @@ run yourself:
 | Cardinality accuracy | `cargo bench --bench cardinality_accuracy` |
 | Ingestion profile | `cargo bench --bench ingest_profile` |
 | Dollars per million queries | `cargo bench --bench cost_per_million` ([COST.md](./COST.md)) |
+| Smallest machine for 10M relationships | `cargo bench --bench minimum_deployment -- prepare --dir kit`, then as in [COST.md](./COST.md) |
 | openCypher TCK | `cargo run --release --example tck_runner -- --features <openCypher>/tck/features` |
 | Operator micro-benchmarks | `cargo bench --bench aggregate_grouping`, `--bench varlength_expand`, `--bench property_access`, `--bench aggregate_throughput` |
 

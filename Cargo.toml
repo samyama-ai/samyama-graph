@@ -425,6 +425,13 @@ harness = false
 name = "cost_per_million"
 harness = false
 
+# The cheapest machine that serves 10M relationships at p95 < 50 ms (COST-05,
+# #1789). Its logic is in benches/minimum_deployment_common, tested by
+# tests/minimum_deployment.rs.
+[[bench]]
+name = "minimum_deployment"
+harness = false
+
 [[bench]]
 name = "graphalytics_benchmark"
 harness = false
