@@ -167,6 +167,29 @@ impl CountDistinctSet {
 }
 
 impl AggregatorState {
+    /// Values this state keeps. The accumulators keep none, and a `DISTINCT`
+    /// state keeps a repeated value once.
+    fn held_values(&self) -> usize {
+        match self {
+            Self::CountDistinct(s) => s.len(),
+            Self::Collect(v) => v.len(),
+            Self::CollectDistinct(s) => s.len(),
+            Self::Percentile { values, .. } | Self::StDev { values, .. } => values.len(),
+            _ => 0,
+        }
+    }
+
+    /// `update`, returning the bytes the state now holds beyond before (#2276).
+    pub(super) fn update_charged(&mut self, val: &Value) -> usize {
+        let before = self.held_values();
+        self.update(val);
+        if self.held_values() > before {
+            std::mem::size_of::<Value>() + val.approx_heap_bytes()
+        } else {
+            0
+        }
+    }
+
     pub(super) fn new(func: &AggregateType, distinct: bool) -> Self {
         match (func, distinct) {
             (AggregateType::Count, true) => AggregatorState::CountDistinct(CountDistinctSet::new()),
@@ -1006,10 +1029,11 @@ impl AggregateOperator {
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        if track && matches!(states[i], AggregatorState::Collect(_) | AggregatorState::CollectDistinct(_) | AggregatorState::CountDistinct(_) | AggregatorState::Percentile { .. }) {
-                            state_heap = state_heap.saturating_add(std::mem::size_of::<Value>() + val.approx_heap_bytes());
+                        if track {
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            states[i].update(&val);
                         }
-                        states[i].update(&val);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -1131,10 +1155,11 @@ impl AggregateOperator {
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        if track && matches!(states[i], AggregatorState::Collect(_) | AggregatorState::CollectDistinct(_) | AggregatorState::CountDistinct(_) | AggregatorState::Percentile { .. }) {
-                            state_heap = state_heap.saturating_add(std::mem::size_of::<Value>() + val.approx_heap_bytes());
+                        if track {
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            states[i].update(&val);
                         }
-                        states[i].update(&val);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -1202,10 +1227,11 @@ impl AggregateOperator {
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        if track && matches!(states[i], AggregatorState::Collect(_) | AggregatorState::CollectDistinct(_) | AggregatorState::CountDistinct(_) | AggregatorState::Percentile { .. }) {
-                            state_heap = state_heap.saturating_add(std::mem::size_of::<Value>() + val.approx_heap_bytes());
+                        if track {
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            states[i].update(&val);
                         }
-                        states[i].update(&val);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -1262,10 +1288,11 @@ impl AggregateOperator {
                 for record in batch.records {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         let val = reader.read(&record, store)?;
-                        if track && matches!(states[i], AggregatorState::Collect(_) | AggregatorState::CollectDistinct(_) | AggregatorState::CountDistinct(_) | AggregatorState::Percentile { .. }) {
-                            state_heap = state_heap.saturating_add(std::mem::size_of::<Value>() + val.approx_heap_bytes());
+                        if track {
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            states[i].update(&val);
                         }
-                        states[i].update(&val);
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }

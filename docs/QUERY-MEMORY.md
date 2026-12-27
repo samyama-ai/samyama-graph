@@ -129,8 +129,24 @@ parse-cache entry, which is kept on purpose; every later run keeps 0.
    `Samyama.ClientError.Statement.MemoryBudgetExceeded`) and a server-wide
    in-flight memory cap (`with_in_flight_memory_cap` /
    `SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP`, gating concurrent query admission
-   through `QueryMemoryPool`). `tests/query_memory_ceiling.rs` gates both
-   properties using the counting allocator (`PeakAlloc`).
+   through `QueryMemoryPool`). Both are off unless set.
+   `tests/query_memory_ceiling.rs` gates both properties using the counting
+   allocator (`PeakAlloc`).
+
+   Under a cap:
+   * The HTTP and RESP servers share it; it is one figure per process.
+   * Every query starts with a 1 MiB grant and grows as it materialises, so
+     small queries run together. 15% of the cap is kept free while more than
+     one query is in flight.
+   * A query that does not fit waits before it has built anything, up to its
+     time limit. The wait does not occupy an async worker, so a streamed read
+     that holds memory can still be delivered and finish
+     (`tests/query_memory_pool_waits.rs`). At most 128 queries wait; the next
+     one is refused with `MemoryBudgetExceeded`.
+   * A read that outgrows the free room part way is dropped and run again with
+     at least twice the grant. This repeats work, so a cap close to the size of
+     one common query costs throughput. A write, or a stream that has already
+     sent rows, cannot be run again and is refused instead.
 
 ## Recommendations
 

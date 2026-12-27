@@ -24,6 +24,8 @@ pub struct EagerOperator {
     buffered: Vec<Record>,
     idx: usize,
     drained: bool,
+    /// Charges `buffered` for as long as it is held (#2276).
+    mem_slot: crate::query::executor::memory_budget::MemorySlot,
 }
 
 impl EagerOperator {
@@ -35,7 +37,7 @@ impl EagerOperator {
     /// so a lazy barrier beneath it is never reached and the write never runs.
     /// Being outermost is what makes the write happen.
     pub fn new(input: OperatorBox, skip: usize, limit: Option<usize>) -> Self {
-        Self { input, skip, limit, buffered: Vec::new(), idx: 0, drained: false }
+        Self { input, skip, limit, buffered: Vec::new(), idx: 0, drained: false, mem_slot: crate::query::executor::memory_budget::MemorySlot::new("Eager") }
     }
 
     fn emit(&mut self) -> Option<Record> {
@@ -66,8 +68,8 @@ impl PhysicalOperator for EagerOperator {
 
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if !self.drained {
-            let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Eager");
-            let track = slot.is_active();
+            self.mem_slot = crate::query::executor::memory_budget::MemorySlot::new("Eager");
+            let track = self.mem_slot.is_active();
             let mut heap = 0usize;
             while let Some(r) = self.input.next(store)? {
                 if track {
@@ -75,13 +77,13 @@ impl PhysicalOperator for EagerOperator {
                 }
                 self.buffered.push(r);
                 if track && (self.buffered.len() & 1023) == 0 {
-                    slot.set_bytes(
+                    self.mem_slot.set_bytes(
                         self.buffered.capacity() * std::mem::size_of::<Record>() + heap,
                     )?;
                 }
             }
             if track {
-                slot.set_bytes(
+                self.mem_slot.set_bytes(
                     self.buffered.capacity() * std::mem::size_of::<Record>() + heap,
                 )?;
             }
@@ -109,6 +111,7 @@ impl PhysicalOperator for EagerOperator {
     fn reset(&mut self) {
         self.input.reset();
         self.buffered.clear();
+        self.mem_slot.clear();
         self.idx = 0;
         self.drained = false;
     }
@@ -1850,9 +1853,10 @@ impl WithBarrierOperator {
                         }
                         let val = Self::evaluate_expression(&agg.expr, &record, store)?;
                         if track {
-                            agg_heap = agg_heap.saturating_add(val.approx_heap_bytes() + 24);
+                            agg_heap = agg_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            states[i].update(&val);
                         }
-                        states[i].update(&val);
                     }
                 }
                 if track {

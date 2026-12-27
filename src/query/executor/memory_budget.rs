@@ -13,18 +13,25 @@
 //!    `k` concurrent queries previously added up linearly (`8` sorts = `466 MB`).
 //!    [`QueryMemoryPool`] gates admission before operator buffers are allocated
 //!    and tracks dynamic growth across all active queries:
-//!    - Waiting happens **only at admission** (when the waiting thread holds
-//!      zero operator/result buffers), making hold-and-wait deadlocks impossible.
+//!    - Waiting happens **only at admission**, when the waiting thread holds
+//!      zero operator/result buffers, so no waiter holds what another needs.
+//!    - The server runs queries on its async workers. A waiter there hands its
+//!      worker back to the runtime first (see [`off_the_worker`]): a streamed
+//!      read keeps its reservation until its consumer, a task on that same
+//!      runtime, has read it.
+//!    - Every query starts from the same small grant and grows, so the size of
+//!      one query never decides how many small ones run together.
 //!    - If a single query's own working set exceeds the server-wide cap, it is
 //!      immediately refused with `MemoryBudgetExceeded` rather than waiting for
 //!      capacity that can never exist.
 //!    - If multiple concurrent read queries dynamically outgrow their initial
-//!      admission estimate while each still fits within `cap`, the younger
-//!      attempt unwinds (dropping its partial buffers to 0 bytes) and
-//!      re-enters admission with the observed size hint.
+//!      admission grant while each still fits within `cap`, the attempt that
+//!      finds no room unwinds (dropping its partial buffers to 0 bytes) and
+//!      re-enters admission asking for what it needed, at least doubled each
+//!      time so that it is retried a bounded number of times.
 
 use std::cell::RefCell;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::query::error_code;
@@ -40,17 +47,21 @@ pub(crate) const CONTENTION_RETRY_CODE: &str = "Samyama.Internal.MemoryPoolConte
 /// accounted against an active memory budget or in-flight pool.
 const BASE_PIPELINE_SLACK_BYTES: usize = 512 * 1024;
 
-/// Minimum initial grant reserved at admission when a pool cap is active and
-/// no prior query peak has been observed yet on a bounded query.
+/// Grant every query starts with when a pool cap is active. It covers
+/// `BASE_PIPELINE_SLACK_BYTES` and a small result.
 const MIN_ADMISSION_GRANT_BYTES: usize = 1024 * 1024;
 
 /// Incremental slab requested when a query dynamically grows past its initial
 /// pool grant.
 const GROW_SLAB_BYTES: usize = 1024 * 1024;
 
-/// Threshold above which a completed query updates `observed_query_peak`
-/// (so trivial `RETURN 1` probes do not disguise heavy analytical workloads).
-const SIGNIFICANT_QUERY_PEAK_BYTES: usize = 1024 * 1024;
+/// Queries that may wait for admission at once; one more is refused.
+///
+/// A waiter on an async worker occupies one of Tokio's blocking threads, which
+/// default to 512 and which streamed reads run on too. Without this bound
+/// enough waiters would use them all up, and the runtime would have no thread
+/// left to run the tasks the waiters are waiting for.
+const MAX_ADMISSION_WAITERS: usize = 128;
 
 /// Parse a byte ceiling from an integer or human unit (`KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`).
 /// `0` disables the limit.
@@ -101,10 +112,40 @@ pub fn configured_in_flight_memory_cap() -> usize {
 struct PoolState {
     reserved: usize,
     in_flight: usize,
-    /// Conservative EWMA / recent high-water mark of per-query tracked peak bytes,
-    /// used to size initial admission grants so concurrent queries do not all
-    /// enter at 0 bytes and collide mid-execution.
-    observed_query_peak: usize,
+    /// Queries waiting in `admit`.
+    waiting: usize,
+}
+
+impl PoolState {
+    /// Reserve `desired` bytes, or `None` if they do not fit now.
+    ///
+    /// A query alone is always admitted, with `desired` clamped to `cap`; if it
+    /// later outgrows `cap` on its own, `try_grow` refuses it. With others in
+    /// flight, 15% of `cap` is kept free for single-batch lookahead and for
+    /// result batches their callers have not dropped yet.
+    fn try_admit(&mut self, cap: usize, desired: usize) -> Option<usize> {
+        let grant = desired.min(cap);
+        let ceiling = if self.in_flight == 0 { cap } else { cap.saturating_mul(17) / 20 };
+        if self.reserved.saturating_add(grant) > ceiling {
+            return None;
+        }
+        self.reserved += grant;
+        self.in_flight += 1;
+        Some(grant)
+    }
+}
+
+/// Run `wait`, which blocks, without taking an async worker out of service.
+///
+/// `None` on a single-threaded runtime: its only thread is the one that would
+/// block, so whatever is being waited for could never happen.
+fn off_the_worker<T>(wait: impl FnOnce() -> T) -> Option<T> {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Err(_) => Some(wait()),
+        Ok(RuntimeFlavor::CurrentThread) => None,
+        Ok(_) => Some(tokio::task::block_in_place(wait)),
+    }
 }
 
 /// Shared memory admission & reservation pool across concurrent queries on an engine/server (#2276).
@@ -123,7 +164,7 @@ impl QueryMemoryPool {
             state: Mutex::new(PoolState {
                 reserved: 0,
                 in_flight: 0,
-                observed_query_peak: 0,
+                waiting: 0,
             }),
             cv: Condvar::new(),
         }
@@ -144,108 +185,66 @@ impl QueryMemoryPool {
         self.state.lock().unwrap().in_flight
     }
 
-    /// Block at admission (while holding zero query execution buffers) until an
-    /// initial reservation fits within `self.cap`, or fail if `deadline` expires.
+    /// Reserve an initial grant, waiting for room if there is none, or fail
+    /// once `deadline` passes. The caller holds no query buffers yet.
     pub(crate) fn admit(
         self: &Arc<Self>,
-        per_query_budget: usize,
         min_hint: usize,
         deadline: Option<Instant>,
     ) -> ExecutionResult<PoolLease> {
+        let lease = |granted, active| PoolLease { pool: Arc::clone(self), granted, active };
         if self.cap == 0 {
-            return Ok(PoolLease {
-                pool: Arc::clone(self),
-                granted: 0,
-                active: false,
-            });
+            return Ok(lease(0, false));
         }
-
-        let mut st = self.state.lock().unwrap();
-        loop {
-            let desired = self.initial_grant(&st, per_query_budget, min_hint);
-            // Always admit when `in_flight == 0` (clamping initial grant to `cap`)
-            // so a query is never deadlocked at the door; if it later exceeds `cap`
-            // on its own, `try_grow` refuses it immediately with `MEMORY_BUDGET_EXCEEDED`.
-            // When `in_flight >= 1`, keep a 15% multi-query headroom margin below `cap`
-            // to absorb single-batch lookahead and caller `RecordBatch` drop tails.
-            let effective_cap = if st.in_flight == 0 {
-                self.cap
-            } else {
-                self.cap.saturating_mul(17) / 20
-            };
-            let grant = if st.in_flight == 0 {
-                desired.min(self.cap)
-            } else {
-                desired
-            };
-
-            if grant <= self.cap && st.reserved.saturating_add(grant) <= effective_cap {
-                st.reserved += grant;
-                st.in_flight += 1;
-                return Ok(PoolLease {
-                    pool: Arc::clone(self),
-                    granted: grant,
-                    active: true,
-                });
+        let desired = min_hint.max(MIN_ADMISSION_GRANT_BYTES);
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(grant) = st.try_admit(self.cap, desired) {
+                return Ok(lease(grant, true));
             }
-
-            if st.in_flight == 0 {
-                // `desired > self.cap` only when `min_hint > self.cap`, which
-                // means a previous attempt already proved this single query exceeds `cap`.
-                return Err(ExecutionError::Coded {
-                    code: error_code::MEMORY_BUDGET_EXCEEDED,
-                    message: format!(
-                        "query requires at least {} bytes, exceeding the server-wide in-flight query memory cap of {} bytes (SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP)",
-                        min_hint, self.cap
-                    ),
-                });
+            if st.waiting >= MAX_ADMISSION_WAITERS {
+                return Err(self.no_room(&format!(
+                    "{MAX_ADMISSION_WAITERS} queries are already waiting for it"
+                )));
             }
-
-            match deadline {
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(ExecutionError::RuntimeError(
-                            "Query timed out waiting for in-flight memory capacity".to_string(),
-                        ));
-                    }
-                    let (guard, timeout_res) = self.cv.wait_timeout(st, dl - now).unwrap();
-                    st = guard;
-                    if timeout_res.timed_out() && Instant::now() >= dl {
-                        return Err(ExecutionError::RuntimeError(
-                            "Query timed out waiting for in-flight memory capacity".to_string(),
-                        ));
-                    }
-                }
-                None => {
-                    st = self.cv.wait(st).unwrap();
-                }
-            }
+            st.waiting += 1;
+        }
+        let admitted = off_the_worker(|| self.wait_for_room(desired, deadline));
+        self.state.lock().unwrap().waiting -= 1;
+        match admitted {
+            Some(granted) => Ok(lease(granted?, true)),
+            None => Err(self.no_room("a single-threaded async runtime cannot wait for it")),
         }
     }
 
-    fn initial_grant(&self, st: &PoolState, per_query_budget: usize, min_hint: usize) -> usize {
-        if min_hint > 0 {
-            return min_hint.min(self.cap.max(min_hint));
+    fn wait_for_room(&self, desired: usize, deadline: Option<Instant>) -> ExecutionResult<usize> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if let Some(grant) = st.try_admit(self.cap, desired) {
+                return Ok(grant);
+            }
+            st = match deadline {
+                None => self.cv.wait(st).unwrap(),
+                Some(dl) => {
+                    let left = dl.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(ExecutionError::RuntimeError(
+                            "Query timed out waiting for in-flight memory capacity".to_string(),
+                        ));
+                    }
+                    self.cv.wait_timeout(st, left).unwrap().0
+                }
+            };
         }
-        if per_query_budget > 0 && per_query_budget <= self.cap {
-            return per_query_budget;
-        }
-        if st.observed_query_peak == 0 {
-            // Cold start with unknown unbounded query footprint: serialize the very
-            // first probe query so 8 simultaneous cold sorts cannot all enter at 0
-            // bytes and overshoot `cap` together; as soon as the first completes,
-            // `observed_query_peak` unlocks true parallel admission sized to actual cost.
-            self.cap
-        } else {
-            // 1.35x safety envelope over observed per-query tracked peak covers
-            // transient `RecordBatch` teardown overlap between finishing and starting queries.
-            let padded = st
-                .observed_query_peak
-                .saturating_mul(27)
-                .div_ceil(20)
-                .max(MIN_ADMISSION_GRANT_BYTES);
-            padded.min(self.cap)
+    }
+
+    fn no_room(&self, why: &str) -> ExecutionError {
+        ExecutionError::Coded {
+            code: error_code::MEMORY_BUDGET_EXCEEDED,
+            message: format!(
+                "no room under the in-flight query memory cap of {} bytes, and {why}. Retry later or raise SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP.",
+                self.cap
+            ),
         }
     }
 
@@ -289,30 +288,33 @@ impl QueryMemoryPool {
             return Ok(());
         }
 
-        // Another concurrent query holds the rest of `cap`: update observed peak
-        // and signal the caller to unwind its partial buffers to 0 and wait at admission.
-        st.observed_query_peak = st.observed_query_peak.max(needed);
+        // Concurrent queries hold the rest of `cap`: signal the caller to unwind
+        // its partial buffers to 0 and wait at admission.
         Err(ExecutionError::Coded {
             code: CONTENTION_RETRY_CODE,
             message: needed.to_string(),
         })
     }
 
-    fn release(&self, granted: usize, observed_peak: usize) {
+    fn release(&self, granted: usize) {
         let mut st = self.state.lock().unwrap();
         st.reserved = st.reserved.saturating_sub(granted);
         st.in_flight = st.in_flight.saturating_sub(1);
-        if observed_peak >= SIGNIFICANT_QUERY_PEAK_BYTES {
-            let clamped = observed_peak.min(self.cap);
-            st.observed_query_peak = if st.observed_query_peak == 0 {
-                clamped
-            } else {
-                clamped.max((st.observed_query_peak * 7 + clamped) / 8)
-            };
-        }
         drop(st);
         self.cv.notify_all();
     }
+}
+
+/// The pool `SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP` asks for, or `None` if it is
+/// unset. One per process: the HTTP and RESP servers each build a
+/// `QueryEngine`, and a cap each would let them hold twice the cap together.
+pub(crate) fn process_pool() -> Option<Arc<QueryMemoryPool>> {
+    static POOL: OnceLock<Option<Arc<QueryMemoryPool>>> = OnceLock::new();
+    POOL.get_or_init(|| match configured_in_flight_memory_cap() {
+        0 => None,
+        cap => Some(Arc::new(QueryMemoryPool::new(cap))),
+    })
+    .clone()
 }
 
 pub(crate) struct PoolLease {
@@ -325,7 +327,7 @@ impl Drop for PoolLease {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.pool.release(self.granted, 0);
+            self.pool.release(self.granted);
         }
     }
 }
@@ -333,7 +335,6 @@ impl Drop for PoolLease {
 struct TrackerInner {
     per_query_budget: usize,
     live_bytes: usize,
-    peak_bytes: usize,
     lease: Option<PoolLease>,
 }
 
@@ -349,7 +350,6 @@ impl QueryTracker {
             inner: Mutex::new(TrackerInner {
                 per_query_budget,
                 live_bytes: base,
-                peak_bytes: base,
                 lease,
             }),
         })
@@ -393,7 +393,6 @@ impl QueryTracker {
         }
 
         g.live_bytes = next_live;
-        g.peak_bytes = g.peak_bytes.max(next_live);
         *prev_scaled = next_scaled;
         Ok(())
     }
@@ -410,13 +409,8 @@ impl QueryTracker {
 
     fn finish(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            let peak = g.peak_bytes;
-            if let Some(mut lease) = g.lease.take() {
-                if lease.active {
-                    lease.active = false;
-                    lease.pool.release(lease.granted, peak);
-                }
-            }
+            // Dropping the lease releases it.
+            g.lease = None;
         }
     }
 }
@@ -469,7 +463,7 @@ impl MemoryScope {
         }
 
         let lease = match pool.filter(|p| p.cap() > 0) {
-            Some(p) => Some(p.admit(per_query_budget, min_hint, deadline)?),
+            Some(p) => Some(p.admit(min_hint, deadline)?),
             None => None,
         };
 
@@ -541,11 +535,13 @@ impl Drop for MemorySlot {
     }
 }
 
-/// Extract the requested byte hint if `err` is an internal pool contention signal.
-pub(crate) fn contention_retry_hint(err: &ExecutionError) -> Option<usize> {
+/// If `err` is the internal pool contention signal, the bytes to ask for when
+/// the query is retried: what it needed, and at least twice the last request,
+/// so that it reaches the whole cap, which is granted alone, in a few retries.
+pub(crate) fn contention_retry_hint(err: &ExecutionError, last_hint: usize) -> Option<usize> {
     match err {
         ExecutionError::Coded { code, message } if *code == CONTENTION_RETRY_CODE => {
-            message.parse::<usize>().ok()
+            Some(message.parse().unwrap_or(0).max(last_hint.saturating_mul(2)))
         }
         _ => None,
     }
@@ -566,5 +562,76 @@ mod tests {
         assert_eq!(parse_byte_limit(""), None);
         assert_eq!(parse_byte_limit("nope"), None);
         assert_eq!(parse_byte_limit("10XB"), None);
+    }
+
+    #[test]
+    fn a_waiter_past_the_bound_is_refused_instead_of_blocking() {
+        let pool = Arc::new(QueryMemoryPool::new(1024 * 1024));
+        let held = pool.admit(0, None).unwrap();
+        pool.state.lock().unwrap().waiting = MAX_ADMISSION_WAITERS;
+        let e = pool.admit(0, None).err().unwrap();
+        assert!(e.to_string().contains("already waiting"), "{e}");
+        pool.state.lock().unwrap().waiting = 0;
+        drop(held);
+        assert!(pool.admit(0, None).is_ok());
+    }
+
+    #[test]
+    fn a_single_threaded_runtime_is_refused_instead_of_blocked() {
+        let pool = Arc::new(QueryMemoryPool::new(1024 * 1024));
+        let held = pool.admit(0, None).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let e = rt.block_on(async { pool.admit(0, None).err().unwrap() });
+        assert!(e.to_string().contains("single-threaded"), "{e}");
+        assert_eq!(pool.state.lock().unwrap().waiting, 0);
+        drop(held);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn a_retry_asks_for_at_least_twice_as_much() {
+        let e = ExecutionError::Coded { code: CONTENTION_RETRY_CODE, message: "100".into() };
+        assert_eq!(contention_retry_hint(&e, 0), Some(100));
+        assert_eq!(contention_retry_hint(&e, 80), Some(160));
+        assert_eq!(contention_retry_hint(&ExecutionError::RuntimeError("x".into()), 0), None);
+    }
+
+    /// Rows an operator has materialised stay charged while it is being read,
+    /// so a budget covers them together with whatever is built on top.
+    #[test]
+    fn materialised_rows_stay_charged_while_they_are_read() {
+        use crate::graph::{GraphStore, PropertyValue};
+        use crate::query::executor::operator::{
+            CartesianProductOperator, EagerOperator, JoinOperator, LeftOuterJoinOperator,
+            MaterializedOperator, OperatorBox,
+        };
+        use crate::query::executor::{Record, Value};
+        const ROWS: usize = 3000;
+        let rows = || -> OperatorBox {
+            let row = |i| {
+                let mut r = Record::new();
+                r.bind("k".to_string(), Value::Property(PropertyValue::Integer(i)));
+                r
+            };
+            Box::new(MaterializedOperator::new((0..ROWS as i64).map(row).collect()))
+        };
+        let store = GraphStore::new();
+        let ops: Vec<(&str, OperatorBox)> = vec![
+            ("cartesian", Box::new(CartesianProductOperator::new(rows(), rows()))),
+            ("hash join", Box::new(JoinOperator::new(rows(), rows(), vec!["k".into()]))),
+            ("outer join", Box::new(LeftOuterJoinOperator::new(rows(), rows(), vec!["k".into()], vec![]))),
+            ("eager", Box::new(EagerOperator::new(rows(), 0, None))),
+        ];
+        for (name, mut op) in ops {
+            let scope = MemoryScope::enter(1 << 30, None, 0, None).unwrap();
+            let live = || {
+                let tracker = scope.installed_root.as_ref().unwrap();
+                tracker.inner.lock().unwrap().live_bytes - BASE_PIPELINE_SLACK_BYTES
+            };
+            assert!(op.next(&store).unwrap().is_some(), "{name}");
+            assert!(live() >= ROWS * std::mem::size_of::<Record>(), "{name}: {} bytes", live());
+            op.reset();
+            assert_eq!(live(), 0, "{name} after reset");
+        }
     }
 }

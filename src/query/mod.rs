@@ -311,10 +311,7 @@ impl QueryEngine {
                 .ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SLOW_QUERY_MS),
             row_budget: executor::budget::configured_budget(),
             memory_budget: executor::memory_budget::configured_query_memory_budget(),
-            memory_pool: match executor::memory_budget::configured_in_flight_memory_cap() {
-                0 => None,
-                cap => Some(Arc::new(executor::memory_budget::QueryMemoryPool::new(cap))),
-            },
+            memory_pool: executor::memory_budget::process_pool(),
             result_cache: Mutex::new(LruCache::new(cap)),
             result_cache_bytes: Mutex::new(0),
             result_cache_budget: std::env::var("SAMYAMA_RESULT_CACHE_BYTES")
@@ -429,8 +426,11 @@ impl QueryEngine {
         self.memory_budget
     }
 
-    /// Set a server-wide ceiling on the combined memory of concurrent in-flight
+    /// Set a ceiling on the combined memory of this engine's concurrent
     /// queries (`0` disables the pool) (#2276).
+    ///
+    /// The pool is this engine's own. Engines built without this call share
+    /// one pool per process, from `SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP`.
     pub fn with_in_flight_memory_cap(mut self, bytes: usize) -> Self {
         self.memory_pool = (bytes > 0)
             .then(|| Arc::new(executor::memory_budget::QueryMemoryPool::new(bytes)));
@@ -707,14 +707,13 @@ impl QueryEngine {
                     .with_params(params.clone())
                     .execute(&query)
             });
-            match attempt {
-                Err(ref e) if executor::memory_budget::contention_retry_hint(e).is_some() => {
-                    // Partial buffers from `attempt` are already dropped here (0 heap held);
-                    // re-enter admission requesting at least the observed working set.
-                    let needed = executor::memory_budget::contention_retry_hint(e).unwrap_or(0);
-                    min_hint = needed.max(min_hint.saturating_add(1));
-                }
-                other => break other,
+            // `attempt`'s partial buffers are already dropped here, so nothing
+            // is held while the retry waits at admission.
+            match attempt.as_ref().err().and_then(|e| {
+                executor::memory_budget::contention_retry_hint(e, min_hint)
+            }) {
+                Some(hint) => min_hint = hint,
+                None => break attempt,
             }
         };
         // Logged before the `?`, so a query that ran for two minutes and then
@@ -791,19 +790,32 @@ impl QueryEngine {
 
         let started = std::time::Instant::now();
         let mut rows = 0usize;
-        let outcome = tracing::debug_span!("samyama.query.execute").in_scope(|| {
-            let _mem_scope = executor::memory_budget::MemoryScope::enter(
-                self.memory_budget,
-                self.memory_pool.as_ref(),
-                0,
-                deadline,
-            )?;
-            executor.execute_each(&query, chunk_rows, &mut |columns, records| {
-                rows += records.len();
-                sink(columns, records).map_err(executor::ExecutionError::RuntimeError)
-            })
-        }).map_err(|e| {
-            if let Some(needed) = executor::memory_budget::contention_retry_hint(&e) {
+        let mut sent = false;
+        let mut min_hint = 0usize;
+        let outcome = loop {
+            let attempt = tracing::debug_span!("samyama.query.execute").in_scope(|| {
+                let _mem_scope = executor::memory_budget::MemoryScope::enter(
+                    self.memory_budget,
+                    self.memory_pool.as_ref(),
+                    min_hint,
+                    deadline,
+                )?;
+                executor.execute_each(&query, chunk_rows, &mut |columns, records| {
+                    sent = true;
+                    rows += records.len();
+                    sink(columns, records).map_err(executor::ExecutionError::RuntimeError)
+                })
+            });
+            // Once the sink has had rows, running again would send them twice.
+            match attempt.as_ref().err().filter(|_| !sent).and_then(|e| {
+                executor::memory_budget::contention_retry_hint(e, min_hint)
+            }) {
+                Some(hint) => min_hint = hint,
+                None => break attempt,
+            }
+        }
+        .map_err(|e| {
+            if let Some(needed) = executor::memory_budget::contention_retry_hint(&e, 0) {
                 executor::ExecutionError::Coded {
                     code: error_code::MEMORY_BUDGET_EXCEEDED,
                     message: format!(
@@ -1084,7 +1096,7 @@ impl QueryEngine {
                 .with_step_trace(traced)
                 .execute(&query)
         })).map_err(|e| {
-            if let Some(needed) = executor::memory_budget::contention_retry_hint(&e) {
+            if let Some(needed) = executor::memory_budget::contention_retry_hint(&e, 0) {
                 executor::ExecutionError::Coded {
                     code: error_code::MEMORY_BUDGET_EXCEEDED,
                     message: format!(
