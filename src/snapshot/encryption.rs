@@ -351,7 +351,7 @@ fn decode_raw_or_hex(raw: &[u8], expected_bytes: &[usize], path: &Path) -> Resul
         }
     }
     // Sliced by byte below, so anything but ASCII is refused here.
-    if !hex.is_ascii() || hex.len() % 2 != 0 || !expected_bytes.iter().any(|&b| b * 2 == hex.len()) {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) || !expected_bytes.iter().any(|&b| b * 2 == hex.len()) {
         let wanted: Vec<String> = expected_bytes.iter().map(|b| format!("{b}")).collect();
         return Err(format!(
             "{} holds {} bytes; expected {} raw bytes (or twice that in hexadecimal)",
