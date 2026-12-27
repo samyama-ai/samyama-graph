@@ -27,6 +27,7 @@ from graphiti_core.utils.bulk_utils import (
     update_entity_nodes_tx,
 )
 
+from samyama import SamyamaClient
 from samyama_graphiti import EpisodicEntityInput, EpisodicFactInput, SamyamaDriver
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
@@ -520,6 +521,19 @@ def test_a_fact_dated_before_the_current_one_does_not_end_it():
             assert [f["target"] for f in await driver.facts_as_of(when, group_id="ops")] == [city]
 
     run(scenario)
+
+
+def test_a_transaction_is_atomic_on_an_embedded_client_the_caller_made():
+    async def go():
+        driver = SamyamaDriver(client=SamyamaClient.embedded())
+        with pytest.raises(RuntimeError, match="stop"):
+            async with driver.transaction() as tx:
+                await tx.run("CREATE (n:Entity {uuid: 'a'})")
+                raise RuntimeError("stop")
+        rows, _, _ = await driver.execute_query("MATCH (n) RETURN count(n) AS n")
+        assert rows == [{"n": 0}]
+
+    asyncio.run(go())
 
 
 def test_a_failed_ingestion_can_be_undone_as_one():

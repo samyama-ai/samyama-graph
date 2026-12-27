@@ -664,6 +664,8 @@ class SamyamaDriver(_BaseGraphDriver):
 
         if client is not None:
             self.client = client
+            # The client has no accessor for its mode, only its repr.
+            self._is_embedded = self._is_embedded or "mode='embedded'" in repr(client)
         else:
             resolved_url = url or uri
             if resolved_url is None and host is not None:
