@@ -63,7 +63,11 @@ export async function* subscribeGraphDeltas(
   baseUrl: string,
   options: SubscribeGraphOptions,
 ): AsyncGenerator<GraphDeltaFrame, void, undefined> {
-  const url = `${baseUrl.replace(/\/+$/, "")}/api/subscribe`;
+  let trimmedBase = baseUrl;
+  while (trimmedBase.endsWith("/")) {
+    trimmedBase = trimmedBase.slice(0, -1);
+  }
+  const url = `${trimmedBase}/api/subscribe`;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "text/event-stream",
