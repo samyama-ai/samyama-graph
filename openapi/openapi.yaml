@@ -1598,29 +1598,83 @@ paths:
       description: >
         Appends high-frequency scalar telemetry ticks and 1D barycentric edge-progress
         coordinates into the shard-striped Entity Signal & Kinematic Overlay Store without
-        mutating topology CSR segments. Accepts `application/json` or streaming
-        `application/x-ndjson`.
+        mutating topology CSR segments. Accepts `application/json` (and streaming
+        `application/x-ndjson` line-delimited ticks).
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               properties:
                 graph:
                   type: string
+                  enum: [default]
                   default: default
                 signals:
                   type: array
+                  maxItems: 10000
                   items:
                     type: object
+                    additionalProperties: false
+                    required: [entity_id, channel, timestamp_ms, value]
+                    properties:
+                      entity_type:
+                        type: string
+                        enum: [node, edge]
+                        default: node
+                      entity_id:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      channel:
+                        type: string
+                        minLength: 1
+                        maxLength: 128
+                        pattern: '^[A-Za-z0-9_.:/-]+$'
+                      timestamp_ms:
+                        type: integer
+                        minimum: -9007199254740991
+                        maximum: 9007199254740991
+                      value:
+                        type: number
+                        minimum: -1000000000000
+                        maximum: 1000000000000
                 kinematics:
                   type: array
+                  maxItems: 10000
                   items:
                     type: object
-          application/x-ndjson:
-            schema:
-              type: string
+                    additionalProperties: false
+                    required: [entity_id, carrier_edge_id, progress_alpha, updated_at_ms]
+                    properties:
+                      entity_id:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      carrier_edge_id:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      progress_alpha:
+                        type: number
+                        minimum: 0.0
+                        maximum: 1.0
+                      velocity:
+                        type: number
+                        minimum: -1000000
+                        maximum: 1000000
+                        default: 0
+                      heading_deg:
+                        type: number
+                        minimum: -360
+                        maximum: 360
+                        default: 0
+                      updated_at_ms:
+                        type: integer
+                        minimum: -9007199254740991
+                        maximum: 9007199254740991
       responses:
         '200':
           description: Batch telemetry ingested
@@ -1648,12 +1702,14 @@ paths:
           schema:
             type: integer
             minimum: 0
+            maximum: 9007199254740991
             default: 0
         - name: graph
           in: query
           required: false
           schema:
             type: string
+            enum: [default]
             default: default
       responses:
         '200':
