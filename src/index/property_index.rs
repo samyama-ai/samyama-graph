@@ -59,13 +59,37 @@ impl PropertyIndex {
     /// a large label makes an index lookup look more expensive than a full scan of a
     /// smaller one -- see #303.
     pub fn count(&self, value: &PropertyValue) -> usize {
-        self.index.get(value).map_or(0, |nodes| nodes.len())
+        equal_keys(value)
+            .iter()
+            .filter_map(|k| self.index.get(k))
+            .map(|nodes| nodes.len())
+            .sum()
     }
 
+    /// Every node whose value is *equal* to `value` in Cypher's sense.
+    ///
+    /// `15 = 15.0` is true in Cypher, but `Integer(15)` and `Float(15.0)` are
+    /// two keys here: `PropertyValue`'s `Eq` is derived, and its `Ord` breaks
+    /// the numeric tie toward `Integer` so that the two never collapse (see
+    /// `impl Ord for PropertyValue`). An exact-key lookup therefore found
+    /// `p.id = 15.0` empty against a stored `15` while the same predicate
+    /// without an index answered `[15]` -- a silent wrong answer, found by the
+    /// CH-FUZZ partition oracle (#1664). The lookup asks every key equal to
+    /// `value` instead; the keys themselves are unchanged, so ranges, ordering
+    /// and what is stored all stay as they were.
     pub fn get(&self, value: &PropertyValue) -> Vec<NodeId> {
-        self.index.get(value)
-            .map(|nodes| nodes.iter().cloned().collect())
-            .unwrap_or_default()
+        let keys = equal_keys(value);
+        if let [only] = keys.as_slice() {
+            return self.index.get(only)
+                .map(|nodes| nodes.iter().cloned().collect())
+                .unwrap_or_default();
+        }
+        // A node has one value per property, so it sits under one key; the
+        // keys are disjoint and no de-duplication is needed.
+        keys.iter()
+            .filter_map(|k| self.index.get(k))
+            .flat_map(|nodes| nodes.iter().cloned())
+            .collect()
     }
     
     pub fn range<R>(&self, range: R) -> Vec<NodeId>
@@ -77,6 +101,44 @@ impl PropertyIndex {
             result.extend(nodes.iter().cloned());
         }
         result
+    }
+}
+
+/// The index keys whose values are equal to `value` under Cypher's `=`.
+///
+/// Only numbers have more than one: an integral `Float` equals the `Integer`
+/// of the same value, an `Integer` equals the `Float` that represents it
+/// exactly, and `0.0 = -0.0`. Every other value is its own only key. A float
+/// with no exact integer twin (`15.5`, NaN, infinities, magnitudes past what
+/// `i64` holds) and an integer that `f64` cannot represent exactly have none.
+fn equal_keys(value: &PropertyValue) -> Vec<PropertyValue> {
+    match value {
+        PropertyValue::Integer(i) => {
+            let mut keys = vec![value.clone()];
+            let f = *i as f64;
+            // Exact only: 2^53 + 1 rounds to 2^53, which is a different number.
+            // Compared in i128 because `f as i64` saturates: i64::MAX rounds up
+            // to 2^63, which casts back to i64::MAX and would look exact.
+            if (f as i128) == (*i as i128) {
+                keys.push(PropertyValue::Float(f));
+                if *i == 0 {
+                    keys.push(PropertyValue::Float(-0.0));
+                }
+            }
+            keys
+        }
+        PropertyValue::Float(f) => {
+            let mut keys = vec![value.clone()];
+            if f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < i64::MAX as f64 {
+                keys.push(PropertyValue::Integer(*f as i64));
+            }
+            if *f == 0.0 {
+                // `0.0 == -0.0`, but `total_cmp` keeps them apart as keys.
+                keys.push(PropertyValue::Float(-*f));
+            }
+            keys
+        }
+        _ => vec![value.clone()],
     }
 }
 
@@ -130,6 +192,43 @@ mod tests {
         for i in 3..=7 {
             assert!(results.contains(&NodeId::new(i)));
         }
+    }
+
+    /// #1664: `15 = 15.0` in Cypher, so an index lookup for either finds both.
+    #[test]
+    fn equality_lookup_matches_across_integer_and_float() {
+        let mut index = PropertyIndex::new();
+        index.insert(PropertyValue::Integer(15), NodeId::new(1));
+        index.insert(PropertyValue::Float(30.0), NodeId::new(2));
+        index.insert(PropertyValue::Float(0.0), NodeId::new(3));
+        index.insert(PropertyValue::Float(15.5), NodeId::new(4));
+
+        assert_eq!(index.get(&PropertyValue::Float(15.0)), vec![NodeId::new(1)]);
+        assert_eq!(index.get(&PropertyValue::Integer(15)), vec![NodeId::new(1)]);
+        assert_eq!(index.get(&PropertyValue::Integer(30)), vec![NodeId::new(2)]);
+        assert_eq!(index.get(&PropertyValue::Integer(0)), vec![NodeId::new(3)]);
+        assert_eq!(index.get(&PropertyValue::Float(-0.0)), vec![NodeId::new(3)]);
+        assert_eq!(index.count(&PropertyValue::Float(15.0)), 1);
+        assert_eq!(index.count(&PropertyValue::Integer(30)), 1);
+
+        // Not equal, so not found: no integer is 15.5, and 16 is not 15.
+        assert!(index.get(&PropertyValue::Integer(16)).is_empty());
+        assert!(index.get(&PropertyValue::Float(15.000001)).is_empty());
+        assert_eq!(index.get(&PropertyValue::Float(15.5)), vec![NodeId::new(4)]);
+        // Strings are never numbers.
+        assert!(index.get(&PropertyValue::String("15".into())).is_empty());
+    }
+
+    #[test]
+    fn equal_keys_only_pairs_exact_twins() {
+        assert_eq!(equal_keys(&PropertyValue::Float(f64::NAN)).len(), 1);
+        assert_eq!(equal_keys(&PropertyValue::Float(f64::INFINITY)).len(), 1);
+        assert_eq!(equal_keys(&PropertyValue::Float(1e300)).len(), 1);
+        // 2^53 + 1 has no exact f64; its twin would be a different number.
+        assert_eq!(equal_keys(&PropertyValue::Integer((1i64 << 53) + 1)).len(), 1);
+        assert_eq!(equal_keys(&PropertyValue::Integer(1i64 << 53)).len(), 2);
+        assert_eq!(equal_keys(&PropertyValue::Integer(i64::MAX)).len(), 1);
+        assert_eq!(equal_keys(&PropertyValue::String("x".into())).len(), 1);
     }
 
     #[test]
