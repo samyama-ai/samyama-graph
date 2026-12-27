@@ -700,6 +700,92 @@ impl QueryPlanner {
             Ok(Box::new(crate::query::executor::operator::CheckIntegrityOperator::new()))
         } else if call_clause.procedure_name == "db.labels" {
             Ok(Box::new(ShowLabelsOperator::new()))
+        } else if call_clause
+            .procedure_name
+            .eq_ignore_ascii_case("snapshot.incremental")
+        {
+            use crate::query::executor::operator::BackupProcedureOperator;
+            let since = match call_clause.arguments.as_slice() {
+                [] => None,
+                [Expression::Literal(PropertyValue::String(s))] => Some(s.clone()),
+                _ => {
+                    return Err(ExecutionError::bad_argument(
+                        "snapshot.incremental takes an optional RFC 3339 `since` string literal"
+                            .to_string(),
+                    ))
+                }
+            };
+            Ok(Box::new(BackupProcedureOperator::new(true, since, None)))
+        } else if call_clause.procedure_name.eq_ignore_ascii_case("db.backup") {
+            use crate::query::executor::operator::BackupProcedureOperator;
+            let mut incremental = false;
+            let mut since = None;
+            let mut path = None;
+            match call_clause.arguments.as_slice() {
+                [] => {}
+                [Expression::Literal(PropertyValue::Map(m))] => {
+                    if let Some(v) = m.get("incremental") {
+                        match v {
+                            PropertyValue::Boolean(b) => incremental = *b,
+                            _ => {
+                                return Err(ExecutionError::bad_argument(
+                                    "db.backup: `incremental` option must be a boolean".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(v) = m.get("since") {
+                        match v {
+                            PropertyValue::String(s) => {
+                                since = Some(s.clone());
+                                incremental = true;
+                            }
+                            _ => {
+                                return Err(ExecutionError::bad_argument(
+                                    "db.backup: `since` option must be a string timestamp"
+                                        .to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(v) = m.get("path") {
+                        match v {
+                            PropertyValue::String(s) => path = Some(s.clone()),
+                            _ => {
+                                return Err(ExecutionError::bad_argument(
+                                    "db.backup: `path` option must be a string".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ExecutionError::bad_argument(
+                        "db.backup takes an optional options map, e.g. `CALL db.backup({incremental: true})`"
+                            .to_string(),
+                    ))
+                }
+            }
+            Ok(Box::new(BackupProcedureOperator::new(
+                incremental,
+                since,
+                path,
+            )))
+        } else if call_clause
+            .procedure_name
+            .eq_ignore_ascii_case("db.restoreToPointInTime")
+        {
+            use crate::query::executor::operator::PitrRestoreOperator;
+            let ts = match call_clause.arguments.as_slice() {
+                [Expression::Literal(PropertyValue::String(s))] => s.clone(),
+                _ => {
+                    return Err(ExecutionError::bad_argument(
+                        "db.restoreToPointInTime takes one RFC 3339 timestamp string, e.g. `CALL db.restoreToPointInTime('2026-01-02T15:04:05Z')`"
+                            .to_string(),
+                    ))
+                }
+            };
+            Ok(Box::new(PitrRestoreOperator::new(ts)))
         } else if call_clause.procedure_name == "db.relationshipTypes" {
             Ok(Box::new(ShowRelationshipTypesOperator::new()))
         } else if call_clause.procedure_name == "db.propertyKeys" {

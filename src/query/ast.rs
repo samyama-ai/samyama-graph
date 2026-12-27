@@ -244,6 +244,8 @@ pub struct Query {
     /// which is which. The predicate stays in the group's WHERE as well, so a
     /// reader that does not consult this sees the query as before.
     pub optional_where: Vec<(Pattern, Expression)>,
+    /// Point-in-time read modifier (`MATCH ... AS OF SYSTEM TIME '<ts>'`, `REL-05`, `#1653`).
+    pub as_of_system_time: Option<String>,
 }
 
 /// CREATE VECTOR INDEX clause
@@ -1534,6 +1536,19 @@ impl Query {
             || self.calls_a_writing_feature_procedure()
             || self.calls_a_writing_retention_procedure()
             || self.calls_a_writing_memory_procedure()
+            || self.calls_a_writing_backup_procedure()
+    }
+
+    /// `db.restoreToPointInTime` (`REL-05`, `#1653`), which restores the live store.
+    fn calls_a_writing_backup_procedure(&self) -> bool {
+        let is_pitr = |name: &str| name.eq_ignore_ascii_case("db.restoreToPointInTime");
+        self.call_clause
+            .as_ref()
+            .is_some_and(|c| is_pitr(&c.procedure_name))
+            || self.clauses.iter().any(|c| match c {
+                Clause::Call(call) => is_pitr(&call.procedure_name),
+                _ => false,
+            })
     }
 
     /// `db.retention.set` / `db.retention.drop` (#2217), which change what
@@ -1650,6 +1665,7 @@ impl Query {
             post_with_where_clause: None,
             optional_where: Vec::new(),
             extra_with_stages: Vec::new(),
+            as_of_system_time: None,
         }
     }
 

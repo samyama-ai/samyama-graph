@@ -114,6 +114,11 @@ struct Before {
 }
 
 impl PersistenceManager {
+    /// Base directory of this persistence manager (`<data_path>`).
+    pub fn base_path(&self) -> &Path {
+        &self.base_path
+    }
+
     /// Create a new persistence manager with the `server` storage budget.
     pub fn new(base_path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
         Self::with_budget(base_path, &StorageBudgetConfig::server())

@@ -274,8 +274,11 @@ pub const KNOWN_OTHER_PROCEDURES: &[&str] =
         "ai.rag.retrieve",
         "ai.rag.withheld",
         "ai.rag.verify_or_refuse",
+        "db.backup",
+        "db.restoreToPointInTime",
         "eval.checkConsistency",
         "eval.verifyClaim",
+        "snapshot.incremental",
     ];
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
@@ -1880,6 +1883,7 @@ mod tests {
             with_split_index: None,
             post_with_where_clause: None,
             extra_with_stages: vec![],
+            as_of_system_time: None,
         };
         let result = planner.plan(&query, &store);
         assert!(result.is_err());

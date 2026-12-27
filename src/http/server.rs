@@ -20,7 +20,7 @@ use tracing::info;
 use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
-    export_snapshot_handler, restore_snapshot_handler,
+    export_snapshot_handler, export_incremental_snapshot_handler, get_pitr_handler, post_pitr_restore_handler, restore_snapshot_handler,
     set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
     nlq_handler, algorithm_catalog_handler,
 };
@@ -1013,7 +1013,20 @@ impl AppState {
             // the process read-only (#1483).
             store.set_write_admission(pm.write_admission(graph));
         }
+        let prev_pitr_v = store.latest_pitr_version();
         let out = body(&mut store);
+        store.record_pitr_commit();
+        let durable_pitr_dir = self
+            .persistence
+            .as_ref()
+            .map(|pm| pm.base_path().to_path_buf())
+            .or_else(|| self.data_path.as_ref().map(std::path::PathBuf::from));
+        let durable_commit = match (prev_pitr_v, durable_pitr_dir.as_ref()) {
+            (Some(v), Some(_)) => {
+                store.durable_pitr_commit_since(v, chrono::Utc::now().timestamp_millis())
+            }
+            _ => None,
+        };
         // Idempotency keys the body recorded go to disk in the same commit as
         // its rows (#2176). Taken without persistence too, so they do not pile
         // up in a queue nothing drains.
@@ -1025,7 +1038,10 @@ impl AppState {
             match pm.apply_mutations_keyed(graph, &store, &mutations, &keys) {
                 Ok(n) => {
                     _persist.record("entities", n as i64);
-                    tracing::debug!("persisted {n} entities from {} mutations", mutations.len())
+                    tracing::debug!("persisted {n} entities from {} mutations", mutations.len());
+                    if let (Some(dir), Some(commit)) = (&durable_pitr_dir, &durable_commit) {
+                        crate::snapshot::backup::append_durable_pitr_commit(dir, commit);
+                    }
                 }
                 Err(e) => {
                     // `mutate` returns the body's own value and has no channel
@@ -1037,6 +1053,8 @@ impl AppState {
                     crate::persistence::health::mark_degraded(e.to_string());
                 }
             }
+        } else if let (Some(dir), Some(commit)) = (&durable_pitr_dir, &durable_commit) {
+            crate::snapshot::backup::append_durable_pitr_commit(dir, commit);
         }
         out
     }
@@ -1091,6 +1109,9 @@ pub const SNAPSHOT_IMPORT_BODY_LIMIT: usize = 64 * 1024 * 1024 * 1024;
 impl HttpServer {
     /// Create a new HTTP server
     pub fn new(store: Arc<RwLock<GraphStore>>, port: u16) -> Self {
+        if let Ok(mut g) = store.try_write() {
+            g.enable_pitr_default();
+        }
         Self {
             store,
             port,
@@ -1351,6 +1372,20 @@ impl HttpServer {
                     .layer(DefaultBodyLimit::max(super::icons::PUT_BODY_LIMIT)),
             )
             .route("/api/snapshot/export", post(export_snapshot_handler))
+            .route(
+                "/api/snapshot/incremental",
+                post(export_incremental_snapshot_handler),
+            )
+            .route(
+                "/api/backup/incremental",
+                post(export_incremental_snapshot_handler),
+            )
+            .route("/api/snapshot/restore", post(post_pitr_restore_handler))
+            .route(
+                "/api/pitr",
+                get(get_pitr_handler).post(post_pitr_restore_handler),
+            )
+            .route("/api/restore", post(post_pitr_restore_handler))
             .route(
                 "/api/queries/import",
                 post(super::queries::import_handler)

@@ -4177,9 +4177,21 @@ pub struct SnapshotExportParams {
     /// memory can hold personal data and is left out of an ordinary export.
     #[serde(default)]
     pub include_agent_memory: bool,
+    /// Export only changes since the previous backup (`?incremental=true`, `REL-05`, `#1653`).
+    #[serde(default)]
+    pub incremental: Option<bool>,
+    /// Backup mode (`"full"` or `"incremental"`, `#1653`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Export only changes strictly after this timestamp (`?since=<rfc3339>`, `#1653`).
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Export a point-in-time snapshot as of this timestamp (`?at=<rfc3339>`, `#1653`).
+    #[serde(default)]
+    pub at: Option<String>,
 }
 
-/// POST /api/snapshot/export — export a .sgsnap snapshot
+/// POST /api/snapshot/export — export a full, incremental, or point-in-time `.sgsnap` snapshot
 ///
 /// Agent memory is left out unless `?include_agent_memory=true` (#2242); the
 /// loss header and the file's own `dropped` list say how much was left out.
@@ -4199,6 +4211,38 @@ pub async fn export_snapshot_handler(
                 .into_response()
         }
     };
+
+    let mode_incremental = match params.mode.as_deref() {
+        None => false,
+        Some(m) if m.eq_ignore_ascii_case("full") => false,
+        Some(m) if m.eq_ignore_ascii_case("incremental") => true,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("invalid export mode {other:?}; expected 'full' or 'incremental'")
+                })),
+            )
+                .into_response()
+        }
+    };
+    let want_incremental =
+        params.incremental.unwrap_or(false) || mode_incremental || params.since.is_some();
+
+    if want_incremental && params.at.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "incremental parameters (`incremental`, `mode=incremental`, `since`) cannot be combined with point-in-time `at`"
+            })),
+        )
+            .into_response();
+    }
+
+    if want_incremental {
+        return run_incremental_export(&state, params.since.as_deref()).await;
+    }
+
     let opts = crate::snapshot::WriteOptions {
         version: params.version.unwrap_or(crate::snapshot::format::SNAPSHOT_VERSION),
         include_agent_memory: params.include_agent_memory,
@@ -4221,6 +4265,39 @@ pub async fn export_snapshot_handler(
         )
             .into_response();
     }
+
+    if let Some(ref at_raw) = params.at {
+        let at_ms = match crate::snapshot::backup::parse_timestamp_ms(at_raw) {
+            Ok(ms) => ms,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid `at` timestamp: {e}") })),
+                )
+                    .into_response()
+            }
+        };
+        let store_guard = crate::store_lock::read(&state.store).await;
+        let mut buf = Vec::new();
+        match crate::snapshot::backup::export_at_timestamp_with_key(
+            &store_guard,
+            at_ms,
+            &opts,
+            &mut buf,
+            state.snapshot_key.as_deref(),
+        ) {
+            Ok(stats) => return snapshot_octet_response(&state, &stats.dropped, buf),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
     let store_guard = crate::store_lock::read(&state.store).await;
 
     let mut buf = Vec::new();
@@ -4229,42 +4306,254 @@ pub async fn export_snapshot_handler(
     // be indistinguishable from one they can.
     let exported = match &state.snapshot_key {
         None => crate::snapshot::export_tenant_with_options(&store_guard, &mut buf, &opts),
-        Some(k) => crate::snapshot::export_tenant_encrypted_with_options(&store_guard, &mut buf, k, &opts),
+        Some(k) => {
+            crate::snapshot::export_tenant_encrypted_with_options(&store_guard, &mut buf, k, &opts)
+        }
     };
     match exported {
         Ok(stats) => {
-            // The loss report rides on a header as well as inside the file
-            // (INT-06). The body is the snapshot, so there is nowhere else to
-            // put it for a client that is streaming the download to disk and
-            // will not parse the gzip to find out what it did not get.
-            let losses = serde_json::to_string(&stats.dropped).unwrap_or_else(|_| "[]".to_string());
-            (
-                axum::http::StatusCode::OK,
-                [
-                    (
-                        axum::http::header::CONTENT_TYPE,
-                        "application/octet-stream".to_string(),
-                    ),
-                    (
-                        axum::http::header::CONTENT_DISPOSITION,
-                        if state.snapshot_key.is_some() {
-                            "attachment; filename=\"snapshot.sgsnap.enc\"".to_string()
-                        } else {
-                            "attachment; filename=\"snapshot.sgsnap\"".to_string()
-                        },
-                    ),
-                    (
-                        axum::http::HeaderName::from_static("x-samyama-export-dropped"),
-                        losses,
-                    ),
-                ],
-                buf,
-            )
-                .into_response()
+            let _ = store_guard.mark_backup_point(now_ms);
+            snapshot_octet_response(&state, &stats.dropped, buf)
         }
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn snapshot_octet_response(
+    state: &AppState,
+    dropped: &[crate::snapshot::format::Dropped],
+    buf: Vec<u8>,
+) -> axum::response::Response {
+    let losses = serde_json::to_string(dropped).unwrap_or_else(|_| "[]".to_string());
+    (
+        axum::http::StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                if state.snapshot_key.is_some() {
+                    "attachment; filename=\"snapshot.sgsnap.enc\"".to_string()
+                } else {
+                    "attachment; filename=\"snapshot.sgsnap\"".to_string()
+                },
+            ),
+            (
+                axum::http::HeaderName::from_static("x-samyama-export-dropped"),
+                losses,
+            ),
+        ],
+        buf,
+    )
+        .into_response()
+}
+
+/// Query parameters for `POST /api/snapshot/incremental` and `POST /api/backup/incremental`.
+#[derive(Debug, Default, Deserialize)]
+pub struct IncrementalExportParams {
+    #[serde(default)]
+    pub since: Option<String>,
+}
+
+/// `POST /api/snapshot/incremental` and `POST /api/backup/incremental` (`REL-05`, `#1653`).
+pub async fn export_incremental_snapshot_handler(
+    State(state): State<AppState>,
+    params: Result<Query<IncrementalExportParams>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    let params = match params {
+        Ok(Query(p)) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid incremental parameters: {}", e.body_text()) })),
+            )
+                .into_response()
+        }
+    };
+    run_incremental_export(&state, params.since.as_deref()).await
+}
+
+async fn run_incremental_export(
+    state: &AppState,
+    since_param: Option<&str>,
+) -> axum::response::Response {
+    let explicit_since_ms = match since_param {
+        Some(raw) => match crate::snapshot::backup::parse_timestamp_ms(raw) {
+            Ok(ms) => Some(ms),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid `since` timestamp: {e}") })),
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+
+    let store_guard = crate::store_lock::read(&state.store).await;
+    let (delta, since_ms) = match explicit_since_ms {
+        Some(ms) => match store_guard.incremental_delta_since_timestamp(ms) {
+            Ok(d) => (d, ms),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response()
+            }
+        },
+        None => match store_guard.incremental_delta_since_last_backup() {
+            Ok(pair) => pair,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e })),
+                )
+                    .into_response()
+            }
+        },
+    };
+
+    let mut buf = Vec::new();
+    match crate::snapshot::backup::export_incremental_with_key(
+        &store_guard,
+        &delta,
+        since_ms,
+        &mut buf,
+        state.snapshot_key.as_deref(),
+    ) {
+        Ok(stats) => snapshot_octet_response(state, &stats.dropped, buf),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/pitr` — inspect Point-in-Time Restore retention & commit timeline (`REL-05`, `#1653`).
+pub async fn get_pitr_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let store_guard = crate::store_lock::read(&state.store).await;
+    let st = store_guard.pitr_status();
+    Json(json!({
+        "enabled": st.enabled,
+        "retention_secs": st.retention_secs,
+        "commit_points": st.commit_points,
+        "oldest_timestamp": st.oldest_timestamp_ms.map(crate::snapshot::backup::format_timestamp_ms),
+        "latest_timestamp": st.latest_timestamp_ms.map(crate::snapshot::backup::format_timestamp_ms),
+        "last_backup_timestamp": st.last_backup_timestamp_ms.map(crate::snapshot::backup::format_timestamp_ms),
+        "last_backup_version": st.last_backup_version,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PitrRestoreQuery {
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PitrRestoreBody {
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
+/// `POST /api/snapshot/restore`, `POST /api/pitr`, `POST /api/restore` — restore the live
+/// graph to a chosen second (`?to=<rfc3339>` or JSON `{"to": "<rfc3339>"}`, `REL-05`, `#1653`).
+pub async fn post_pitr_restore_handler(
+    State(state): State<AppState>,
+    query: Result<Query<PitrRestoreQuery>, axum::extract::rejection::QueryRejection>,
+    body_bytes: axum::body::Bytes,
+) -> axum::response::Response {
+    let q = match query {
+        Ok(Query(q)) => q,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid restore parameters: {}", e.body_text()) })),
+            )
+                .into_response()
+        }
+    };
+    if let Some(refusal) = state.writes_refused() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": refusal })),
+        )
+            .into_response();
+    }
+
+    let body_ts = if body_bytes.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<PitrRestoreBody>(&body_bytes) {
+            Ok(b) => b.to.or(b.timestamp),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid JSON body: {e}") })),
+                )
+                    .into_response()
+            }
+        }
+    };
+
+    let Some(target_raw) = q.to.or(q.at).or(body_ts) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "missing target timestamp: pass `?to=<RFC3339>` or JSON `{\"to\": \"2026-01-02T15:04:05Z\"}`"
+            })),
+        )
+            .into_response();
+    };
+
+    let target_ms = match crate::snapshot::backup::parse_timestamp_ms(&target_raw) {
+        Ok(ms) => ms,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid target timestamp: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let outcome = state
+        .mutate("default", move |store| {
+            let stats = store.pitr_restore_to_timestamp(target_ms)?;
+            Ok::<_, String>((stats, store.node_count(), store.edge_count()))
+        })
+        .await;
+
+    match outcome {
+        Ok((stats, nodes, edges)) => Json(json!({
+            "status": "ok",
+            "restored_to": crate::snapshot::backup::format_timestamp_ms(target_ms),
+            "node_count": nodes,
+            "edge_count": edges,
+            "nodes_removed": stats.nodes_removed,
+            "nodes_restored": stats.nodes_restored,
+            "edges_removed": stats.edges_removed,
+            "edges_restored": stats.edges_restored,
+            "properties_reverted": stats.properties_reverted,
+            "labels_reverted": stats.labels_reverted,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e })),
         )
             .into_response(),
     }

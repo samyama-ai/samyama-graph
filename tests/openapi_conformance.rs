@@ -273,6 +273,29 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             // #2242: a full backup, and a value that is not a boolean.
             bare("with agent memory", "/api/snapshot/export?include_agent_memory=true"),
             bare("a flag that is not a boolean", "/api/snapshot/export?include_agent_memory=yes"),
+            bare("incremental export", "/api/snapshot/export?incremental=true"),
+            bare("point-in-time export", "/api/snapshot/export?at=2000-01-01T00:00:00Z"),
+        ],
+        ("POST", "/api/snapshot/incremental") => vec![
+            bare("incremental", "/api/snapshot/incremental"),
+            bare("bad since", "/api/snapshot/incremental?since=not-a-timestamp"),
+        ],
+        ("POST", "/api/backup/incremental") => vec![
+            bare("incremental alias", "/api/backup/incremental"),
+        ],
+        ("POST", "/api/snapshot/restore") => vec![
+            bare("missing to", "/api/snapshot/restore"),
+            bare("restore to epoch", "/api/snapshot/restore?to=2000-01-01T00:00:00Z"),
+        ],
+        ("GET", "/api/pitr") => vec![bare("pitr status", "/api/pitr")],
+        ("POST", "/api/pitr") => vec![
+            bare("missing target", "/api/pitr"),
+            json("restore body", "/api/pitr", r#"{"to": "2000-01-01T00:00:00Z"}"#),
+            json("broken JSON", "/api/pitr", BROKEN),
+        ],
+        ("POST", "/api/restore") => vec![
+            bare("missing target", "/api/restore"),
+            bare("restore alias", "/api/restore?to=2000-01-01T00:00:00Z"),
         ],
         ("POST", "/api/snapshot/import") => vec![raw(
             "not multipart",

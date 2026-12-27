@@ -62,6 +62,9 @@ pub struct RespServer {
 impl RespServer {
     /// Create a new RESP server (in-memory only, no persistence)
     pub fn new(config: ServerConfig, store: Arc<RwLock<GraphStore>>) -> Self {
+        if let Ok(mut g) = store.try_write() {
+            g.enable_pitr_default();
+        }
         let handler = Arc::new(CommandHandler::new(None));
         Self {
             config,
@@ -82,6 +85,9 @@ impl RespServer {
         store: Arc<RwLock<GraphStore>>,
         persistence: Arc<PersistenceManager>,
     ) -> Self {
+        if let Ok(mut g) = store.try_write() {
+            g.enable_pitr_default();
+        }
         let handler = Arc::new(CommandHandler::new(Some(Arc::clone(&persistence))));
         Self {
             config,
@@ -103,6 +109,9 @@ impl RespServer {
         persistence: Option<Arc<PersistenceManager>>,
         tenants: Arc<crate::persistence::TenantManager>,
     ) -> Self {
+        if let Ok(mut g) = store.try_write() {
+            g.enable_pitr_default();
+        }
         let handler = Arc::new(CommandHandler::new_with_tenants(
             persistence.as_ref().map(Arc::clone),
             tenants,

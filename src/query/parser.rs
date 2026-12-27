@@ -949,7 +949,178 @@ pub(crate) fn parse_query_unvalidated(input: &str) -> ParseResult<Query> {
     parse_query_checked(input, false)
 }
 
+/// Rewrite `RESTORE DATABASE TO TIMESTAMP '<ts>'` (`REL-05`, `#1653`) into
+/// `CALL db.restoreToPointInTime('<ts>')`.
+fn rewrite_restore_database_ddl(input: &str) -> ParseResult<Option<String>> {
+    let trimmed = input.trim().trim_end_matches(';').trim();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() >= 5
+        && tokens[0].eq_ignore_ascii_case("RESTORE")
+        && tokens[1].eq_ignore_ascii_case("DATABASE")
+        && tokens[2].eq_ignore_ascii_case("TO")
+        && tokens[3].eq_ignore_ascii_case("TIMESTAMP")
+    {
+        // Locate the argument substring right after `TIMESTAMP`.
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find("timestamp") {
+            let arg = trimmed[pos + "timestamp".len()..].trim();
+            if arg.len() >= 2
+                && ((arg.starts_with('\'') && arg.ends_with('\''))
+                    || (arg.starts_with('"') && arg.ends_with('"')))
+            {
+                let ts = unescape_string_literal(arg)?;
+                crate::snapshot::backup::parse_timestamp_ms(&ts).map_err(|e| ParseError::Coded {
+                    code: crate::query::error_code::INVALID_LITERAL,
+                    message: format!("RESTORE DATABASE TO TIMESTAMP: {e}"),
+                })?;
+                return Ok(Some(format!("CALL db.restoreToPointInTime({arg})")));
+            }
+        }
+        return Err(ParseError::Coded {
+            code: crate::query::error_code::SYNTAX,
+            message: "RESTORE DATABASE TO TIMESTAMP expects a quoted RFC 3339 timestamp string, e.g. `RESTORE DATABASE TO TIMESTAMP '2026-01-02T15:04:05Z'`".to_string(),
+        });
+    }
+    Ok(None)
+}
+
+/// Extract an unquoted `AS OF SYSTEM TIME '<ts>'` modifier from `input`, returning
+/// `(Some(stripped_query), Some(timestamp_string))` when present (`REL-05`, `#1653`).
+fn extract_as_of_system_time(input: &str) -> ParseResult<(Option<String>, Option<String>)> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut found_span: Option<(usize, usize, String)> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Word boundary check before `AS`
+        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_word && bytes[i..].len() >= 18 && input.is_char_boundary(i) {
+            let rest = &input[i..];
+            if let Some((consumed, lit)) = match_as_of_system_time_prefix(rest)? {
+                found_span = Some((i, i + consumed, lit));
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let Some((start, end, ts)) = found_span else {
+        return Ok((None, None));
+    };
+    crate::snapshot::backup::parse_timestamp_ms(&ts).map_err(|e| ParseError::Coded {
+        code: crate::query::error_code::INVALID_LITERAL,
+        message: format!("AS OF SYSTEM TIME: {e}"),
+    })?;
+    let mut stripped = String::with_capacity(input.len());
+    stripped.push_str(&input[..start]);
+    stripped.push(' ');
+    stripped.push_str(&input[end..]);
+    Ok((Some(stripped), Some(ts)))
+}
+
+fn match_as_of_system_time_prefix(s: &str) -> ParseResult<Option<(usize, String)>> {
+    let kw = ["AS", "OF", "SYSTEM", "TIME"];
+    let mut cursor = 0usize;
+    for expected in kw {
+        let sub = &s[cursor..];
+        let trimmed = sub.trim_start();
+        let ws = sub.len() - trimmed.len();
+        if cursor > 0 && ws == 0 {
+            return Ok(None);
+        }
+        cursor += ws;
+        let sub = &s[cursor..];
+        if sub.len() < expected.len() || !sub.is_char_boundary(expected.len()) {
+            return Ok(None);
+        }
+        if !sub[..expected.len()].eq_ignore_ascii_case(expected) {
+            return Ok(None);
+        }
+        let after = &sub[expected.len()..];
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            return Ok(None);
+        }
+        cursor += expected.len();
+    }
+    let sub = &s[cursor..];
+    let trimmed = sub.trim_start();
+    cursor += sub.len() - trimmed.len();
+    let sub = &s[cursor..];
+    let Some(&quote) = sub.as_bytes().first().filter(|&&b| b == b'\'' || b == b'"') else {
+        return Err(ParseError::Coded {
+            code: crate::query::error_code::SYNTAX,
+            message: "AS OF SYSTEM TIME expects a quoted timestamp string, e.g. `AS OF SYSTEM TIME '2026-01-02T15:04:05Z'`".to_string(),
+        });
+    };
+    let mut end = 1usize;
+    let sb = sub.as_bytes();
+    while end < sb.len() {
+        if sb[end] == b'\\' {
+            end += 2;
+            continue;
+        }
+        if sb[end] == quote {
+            let lit_raw = &sub[..=end];
+            let ts = unescape_string_literal(lit_raw)?;
+            return Ok(Some((cursor + end + 1, ts)));
+        }
+        end += 1;
+    }
+    Err(ParseError::Coded {
+        code: crate::query::error_code::SYNTAX,
+        message: "unterminated timestamp string literal after AS OF SYSTEM TIME".to_string(),
+    })
+}
+
+fn attach_as_of_system_time(query: &mut Query, as_of_ts: Option<String>) -> ParseResult<()> {
+    if let Some(ts) = as_of_ts {
+        if query.is_write() {
+            return Err(ParseError::Coded {
+                code: crate::query::error_code::SYNTAX,
+                message: "AS OF SYSTEM TIME is read-only and cannot be combined with write clauses"
+                    .to_string(),
+            });
+        }
+        query.as_of_system_time = Some(ts);
+    }
+    Ok(())
+}
+
 fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
+    if let Some(rewritten) = rewrite_restore_database_ddl(input)? {
+        return parse_query_checked(&rewritten, validate);
+    }
+    let (rewritten_input, as_of_ts) = extract_as_of_system_time(input)?;
+    let input = rewritten_input.as_deref().unwrap_or(input);
+
     // Before any recursion, including pest's own. See `MAX_NESTING_DEPTH`.
     let scan = scan_brackets(input);
     let depth = scan.max_depth;
@@ -1007,7 +1178,10 @@ fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
         // construct, whereas the general rule fails at the first clause it
         // cannot start.
         Err(original) => match parse_clause_pipeline(input) {
-            Ok(query) => return Ok(query),
+            Ok(mut query) => {
+                attach_as_of_system_time(&mut query, as_of_ts)?;
+                return Ok(query);
+            }
             // A semantic error means the general rule *did* recognise the
             // clause order and then refused to lower one of the clauses. That
             // names the actual obstacle, so it wins; a plain parse failure
@@ -1092,6 +1266,7 @@ fn parse_query_checked(input: &str, validate: bool) -> ParseResult<Query> {
         crate::query::validate::validate(&query)
             .map_err(|e| ParseError::Coded { code: e.code(), message: e.to_string() })?;
     }
+    attach_as_of_system_time(&mut query, as_of_ts)?;
 
     Ok(query)
 }

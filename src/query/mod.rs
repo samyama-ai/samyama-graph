@@ -599,6 +599,63 @@ impl QueryEngine {
         let _in_flight = crate::query::metrics::in_flight();
         let parse_started = std::time::Instant::now();
         let mut query = self.parse_to_run(query_str)?;
+        if let Some(ref ts_raw) = query.as_of_system_time {
+            let ts_ms = crate::snapshot::backup::parse_timestamp_ms(ts_raw).map_err(|e| {
+                self.log_if_slow(query_str, parse_started.elapsed(), 0, false, false);
+                with_span(
+                    Box::new(executor::ExecutionError::bad_argument(format!(
+                        "AS OF SYSTEM TIME: {e}"
+                    ))),
+                    query_str,
+                )
+            })?;
+            let pit_store = store.snapshot_store_at_timestamp(ts_ms).map_err(|e| {
+                self.log_if_slow(query_str, parse_started.elapsed(), 0, false, false);
+                with_span(Box::new(executor::ExecutionError::RuntimeError(e)), query_str)
+            })?;
+            let mut plain = (*query).clone();
+            plain.as_of_system_time = None;
+            if dialect != crate::query::ast::Dialect::Cypher {
+                crate::query::dialect::apply(&mut plain, dialect).map_err(|e| {
+                    self.log_if_slow(query_str, parse_started.elapsed(), 0, false, false);
+                    with_span(
+                        Box::new(crate::query::ParseError::Coded {
+                            code: e.code(),
+                            message: e.to_string(),
+                        }),
+                        query_str,
+                    )
+                })?;
+            }
+            let mut executor = if let Some(scope) = subgraph {
+                QueryExecutor::with_planner(
+                    &pit_store,
+                    executor::planner::QueryPlanner::new().with_subgraph(Arc::clone(scope)),
+                )
+            } else {
+                QueryExecutor::new(&pit_store)
+            };
+            if let Some(deadline) = self.deadline(time_limit) {
+                executor = executor.with_deadline(deadline);
+            }
+            let started = std::time::Instant::now();
+            let outcome = tracing::debug_span!("samyama.query.execute").in_scope(|| {
+                executor
+                    .with_row_budget(self.row_budget)
+                    .with_plan_hash(self.plan_hash)
+                    .with_step_trace(traced)
+                    .with_params(params.clone())
+                    .execute(&plain)
+            });
+            self.log_if_slow(
+                query_str,
+                started.elapsed(),
+                outcome.as_ref().map(|b| b.records.len()).unwrap_or(0),
+                outcome.is_ok(),
+                false,
+            );
+            return outcome.map_err(|e| with_span(Box::new(e), query_str));
+        }
         // Only a non-Cypher dialect rewrites the AST, so only that pays for a
         // private copy; the shared one is never modified.
         if dialect != crate::query::ast::Dialect::Cypher {

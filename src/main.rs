@@ -97,6 +97,9 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
+        Some("backup") => std::process::exit(cmd_backup(&argv)),
+        Some("restore") => std::process::exit(cmd_restore(&argv)),
+        Some("pitr") => std::process::exit(cmd_pitr(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
         _ => {}
     }
@@ -3347,4 +3350,366 @@ fn explain_refusal(reason: &str) {
 fn refuse_to_start(reason: &str) -> ! {
     explain_refusal(reason);
     std::process::exit(3)
+}
+
+// ── CLI Backup, Restore & Point-in-Time Restore (`REL-05`, `#1653`) ──────────
+
+/// `samyama backup --data-path <dir> [--output <file.sgsnap>] [--incremental] [--since <rfc3339>]`
+fn cmd_backup(argv: &[String]) -> i32 {
+    let mut data_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut incremental = false;
+    let mut since: Option<String> = None;
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--data-path" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama backup: --data-path requires a directory path");
+                    return 2;
+                };
+                data_path = Some(v.clone());
+                i += 2;
+            }
+            "--output" | "-o" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama backup: --output requires a file path");
+                    return 2;
+                };
+                output_path = Some(v.clone());
+                i += 2;
+            }
+            "--incremental" => {
+                incremental = true;
+                i += 1;
+            }
+            "--since" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama backup: --since requires an RFC 3339 timestamp");
+                    return 2;
+                };
+                since = Some(v.clone());
+                incremental = true;
+                i += 2;
+            }
+            "--port" | "--http-port" | "--host" => {
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: samyama backup --data-path <dir> [--output <file.sgsnap>] [--incremental] [--since <rfc3339>]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("samyama backup: unknown argument {other:?}");
+                return 2;
+            }
+        }
+    }
+    let Some(dir_raw) = data_path else {
+        eprintln!("samyama backup: --data-path <dir> is required");
+        return 2;
+    };
+    let dir = std::path::PathBuf::from(&dir_raw);
+    let out_file = output_path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            if incremental {
+                dir.join("backup-incremental.sgsnap")
+            } else {
+                dir.join("backup.sgsnap")
+            }
+        });
+
+    let pm = match samyama::PersistenceManager::new(&dir) {
+        Ok(pm) => pm,
+        Err(e) => {
+            eprintln!("samyama backup: failed to open {}: {e}", dir.display());
+            return 3;
+        }
+    };
+    let mut store = GraphStore::new();
+    if let Err(e) = pm.recover_into("default", &mut store) {
+        eprintln!("samyama backup: recovery failed: {e}");
+        return 3;
+    }
+    drop(pm);
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let stats = if incremental {
+        let since_ms = match &since {
+            Some(raw) => match samyama::snapshot::backup::parse_timestamp_ms(raw) {
+                Ok(ms) => ms,
+                Err(e) => {
+                    eprintln!("samyama backup: {e}");
+                    return 2;
+                }
+            },
+            None => samyama::snapshot::backup::read_last_backup_meta(&dir)
+                .map(|m| m.timestamp_ms)
+                .unwrap_or(0),
+        };
+        let commits = samyama::snapshot::backup::read_durable_pitr_commits(&dir);
+        let delta =
+            samyama::snapshot::backup::incremental_delta_from_journal(&store, &commits, since_ms);
+        let f = match File::create(&out_file) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("samyama backup: cannot create {}: {e}", out_file.display());
+                return 1;
+            }
+        };
+        match samyama::snapshot::backup::export_incremental_with_key(
+            &store, &delta, since_ms, f, None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("samyama backup: incremental export failed: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match samyama::snapshot::write_file(
+            &store,
+            &out_file,
+            &samyama::snapshot::WriteOptions::default(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("samyama backup: full export failed: {e}");
+                return 1;
+            }
+        }
+    };
+
+    let meta = samyama::snapshot::backup::LastBackupMeta {
+        timestamp_ms: now_ms,
+        timestamp: samyama::snapshot::backup::format_timestamp_ms(now_ms),
+        path: out_file.display().to_string(),
+        incremental,
+        node_count: stats.node_count,
+        edge_count: stats.edge_count,
+    };
+    let _ = samyama::snapshot::backup::write_last_backup_meta(&dir, &meta);
+    println!(
+        "Backed up {} ({} nodes, {} edges) to {}",
+        if incremental { "incremental" } else { "full" },
+        stats.node_count,
+        stats.edge_count,
+        out_file.display()
+    );
+    0
+}
+
+/// `samyama restore --data-path <dir> --input <base.sgsnap> [--incremental <delta.sgsnap>...]`
+fn cmd_restore(argv: &[String]) -> i32 {
+    let mut data_path: Option<String> = None;
+    let mut inputs: Vec<String> = Vec::new();
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--data-path" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama restore: --data-path requires a directory path");
+                    return 2;
+                };
+                data_path = Some(v.clone());
+                i += 2;
+            }
+            "--input" | "--from" | "--incremental" | "-i" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama restore: {} requires a snapshot file path", argv[i]);
+                    return 2;
+                };
+                inputs.push(v.clone());
+                i += 2;
+            }
+            "--port" | "--http-port" | "--host" => {
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: samyama restore --data-path <dir> --input <base.sgsnap> [--incremental <delta.sgsnap>...]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("samyama restore: unknown argument {other:?}");
+                return 2;
+            }
+        }
+    }
+    let Some(dir_raw) = data_path else {
+        eprintln!("samyama restore: --data-path <dir> is required");
+        return 2;
+    };
+    let dir = std::path::PathBuf::from(&dir_raw);
+    if inputs.is_empty() {
+        let default_snap = dir.join("backup.sgsnap");
+        if default_snap.is_file() {
+            inputs.push(default_snap.display().to_string());
+        } else {
+            eprintln!(
+                "samyama restore: --input <snapshot.sgsnap> is required (no backup.sgsnap in {})",
+                dir.display()
+            );
+            return 2;
+        }
+    }
+
+    let pm = match samyama::PersistenceManager::new(&dir) {
+        Ok(pm) => pm,
+        Err(e) => {
+            eprintln!("samyama restore: failed to open {}: {e}", dir.display());
+            return 3;
+        }
+    };
+    pm.tenants()
+        .create_tenant("default".into(), "Default".into(), None)
+        .ok();
+    let mut store = GraphStore::new();
+    let _ = pm.recover_into("default", &mut store);
+    store.enable_write_log();
+
+    for snap_path in &inputs {
+        let f = match File::open(snap_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("samyama restore: cannot open {snap_path}: {e}");
+                return 1;
+            }
+        };
+        if let Err(e) = samyama::snapshot::import_tenant(&mut store, f) {
+            eprintln!("samyama restore: import of {snap_path} failed: {e}");
+            return 1;
+        }
+    }
+    let mutations = store.take_write_log();
+    if let Err(e) = pm.apply_mutations("default", &store, &mutations) {
+        eprintln!("samyama restore: failed to persist restored graph: {e}");
+        return 1;
+    }
+    let _ = pm.flush();
+    println!(
+        "Restored {} snapshot file(s) into {} ({} nodes, {} edges)",
+        inputs.len(),
+        dir.display(),
+        store.node_count(),
+        store.edge_count()
+    );
+    0
+}
+
+/// `samyama pitr --data-path <dir> --to <rfc3339> [--output <file.sgsnap>]`
+fn cmd_pitr(argv: &[String]) -> i32 {
+    let mut data_path: Option<String> = None;
+    let mut target_to: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--data-path" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama pitr: --data-path requires a directory path");
+                    return 2;
+                };
+                data_path = Some(v.clone());
+                i += 2;
+            }
+            "--to" | "--at" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama pitr: {} requires an RFC 3339 timestamp", argv[i]);
+                    return 2;
+                };
+                target_to = Some(v.clone());
+                i += 2;
+            }
+            "--output" | "-o" => {
+                let Some(v) = argv.get(i + 1) else {
+                    eprintln!("samyama pitr: --output requires a file path");
+                    return 2;
+                };
+                output_path = Some(v.clone());
+                i += 2;
+            }
+            "--port" | "--http-port" | "--host" => {
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "usage: samyama pitr --data-path <dir> --to <rfc3339> [--output <file.sgsnap>]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("samyama pitr: unknown argument {other:?}");
+                return 2;
+            }
+        }
+    }
+    let Some(dir_raw) = data_path else {
+        eprintln!("samyama pitr: --data-path <dir> is required");
+        return 2;
+    };
+    let Some(to_raw) = target_to else {
+        eprintln!("samyama pitr: --to <RFC3339 timestamp> is required");
+        return 2;
+    };
+    let target_ms = match samyama::snapshot::backup::parse_timestamp_ms(&to_raw) {
+        Ok(ms) => ms,
+        Err(e) => {
+            eprintln!("samyama pitr: {e}");
+            return 2;
+        }
+    };
+    let dir = std::path::PathBuf::from(&dir_raw);
+    let pm = match samyama::PersistenceManager::new(&dir) {
+        Ok(pm) => pm,
+        Err(e) => {
+            eprintln!("samyama pitr: failed to open {}: {e}", dir.display());
+            return 3;
+        }
+    };
+    let mut store = GraphStore::new();
+    if let Err(e) = pm.recover_into("default", &mut store) {
+        eprintln!("samyama pitr: recovery failed: {e}");
+        return 3;
+    }
+    let commits = samyama::snapshot::backup::read_durable_pitr_commits(&dir);
+    store.enable_write_log();
+    samyama::snapshot::backup::rewind_store_from_journal(&mut store, &commits, target_ms);
+
+    if let Some(out) = output_path {
+        if let Err(e) = samyama::snapshot::write_file(
+            &store,
+            std::path::Path::new(&out),
+            &samyama::snapshot::WriteOptions::default(),
+        ) {
+            eprintln!("samyama pitr: failed to write {out}: {e}");
+            return 1;
+        }
+        println!(
+            "Exported PITR snapshot as of {} ({} nodes, {} edges) to {out}",
+            samyama::snapshot::backup::format_timestamp_ms(target_ms),
+            store.node_count(),
+            store.edge_count()
+        );
+        return 0;
+    }
+
+    let mutations = store.take_write_log();
+    if let Err(e) = pm.apply_mutations("default", &store, &mutations) {
+        eprintln!("samyama pitr: failed to persist PITR state: {e}");
+        return 1;
+    }
+    let _ = pm.flush();
+    println!(
+        "Restored {} to {} ({} nodes, {} edges)",
+        dir.display(),
+        samyama::snapshot::backup::format_timestamp_ms(target_ms),
+        store.node_count(),
+        store.edge_count()
+    );
+    0
 }

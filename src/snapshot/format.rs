@@ -77,6 +77,26 @@ pub struct SnapshotHeader {
     /// Additive: a header without it serializes exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icons: Option<crate::snapshot::icons::IconStyle>,
+    /// True when this `.sgsnap` is an incremental delta (`REL-05`, `#1653`).
+    /// Omitted on full backups so full snapshot headers serialize byte-for-byte unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incremental: bool,
+    /// RFC 3339 lower-bound timestamp of an incremental backup (`REL-05`, `#1653`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// RFC 3339 historical timestamp when exported via point-in-time (`?at=`, `#1653`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// Deleted node tombstones carried in an incremental `.sgsnap` (`#1653`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deleted_node_count: u64,
+    /// Deleted edge tombstones carried in an incremental `.sgsnap` (`#1653`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deleted_edge_count: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Where a snapshot's sidecar -- its query catalog (#1154) or its materialized
@@ -117,7 +137,7 @@ pub struct QueriesRef {
 pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// A node record in the snapshot
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotNode {
     pub t: String,                // Always "n"
     pub id: u64,                  // Original NodeId
@@ -146,7 +166,7 @@ fn is_zero(v: &i64) -> bool {
 }
 
 /// An edge record in the snapshot
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotEdge {
     pub t: String,                // Always "e"
     pub id: u64,                  // Original EdgeId
@@ -155,6 +175,20 @@ pub struct SnapshotEdge {
     #[serde(rename = "type")]
     pub edge_type: String,
     pub props: HashMap<String, serde_json::Value>,
+}
+
+/// Tombstone record for a deleted node in an incremental `.sgsnap` (`#1653`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotDeletedNode {
+    pub t: String, // Always "dn"
+    pub id: u64,
+}
+
+/// Tombstone record for a deleted edge in an incremental `.sgsnap` (`#1653`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotDeletedEdge {
+    pub t: String, // Always "de"
+    pub id: u64,
 }
 
 /// Stats returned from export
