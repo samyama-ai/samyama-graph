@@ -1078,6 +1078,7 @@ impl Default for QueryPlanner {
 // re-exported, so every item keeps its `planner::` path; the rest are
 // `impl QueryPlanner` blocks.
 mod aggregate;
+mod isolation;
 mod anchor;
 mod call;
 mod clauses;

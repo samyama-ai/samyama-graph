@@ -137,6 +137,9 @@ impl QueryPlanner {
                     continue;
                 }
             }
+            if clause.is_write() {
+                operator = Self::isolate_reads_from_clause(operator, clause, query);
+            }
             match clause {
                 Clause::Create(cc) => {
                     // Scope as it stands *before* this CREATE decides what to
@@ -197,8 +200,62 @@ impl QueryPlanner {
                     }
                     let mut shared: Vec<String> = bound.intersection(&clause_vars).cloned().collect();
                     shared.sort();
-                    if shared.is_empty() && !mc.optional {
-                        if let Some(Clause::Where(next_where)) = clauses.get(split + rel_idx + 1) {
+                    let next_where = match clauses.get(split + rel_idx + 1) {
+                        Some(Clause::Where(w)) => Some(w),
+                        _ => None,
+                    };
+                    if mc.optional {
+                        // The WHERE written after an OPTIONAL MATCH is part of
+                        // it: a row it rejects keeps its left side and gets
+                        // nulls. As the filter `Clause::Where` builds, above
+                        // the join, it deleted that row. A conjunct on the
+                        // clause's own variables narrows the scan; any other is
+                        // a join condition (#667, #1231). And a clause sharing
+                        // no variable is still an outer join, not a product,
+                        // which an empty right side empties (#954).
+                        let earlier: HashSet<&String> = bound.iter().collect();
+                        let (inside, condition): (Vec<_>, Vec<_>) = next_where
+                            .map(|w| flatten_and_predicates(&w.predicate))
+                            .unwrap_or_default()
+                            .into_iter()
+                            .partition(|p| {
+                                let mut vars = HashSet::new();
+                                Self::collect_expression_variables(p, &mut vars);
+                                Self::inside_optional(&vars, &clause_vars, &earlier)
+                            });
+                        let all_of = |preds: Vec<Expression>| {
+                            preds.into_iter().reduce(|l, r| Expression::Binary {
+                                left: Box::new(l),
+                                op: BinaryOp::And,
+                                right: Box::new(r),
+                            })
+                        };
+                        let own = all_of(inside).map(|predicate| WhereClause { predicate });
+                        let match_op = self.dispatch_plan_match(mc, own.as_ref(), store)?;
+                        let right_only: Vec<String> =
+                            clause_vars.difference(&bound).cloned().collect();
+                        let mut join =
+                            LeftOuterJoinOperator::new(operator, match_op, shared, right_only);
+                        if let Some(predicate) = all_of(condition) {
+                            join = join.with_join_predicate(predicate);
+                        }
+                        operator = Box::new(join);
+                        skip_next_where = next_where.is_some();
+                        bound.extend(clause_vars);
+                        continue;
+                    }
+                    if shared.is_empty() {
+                        if let Some(next_where) = next_where {
+                            // A probe per row must see every write before this
+                            // MATCH, not only those for the rows so far. The
+                            // product it replaces drained them; so does this.
+                            if clauses[..split + rel_idx].iter().any(Clause::is_write) {
+                                operator = Box::new(
+                                    crate::query::executor::operator::EagerOperator::new(
+                                        operator, 0, None,
+                                    ),
+                                );
+                            }
                             let mut cross_preds = flatten_and_predicates(&next_where.predicate);
                             match Self::try_correlated_index_lookup(
                                 operator,
@@ -232,11 +289,6 @@ impl QueryPlanner {
                     let match_op = self.dispatch_plan_match(mc, None, store)?;
                     operator = if shared.is_empty() {
                         Box::new(CartesianProductOperator::new(operator, match_op)) as OperatorBox
-                    } else if mc.optional {
-                        let right_only: Vec<String> =
-                            clause_vars.difference(&bound).cloned().collect();
-                        Box::new(LeftOuterJoinOperator::new(operator, match_op, shared, right_only))
-                            as OperatorBox
                     } else {
                         Box::new(JoinOperator::new(operator, match_op, shared)) as OperatorBox
                     };

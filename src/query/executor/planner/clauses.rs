@@ -1818,6 +1818,9 @@ impl QueryPlanner {
         // Determine output columns
         let mut output_columns = Vec::new();
 
+        // The clauses below write; none of it may be seen by the reads above.
+        operator = Self::isolate_reads_from_writes(operator, query);
+
         // Check if this is a MATCH...CREATE query (create edges between matched nodes)
         let is_write = if let Some(create_clause) = &query.create_clause {
             // Variables the MATCH already bound. Anything else in the CREATE pattern is a

@@ -1213,6 +1213,15 @@ impl ExpandOperator {
 }
 
 impl PhysicalOperator for ExpandOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        let compared = self.target_comparisons.iter().map(|c| c.property.as_str());
+        Some(LiveRead::Edges {
+            types: &self.edge_types,
+            labels: &self.target_labels,
+            properties: self.target_props.iter().map(|(k, _)| k.as_str()).chain(compared).collect(),
+        })
+    }
+
     fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
         scoped_edge_types(&mut self.edge_types, scope);
         self.type_ids = None;
@@ -3111,6 +3120,15 @@ pub(super) fn reconstruct_path(
 }
 
 impl PhysicalOperator for VarLengthExpandOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        let on_edges = self.edge_properties.keys().map(String::as_str);
+        Some(LiveRead::Edges {
+            types: &self.edge_types,
+            labels: &self.target_labels,
+            properties: self.target_props.iter().map(|(k, _)| k.as_str()).chain(on_edges).collect(),
+        })
+    }
+
     fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
         scoped_edge_types(&mut self.edge_types, scope);
         self.type_ids = None;
@@ -3610,6 +3628,10 @@ impl ShortestPathOperator {
 }
 
 impl PhysicalOperator for ShortestPathOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Drained)
+    }
+
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
         pass_through_estimate(children)
     }
@@ -3722,6 +3744,14 @@ impl ExpandIntoOperator {
 }
 
 impl PhysicalOperator for ExpandIntoOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Edges {
+            types: self.edge_type.as_slice(),
+            labels: &[],
+            properties: Vec::new(),
+        })
+    }
+
     fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
         self.subgraph = Some(std::sync::Arc::clone(scope));
         true
