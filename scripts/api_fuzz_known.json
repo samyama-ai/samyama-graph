@@ -1,7 +1,4 @@
 {
-  "POST /api/agent/schema/proposals": [
-    "ST202"
-  ],
   "DELETE /api/tenants/{id}": [
     "ST103"
   ],
@@ -12,11 +9,17 @@
   "GET /api/icons": [
     "ST202"
   ],
+  "GET /api/memory/estimate": [
+    "ST202"
+  ],
   "GET /api/structure": [
     "ST103",
     "ST202"
   ],
   "PATCH /api/tenants/{id}": [
+    "ST202"
+  ],
+  "POST /api/agent/schema/proposals": [
     "ST202"
   ],
   "POST /api/auth/grants": [
