@@ -69,6 +69,7 @@ eight of eighteen documents (#1450).
 ### Data, provenance and privacy
 
 - **[DATA-HANDLING.md](./DATA-HANDLING.md)** — what leaves the machine and when; the authentication, TLS, audit and at-rest-encryption surfaces.
+- **[CRYPTOGRAPHY.md](./CRYPTOGRAPHY.md)** — the primitives in use (TLS 1.3 with hybrid X25519MLKEM768, ChaCha20-Poly1305 snapshots, Argon2id, SHA-256, Ed25519), the test behind each, and what is not claimed.
 - **[DATA-PROVENANCE.md](./DATA-PROVENANCE.md)** — how model-generated and ingested data are kept apart.
 - **[SUPPLY-CHAIN.md](./SUPPLY-CHAIN.md)** — verifying a downloaded release: which artifacts carry signed build provenance and SBOMs, the `gh attestation verify` command and policy for each, and what provenance does not prove.
 - **[REPRODUCIBLE-DATASETS.md](./REPRODUCIBLE-DATASETS.md)** — exports addressable by (snapshot hash, query, seed), and rebuilding them byte for byte.
