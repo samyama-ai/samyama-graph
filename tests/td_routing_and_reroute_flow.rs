@@ -349,7 +349,7 @@ fn maritime_chokepoint_reroute_flow_wardrop_pareto_and_write_mode() {
         assert!(!p.contains(&suez.as_u64()));
     }
 
-    // 2. Multi-Objective Pareto (`pareto_moo` via NSGA-II non-dominated sorting) + `write` mode
+    // 2. Multi-Objective Pareto (`pareto_moo` non-dominated sorting of a fixed set of splits) + `write` mode
     //    materializing `:REROUTE_CANDIDATE {flow, delta_eta_sec, pareto_profile}` relationships!
     let q_pareto_write = format!(
         "CALL opt.rerouteFlow(\
@@ -435,10 +435,7 @@ fn td_astar_100k_edge_regional_network_latency() {
     }
     assert!(edges.len() >= 100_000, "expected >= 100k edges, got {}", edges.len());
     let g = TdRoutingGraph::from_edges(&node_ids, edges, coords);
-    let cfg = TdQueryConfig {
-        max_speed_mps: 25.0,
-        ..TdQueryConfig::default()
-    };
+    let cfg = TdQueryConfig::default();
 
     let mut samples_us = Vec::with_capacity(20);
     for q in 0..20usize {

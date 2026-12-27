@@ -4,6 +4,11 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
+use crate::progress::Stopped;
+
+/// How many nodes are settled between two calls to `should_stop`.
+const STOP_CHECK_EVERY: usize = 4_096;
+
 /// Time-dependent traversal profile $w_e(t)$ for one directed corridor edge.
 #[derive(Debug, Clone)]
 pub enum EdgeTimeProfile {
@@ -33,10 +38,9 @@ impl EdgeTimeProfile {
                 Some((depart_ms.saturating_add(dur_ms), 0.0))
             }
             Self::PiecewiseLinear(pts) => {
-                if pts.is_empty() {
-                    return Some((depart_ms, 0.0));
-                }
-                let sec = if depart_ms <= pts[0].0 {
+                // No points, no travel time: the edge cannot be taken.
+                let &(first_ms, _) = pts.first()?;
+                let sec = if depart_ms <= first_ms {
                     pts[0].1
                 } else if depart_ms >= pts[pts.len() - 1].0 {
                     pts[pts.len() - 1].1
@@ -53,9 +57,21 @@ impl EdgeTimeProfile {
             }
             Self::TimetableTrips(trips) => {
                 let idx = trips.partition_point(|&(dep, _)| dep < depart_ms);
-                let &(dep, arr) = trips.get(idx)?;
-                let wait_sec = ((dep - depart_ms).max(0) as f64) * 1e-3;
-                Some((arr.max(dep), wait_sec))
+                // The next trip to leave need not be the first to arrive: an express
+                // can overtake it. Nothing arrives before it departs, so the search
+                // ends at the first trip leaving after the best arrival so far.
+                let mut best: Option<(i64, i64)> = None;
+                for &(dep, arr) in &trips[idx..] {
+                    if best.is_some_and(|(arrives, _)| dep >= arrives) {
+                        break;
+                    }
+                    let arrives = arr.max(dep);
+                    if best.is_none_or(|(sooner, _)| arrives < sooner) {
+                        best = Some((arrives, dep));
+                    }
+                }
+                let (arrives, dep) = best?;
+                Some((arrives, (dep.saturating_sub(depart_ms) as f64) * 1e-3))
             }
             Self::PeriodicWindow {
                 first_open_ms,
@@ -66,9 +82,9 @@ impl EdgeTimeProfile {
                 let p = (*period_ms).max(1);
                 let open_dur = (*open_duration_ms).clamp(1, p);
                 let wait_ms = if depart_ms <= *first_open_ms {
-                    first_open_ms - depart_ms
+                    first_open_ms.saturating_sub(depart_ms)
                 } else {
-                    let phase = (depart_ms - *first_open_ms).rem_euclid(p);
+                    let phase = depart_ms.saturating_sub(*first_open_ms).rem_euclid(p);
                     if phase < open_dur {
                         0
                     } else {
@@ -82,7 +98,21 @@ impl EdgeTimeProfile {
         }
     }
 
-    /// Lower bound on traversal time in seconds (used for admissible A* checks).
+    /// Does leaving later ever arrive earlier? Only a piecewise curve can: one that falls by
+    /// more than a second per second. [`td_astar`] keeps the earliest arrival at each node, so
+    /// it needs every edge to answer yes here.
+    pub fn is_fifo(&self) -> bool {
+        let Self::PiecewiseLinear(pts) = self else {
+            return true;
+        };
+        pts.windows(2).all(|w| {
+            let falls_ms = (w[0].1.max(0.0) - w[1].1.max(0.0)) * 1_000.0;
+            falls_ms <= w[1].0.saturating_sub(w[0].0) as f64 + 1e-6
+        })
+    }
+
+    /// Lower bound on traversal time in seconds, which keeps the A* estimate admissible;
+    /// infinite for an edge that cannot be taken.
     pub fn min_travel_sec(&self) -> f64 {
         match self {
             Self::ConstantSec(s) => s.max(0.0),
@@ -125,9 +155,6 @@ pub struct TdQueryConfig {
     pub required_axle_load: Option<f64>,
     pub electrified_only: bool,
     pub cold_chain_only: bool,
-    /// Maximum upper-bound travel speed in metres/sec for geographic Haversine A* heuristic
-    /// (`default = 40.0` m/s = 144 km/h when coordinates are supplied).
-    pub max_speed_mps: f64,
 }
 
 impl TdQueryConfig {
@@ -171,6 +198,35 @@ pub struct TdRoutingGraph {
     pub edges: Vec<TdEdge>,
     pub edge_targets_idx: Vec<usize>,
     pub out_adj: Vec<Vec<usize>>,
+    /// The fastest any edge covers ground, in metres per second: the speed at which the
+    /// straight line to the target is still a lower bound on the time to reach it. `None`
+    /// when there is no such speed -- an edge with an end that has no coordinates, or one
+    /// that covers distance in no time -- and then the search uses no estimate.
+    pub max_speed_mps: Option<f64>,
+}
+
+/// See [`TdRoutingGraph::max_speed_mps`].
+fn fastest_edge_mps(edges: &[TdEdge], coords: &HashMap<u64, (f64, f64)>) -> Option<f64> {
+    if coords.is_empty() {
+        return None;
+    }
+    let mut fastest = 0.0_f64;
+    for e in edges {
+        // Travel times are rounded to the millisecond, so half of one may be missing.
+        let least_sec = e.profile.min_travel_sec() - 0.000_5;
+        if least_sec == f64::INFINITY {
+            continue;
+        }
+        let (&(lat1, lon1), &(lat2, lon2)) = (coords.get(&e.source)?, coords.get(&e.target)?);
+        let metres = haversine_m(lat1, lon1, lat2, lon2);
+        if metres > 0.0 {
+            if least_sec <= 0.0 {
+                return None;
+            }
+            fastest = fastest.max(metres / least_sec);
+        }
+    }
+    (fastest > 0.0 && fastest.is_finite()).then_some(fastest)
 }
 
 impl TdRoutingGraph {
@@ -200,6 +256,7 @@ impl TdRoutingGraph {
             out_adj[u].push(eidx);
             edge_targets_idx.push(v);
         }
+        let max_speed_mps = fastest_edge_mps(&edges, &coords_lat_lon);
         Self {
             nodes,
             node_to_idx,
@@ -208,6 +265,7 @@ impl TdRoutingGraph {
             edges,
             edge_targets_idx,
             out_adj,
+            max_speed_mps,
         }
     }
 }
@@ -265,13 +323,28 @@ pub fn td_astar(
     depart_ms: i64,
     config: &TdQueryConfig,
 ) -> Option<TdRouteResult> {
+    td_astar_until(graph, source, target, depart_ms, config, &|| false).unwrap_or_default()
+}
+
+/// [`td_astar`], asking `should_stop` as it goes and giving up once it says yes.
+pub fn td_astar_until(
+    graph: &TdRoutingGraph,
+    source: u64,
+    target: u64,
+    depart_ms: i64,
+    config: &TdQueryConfig,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Option<TdRouteResult>, Stopped> {
     if config.avoid_nodes.contains(&source) || config.avoid_nodes.contains(&target) {
-        return None;
+        return Ok(None);
     }
-    let &s_idx = graph.node_to_idx.get(&source)?;
-    let &t_idx = graph.node_to_idx.get(&target)?;
+    let (Some(&s_idx), Some(&t_idx)) =
+        (graph.node_to_idx.get(&source), graph.node_to_idx.get(&target))
+    else {
+        return Ok(None);
+    };
     if s_idx == t_idx {
-        return Some(TdRouteResult {
+        return Ok(Some(TdRouteResult {
             node_path: vec![source],
             edge_path: Vec::new(),
             depart_ms,
@@ -279,20 +352,20 @@ pub fn td_astar(
             total_travel_sec: 0.0,
             total_wait_sec: 0.0,
             nodes_expanded: 1,
-        });
+        }));
     }
 
-    let vmax = if config.max_speed_mps > 1e-3 {
-        config.max_speed_mps
-    } else {
-        50.0
-    };
     let target_coord = graph.node_coords.get(t_idx).copied().flatten();
     let heuristic_ms = |idx: usize| -> i64 {
-        match (target_coord, graph.node_coords.get(idx).copied().flatten()) {
-            (Some((tlat, tlon)), Some((lat, lon))) => {
+        match (
+            graph.max_speed_mps,
+            target_coord,
+            graph.node_coords.get(idx).copied().flatten(),
+        ) {
+            (Some(vmax), Some((tlat, tlon)), Some((lat, lon))) => {
                 let dist_m = haversine_m(lat, lon, tlat, tlon);
-                ((dist_m / vmax) * 1_000.0).floor() as i64
+                // A shade under, so that rounding cannot lift it over the true time.
+                ((dist_m / vmax) * 1_000.0 * (1.0 - 1e-9)).floor() as i64
             }
             _ => 0,
         }
@@ -320,6 +393,9 @@ pub fn td_astar(
             continue;
         }
         expanded += 1;
+        if expanded.is_multiple_of(STOP_CHECK_EVERY) && should_stop() {
+            return Err(Stopped { done: expanded, total: n });
+        }
         if u_idx == t_idx {
             break;
         }
@@ -347,14 +423,16 @@ pub fn td_astar(
 
     let final_arr = best_arr[t_idx];
     if final_arr == i64::MAX {
-        return None;
+        return Ok(None);
     }
 
     let mut node_path = vec![target];
     let mut edge_path = Vec::new();
     let mut cur = t_idx;
     while cur != s_idx {
-        let (prev_u, eidx) = parent[cur]?;
+        let Some((prev_u, eidx)) = parent[cur] else {
+            return Ok(None);
+        };
         node_path.push(graph.nodes[prev_u]);
         edge_path.push(graph.edges[eidx].edge_id);
         cur = prev_u;
@@ -362,15 +440,15 @@ pub fn td_astar(
     node_path.reverse();
     edge_path.reverse();
 
-    Some(TdRouteResult {
+    Ok(Some(TdRouteResult {
         node_path,
         edge_path,
         depart_ms,
         arrive_ms: final_arr,
-        total_travel_sec: ((final_arr - depart_ms) as f64) * 1e-3,
+        total_travel_sec: (final_arr.saturating_sub(depart_ms) as f64) * 1e-3,
         total_wait_sec: wait_acc[t_idx],
         nodes_expanded: expanded,
-    })
+    }))
 }
 
 /// One edge-disjoint alternative route returned by [`suurballe_edge_disjoint_paths`].
@@ -414,16 +492,28 @@ pub fn suurballe_edge_disjoint_paths(
     target: u64,
     k: usize,
 ) -> Vec<DisjointRoute> {
+    suurballe_edge_disjoint_paths_until(edges, source, target, k, &|| false).unwrap_or_default()
+}
+
+/// [`suurballe_edge_disjoint_paths`], asking `should_stop` as it goes and returning `None` once
+/// it says yes.
+pub fn suurballe_edge_disjoint_paths_until(
+    edges: &[(u64, u64, u64, f64)],
+    source: u64,
+    target: u64,
+    k: usize,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<Vec<DisjointRoute>> {
     if k == 0 || edges.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     if source == target {
-        return vec![DisjointRoute {
+        return Some(vec![DisjointRoute {
             rank: 1,
             node_path: vec![source],
             edge_path: Vec::new(),
             cost: 0.0,
-        }];
+        }]);
     }
 
     let mut nodes: Vec<u64> = Vec::with_capacity(edges.len() * 2);
@@ -437,7 +527,7 @@ pub fn suurballe_edge_disjoint_paths(
         nodes.binary_search(&source).ok().as_ref(),
         nodes.binary_search(&target).ok().as_ref(),
     ) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let s_idx = s_idx_ref;
     let t_idx = t_idx_ref;
@@ -477,6 +567,7 @@ pub fn suurballe_edge_disjoint_paths(
     // Node potentials `pi` ensuring non-negative reduced costs in the residual network!
     let mut pi = vec![0.0_f64; n];
     let mut found_units = 0usize;
+    let mut popped = 0usize;
 
     while found_units < k {
         let mut dist = vec![f64::INFINITY; n];
@@ -489,7 +580,14 @@ pub fn suurballe_edge_disjoint_paths(
             u: s_idx,
         });
 
+        if should_stop() {
+            return None;
+        }
         while let Some(FloatHeapState { cost, u }) = heap.pop() {
+            popped += 1;
+            if popped.is_multiple_of(STOP_CHECK_EVERY) && should_stop() {
+                return None;
+            }
             if cost > dist[u] + 1e-12 {
                 continue;
             }
@@ -556,7 +654,7 @@ pub fn suurballe_edge_disjoint_paths(
     }
 
     if found_units == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
 
     // Decompose the `used` subgraph into `found_units` simple edge-disjoint `s -> t` paths!
@@ -564,6 +662,9 @@ pub fn suurballe_edge_disjoint_paths(
     let mut routes = Vec::with_capacity(found_units);
 
     for _ in 0..found_units {
+        if should_stop() {
+            return None;
+        }
         // Shortest simple path among remaining `used && !consumed` arcs.
         let mut d = vec![f64::INFINITY; n];
         let mut par: Vec<Option<(usize, usize)>> = vec![None; n];
@@ -622,14 +723,14 @@ pub fn suurballe_edge_disjoint_paths(
     for (i, r) in routes.iter_mut().enumerate() {
         r.rank = i + 1;
     }
-    routes
+    Some(routes)
 }
 
 /// Ramalingam & Reps (1996) Incremental Dynamic Single-Source Shortest-Path structure (`ALGO-14`, #2649).
 ///
 /// Maintains exact SSSP distances from `source` under arbitrary localized edge weight increases
 /// (disruptions/closures, `f64::INFINITY`) and decreases (recoveries/reopenings), touching only
-/// affected vertices whose shortest-path distance changes!
+/// the vertices whose shortest path may run over the changed edge.
 #[derive(Debug, Clone)]
 pub struct RamalingamRepsSssp {
     pub nodes: Vec<u64>,
@@ -800,50 +901,50 @@ impl RamalingamRepsSssp {
             }
             touched
         } else {
-            // Weight Increase / Edge Closure (Ramalingam-Reps 2-phase invalidate + boundary repair):
-            // Phase 1: check if `v` still has an alternative tight incoming shortest-path parent!
-            let rhs_v = self.best_incoming_rhs(v);
-            if rhs_v <= self.dist[v] + 1e-12 {
+            // Weight Increase / Edge Closure (2-phase invalidate + boundary repair).
+            // Phase 1: every vertex reached over tight edges from `v` may have lost its
+            // shortest path. All of them are recomputed, also those with another tight way
+            // in: that way may itself lead back to `v` round a zero-weight cycle, whose
+            // members would then vouch for each other's stale distances.
+            let is_tight = |from: f64, weight: f64, to: f64| {
+                from + weight <= to + 1e-12 * to.abs().max(1.0)
+            };
+            if v == self.source_idx
+                || !self.dist[v].is_finite()
+                || !is_tight(self.dist[u], old_w, self.dist[v])
+            {
                 return 0;
             }
-
-            // Invalidate vertices whose EVERY tight shortest-path predecessor was invalidated.
-            let mut invalidated: Vec<usize> = Vec::new();
-            let mut is_inv = HashSet::new();
-            let mut q = VecDeque::new();
-            self.dist[v] = f64::INFINITY;
-            is_inv.insert(v);
-            invalidated.push(v);
-            q.push_back(v);
-
+            let mut invalidated: Vec<usize> = vec![v];
+            let mut is_inv: HashSet<usize> = HashSet::from([v]);
+            let mut q = VecDeque::from([v]);
             while let Some(x) = q.pop_front() {
                 for &oe in &self.out_adj[x] {
                     let y = self.edge_to[oe];
-                    if y == self.source_idx || is_inv.contains(&y) || !self.dist[y].is_finite() {
-                        continue;
-                    }
-                    // Does `y` retain at least one valid tight parent `p` with `dist[p] + w(p,y) == dist[y]`?
-                    let rhs_y = self.best_incoming_rhs(y);
-                    if rhs_y > self.dist[y] + 1e-12 {
-                        self.dist[y] = f64::INFINITY;
-                        is_inv.insert(y);
+                    if y != self.source_idx
+                        && self.dist[y].is_finite()
+                        && is_tight(self.dist[x], self.edge_weight[oe], self.dist[y])
+                        && is_inv.insert(y)
+                    {
                         invalidated.push(y);
                         q.push_back(y);
                     }
                 }
             }
+            for &x in &invalidated {
+                self.dist[x] = f64::INFINITY;
+            }
 
             // Phase 2: seed priority queue on invalidated vertices from non-invalidated boundary neighbors!
             let mut heap = BinaryHeap::new();
-            for &inv_node in &invalidated {
-                let rhs = self.best_incoming_rhs(inv_node);
-                if rhs.is_finite() {
-                    self.dist[inv_node] = rhs;
-                    heap.push(FloatHeapState {
-                        cost: rhs,
-                        u: inv_node,
-                    });
-                }
+            let seeds: Vec<(usize, f64)> = invalidated
+                .iter()
+                .map(|&x| (x, self.best_incoming_rhs(x)))
+                .filter(|(_, rhs)| rhs.is_finite())
+                .collect();
+            for (x, rhs) in seeds {
+                self.dist[x] = rhs;
+                heap.push(FloatHeapState { cost: rhs, u: x });
             }
 
             let mut touched = invalidated.len();
@@ -876,6 +977,70 @@ impl RamalingamRepsSssp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edge(edge_id: u64, source: u64, target: u64, profile: EdgeTimeProfile) -> TdEdge {
+        TdEdge {
+            edge_id,
+            source,
+            target,
+            profile,
+            max_draft_m: None,
+            max_axle_load: None,
+            electrified: false,
+            cold_chain_capable: true,
+        }
+    }
+
+    #[test]
+    fn a_curve_that_falls_faster_than_time_passes_is_not_fifo() {
+        let curve = |pts: &[(i64, f64)]| EdgeTimeProfile::PiecewiseLinear(pts.to_vec());
+        assert!(curve(&[(0, 100.0), (100_000, 10.0), (200_000, 300.0)]).is_fifo());
+        assert!(!curve(&[(0, 100.0), (50_000, 10.0)]).is_fifo());
+        assert!(!curve(&[(0, 100.0), (0, 10.0)]).is_fifo());
+    }
+
+    /// An estimate is only used where it is a lower bound.
+    #[test]
+    fn no_speed_bound_without_every_coordinate() {
+        let edges = || vec![
+            edge(1, 1, 2, EdgeTimeProfile::ConstantSec(10.0)),
+            edge(2, 2, 3, EdgeTimeProfile::ConstantSec(10.0)),
+        ];
+        let all = HashMap::from([(1, (0.0, 0.0)), (2, (0.0, 1.0)), (3, (0.0, 1.5))]);
+        let bound = TdRoutingGraph::from_edges(&[], edges(), all.clone()).max_speed_mps;
+        assert!((bound.unwrap() - 11_120.0).abs() < 1.0, "{bound:?}");
+        let mut some = all;
+        some.remove(&3);
+        assert_eq!(TdRoutingGraph::from_edges(&[], edges(), some).max_speed_mps, None);
+    }
+
+    #[test]
+    fn searches_end_when_told_to_stop() {
+        let n = 3 * STOP_CHECK_EVERY as u64;
+        let edges: Vec<_> = (0..n).map(|i| edge(i, i, i + 1, EdgeTimeProfile::ConstantSec(1.0))).collect();
+        let plain: Vec<_> = (0..n).map(|i| (i, i, i + 1, 1.0)).collect();
+        let graph = TdRoutingGraph::from_edges(&[], edges, HashMap::new());
+        let query = TdQueryConfig::default();
+        assert!(td_astar_until(&graph, 0, n, 0, &query, &|| true).is_err());
+        assert!(suurballe_edge_disjoint_paths_until(&plain, 0, n, 1, &|| true).is_none());
+    }
+
+    /// Nodes 2 and 3 are joined by free edges both ways. With the only road to them
+    /// closed, each must not keep its old distance on the strength of the other's.
+    #[test]
+    fn a_free_cycle_does_not_keep_a_closed_road_open() {
+        let mut sssp = RamalingamRepsSssp::build(
+            &[(1, 1, 2, 5.0), (2, 2, 3, 0.0), (3, 3, 2, 0.0), (4, 1, 3, 9.0)],
+            1,
+        );
+        assert_eq!(sssp.distance_to(3), Some(5.0));
+        sssp.update_edge_weight(1, f64::INFINITY);
+        assert_eq!(sssp.distance_to(2), Some(9.0));
+        assert_eq!(sssp.distance_to(3), Some(9.0));
+        sssp.update_edge_weight(4, f64::INFINITY);
+        assert_eq!(sssp.distance_to(2), None);
+        assert_eq!(sssp.distance_to(3), None);
+    }
 
     #[test]
     fn suurballe_finds_minimum_total_cost_edge_disjoint_paths_where_greedy_fails() {

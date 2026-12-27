@@ -7,20 +7,28 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use samyama_graph_algorithms::td_routing::{
-    suurballe_edge_disjoint_paths, td_astar, EdgeTimeProfile, TdEdge, TdQueryConfig,
+    suurballe_edge_disjoint_paths_until, td_astar_until, EdgeTimeProfile, TdEdge, TdQueryConfig,
     TdRoutingGraph,
 };
 use samyama_optimization::reroute::{
-    reroute_flow, EdgeDisruptionSpec, OdDemand, RerouteConfig, RerouteCorridorEdge,
+    reroute_flow_until, EdgeDisruptionSpec, OdDemand, RerouteConfig, RerouteCorridorEdge,
     RerouteObjective, RerouteSolution,
 };
 
 use crate::graph::{EdgeId, EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::query::ast::{Expression, YieldItem};
 
-use super::operator::{OperatorDescription, PhysicalOperator};
+use super::operator::{check_deadline, stopped_error, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
+
+/// The type `opt.rerouteFlow` gives the relationships it writes. They run straight from origin
+/// to destination and stand for a proposal, not for a corridor, so no procedure here routes
+/// over them.
+const CANDIDATE_TYPE: &str = "REROUTE_CANDIDATE";
+
+/// How many nodes are read from the store between two looks at the query deadline.
+const CHECK_EVERY: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingProcedure {
@@ -57,7 +65,10 @@ pub fn call_writes(name: &str, args: &[Expression]) -> bool {
     };
     matches!(
         cfg.get("mode"),
-        Some(PropertyValue::String(m)) if m.eq_ignore_ascii_case("write")
+        // Mutate changes a projection later queries read, whether or not `mutateProperty`
+        // names the property.
+        Some(PropertyValue::String(m))
+            if m.eq_ignore_ascii_case("write") || m.eq_ignore_ascii_case("mutate")
     )
 }
 
@@ -232,7 +243,6 @@ impl TdAStarCallOperator {
                 cfg_map.get("cold_chain").or_else(|| cfg_map.get("coldChainOnly")),
                 Some(PropertyValue::Boolean(true))
             ),
-            max_speed_mps: opt_num("maxSpeedMps").unwrap_or(50.0),
         };
 
         let known = [
@@ -261,7 +271,7 @@ impl TdAStarCallOperator {
         })
     }
 
-    fn build_td_graph(&self, store: &GraphStore) -> TdRoutingGraph {
+    fn build_td_graph(&self, store: &GraphStore) -> ExecutionResult<TdRoutingGraph> {
         let allowed_nodes: Option<HashSet<u64>> = self.label.as_ref().map(|l| {
             store
                 .get_nodes_by_label(&Label::new(l))
@@ -287,9 +297,15 @@ impl TdAStarCallOperator {
         }
 
         let mut edges = Vec::new();
-        for &nid_raw in &node_ids {
+        for (done, &nid_raw) in node_ids.iter().enumerate() {
+            if done % CHECK_EVERY == 0 {
+                check_deadline()?;
+            }
             let uid = NodeId::new(nid_raw);
             for e in store.get_outgoing_edges(uid) {
+                if e.edge_type.as_str() == CANDIDATE_TYPE {
+                    continue;
+                }
                 if let Some(ref et) = wanted_et {
                     if &e.edge_type != et {
                         continue;
@@ -361,7 +377,15 @@ impl TdAStarCallOperator {
                         }
                     }
                     pts.sort_by_key(|&(tm, _)| tm);
-                    EdgeTimeProfile::PiecewiseLinear(pts)
+                    let profile = EdgeTimeProfile::PiecewiseLinear(pts);
+                    if !profile.is_fifo() {
+                        return Err(ExecutionError::RuntimeError(format!(
+                            "algo.tdAStar: `congestion_profile` on relationship {} falls by more than \
+                             a second per second, so leaving later would arrive earlier",
+                            eid.as_u64()
+                        )));
+                    }
+                    profile
                 } else {
                     EdgeTimeProfile::ConstantSec(base_sec + added_delay)
                 };
@@ -385,7 +409,7 @@ impl TdAStarCallOperator {
             }
         }
 
-        TdRoutingGraph::from_edges(&node_ids, edges, coords)
+        Ok(TdRoutingGraph::from_edges(&node_ids, edges, coords))
     }
 }
 
@@ -395,8 +419,12 @@ impl PhysicalOperator for TdAStarCallOperator {
             return Ok(None);
         }
         self.executed = true;
-        let g = self.build_td_graph(store);
-        let Some(route) = td_astar(&g, self.source, self.target, self.depart_ms, &self.cfg) else {
+        let g = self.build_td_graph(store)?;
+        let found = td_astar_until(&g, self.source, self.target, self.depart_ms, &self.cfg, &|| {
+            check_deadline().is_err()
+        })
+        .map_err(|_| stopped_error())?;
+        let Some(route) = found else {
             return Ok(None);
         };
         let mut rec = Record::new();
@@ -515,8 +543,14 @@ impl PhysicalOperator for EdgeDisjointPathsCallOperator {
         if self.rows.is_none() {
             let wanted_et = self.edge_type.as_ref().map(EdgeType::new);
             let mut edges = Vec::new();
-            for node in store.all_nodes() {
+            for (done, node) in store.all_nodes().into_iter().enumerate() {
+                if done % CHECK_EVERY == 0 {
+                    check_deadline()?;
+                }
                 for e in store.get_outgoing_edges(node.id) {
+                    if e.edge_type.as_str() == CANDIDATE_TYPE {
+                        continue;
+                    }
                     if let Some(ref et) = wanted_et {
                         if &e.edge_type != et {
                             continue;
@@ -529,7 +563,14 @@ impl PhysicalOperator for EdgeDisjointPathsCallOperator {
                     edges.push((e.id.as_u64(), node.id.as_u64(), e.target.as_u64(), w));
                 }
             }
-            let routes = suurballe_edge_disjoint_paths(&edges, self.source, self.target, self.k);
+            let routes = suurballe_edge_disjoint_paths_until(
+                &edges,
+                self.source,
+                self.target,
+                self.k,
+                &|| check_deadline().is_err(),
+            )
+            .ok_or_else(stopped_error)?;
             let mut built = Vec::with_capacity(routes.len());
             for r in routes {
                 let mut rec = Record::new();
@@ -707,7 +748,12 @@ impl RerouteFlowCallOperator {
                 "closed" => (0.0, 0.0),
                 "capacity_factor" => (val.clamp(0.0, 1.0), 0.0),
                 "added_delay_sec" => (1.0, val.max(0.0)),
-                _ => (0.0, 0.0),
+                other => {
+                    return Err(ExecutionError::PlanningError(format!(
+                        "opt.rerouteFlow: disruption #{i} `kind` must be 'closed', 'capacity_factor' \
+                         or 'added_delay_sec', got {other:?}"
+                    )))
+                }
             };
             disruptions.push(EdgeDisruptionSpec {
                 edge_id: eid,
@@ -788,17 +834,20 @@ impl RerouteFlowCallOperator {
         })
     }
 
-    fn collect_corridors(&self, store: &GraphStore) -> Vec<RerouteCorridorEdge> {
+    fn collect_corridors(&self, store: &GraphStore) -> ExecutionResult<Vec<RerouteCorridorEdge>> {
         let wanted_et = self.edge_type.as_ref().map(EdgeType::new);
         let mut corridors = Vec::new();
-        for node in store.all_nodes() {
+        for (done, node) in store.all_nodes().into_iter().enumerate() {
+            if done % CHECK_EVERY == 0 {
+                check_deadline()?;
+            }
             for e in store.get_outgoing_edges(node.id) {
                 if let Some(ref et) = wanted_et {
                     if &e.edge_type != et {
                         continue;
                     }
                 }
-                if e.edge_type.as_str() == "REROUTE_CANDIDATE" {
+                if e.edge_type.as_str() == CANDIDATE_TYPE {
                     continue;
                 }
                 let eid = e.id;
@@ -824,7 +873,24 @@ impl RerouteFlowCallOperator {
                 });
             }
         }
-        corridors
+        Ok(corridors)
+    }
+
+    fn solve(&self, store: &GraphStore) -> ExecutionResult<RerouteSolution> {
+        let corridors = self.collect_corridors(store)?;
+        for d in &self.disruptions {
+            // Skipping it would plan over a corridor the caller said is closed.
+            if !corridors.iter().any(|c| c.edge_id == d.edge_id) {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "opt.rerouteFlow: no corridor relationship {} to disrupt",
+                    d.edge_id
+                )));
+            }
+        }
+        reroute_flow_until(&corridors, &self.demands, &self.disruptions, &self.config, &|| {
+            check_deadline().is_err()
+        })
+        .ok_or_else(stopped_error)
     }
 
     fn solution_to_records(&self, sol: &RerouteSolution) -> Vec<Record> {
@@ -918,21 +984,13 @@ impl RerouteFlowCallOperator {
 
 impl PhysicalOperator for RerouteFlowCallOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
-        if self.mode == RerouteMode::Write {
+        if self.mode != RerouteMode::Stream {
             return Err(ExecutionError::RuntimeError(
-                "opt.rerouteFlow in `write` mode requires write access".to_string(),
+                "opt.rerouteFlow in `write` or `mutate` mode requires write access".to_string(),
             ));
         }
         if self.rows.is_none() {
-            let corridors = self.collect_corridors(store);
-            let sol = reroute_flow(&corridors, &self.demands, &self.disruptions, &self.config);
-            if let RerouteMode::Mutate {
-                ref projection,
-                ref property,
-            } = self.mode
-            {
-                self.apply_mutate(store, &sol, projection, property)?;
-            }
+            let sol = self.solve(store)?;
             self.rows = Some(self.solution_to_records(&sol).into_iter());
         }
         Ok(self.rows.as_mut().and_then(|it| it.next()))
@@ -944,8 +1002,7 @@ impl PhysicalOperator for RerouteFlowCallOperator {
         _tenant: &str,
     ) -> ExecutionResult<Option<Record>> {
         if self.rows.is_none() {
-            let corridors = self.collect_corridors(store);
-            let sol = reroute_flow(&corridors, &self.demands, &self.disruptions, &self.config);
+            let sol = self.solve(store)?;
             match &self.mode {
                 RerouteMode::Stream => {}
                 RerouteMode::Mutate {
@@ -956,37 +1013,32 @@ impl PhysicalOperator for RerouteFlowCallOperator {
                 }
                 RerouteMode::Write => {
                     // Materialize `:REROUTE_CANDIDATE {flow, delta_eta_sec, pareto_profile, path}` edges (OPT-07)!
+                    // An error fails the statement, which is then undone whole.
+                    let failed = |what: &str, e: crate::graph::GraphError| {
+                        ExecutionError::GraphError(format!("opt.rerouteFlow: failed to write {what}: {e}"))
+                    };
                     for a in &sol.allocations {
-                        if let Ok(eid) = store.create_edge(
-                            NodeId::new(a.origin),
-                            NodeId::new(a.destination),
-                            "REROUTE_CANDIDATE",
-                        ) {
-                            let _ = store.set_edge_property(
-                                eid,
-                                "flow",
-                                PropertyValue::Float(a.assigned_flow),
-                            );
-                            let _ = store.set_edge_property(
-                                eid,
-                                "delta_eta_sec",
-                                PropertyValue::Float(a.delta_eta_sec),
-                            );
-                            let _ = store.set_edge_property(
-                                eid,
-                                "pareto_profile",
-                                PropertyValue::String(a.pareto_profile.clone()),
-                            );
-                            let _ = store.set_edge_property(
-                                eid,
-                                "corridor_nodes",
-                                PropertyValue::Array(
-                                    a.node_path
-                                        .iter()
-                                        .map(|&n| PropertyValue::Integer(n as i64))
-                                        .collect(),
-                                ),
-                            );
+                        // No route, or nothing to travel: there is no candidate to record.
+                        if a.edge_path.is_empty() {
+                            continue;
+                        }
+                        let eid = store
+                            .create_edge(
+                                NodeId::new(a.origin),
+                                NodeId::new(a.destination),
+                                CANDIDATE_TYPE,
+                            )
+                            .map_err(|e| failed(CANDIDATE_TYPE, e))?;
+                        let corridor = a.node_path.iter().map(|&n| PropertyValue::Integer(n as i64));
+                        for (key, value) in [
+                            ("flow", PropertyValue::Float(a.assigned_flow)),
+                            ("delta_eta_sec", PropertyValue::Float(a.delta_eta_sec)),
+                            ("pareto_profile", PropertyValue::String(a.pareto_profile.clone())),
+                            ("corridor_nodes", PropertyValue::Array(corridor.collect())),
+                        ] {
+                            store
+                                .set_edge_property(eid, key, value)
+                                .map_err(|e| failed(key, e))?;
                         }
                     }
                 }

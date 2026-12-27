@@ -5,10 +5,13 @@
 //! alternative and triggers a secondary BPR congestion spike. [`reroute_flow`] allocates displaced
 //! flows across top-$k$ diverse candidate paths per Origin–Destination (OD) pair using:
 //! 1. **System-Optimal Wardrop / Frank–Wolfe Traffic Assignment (`WardropSystemOptimal`):**
-//!    Minimizes total system travel time $\sum_e f_e \tau_e(f_e) + \text{cap\_penalty}(f_e, C_e^{\text{res}})$
-//!    over the multi-commodity path-flow simplex.
+//!    Minimizes the travel time of the rerouted flow $\sum_e x_e \tau_e(b_e + x_e)$, where $b_e$ is
+//!    the background flow and $\tau_e$ includes an overload penalty,
+//!    over the path flows of the candidate paths.
 //! 2. **Multi-Objective Pareto Rerouting (`ParetoMoo`):**
-//!    Uses [`crate::moo::fast_non_dominated_sort`] and [`crate::moo::crowding_distance`] over
+//!    Evaluates a fixed set of 24 splits -- three single-objective ones and blends of them -- and
+//!    keeps the non-dominated ones. It does not search beyond that set. Uses
+//!    [`crate::moo::fast_non_dominated_sort`] and [`crate::moo::crowding_distance`] over
 //!    `[total_delay_hrs, fuel_or_emissions, cold_chain_sla_breach_risk]` to return the Pareto
 //!    knee and objective extremes (`knee`, `min_delay`, `min_emissions`, `min_sla_risk`).
 
@@ -135,7 +138,8 @@ pub struct RerouteSolution {
     pub naive_herd_delay_hrs: f64,
     /// Total fleet travel delay (in vehicle/shipment-hours) under the optimized capacitated split.
     pub rerouted_delay_hrs: f64,
-    /// `naive_herd_delay_hrs - rerouted_delay_hrs` (`>= 0`).
+    /// `naive_herd_delay_hrs - rerouted_delay_hrs`. Never negative for `WardropSystemOptimal`,
+    /// which starts from the herd split if that is the better one; a Pareto knee can trade delay away.
     pub delay_saved_hrs: f64,
     pub total_emissions: f64,
     pub cold_chain_sla_risk: f64,
@@ -190,13 +194,16 @@ fn edge_travel_sec(
     bpr + overload_queue_sec
 }
 
-/// Marginal system cost $\frac{d}{df_e}[f_e \tau_e(f_e)] = \tau_e(f_e) + f_e \tau_e'(f_e)$ for Wardrop SO Frank–Wolfe.
+/// Marginal cost $\frac{d}{dx_e}[x_e \tau_e(b_e + x_e)] = \tau_e + x_e \tau_e'$ of one more unit of
+/// rerouted flow $x_e$ over background flow $b_e$: the gradient of the objective the line search
+/// compares, which counts the rerouted flow's travel time only.
 #[inline]
 fn edge_marginal_system_sec(
     base_sec: f64,
     added_sec: f64,
     eff_cap: f64,
     total_flow: f64,
+    rerouted_flow: f64,
     alpha: f64,
     beta: f64,
 ) -> f64 {
@@ -213,7 +220,7 @@ fn edge_marginal_system_sec(
     } else {
         0.0
     };
-    t + total_flow * (dbpr_df + dover_df)
+    t + rerouted_flow * (dbpr_df + dover_df)
 }
 
 #[derive(Clone)]
@@ -235,17 +242,18 @@ fn generate_diverse_candidates(
     origin: u64,
     destination: u64,
     k: usize,
-) -> Vec<CandidatePath> {
-    let (Some(&s), Some(&t)) = (node_to_idx.get(&origin), node_to_idx.get(&destination)) else {
-        return Vec::new();
-    };
-    if s == t {
-        return vec![CandidatePath {
+    should_stop: &dyn Fn() -> bool,
+) -> Option<Vec<CandidatePath>> {
+    if origin == destination {
+        return Some(vec![CandidatePath {
             nodes: vec![origin],
             edge_indices: Vec::new(),
             free_flow_sec: 0.0,
-        }];
+        }]);
     }
+    let (Some(&s), Some(&t)) = (node_to_idx.get(&origin), node_to_idx.get(&destination)) else {
+        return Some(Vec::new());
+    };
     let n = nodes.len();
     let m = corridors.len();
     let mut usage_mult = vec![1.0_f64; m];
@@ -254,6 +262,9 @@ fn generate_diverse_candidates(
     for _ in 0..(k * 2) {
         if out.len() >= k {
             break;
+        }
+        if should_stop() {
+            return None;
         }
         let mut dist = vec![f64::INFINITY; n];
         let mut par: Vec<Option<(usize, usize)>> = vec![None; n];
@@ -313,7 +324,7 @@ fn generate_diverse_candidates(
             });
         }
     }
-    out
+    Some(out)
 }
 
 /// Solve fleet-level capacitated multi-commodity / multi-objective rerouting (`#2649`).
@@ -323,9 +334,23 @@ pub fn reroute_flow(
     disruptions: &[EdgeDisruptionSpec],
     config: &RerouteConfig,
 ) -> RerouteSolution {
+    match reroute_flow_until(corridors, demands, disruptions, config, &|| false) {
+        Some(solution) => solution,
+        None => unreachable!("nothing asked it to stop"),
+    }
+}
+
+/// [`reroute_flow`], asking `should_stop` as it goes and returning `None` once it says yes.
+pub fn reroute_flow_until(
+    corridors: &[RerouteCorridorEdge],
+    demands: &[OdDemand],
+    disruptions: &[EdgeDisruptionSpec],
+    config: &RerouteConfig,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<RerouteSolution> {
     let t_start = Instant::now();
-    if corridors.is_empty() || demands.is_empty() {
-        return RerouteSolution {
+    if demands.is_empty() {
+        return Some(RerouteSolution {
             allocations: Vec::new(),
             objective_value: 0.0,
             feasible: true,
@@ -338,7 +363,7 @@ pub fn reroute_flow(
             pareto_front_size: 0,
             iterations: 0,
             wall_time_ms: t_start.elapsed().as_secs_f64() * 1_000.0,
-        };
+        });
     }
 
     let mut nodes: Vec<u64> = Vec::with_capacity(corridors.len() * 2);
@@ -386,7 +411,8 @@ pub fn reroute_flow(
             od.origin,
             od.destination,
             k_cand,
-        );
+            should_stop,
+        )?;
         if cands.is_empty() && od.demand_flow > 0.0 {
             all_reachable = false;
         }
@@ -396,15 +422,12 @@ pub fn reroute_flow(
     // Helper evaluating `[total_delay_hrs, total_emissions, cold_chain_sla_risk, max_util_pct]`
     // for a per-OD path weight split `splits[od_idx][path_idx]` summing to 1.0.
     let eval_split = |splits: &[Vec<f64>]| -> (f64, f64, f64, f64, Vec<f64>) {
-        let mut edge_flow: Vec<f64> = corridors
-            .iter()
-            .map(|c| c.baseline_flow_per_hr.max(0.0))
-            .collect();
+        let mut rerouted = vec![0.0_f64; m];
         for (od_idx, od) in demands.iter().enumerate() {
             for (p_idx, cand) in od_candidates[od_idx].iter().enumerate() {
                 let f = od.demand_flow * splits[od_idx][p_idx];
                 for &eidx in &cand.edge_indices {
-                    edge_flow[eidx] += f;
+                    rerouted[eidx] += f;
                 }
             }
         }
@@ -416,12 +439,14 @@ pub fn reroute_flow(
                     corridors[eidx].base_cost_sec,
                     added_delay[eidx],
                     eff_cap[eidx],
-                    edge_flow[eidx],
+                    corridors[eidx].baseline_flow_per_hr.max(0.0) + rerouted[eidx],
                     config.bpr_alpha,
                     config.bpr_beta,
                 );
-                if edge_flow[eidx] > 1e-9 {
-                    max_util = max_util.max((edge_flow[eidx] / eff_cap[eidx]) * 100.0);
+                // An edge no rerouted flow uses says nothing about this solution.
+                if rerouted[eidx] > 1e-9 {
+                    let total = corridors[eidx].baseline_flow_per_hr.max(0.0) + rerouted[eidx];
+                    max_util = max_util.max((total / eff_cap[eidx]) * 100.0);
                 }
             }
         }
@@ -480,25 +505,33 @@ pub fn reroute_flow(
                         .map(|&e| (eff_cap[e] - corridors[e].baseline_flow_per_hr).max(1.0))
                         .fold(f64::INFINITY, f64::min)
                 })
+                // A path of no edges (origin = destination) has no bottleneck, and
+                // infinity over infinity is not a share.
+                .map(|c| if c.is_finite() { c } else { 1.0 })
                 .collect();
             let sum_c: f64 = caps.iter().sum::<f64>().max(1e-9);
             caps.into_iter().map(|c| c / sum_c).collect()
         })
         .collect();
 
+    // Descent only improves on where it starts, so start from the better of the two.
+    if naive_herd_delay_hrs < eval_split(&fw_splits).0 {
+        fw_splits.clone_from(&herd_splits);
+    }
+
     let max_iters = config.max_iterations.clamp(5, 300);
     let mut iters_run = 0usize;
     for iter in 0..max_iters {
+        if should_stop() {
+            return None;
+        }
         iters_run = iter + 1;
-        let mut edge_flow: Vec<f64> = corridors
-            .iter()
-            .map(|c| c.baseline_flow_per_hr.max(0.0))
-            .collect();
+        let mut rerouted = vec![0.0_f64; m];
         for (od_idx, od) in demands.iter().enumerate() {
             for (p_idx, cand) in od_candidates[od_idx].iter().enumerate() {
                 let f = od.demand_flow * fw_splits[od_idx][p_idx];
                 for &eidx in &cand.edge_indices {
-                    edge_flow[eidx] += f;
+                    rerouted[eidx] += f;
                 }
             }
         }
@@ -523,7 +556,8 @@ pub fn reroute_flow(
                             corridors[eidx].base_cost_sec,
                             added_delay[eidx],
                             eff_cap[eidx],
-                            edge_flow[eidx],
+                            corridors[eidx].baseline_flow_per_hr.max(0.0) + rerouted[eidx],
+                            rerouted[eidx],
                             config.bpr_alpha,
                             config.bpr_beta,
                         )
@@ -616,26 +650,46 @@ pub fn reroute_flow(
             rows
         };
 
+    // A demand with no route is reported, not left out: with no row for it, a caller could
+    // not see that the solution is infeasible.
+    let unroutable = demands
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| od_candidates[*i].is_empty())
+        .map(|(i, od)| AllocatedRouteFlow {
+            od_index: i,
+            origin: od.origin,
+            destination: od.destination,
+            pareto_profile: "unreachable".to_string(),
+            node_path: Vec::new(),
+            edge_path: Vec::new(),
+            assigned_flow: 0.0,
+            share_pct: 0.0,
+            path_travel_sec: 0.0,
+            delta_eta_sec: 0.0,
+        });
+
     match config.objective {
         RerouteObjective::WardropSystemOptimal => {
             let (rerouted_delay_hrs, total_emissions, cold_chain_sla_risk, max_util, edge_t) =
                 eval_split(&fw_splits);
             let feasible = all_reachable && max_util <= 100.0 + 1e-6;
-            let allocations = build_allocations(&fw_splits, &edge_t, "wardrop_so");
-            RerouteSolution {
+            let mut allocations = build_allocations(&fw_splits, &edge_t, "wardrop_so");
+            allocations.extend(unroutable);
+            Some(RerouteSolution {
                 allocations,
                 objective_value: rerouted_delay_hrs,
                 feasible,
                 max_utilization_pct: max_util,
                 naive_herd_delay_hrs,
                 rerouted_delay_hrs,
-                delay_saved_hrs: (naive_herd_delay_hrs - rerouted_delay_hrs).max(0.0),
+                delay_saved_hrs: naive_herd_delay_hrs - rerouted_delay_hrs,
                 total_emissions,
                 cold_chain_sla_risk,
                 pareto_front_size: 1,
                 iterations: iters_run,
                 wall_time_ms: t_start.elapsed().as_secs_f64() * 1_000.0,
-            }
+            })
         }
         RerouteObjective::ParetoMoo => {
             // Construct anchor policies (Wardrop min-delay, min-emissions, min-cold-chain-risk,
@@ -721,6 +775,9 @@ pub fn reroute_flow(
             let mut pop: Vec<MultiObjectiveIndividual> = Vec::with_capacity(candidate_policies.len());
             let mut meta_evals = Vec::with_capacity(candidate_policies.len());
             for (pidx, pol) in candidate_policies.iter().enumerate() {
+                if should_stop() {
+                    return None;
+                }
                 let (d_hrs, em, risk, max_u, edge_t) = eval_split(pol);
                 let cv = if !all_reachable {
                     1e6
@@ -819,21 +876,23 @@ pub fn reroute_flow(
                 }
             }
 
+            allocations.extend(unroutable);
+
             let (k_delay, k_em, k_risk, k_util, _) = meta_evals[knee_orig_idx];
-            RerouteSolution {
+            Some(RerouteSolution {
                 allocations,
                 objective_value: k_delay,
                 feasible: all_reachable && k_util <= 100.0 + 1e-6,
                 max_utilization_pct: k_util,
                 naive_herd_delay_hrs,
                 rerouted_delay_hrs: k_delay,
-                delay_saved_hrs: (naive_herd_delay_hrs - k_delay).max(0.0),
+                delay_saved_hrs: naive_herd_delay_hrs - k_delay,
                 total_emissions: k_em,
                 cold_chain_sla_risk: k_risk,
                 pareto_front_size: front_indices.len(),
                 iterations: iters_run + candidate_policies.len(),
                 wall_time_ms: t_start.elapsed().as_secs_f64() * 1_000.0,
-            }
+            })
         }
     }
 }
@@ -841,6 +900,62 @@ pub fn reroute_flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn corridor(edge_id: u64, source: u64, target: u64, secs: f64, flow: f64) -> RerouteCorridorEdge {
+        RerouteCorridorEdge {
+            edge_id,
+            source,
+            target,
+            base_cost_sec: secs,
+            capacity_per_hr: 1_000.0,
+            baseline_flow_per_hr: flow,
+            emissions_per_unit: 1.0,
+            cold_chain_risk_rate: 0.0,
+        }
+    }
+
+    fn demand(origin: u64, destination: u64) -> OdDemand {
+        OdDemand { origin, destination, demand_flow: 500.0, cold_chain_priority: 1.0 }
+    }
+
+    #[test]
+    fn a_demand_that_is_already_there_does_not_spoil_the_others() {
+        let net = [corridor(1, 1, 2, 100.0, 0.0), corridor(2, 1, 2, 120.0, 0.0)];
+        for objective in [RerouteObjective::WardropSystemOptimal, RerouteObjective::ParetoMoo] {
+            let config = RerouteConfig { objective, ..Default::default() };
+            let alone = reroute_flow(&net, &[demand(1, 2)], &[], &config);
+            let both = reroute_flow(&net, &[demand(1, 2), demand(1, 1)], &[], &config);
+            assert!(both.rerouted_delay_hrs.is_finite(), "{both:?}");
+            assert!((both.rerouted_delay_hrs - alone.rerouted_delay_hrs).abs() < 1e-9);
+            assert!(both.allocations.iter().all(|a| a.assigned_flow.is_finite()));
+        }
+    }
+
+    #[test]
+    fn a_demand_with_no_route_is_reported() {
+        let net = [corridor(1, 1, 2, 100.0, 0.0)];
+        let sol = reroute_flow(&net, &[demand(2, 1)], &[], &RerouteConfig::default());
+        assert!(!sol.feasible);
+        assert_eq!(sol.allocations.len(), 1);
+        assert_eq!(sol.allocations[0].pareto_profile, "unreachable");
+    }
+
+    #[test]
+    fn a_jam_the_rerouted_flow_never_meets_does_not_make_it_infeasible() {
+        let net = [corridor(1, 1, 2, 100.0, 0.0), corridor(2, 8, 9, 100.0, 5_000.0)];
+        let sol = reroute_flow(&net, &[demand(1, 2)], &[], &RerouteConfig::default());
+        assert!(sol.feasible, "{sol:?}");
+        assert!((sol.max_utilization_pct - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn it_ends_when_told_to_stop() {
+        let net = [corridor(1, 1, 2, 100.0, 0.0)];
+        assert_eq!(
+            reroute_flow_until(&net, &[demand(1, 2)], &[], &RerouteConfig::default(), &|| true),
+            None
+        );
+    }
 
     #[test]
     fn wardrop_rerouting_prevents_herd_rerouting_overload_and_saves_delay() {
