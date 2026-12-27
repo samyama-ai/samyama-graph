@@ -418,6 +418,13 @@ harness = false
 name = "vector_distance"
 harness = false
 
+# Dollars per million queries for three workloads against a real server
+# (COST-02, #1714). Its logic is in benches/cost_common, tested by
+# tests/cost_per_million.rs.
+[[bench]]
+name = "cost_per_million"
+harness = false
+
 [[bench]]
 name = "graphalytics_benchmark"
 harness = false

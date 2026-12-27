@@ -89,6 +89,7 @@ eight of eighteen documents (#1450).
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
+- **[COST.md](./COST.md)** — dollars per million queries for a point read, a 3-hop traversal and an aggregation: how it is measured, what it includes, and why no figure is published yet (COST-02).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
 
 ### Sub-directories
