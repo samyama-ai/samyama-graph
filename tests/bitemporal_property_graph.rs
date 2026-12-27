@@ -336,3 +336,228 @@ fn bitemporal_index_scan_achieves_over_10x_speedup_vs_property_predicate_scan() 
         "expected >= 10x bi-temporal index speedup over property scan, got {speedup:.2}x (index={idx_us:.1}us, scan={scan_us:.1}us)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `AS OF <time>` answers what the written-out predicate answers, wherever the
+// bound comes from and whichever plan the rest of the query leads to.
+
+fn write(engine: &QueryEngine, s: &mut GraphStore, q: &str) {
+    engine.execute_mut(q, s, "default").unwrap_or_else(|e| panic!("{q}: {e}"));
+}
+
+/// Every row as text, sorted.
+fn rows(engine: &QueryEngine, s: &GraphStore, q: &str) -> Vec<String> {
+    let batch = engine.execute(q, s).unwrap_or_else(|e| panic!("{q}: {e}"));
+    let mut out: Vec<String> = batch
+        .records
+        .iter()
+        .map(|r| batch.columns.iter().map(|c| format!("{:?};", r.get(c))).collect())
+        .collect();
+    out.sort();
+    out
+}
+
+fn periods() -> (GraphStore, QueryEngine) {
+    let (mut s, engine) = (GraphStore::new(), QueryEngine::new());
+    write(
+        &engine,
+        &mut s,
+        "CREATE (a:E {id: 1, valid_from: 0, valid_to: 10}), (b:E {id: 2, valid_from: 10}), \
+                (c:E {id: 3, valid_to: 5}), (d:E {id: 4}), (h:E {id: 5, valid_from: 0, valid_to: 5.5}), \
+                (:D {id: 6, valid_from: '2024-01-01', valid_to: '2024-07-01'}), \
+                (:D {id: 7, valid_from: '2024-07-01'}), \
+                (a)-[:R {id: 10, valid_from: 3}]->(d), (b)-[:R {id: 11}]->(d), \
+                (a)-[:R {id: 12, valid_to: 3}]->(c)",
+    );
+    (s, engine)
+}
+
+#[test]
+fn as_of_answers_the_written_out_predicate_on_every_plan() {
+    let (s, engine) = periods();
+    let holds = |v: &str, at: &str| {
+        format!("({v}.valid_from IS NULL OR {v}.valid_from <= {at}) AND ({v}.valid_to IS NULL OR {v}.valid_to > {at})")
+    };
+    for (pattern, names, before) in [
+        ("(n:E)", vec!["n"], ""),
+        ("(n:D)", vec!["n"], ""),
+        ("(n)", vec!["n"], ""),
+        ("(n:E)-[r:R]->(m:E)", vec!["n", "r", "m"], ""),
+        ("(n:E)-[:R]->(m:E)", vec!["n", "m"], ""),
+        ("(n:E)", vec!["n"], "UNWIND [2, 7, 20] AS t "),
+        ("(n:E)", vec!["n"], "MATCH (x:E {id: 2}) WITH x.valid_from AS t "),
+    ] {
+        let bounds: &[&str] =
+            if before.is_empty() { &["2", "5", "5.2", "10", "'2024-03-01'", "null"] } else { &["t"] };
+        for at in bounds {
+            let written = names.iter().map(|v| holds(v, at)).collect::<Vec<_>>().join(" AND ");
+            for ret in ["n.id AS id", "count(n) AS c", "count(*) AS c", "n.id AS id, count(*) AS c"] {
+                let as_of = format!("{before}MATCH {pattern} AS OF {at} RETURN {ret}");
+                let plain = format!("{before}MATCH {pattern} WHERE {written} RETURN {ret}");
+                assert_eq!(rows(&engine, &s, &as_of), rows(&engine, &s, &plain), "{as_of}");
+            }
+        }
+    }
+    // `valid` and `system` were ordinary variable names, and still are.
+    for name in ["valid", "system"] {
+        for at in [name.to_string(), format!("{name} - 5"), format!("{name}.x")] {
+            let list = if at.ends_with(".x") { "[{x: 7}]" } else { "[7]" };
+            let q = |cond: &str| format!("UNWIND {list} AS {name} MATCH (n:E) {cond} RETURN n.id AS id");
+            assert_eq!(
+                rows(&engine, &s, &q(&format!("AS OF {at}"))),
+                rows(&engine, &s, &q(&format!("WHERE {}", holds("n", &at)))),
+                "AS OF {at}"
+            );
+        }
+    }
+}
+
+/// The new forms mean the same whether or not the index can answer them.
+#[test]
+fn bitemporal_forms_agree_with_and_without_the_index() {
+    let (mut s, engine) = (GraphStore::new(), QueryEngine::new());
+    write(&engine, &mut s, "EXCLUSIVE TEMPORAL ON (:P)-[:AT]->(:C)");
+    write(&engine, &mut s, "CREATE (:P {name: 'x'}), (a:C {name: 'A'}), (b:C {name: 'B'}), (r:Reg {name: 'eu'}), (a)-[:IN]->(r), (b)-[:IN]->(r)");
+    for (c, vf, sf) in [("A", 100, 1000), ("B", 500, 2000)] {
+        write(&engine, &mut s, &format!("MATCH (p:P), (c:C {{name: '{c}'}}) CREATE (p)-[:AT {{valid_from: {vf}, system_from: {sf}}}]->(c)"));
+    }
+    for (clause, want) in [
+        ("AS OF VALID 600", vec!["B"]),
+        ("AS OF VALID 300", vec!["A"]),
+        ("AS OF VALID 600 SYSTEM 1500", vec!["A"]),
+        ("AS OF VALID 600 SYSTEM 2500", vec!["B"]),
+        ("AS OF SYSTEM 1500", vec!["A"]),
+        ("VALID BETWEEN 200 AND 700", vec!["A", "B"]),
+        ("VALID BETWEEN 700 AND 200", vec![]),
+        ("VALID BETWEEN 600 AND 700 SYSTEM 1500", vec!["A"]),
+    ] {
+        let want: Vec<String> = want
+            .iter()
+            .map(|n| format!("{:?};", Some(Value::Property(PropertyValue::String(n.to_string())))))
+            .collect();
+        for q in [
+            format!("MATCH (p:P)-[r:AT]->(c:C) {clause} RETURN c.name AS n"),
+            format!("MATCH (p:P)-[r:AT]->(c:C)-[i:IN]->(g:Reg) {clause} RETURN c.name AS n"),
+            format!("MATCH (p:P) MATCH (p)-[r:AT]->(c:C) {clause} RETURN c.name AS n"),
+            format!("MATCH (p:P) OPTIONAL MATCH (p)-[r:AT]->(c:C) {clause} WITH c WHERE c IS NOT NULL RETURN c.name AS n"),
+        ] {
+            assert_eq!(rows(&engine, &s, &q), want, "{q}");
+        }
+    }
+    // A bound from a row, which no index can be asked for ahead of time.
+    let q = "UNWIND [1500, 2500] AS t MATCH (p:P)-[r:AT]->(c:C) AS OF VALID 600 SYSTEM t RETURN t, c.name AS n";
+    assert_eq!(rows(&engine, &s, q).len(), 2);
+}
+
+/// `(target, valid_from, valid_to)` of what is believed now.
+fn believed(engine: &QueryEngine, s: &GraphStore) -> Vec<String> {
+    let q = "MATCH (:P)-[r:AT]->(c:C) WHERE r.system_to IS NULL \
+             RETURN c.name + ' ' + coalesce(toString(r.valid_from), '-') + ' ' + coalesce(toString(r.valid_to), '-') AS x";
+    let batch = engine.execute(q, s).unwrap();
+    let mut v: Vec<String> = batch.records.iter().map(|r| rec_str(r.get("x"))).collect();
+    v.sort();
+    v
+}
+
+fn ruled(mode: &str) -> (GraphStore, QueryEngine) {
+    let (mut s, engine) = (GraphStore::new(), QueryEngine::new());
+    write(&engine, &mut s, &format!("EXCLUSIVE TEMPORAL {mode} ON (:P)-[:AT]->(:C)"));
+    write(&engine, &mut s, "CREATE (p:P), (:C {name: 'A'}), (:C {name: 'B'}), (p)-[:AT {valid_from: 100, valid_to: 900}]->(:C {name: 'Z'})");
+    (s, engine)
+}
+
+/// The rule judges the interval a statement leaves behind, not the ones it
+/// passes through, and closes only the part that is contradicted.
+#[test]
+fn a_superseding_write_keeps_what_it_does_not_contradict() {
+    let pc = "MATCH (p:P), (c:C {name: 'A'})";
+    for (statement, want) in [
+        (format!("{pc} CREATE (p)-[:AT {{valid_from: 300}}]->(c)"), vec!["A 300 -", "Z 100 300"]),
+        (format!("{pc} CREATE (p)-[:AT {{valid_from: 300, valid_to: 400}}]->(c)"), vec!["A 300 400", "Z 100 300", "Z 400 900"]),
+        (format!("{pc} CREATE (p)-[:AT {{valid_from: 50, valid_to: 400}}]->(c)"), vec!["A 50 400", "Z 400 900"]),
+        (format!("{pc} CREATE (p)-[:AT {{valid_from: 50}}]->(c)"), vec!["A 50 -"]),
+        (format!("{pc} CREATE (p)-[r:AT]->(c) SET r.valid_from = 900, r.valid_to = 950"), vec!["A 900 950", "Z 100 900"]),
+        (format!("{pc} CREATE (p)-[r:AT]->(c) SET r.valid_to = 400, r.valid_from = 300"), vec!["A 300 400", "Z 100 300", "Z 400 900"]),
+        (format!("{pc} CREATE (p)-[r:AT]->(c) SET r += {{valid_from: 900}}"), vec!["A 900 -", "Z 100 900"]),
+        (format!("{pc} MERGE (p)-[r:AT {{valid_from: 300}}]->(c)"), vec!["A 300 -", "Z 100 300"]),
+        (format!("{pc} MERGE (p)-[r:AT]->(c) ON CREATE SET r.valid_from = 300"), vec!["A 300 -", "Z 100 300"]),
+    ] {
+        let (mut s, engine) = ruled("");
+        write(&engine, &mut s, &statement);
+        assert_eq!(believed(&engine, &s), want, "{statement}");
+    }
+}
+
+/// A correction to an existing relationship keeps what was believed before it.
+#[test]
+fn a_corrected_relationship_keeps_its_earlier_belief() {
+    let (mut s, engine) = ruled("");
+    write(&engine, &mut s, "MATCH (:P)-[r:AT]->(:C) SET r.system_from = 1000");
+    write(&engine, &mut s, "MATCH (:P)-[r:AT]->(:C) SET r.valid_from = 500, r.system_from = 2000");
+    let at = |sys: i64| {
+        rows(&engine, &s, &format!("MATCH (:P)-[r:AT]->(c:C) AS OF VALID 200 SYSTEM {sys} RETURN c.name AS n")).len()
+    };
+    assert_eq!((at(1500), at(2500)), (1, 0));
+}
+
+#[test]
+fn a_strict_rule_refuses_the_statement_and_changes_nothing() {
+    let (mut s, engine) = ruled("STRICT");
+    write(&engine, &mut s, "MATCH (p:P), (c:C {name: 'A'}) CREATE (p)-[:AT {valid_from: 900}]->(c)");
+    let before = believed(&engine, &s);
+    for q in [
+        "MATCH (:P)-[r:AT]->(:C {name: 'A'}) SET r.valid_from = 500",
+        "MATCH (:P)-[r:AT]->(:C {name: 'A'}) REMOVE r.valid_from",
+        "MATCH (p:P), (c:C {name: 'B'}) CREATE (p)-[:AT {valid_from: 850, valid_to: 860}]->(c)",
+        "MATCH (p:P), (c:C {name: 'B'}) MERGE (p)-[:AT]->(c)",
+    ] {
+        let err = engine.execute_mut(q, &mut s, "default").expect_err(q).to_string();
+        assert!(err.contains("TemporalExclusivityViolation"), "{q}: {err}");
+        assert_eq!(believed(&engine, &s), before, "{q}");
+    }
+}
+
+/// What was superseded belongs to its relationship and its transaction.
+#[test]
+fn superseded_beliefs_go_with_a_rollback_a_delete_and_a_clear() {
+    let (mut s, engine) = ruled("");
+    let supersede = "MATCH (p:P), (c:C {name: 'A'}) CREATE (p)-[:AT {valid_from: 300, system_from: 2000}]->(c)";
+    write(&engine, &mut s, "MATCH (:P)-[r:AT]->(:C) SET r.system_from = 1000");
+    let past = "MATCH (p:P)-[r:AT]->(c:C) AS OF VALID 600 SYSTEM 1500 RETURN c.name AS n";
+    let held = rows(&engine, &s, past);
+    assert_eq!(held.len(), 1);
+
+    s.begin_session_transaction().unwrap();
+    write(&engine, &mut s, supersede);
+    s.rollback_session_transaction().unwrap();
+    assert_eq!(s.bitemporal.history_len(), 0, "ROLLBACK left a belief nobody held");
+
+    write(&engine, &mut s, supersede);
+    assert_eq!(rows(&engine, &s, past), held);
+    s.begin_session_transaction().unwrap();
+    write(&engine, &mut s, "MATCH (:P)-[r:AT]->(:C {name: 'Z'}) DELETE r");
+    s.rollback_session_transaction().unwrap();
+    assert_eq!(rows(&engine, &s, past), held, "ROLLBACK of a delete lost the belief");
+
+    write(&engine, &mut s, "MATCH (:P)-[r:AT]->(:C {name: 'Z'}) DELETE r");
+    write(&engine, &mut s, "MATCH (p:P), (c:C {name: 'B'}) CREATE (p)-[:AT {valid_from: 1, valid_to: 2, system_from: 5000}]->(c)");
+    assert!(rows(&engine, &s, past).is_empty(), "the id was reused and so was its past");
+
+    s.clear();
+    assert!(!s.bitemporal.has_exclusive_rules(), "clear() kept a rule");
+    assert_eq!(s.bitemporal.history_len(), 0);
+}
+
+/// Rules and superseded beliefs are held in memory only, so a store whose
+/// writes are being persisted must not accept one it would forget.
+#[test]
+fn a_persistent_store_refuses_a_rule_it_would_lose() {
+    let (mut s, engine) = (GraphStore::new(), QueryEngine::new());
+    s.enable_write_log();
+    let err = engine
+        .execute_mut("EXCLUSIVE TEMPORAL ON (:P)-[:AT]->(:C)", &mut s, "default")
+        .expect_err("accepted")
+        .to_string();
+    assert!(err.contains("in memory only"), "{err}");
+    assert!(!s.bitemporal.has_exclusive_rules());
+}

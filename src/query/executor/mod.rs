@@ -1018,7 +1018,16 @@ impl<'a> MutQueryExecutor<'a> {
             || query.create_index_clause.is_some()
             || query.create_hierarchy_index_clause.is_some();
         let steps = trace_steps(self.step_trace, &mut plan, plan_hash);
-        let batch = self.execute_plan_mut(plan, index_build);
+        // `EXCLUSIVE TEMPORAL` rules judge what the statement leaves behind,
+        // not the intervals it passes through on the way (#2653).
+        self.store.bitemporal.begin_statement();
+        let batch = self.execute_plan_mut(plan, index_build).and_then(|batch| {
+            self.store
+                .enforce_temporal_rules()
+                .map(|()| batch)
+                .map_err(|e| ExecutionError::RuntimeError(e.to_string()))
+        });
+        self.store.bitemporal.end_statement();
         if let Some((hash, steps)) = steps {
             crate::usdt::operator_steps(hash, &steps);
             operator_trace::emit(&steps);

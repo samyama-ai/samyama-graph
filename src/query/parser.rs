@@ -538,7 +538,7 @@ fn parse_clause_pipeline(input: &str) -> ParseResult<Query> {
                                     }
                                 }
                                 if let (Some(bt), Some(Clause::Match(m))) = (as_of, query.clauses.last()) {
-                                    let predicate = bitemporal_predicate(&m.pattern, &bt)?;
+                                    let predicate = bt.predicate(&m.pattern)?;
                                     query.clauses.push(Clause::Where(WhereClause { predicate }));
                                 }
                             }
@@ -2260,19 +2260,19 @@ fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -
                 let match_idx = query.match_clauses.len().saturating_sub(1);
                 let pattern = query.match_clauses.last().map(|m| m.pattern.clone());
                 if let (Some(bt), Some(pattern)) = (as_of, pattern.as_ref()) {
-                    // Validate that the pattern names at least one element (`NDS-03`).
-                    let predicate = bitemporal_predicate(pattern, &bt)?;
-                    if !optional
-                        && query.with_clause.is_none()
-                        && crate::query::executor::bitemporal_ops::can_index_scan_pattern(pattern)
-                    {
-                        query.bitemporal_matches.push((match_idx, bt));
-                    } else {
-                        merge_where(
-                            query,
-                            WhereClause { predicate },
-                            optional.then(|| pattern.clone()),
-                        );
+                    // Exactly as if the user had written the WHERE: an
+                    // OPTIONAL MATCH keeps its row and nulls what fails.
+                    let predicate = bt.predicate(pattern)?;
+                    merge_where(query, WhereClause { predicate }, optional.then(|| pattern.clone()));
+                    // The WHERE decides; an index may only narrow what it is
+                    // asked about.
+                    if let AsOf::BiTemporal(spec) = bt {
+                        if !optional
+                            && query.with_clause.is_none()
+                            && crate::query::executor::bitemporal_ops::can_index_scan_pattern(pattern)
+                        {
+                            query.bitemporal_matches.push((match_idx, spec));
+                        }
                     }
                 }
                 if optional {
@@ -3391,7 +3391,24 @@ fn parse_exclusive_temporal_statement(
     })
 }
 
-fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<BiTemporalClause> {
+/// What follows a pattern to place it in time.
+enum AsOf {
+    /// `AS OF <time>`: valid time alone, and nothing said about system time.
+    Valid(Expression),
+    /// `AS OF VALID/SYSTEM ...` and `VALID BETWEEN ...` (#2653).
+    BiTemporal(BiTemporalClause),
+}
+
+impl AsOf {
+    fn predicate(&self, pattern: &Pattern) -> ParseResult<Expression> {
+        match self {
+            Self::Valid(at) => as_of_predicate(pattern, at),
+            Self::BiTemporal(bt) => bitemporal_predicate(pattern, bt),
+        }
+    }
+}
+
+fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<AsOf> {
     let inner = pair
         .into_inner()
         .next()
@@ -3446,7 +3463,7 @@ fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<BiTempor
                     }
                     Rule::bt_legacy_at => {
                         if let Some(e) = part.into_inner().next() {
-                            valid = Some(BiTemporalValidBound::Point(parse_expression(e)?));
+                            return Ok(AsOf::Valid(parse_expression(e)?));
                         }
                     }
                     _ => {}
@@ -3460,27 +3477,30 @@ fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<BiTempor
             "AS OF needs a VALID or SYSTEM time".to_string(),
         ));
     }
-    Ok(BiTemporalClause { valid, system })
+    Ok(AsOf::BiTemporal(BiTemporalClause { valid, system }))
 }
 
-/// Fallback predicate for multi-hop / `OPTIONAL MATCH` bi-temporal clauses, and
-/// compile-time check that the pattern names at least one element (`NDS-03`, #1663, #2653).
-fn bitemporal_predicate(pattern: &Pattern, bt: &BiTemporalClause) -> ParseResult<Expression> {
-    let mut names: Vec<&str> = Vec::new();
-    fn add<'a>(names: &mut Vec<&'a str>, v: &'a Option<String>) {
+/// The nodes and relationships `pattern` names, each with whether it is a
+/// relationship. A variable-length relationship binds a list, not one
+/// relationship, so it is not here; the nodes either side of it are. Anonymous
+/// elements have no name to filter on, so a pattern naming nothing is refused
+/// rather than running as though the time were not there.
+fn named_elements(pattern: &Pattern) -> ParseResult<Vec<(&str, bool)>> {
+    let mut names: Vec<(&str, bool)> = Vec::new();
+    fn add<'a>(names: &mut Vec<(&'a str, bool)>, v: &'a Option<String>, edge: bool) {
         if let Some(v) = v {
-            if !names.contains(&v.as_str()) {
-                names.push(v.as_str());
+            if !names.iter().any(|(n, _)| *n == v.as_str()) {
+                names.push((v.as_str(), edge));
             }
         }
     }
     for path in &pattern.paths {
-        add(&mut names, &path.start.variable);
+        add(&mut names, &path.start.variable, false);
         for seg in &path.segments {
             if seg.edge.length.is_none() {
-                add(&mut names, &seg.edge.variable);
+                add(&mut names, &seg.edge.variable, true);
             }
-            add(&mut names, &seg.node.variable);
+            add(&mut names, &seg.node.variable, false);
         }
     }
     if names.is_empty() {
@@ -3490,46 +3510,99 @@ fn bitemporal_predicate(pattern: &Pattern, bt: &BiTemporalClause) -> ParseResult
                 .to_string(),
         ));
     }
-    let prop = |v: &str, p: &str| Expression::Property {
-        variable: v.to_string(),
-        property: p.to_string(),
-    };
-    let bin = |l: Expression, op: BinaryOp, r: Expression| Expression::Binary {
-        left: Box::new(l),
-        op,
-        right: Box::new(r),
-    };
-    let open_or = |v: &str, p: &str, op: BinaryOp, bound: &Expression| {
-        bin(
-            Expression::Unary {
-                op: UnaryOp::IsNull,
-                expr: Box::new(prop(v, p)),
-            },
-            BinaryOp::Or,
-            bin(prop(v, p), op, bound.clone()),
-        )
-    };
+    Ok(names)
+}
+
+fn binary(l: Expression, op: BinaryOp, r: Expression) -> Expression {
+    Expression::Binary { left: Box::new(l), op, right: Box::new(r) }
+}
+
+/// Fold with `AND`; `None` when there is nothing to fold.
+fn all_of(conjuncts: impl IntoIterator<Item = Expression>) -> Option<Expression> {
+    conjuncts.into_iter().reduce(|l, r| binary(l, BinaryOp::And, r))
+}
+
+fn property_is_null(v: &str, p: &str) -> Expression {
+    let prop = Expression::Property { variable: v.to_string(), property: p.to_string() };
+    Expression::Unary { op: UnaryOp::IsNull, expr: Box::new(prop) }
+}
+
+/// `v.p IS NULL OR v.p <op> bound`: a missing bound is open.
+fn open_or(v: &str, p: &str, op: BinaryOp, bound: &Expression) -> Expression {
+    let prop = Expression::Property { variable: v.to_string(), property: p.to_string() };
+    binary(property_is_null(v, p), BinaryOp::Or, binary(prop, op, bound.clone()))
+}
+
+/// `MATCH <pattern> AS OF <at>` as a predicate (NDS-03, #1663).
+///
+/// Every node and relationship the pattern names must be valid at `<at>`:
+/// its period is `[valid_from, valid_to)`, so it holds `<at>` when
+/// `valid_from <= <at> < valid_to`. A missing bound is open, so an entity
+/// with neither property is valid at every time -- data written before
+/// anyone thought about time does not vanish from an `AS OF` query.
+///
+/// This is valid time (when a fact holds in the world). The forms that also
+/// read system time are [`bitemporal_predicate`].
+fn as_of_predicate(pattern: &Pattern, at: &Expression) -> ParseResult<Expression> {
+    let conjuncts = named_elements(pattern)?.into_iter().flat_map(|(v, _)| {
+        [open_or(v, VALID_FROM, BinaryOp::Le, at), open_or(v, VALID_TO, BinaryOp::Gt, at)]
+    });
+    all_of(conjuncts)
+        .ok_or_else(|| ParseError::SemanticError("AS OF needs a point in time".to_string()))
+}
+
+/// `AS OF [VALID ..] [SYSTEM ..]` and `VALID BETWEEN .. AND .. [SYSTEM ..]` as
+/// a predicate (#2653).
+///
+/// Without `SYSTEM` an element counts if it is believed now, so one with a
+/// `system_to` does not. With it, one counts if it was believed then, and a
+/// relationship also counts by what it said before a correction, which only the
+/// store's history has: `bitemporal.heldBefore`.
+fn bitemporal_predicate(pattern: &Pattern, bt: &BiTemporalClause) -> ParseResult<Expression> {
     let mut conjuncts = Vec::new();
-    for v in names {
-        match &bt.valid {
-            Some(BiTemporalValidBound::Point(at)) => {
-                conjuncts.push(open_or(v, VALID_FROM, BinaryOp::Le, at));
-                conjuncts.push(open_or(v, VALID_TO, BinaryOp::Gt, at));
-            }
-            Some(BiTemporalValidBound::Between { start, end }) => {
-                conjuncts.push(open_or(v, VALID_FROM, BinaryOp::Le, end));
-                conjuncts.push(open_or(v, VALID_TO, BinaryOp::Gt, start));
-            }
-            None => {}
+    let mut past_args = Vec::new();
+    if let Some(sys) = &bt.system {
+        past_args.push(sys.clone());
+    }
+    let valid = match &bt.valid {
+        Some(BiTemporalValidBound::Point(at)) => Some((at, at)),
+        Some(BiTemporalValidBound::Between { start, end }) => {
+            // A window written backwards holds nothing.
+            conjuncts.push(binary(start.clone(), BinaryOp::Le, end.clone()));
+            Some((start, end))
         }
-        if let Some(sys_at) = &bt.system {
-            conjuncts.push(open_or(v, SYSTEM_FROM, BinaryOp::Le, sys_at));
-            conjuncts.push(open_or(v, SYSTEM_TO, BinaryOp::Gt, sys_at));
+        None => None,
+    };
+    if let Some((from, to)) = valid {
+        past_args.extend([from.clone(), to.clone()]);
+    }
+    for (v, is_edge) in named_elements(pattern)? {
+        let mut now = Vec::new();
+        if let Some((from, to)) = valid {
+            now.push(open_or(v, VALID_FROM, BinaryOp::Le, to));
+            now.push(open_or(v, VALID_TO, BinaryOp::Gt, from));
+        }
+        match &bt.system {
+            None => now.push(property_is_null(v, SYSTEM_TO)),
+            Some(at) => {
+                now.push(open_or(v, SYSTEM_FROM, BinaryOp::Le, at));
+                now.push(open_or(v, SYSTEM_TO, BinaryOp::Gt, at));
+            }
+        }
+        if is_edge && bt.system.is_some() {
+            let mut args = vec![Expression::Variable(v.to_string())];
+            args.extend(past_args.iter().cloned());
+            let before = Expression::Function {
+                name: "bitemporal.heldBefore".to_string(),
+                args,
+                distinct: false,
+            };
+            conjuncts.extend(all_of(now).map(|now| binary(now, BinaryOp::Or, before)));
+        } else {
+            conjuncts.extend(now);
         }
     }
-    conjuncts
-        .into_iter()
-        .reduce(|l, r| bin(l, BinaryOp::And, r))
+    all_of(conjuncts)
         .ok_or_else(|| ParseError::SemanticError("AS OF needs a temporal bound".to_string()))
 }
 

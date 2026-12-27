@@ -1,5 +1,5 @@
 //! Snodgrass Bi-Temporal Property Graph Engine (`Valid Time x System Time`),
-//! 2D Centered Augmented Interval-Tree Index, and Declarative `EXCLUSIVE TEMPORAL`
+//! Centered Interval-Tree Index, and Declarative `EXCLUSIVE TEMPORAL`
 //! Atomic Contradiction Superseding (`NDS-03` H2/H3 & `EVAL-08`, Issue #2653).
 //!
 //! ## First-Principles Model
@@ -13,20 +13,24 @@
 //! - **Zero-overhead hot path**: Current facts with no temporal bounds remain untouched
 //!   on the CSR + columnar hot path with zero write-time overhead (`has_exclusive_rules()`
 //!   is a single relaxed `AtomicBool` load).
-//! - **2D Centered Interval-Tree Index**: Built lazily per `:Label` / `:EdgeType` and cached
-//!   across queries by `store.epoch()`. Answers point-in-time `AS OF VALID t_v [SYSTEM t_s]`
-//!   and window-overlap `VALID BETWEEN t_1 AND t_2 [SYSTEM t_s]` in $O(\log N + k)$ without
-//!   full-label property scans.
-//! - **Historical Superseded Belief Log**: When an `EXCLUSIVE TEMPORAL` rule supersedes an
-//!   active edge at `(valid_from = t_new, system_time = t_tx)`, the prior belief
-//!   `([prev_vf, prev_vt), [prev_sf, t_tx))` is appended to the historical interval column
-//!   while the live edge's `valid_to` is closed to `t_new` (`system_from = t_tx`). Consequently,
-//!   `AS OF VALID t_world SYSTEM t_belief` faithfully reconstructs what an agent believed at
-//!   `t_belief < t_tx` even after later corrections!
+//! - **Interval-tree index**: built per `:Label` / `:EdgeType` on first use and kept until the
+//!   next write of any kind, which costs a rebuild of `O(N log N)` on the query after it.
+//!   The tree is over *valid time*; system time is checked entry by entry, with a
+//!   minimum/maximum per subtree to skip what cannot match. A probe is therefore
+//!   `O(log N + v)`, `v` being the entries whose valid time matches whatever their system
+//!   time: output-sensitive in one dimension, and `O(N)` at worst with nothing to return.
+//!   Entities with no bounds match every probe and are added to that.
+//! - **Superseded beliefs**: when an `EXCLUSIVE TEMPORAL` rule closes an active edge, or a
+//!   statement corrects one, what the edge said until then is kept with the system time it
+//!   was believed for, so `AS OF VALID t_world SYSTEM t_belief` answers as of `t_belief`.
+//!   The relationship is found by what it said then; its properties read as they are now.
+//! - **Scope**: rules bind Cypher statements, judged once at the end of each. Bulk loads,
+//!   imports and direct [`GraphStore`] calls are not checked. Rules and superseded beliefs
+//!   are in memory only, which is why a store that persists its writes refuses a rule.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::property::PropertyValue;
 use super::store::{GraphError, GraphResult, GraphStore};
@@ -41,7 +45,7 @@ pub const POS_INF_NS: i128 = i128::MAX / 2;
 pub fn property_to_instant_ns(pv: &PropertyValue) -> Option<i128> {
     match pv {
         PropertyValue::Integer(i) => Some((*i as i128).saturating_mul(1_000_000)),
-        PropertyValue::Float(f) if f.is_finite() => Some((*f as i128).saturating_mul(1_000_000)),
+        PropertyValue::Float(f) if f.is_finite() => Some((*f * 1e6) as i128),
         PropertyValue::DateTime(ms) => Some((*ms as i128).saturating_mul(1_000_000)),
         PropertyValue::Date(days) => Some((*days as i128).saturating_mul(86_400_000_000_000)),
         PropertyValue::LocalDateTime { secs, nanos } => {
@@ -52,6 +56,33 @@ pub fn property_to_instant_ns(pv: &PropertyValue) -> Option<i128> {
         }
         _ => None,
     }
+}
+
+/// [`property_to_instant_ns`] for the index, which must never lose a row the
+/// predicate keeps. A float rounds here, so it is left unordered: as an entity's
+/// bound it is open, and as a query's bound the index is not used.
+pub fn indexable_instant_ns(pv: &PropertyValue) -> Option<i128> {
+    match pv {
+        PropertyValue::Float(_) => None,
+        other => property_to_instant_ns(other),
+    }
+}
+
+/// A bound the index can order by, or nothing, which leaves that side open.
+fn index_bound(pv: Option<PropertyValue>) -> Option<PropertyValue> {
+    pv.filter(|v| indexable_instant_ns(v).is_some())
+}
+
+/// `(valid_from, valid_to, system_from, system_to)` in nanoseconds.
+pub type Bounds = (i128, i128, i128, i128);
+
+pub(crate) fn is_temporal_key(key: &str) -> bool {
+    matches!(key, "valid_from" | "valid_to" | "system_from" | "system_to")
+}
+
+pub(crate) fn edge_bounds(store: &GraphStore, id: EdgeId) -> Bounds {
+    let (vf, vt, sf, st, _) = extract_bounds_from_fn(|k| store.edge_property(id, k));
+    (vf, vt, sf, st)
 }
 
 /// Read an entity's `[valid_from, valid_to) x [system_from, system_to)` bounds from properties.
@@ -335,9 +366,14 @@ impl<Id: Copy + Eq + std::hash::Hash + Ord> BiTemporalIndexPartition<Id> {
         unbounded: Vec<Id>,
     ) -> Self {
         let mut valid_bounded = Vec::with_capacity(bounded.len());
+        let mut unbounded = unbounded;
         for e in bounded {
             if e.valid_from_ns < e.valid_to_ns && e.system_from_ns < e.system_to_ns {
                 valid_bounded.push(e);
+            } else {
+                // The tree cannot place an interval that ends before it starts,
+                // and a window can still satisfy the predicate on one.
+                unbounded.push(e.id);
             }
         }
         Self {
@@ -404,12 +440,31 @@ pub struct HistoricalEdgeAssertion {
     pub system_to_ns: i128,
 }
 
+/// What one statement did to relationships' intervals: in order of first touch,
+/// each with its bounds before the statement, or `None` if the statement made it.
+#[derive(Default)]
+struct StatementWrites {
+    order: Vec<EdgeId>,
+    before: HashMap<EdgeId, Option<Bounds>>,
+}
+
+/// Superseded beliefs by relationship.
+#[derive(Default)]
+struct History {
+    by_edge: HashMap<EdgeId, Vec<HistoricalEdgeAssertion>>,
+    /// Moves on every change, for the index to notice one.
+    version: usize,
+}
+
 /// Store-level Bi-Temporal Index & Exclusive Temporal Rule Registry (`GraphStore.bitemporal`).
 pub struct BiTemporalStore {
     has_rules: AtomicBool,
+    /// Whether a statement is running that has rules to answer to.
+    recording: AtomicBool,
+    writes: Mutex<StatementWrites>,
     synthetic_sys_clock_ms: AtomicI64,
     rules: RwLock<HashMap<EdgeType, Vec<ExclusiveTemporalRule>>>,
-    history: RwLock<Vec<HistoricalEdgeAssertion>>,
+    history: RwLock<History>,
     label_cache: RwLock<HashMap<Label, Arc<BiTemporalIndexPartition<NodeId>>>>,
     edge_cache: RwLock<HashMap<EdgeType, Arc<BiTemporalIndexPartition<EdgeId>>>>,
 }
@@ -432,9 +487,11 @@ impl BiTemporalStore {
     pub fn new() -> Self {
         Self {
             has_rules: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
+            writes: Mutex::new(StatementWrites::default()),
             synthetic_sys_clock_ms: AtomicI64::new(1),
             rules: RwLock::new(HashMap::new()),
-            history: RwLock::new(Vec::new()),
+            history: RwLock::new(History::default()),
             label_cache: RwLock::new(HashMap::new()),
             edge_cache: RwLock::new(HashMap::new()),
         }
@@ -463,14 +520,95 @@ impl BiTemporalStore {
             .unwrap_or_default()
     }
 
-    pub fn record_superseded_edge(&self, assertion: HistoricalEdgeAssertion) {
-        if let Ok(mut h) = self.history.write() {
-            h.push(assertion);
+    /// Start collecting what a statement writes, if any rule could care.
+    pub(crate) fn begin_statement(&self) {
+        *self.statement_writes() = StatementWrites::default();
+        self.recording.store(self.has_exclusive_rules(), Ordering::Release);
+    }
+
+    pub(crate) fn end_statement(&self) {
+        self.recording.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
+    }
+
+    fn statement_writes(&self) -> std::sync::MutexGuard<'_, StatementWrites> {
+        self.writes.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn note_created(&self, id: EdgeId) {
+        let mut w = self.statement_writes();
+        w.order.push(id);
+        w.before.insert(id, None);
+    }
+
+    pub(crate) fn note_changed(&self, id: EdgeId, before: impl FnOnce() -> Bounds) {
+        let mut w = self.statement_writes();
+        if !w.before.contains_key(&id) {
+            w.order.push(id);
+            w.before.insert(id, Some(before()));
         }
     }
 
+    /// The collected writes; collecting stops, so that closing an interval does
+    /// not count as a write of the statement's own.
+    pub(crate) fn take_statement_writes(&self) -> Vec<(EdgeId, Option<Bounds>)> {
+        self.end_statement();
+        let StatementWrites { order, mut before } = std::mem::take(&mut *self.statement_writes());
+        order.into_iter().filter_map(|id| before.remove(&id).map(|b| (id, b))).collect()
+    }
+
+    fn history_mut(&self) -> std::sync::RwLockWriteGuard<'_, History> {
+        let mut h = self.history.write().unwrap_or_else(|p| p.into_inner());
+        h.version += 1;
+        h
+    }
+
+    fn history_ref(&self) -> std::sync::RwLockReadGuard<'_, History> {
+        self.history.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn record_superseded_edge(&self, assertion: HistoricalEdgeAssertion) {
+        self.history_mut().by_edge.entry(assertion.edge_id).or_default().push(assertion);
+    }
+
+    /// Take back the newest belief recorded for `id`, for ROLLBACK.
+    pub(crate) fn drop_last_belief(&self, id: EdgeId) {
+        let mut h = self.history_mut();
+        if let Some(beliefs) = h.by_edge.get_mut(&id) {
+            beliefs.pop();
+            if beliefs.is_empty() {
+                h.by_edge.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn has_history(&self, id: EdgeId) -> bool {
+        self.history_ref().by_edge.contains_key(&id)
+    }
+
+    pub(crate) fn forget_edge(&self, id: EdgeId) {
+        self.history_mut().by_edge.remove(&id);
+    }
+
+    /// Whether `id` once said something, since superseded, that was believed at
+    /// `system` and valid somewhere in the closed window `valid`.
+    pub fn held_before(&self, id: EdgeId, valid: Option<(i128, i128)>, system: i128) -> bool {
+        self.history_ref().by_edge.get(&id).is_some_and(|beliefs| {
+            beliefs.iter().any(|b| {
+                b.system_from_ns <= system
+                    && system < b.system_to_ns
+                    && valid.is_none_or(|(from, to)| b.valid_from_ns <= to && from < b.valid_to_ns)
+            })
+        })
+    }
+
+    /// Superseded beliefs held.
     pub fn history_len(&self) -> usize {
-        self.history.read().map(|h| h.len()).unwrap_or(0)
+        self.history_ref().by_edge.values().map(Vec::len).sum()
     }
 
     /// Monotonic default system timestamp (epoch ms) when a write does not explicitly set `system_from`.
@@ -482,14 +620,14 @@ impl BiTemporalStore {
         next
     }
 
-    /// Get or lazily build the $O(\log N + k)$ 2D Centered Interval-Tree index for `:Label`.
+    /// Get or lazily build the interval index for `:Label`.
     pub fn label_index(
         &self,
         store: &GraphStore,
         label: &Label,
     ) -> Arc<BiTemporalIndexPartition<NodeId>> {
         let epoch = store.epoch();
-        let hlen = self.history_len();
+        let hlen = self.history_ref().version;
         if let Ok(guard) = self.label_cache.read() {
             if let Some(cached) = guard.get(label) {
                 if cached.built_epoch == epoch && cached.built_history_len == hlen {
@@ -504,7 +642,7 @@ impl BiTemporalStore {
         for node in nodes {
             let nid = node.id;
             let (vf, vt, sf, st, is_unbounded) =
-                extract_bounds_from_fn(|k| store.node_property(nid, k));
+                extract_bounds_from_fn(|k| index_bound(store.node_property(nid, k)));
             if is_unbounded {
                 unbounded.push(nid);
             } else {
@@ -527,7 +665,7 @@ impl BiTemporalStore {
         built
     }
 
-    /// Get or lazily build the $O(\log N + k)$ 2D Centered Interval-Tree index for `:EdgeType`,
+    /// Get or lazily build the interval index for `:EdgeType`,
     /// combining live edges and superseded historical belief intervals!
     pub fn edge_type_index(
         &self,
@@ -535,7 +673,7 @@ impl BiTemporalStore {
         edge_type: &EdgeType,
     ) -> Arc<BiTemporalIndexPartition<EdgeId>> {
         let epoch = store.epoch();
-        let hlen = self.history_len();
+        let hlen = self.history_ref().version;
         if let Ok(guard) = self.edge_cache.read() {
             if let Some(cached) = guard.get(edge_type) {
                 if cached.built_epoch == epoch && cached.built_history_len == hlen {
@@ -549,7 +687,7 @@ impl BiTemporalStore {
         let mut unbounded = Vec::new();
         for eid in eids {
             let (vf, vt, sf, st, is_unbounded) =
-                extract_bounds_from_fn(|k| store.edge_property(eid, k));
+                extract_bounds_from_fn(|k| index_bound(store.edge_property(eid, k)));
             if is_unbounded {
                 unbounded.push(eid);
             } else {
@@ -563,17 +701,15 @@ impl BiTemporalStore {
             }
         }
 
-        if let Ok(h_guard) = self.history.read() {
-            for h in h_guard.iter() {
-                if &h.edge_type == edge_type && store.has_edge(h.edge_id) {
-                    bounded.push(BiTemporalEntry {
-                        id: h.edge_id,
-                        valid_from_ns: h.valid_from_ns,
-                        valid_to_ns: h.valid_to_ns,
-                        system_from_ns: h.system_from_ns,
-                        system_to_ns: h.system_to_ns,
-                    });
-                }
+        for h in self.history_ref().by_edge.values().flatten() {
+            if &h.edge_type == edge_type && store.has_edge(h.edge_id) {
+                bounded.push(BiTemporalEntry {
+                    id: h.edge_id,
+                    valid_from_ns: h.valid_from_ns,
+                    valid_to_ns: h.valid_to_ns,
+                    system_from_ns: h.system_from_ns,
+                    system_to_ns: h.system_to_ns,
+                });
             }
         }
 
@@ -587,127 +723,122 @@ impl BiTemporalStore {
     }
 }
 
-/// Atomically enforce `EXCLUSIVE TEMPORAL` rules when `edge_id` is created or updated.
-pub fn enforce_exclusive_temporal_on_store_edge(
+/// Apply the `EXCLUSIVE TEMPORAL` rule `edge_id` falls under, if any, to the
+/// interval the statement left it with. `before` is its bounds before the
+/// statement, or `None` if the statement created it.
+pub(crate) fn enforce_exclusive_temporal_on_store_edge(
     store: &mut GraphStore,
     edge_id: EdgeId,
+    before: Option<Bounds>,
 ) -> GraphResult<()> {
-    if !store.bitemporal.has_exclusive_rules() {
-        return Ok(());
-    }
     let Some(edge) = store.get_edge(edge_id) else {
         return Ok(());
     };
-    let rules = store.bitemporal.rules_for_edge_type(&edge.edge_type);
-    if rules.is_empty() {
-        return Ok(());
-    }
-    let src = edge.source;
-    let dst = edge.target;
-    let edge_type = edge.edge_type.clone();
-
-    let matching_rule = rules.into_iter().find(|r| {
-        let src_ok = match &r.source_label {
-            None => true,
-            Some(l) => store.get_node(src).is_some_and(|n| n.has_label(l)),
-        };
-        let dst_ok = match &r.target_label {
-            None => true,
-            Some(l) => store.get_node(dst).is_some_and(|n| n.has_label(l)),
-        };
-        src_ok && dst_ok
-    });
-    let Some(rule) = matching_rule else {
+    let (src, dst, edge_type) = (edge.source, edge.target, edge.edge_type.clone());
+    let has = |id: NodeId, label: &Option<Label>| match label {
+        None => true,
+        Some(l) => store.get_node(id).is_some_and(|n| n.has_label(l)),
+    };
+    let Some(rule) = store
+        .bitemporal
+        .rules_for_edge_type(&edge_type)
+        .into_iter()
+        .find(|r| has(src, &r.source_label) && has(dst, &r.target_label))
+    else {
         return Ok(());
     };
 
-    let new_vf_pv = store.edge_property(edge_id, "valid_from");
-    let (new_vf, new_vt, new_sf_raw, new_st, _) =
-        extract_bounds_from_fn(|k| store.edge_property(edge_id, k));
-    if new_st != POS_INF_NS {
-        // Already closed in system time; does not supersede active beliefs.
+    let now = edge_bounds(store, edge_id);
+    let (new_vf, new_vt, new_sf, new_st) = now;
+    // Closed in system time, unchanged, or holding at no time at all: it
+    // contradicts nothing.
+    if new_st != POS_INF_NS || before == Some(now) || new_vf >= new_vt {
         return Ok(());
     }
 
-    // Determine transaction system timestamp `t_tx`: use explicit `system_from` if supplied,
-    // otherwise assign monotonic system clock and stamp `system_from` onto the new edge.
+    // The transaction time: the `system_from` this statement wrote, or the clock.
+    let written = match before {
+        None => new_sf != NEG_INF_NS,
+        Some((_, _, old_sf, _)) => new_sf != old_sf,
+    };
     let (tx_pv, tx_ns) = match store.edge_property(edge_id, "system_from") {
-        Some(pv) => match property_to_instant_ns(&pv) {
-            Some(ns) => (pv, ns),
-            None => {
-                let ms = store.bitemporal.next_system_timestamp_ms();
-                (PropertyValue::Integer(ms), (ms as i128) * 1_000_000)
-            }
-        },
-        None => {
+        Some(pv) if written => (pv, new_sf),
+        _ => {
             let ms = store.bitemporal.next_system_timestamp_ms();
             let pv = PropertyValue::Integer(ms);
             store.set_edge_property_sparse(edge_id, "system_from", pv.clone());
-            (pv, (ms as i128) * 1_000_000)
+            (pv, i128::from(ms) * 1_000_000)
         }
     };
-    let _ = new_sf_raw;
 
-    // Inspect sibling outgoing edges of `edge_type` from `src`
-    let siblings: Vec<EdgeId> = store
-        .get_outgoing_edges(src)
-        .into_iter()
-        .filter(|e| e.id != edge_id && e.edge_type == edge_type)
-        .map(|e| e.id)
-        .collect();
-
-    let mut to_supersede = Vec::new();
-    for sib_id in siblings {
-        let (svf, svt, ssf, sst, _) =
-            extract_bounds_from_fn(|k| store.edge_property(sib_id, k));
-        if sst != POS_INF_NS {
-            continue;
+    // What an edge said until now, kept for `SYSTEM` queries.
+    let remember = |store: &mut GraphStore, id: EdgeId, (vf, vt, sf, _): Bounds| {
+        if sf < tx_ns {
+            store.record_superseded(HistoricalEdgeAssertion {
+                edge_id: id,
+                edge_type: edge_type.clone(),
+                valid_from_ns: vf,
+                valid_to_ns: vt,
+                system_from_ns: sf,
+                system_to_ns: tx_ns,
+            });
         }
-        // Valid-time overlap between `[svf, svt)` and `[new_vf, new_vt)`:
-        let overlaps = svf < new_vt && new_vf < svt;
-        if overlaps {
-            if rule.mode == ExclusivityMode::Strict {
-                let _ = store.delete_edge(edge_id);
-                return Err(GraphError::ConstraintViolation(format!(
-                    "TemporalExclusivityViolation: `:{}` on node {} has overlapping valid-time \
-                     interval with relationship {}",
-                    edge_type.as_str(),
-                    src.as_u64(),
-                    sib_id.as_u64()
-                )));
-            }
-            to_supersede.push((sib_id, svf, svt, ssf));
+    };
+    if let Some(old) = before {
+        if old.3 == POS_INF_NS && (old.0, old.1) != (new_vf, new_vt) {
+            remember(store, edge_id, old);
         }
     }
 
-    for (sib_id, svf, svt, ssf) in to_supersede {
-        // 1. Preserve the prior belief `([svf, svt), [ssf, tx_ns))` in the 2D Bi-Temporal
-        //    Historical Column so `AS OF VALID ... SYSTEM t_belief` (`t_belief < tx_ns`)
-        //    reconstructs the pre-superseding belief!
-        if ssf < tx_ns {
-            store
-                .bitemporal
-                .record_superseded_edge(HistoricalEdgeAssertion {
-                    edge_id: sib_id,
-                    edge_type: edge_type.clone(),
-                    valid_from_ns: svf,
-                    valid_to_ns: svt,
-                    system_from_ns: ssf,
-                    system_to_ns: tx_ns,
-                });
-        }
+    let siblings: Vec<(EdgeId, NodeId, Bounds)> = store
+        .get_outgoing_edges(src)
+        .into_iter()
+        .filter(|e| e.id != edge_id && e.edge_type == edge_type)
+        .map(|e| (e.id, e.target))
+        .map(|(id, target)| (id, target, edge_bounds(store, id)))
+        .filter(|(_, _, (vf, vt, _, st))| *st == POS_INF_NS && *vf < new_vt && new_vf < *vt)
+        .collect();
+    if let (ExclusivityMode::Strict, Some((sib_id, ..))) = (rule.mode, siblings.first()) {
+        return Err(GraphError::ConstraintViolation(format!(
+            "TemporalExclusivityViolation: `:{}` on node {} has overlapping valid-time \
+             interval with relationship {}",
+            edge_type.as_str(),
+            src.as_u64(),
+            sib_id.as_u64()
+        )));
+    }
 
-        // 2. Atomically close the sibling edge's valid interval at `new_vf` (or retire
-        //    its system interval at `tx_pv` if the new assertion completely covers `svf >= new_vf`).
-        if let Some(ref vf_val) = new_vf_pv {
-            if svf < new_vf {
-                store.set_edge_property_sparse(sib_id, "valid_to", vf_val.clone());
-                store.set_edge_property_sparse(sib_id, "system_from", tx_pv.clone());
-            } else {
+    // A bound that is finite was read from its property.
+    let new_from = store.edge_property(edge_id, "valid_from");
+    let new_to = store.edge_property(edge_id, "valid_to");
+    for (sib_id, target, old) in siblings {
+        let (sib_vf, sib_vt, sib_sf, _) = old;
+        remember(store, sib_id, old);
+        // The parts of the sibling's interval the new one does not cover.
+        let head = new_from.clone().filter(|_| sib_vf < new_vf);
+        let tail = new_to.clone().filter(|_| new_vt < sib_vt);
+        let copied = (head.is_some() && tail.is_some())
+            .then(|| store.get_edge(sib_id).map(|e| e.properties.clone()))
+            .flatten();
+        match (head, tail) {
+            (None, None) => {
                 store.set_edge_property_sparse(sib_id, "system_to", tx_pv.clone());
+                continue;
             }
-        } else {
-            store.set_edge_property_sparse(sib_id, "system_to", tx_pv.clone());
+            (Some(until), None) => store.set_edge_property_sparse(sib_id, "valid_to", until),
+            (None, Some(from)) => store.set_edge_property_sparse(sib_id, "valid_from", from),
+            (Some(until), Some(from)) => {
+                store.set_edge_property_sparse(sib_id, "valid_to", until);
+                let rest = store.create_edge(src, target, edge_type.clone())?;
+                for (key, value) in copied.unwrap_or_default() {
+                    store.set_edge_property_sparse(rest, key, value);
+                }
+                store.set_edge_property_sparse(rest, "valid_from", from);
+                store.set_edge_property_sparse(rest, "system_from", tx_pv.clone());
+            }
+        }
+        if sib_sf < tx_ns {
+            store.set_edge_property_sparse(sib_id, "system_from", tx_pv.clone());
         }
     }
 

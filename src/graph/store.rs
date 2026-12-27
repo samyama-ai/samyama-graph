@@ -1390,6 +1390,12 @@ struct SessionTxn {
     freed_node_ids: Vec<u64>,
     /// Relationship ids it freed, held back for the same reason.
     freed_edge_ids: Vec<u64>,
+    /// Relationships it recorded a superseded belief for, one entry each, so
+    /// ROLLBACK can take them back (#2653).
+    superseded: Vec<EdgeId>,
+    /// Relationships it deleted that had superseded beliefs. Dropped on COMMIT,
+    /// when their ids can be reused.
+    deleted_beliefs: Vec<EdgeId>,
 }
 
 #[derive(Debug)]
@@ -3109,14 +3115,7 @@ NodeDeleted { id, .. } => {
         }
         // Column, row map, statistics cache and journal. This wrote the column
         // itself as well, and journalled the edge a second time.
-        let is_temporal_key = matches!(
-            key_str.as_str(),
-            "valid_from" | "valid_to" | "system_from" | "system_to"
-        );
         self.set_edge_property_sparse(edge_id, key_str, val);
-        if is_temporal_key && self.bitemporal.has_exclusive_rules() {
-            self.enforce_exclusive_temporal_on_edge(edge_id)?;
-        }
         Ok(())
     }
 
@@ -3882,6 +3881,9 @@ NodeDeleted { id, .. } => {
     /// Record the value a write to `key` is about to replace (#1200 step 5).
     /// Every setter calls this before it writes.
     fn log_edge_write(&mut self, edge_id: EdgeId, key: &str) {
+        if self.bitemporal.is_recording() && super::bitemporal::is_temporal_key(key) {
+            self.bitemporal.note_changed(edge_id, || super::bitemporal::edge_bounds(self, edge_id));
+        }
         if !self.edge_undo_needed(edge_id, Some(key)) {
             return;
         }
@@ -3895,6 +3897,9 @@ NodeDeleted { id, .. } => {
     /// Record the whole map before `get_edge_properties_mut` hands it out,
     /// since it does not say which key will change.
     fn log_edge_map(&mut self, edge_id: EdgeId) {
+        if self.bitemporal.is_recording() {
+            self.bitemporal.note_changed(edge_id, || super::bitemporal::edge_bounds(self, edge_id));
+        }
         if !self.edge_undo_needed(edge_id, None) {
             return;
         }
@@ -3907,6 +3912,9 @@ NodeDeleted { id, .. } => {
     /// An edge created after the first version did not exist at earlier ones.
     /// Also drops whatever history a reused id still carried.
     fn note_edge_created(&mut self, edge_id: EdgeId) {
+        if self.bitemporal.is_recording() {
+            self.bitemporal.note_created(edge_id);
+        }
         self.admission_births.1 += 1;
         let current = self.current_version;
         self.checkpoints.touch_edge(current, edge_id);
@@ -4050,6 +4058,13 @@ NodeDeleted { id, .. } => {
             // Below the watermark every id is in a frozen segment: ids that
             // low are never handed out again until a merge releases them.
             self.frozen_dead_edges += 1;
+        }
+        // The id is reused; the next edge must not inherit this one's past.
+        if self.bitemporal.has_history(id) {
+            match &mut self.session_txn {
+                Some(txn) => txn.deleted_beliefs.push(id),
+                None => self.bitemporal.forget_edge(id),
+            }
         }
 
         // Remove from edge type index
@@ -6031,10 +6046,31 @@ NodeDeleted { id, .. } => {
         self.bitemporal.register_exclusive_rule(rule);
     }
 
-    /// Enforce any registered `EXCLUSIVE TEMPORAL` rule on `edge_id` (#2653).
-    pub fn enforce_exclusive_temporal_on_edge(&mut self, edge_id: EdgeId) -> GraphResult<()> {
+    /// Apply the `EXCLUSIVE TEMPORAL` rules to every relationship the statement
+    /// wrote (#2653). An error leaves the statement half applied, for
+    /// [`Self::atomically`] to undo.
+    pub fn enforce_temporal_rules(&mut self) -> GraphResult<()> {
+        let written = self.bitemporal.take_statement_writes();
+        if written.is_empty() {
+            return Ok(());
+        }
         self.invalidate_statistics_cache();
-        super::bitemporal::enforce_exclusive_temporal_on_store_edge(self, edge_id)
+        for (edge_id, before) in written {
+            super::bitemporal::enforce_exclusive_temporal_on_store_edge(self, edge_id, before)?;
+        }
+        Ok(())
+    }
+
+    /// Remember what `edge_id` said until now, for `AS OF ... SYSTEM ...`.
+    pub(crate) fn record_superseded(
+        &mut self,
+        assertion: super::bitemporal::HistoricalEdgeAssertion,
+    ) {
+        self.bump_epoch();
+        if let Some(txn) = &mut self.session_txn {
+            txn.superseded.push(assertion.edge_id);
+        }
+        self.bitemporal.record_superseded_edge(assertion);
     }
 
     /// Get all label names in the graph
@@ -6428,6 +6464,9 @@ NodeDeleted { id, .. } => {
         // The ids it freed stay free now that nothing can put them back.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        for id in txn.deleted_beliefs {
+            self.bitemporal.forget_edge(id);
+        }
         Ok(txn.version)
     }
 
@@ -6484,6 +6523,9 @@ NodeDeleted { id, .. } => {
         // transaction both created and deleted.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        for id in txn.superseded.iter().rev() {
+            self.bitemporal.drop_last_belief(*id);
+        }
 
         for (node, properties) in txn.deleted_nodes {
             let id = node.id;
@@ -7041,6 +7083,9 @@ NodeDeleted { id, .. } => {
         self.graph_projections = Arc::new(crate::graph::projection::GraphProjections::new());
         // Materialized feature values name nodes `clear` just removed.
         self.features = Arc::new(crate::graph::feature::FeatureRegistry::new());
+        // Rules go with the constraints, and beliefs name relationships that
+        // are gone.
+        self.bitemporal = Arc::new(super::bitemporal::BiTemporalStore::new());
         self.retention.clear();
         self.subgraphs.clear();
         self.node_columns = ColumnStore::new();

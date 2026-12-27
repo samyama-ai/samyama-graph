@@ -241,11 +241,6 @@ impl PhysicalOperator for CreateEdgeOperator {
                     for (key, value) in properties {
                         store.set_edge_property_sparse(edge_id, key.clone(), value.clone());
                     }
-                    if store.bitemporal.has_exclusive_rules() {
-                        store
-                            .enforce_exclusive_temporal_on_edge(edge_id)
-                            .map_err(write_error)?;
-                    }
 
                     self.created_edges.push((edge_id, edge_var.clone()));
                 }
@@ -423,11 +418,6 @@ impl PhysicalOperator for CreateNodesAndEdgesOperator {
                 }
                 for (key, value) in evaluated {
                     store.set_edge_property_sparse(edge_id, key, value);
-                }
-                if store.bitemporal.has_exclusive_rules() {
-                    store
-                        .enforce_exclusive_temporal_on_edge(edge_id)
-                        .map_err(write_error)?;
                 }
 
                 // Always track created edges for persistence (even without variable names)
@@ -672,12 +662,6 @@ impl PhysicalOperator for MatchCreateEdgeOperator {
                                 store.set_edge_property_sparse(edge_id, key.clone(), pv);
                             }
                         }
-                    }
-
-                    if store.bitemporal.has_exclusive_rules() {
-                        store
-                            .enforce_exclusive_temporal_on_edge(edge_id)
-                            .map_err(write_error)?;
                     }
 
                     // Build result record with the created edge
@@ -2118,11 +2102,6 @@ impl MergeOperator {
                 .map_err(write_error)?;
             for (k, v) in props {
                 store.set_edge_property_sparse(edge_id, k.clone(), v.clone());
-            }
-            if store.bitemporal.has_exclusive_rules() {
-                store
-                    .enforce_exclusive_temporal_on_edge(edge_id)
-                    .map_err(write_error)?;
             }
             created_edges.push(edge_id);
             if let Some(var) = var {

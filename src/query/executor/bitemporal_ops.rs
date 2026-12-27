@@ -3,53 +3,54 @@
 //!
 //! - `ExclusiveTemporalDdlOperator`: executes `EXCLUSIVE TEMPORAL [STRICT | SUPERSEDE] ON (:L1)-[:REL]->(:L2)`
 //! - `BiTemporalIndexScanOperator`: answers `AS OF [VALID <tv>] [SYSTEM <ts>]` and
-//!   `VALID BETWEEN <t1> AND <t2> [SYSTEM <ts>]` via `GraphStore.bitemporal`'s $O(\log N + k)$
-//!   2D Centered Interval-Tree Index without full-label `NodeScan`!
+//!   `VALID BETWEEN <t1> AND <t2> [SYSTEM <ts>]` from `GraphStore.bitemporal`'s interval
+//!   tree instead of a full-label `NodeScan`. The parser also puts the clause in the WHERE,
+//!   which decides; this operator only narrows the candidates.
 
 use std::collections::HashMap;
 
-use crate::graph::bitemporal::{
-    extract_bounds_from_fn, property_to_instant_ns, BiTemporalEntry, ExclusivityMode,
-    ExclusiveTemporalRule,
-};
+use crate::graph::bitemporal::{indexable_instant_ns, ExclusivityMode, ExclusiveTemporalRule};
 use crate::graph::{EdgeId, EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::query::ast::{
-    BiTemporalClause, BiTemporalValidBound, Direction as AstDirection, ExclusiveTemporalDdl,
-    Expression, MatchClause, Pattern, WhereClause,
+    BiTemporalClause, BiTemporalValidBound, BinaryOp, Direction as AstDirection,
+    ExclusiveTemporalDdl, Expression, MatchClause, PathType, Pattern, WhereClause,
 };
 
-use super::operator::{eval_expression, FilterOperator, OperatorDescription, PhysicalOperator};
+use super::operator::{eval_binary_op, eval_expression, FilterOperator, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
 
-/// Returns `true` when `pattern` is a single-node or single-relationship pattern
-/// eligible for direct `BiTemporalIndexScanOperator` execution (no variable-length
-/// quantifiers, single path, at most 1 hop).
+/// Whether an index partition can stand in for the scan of `pattern`: one
+/// labelled node, or one hop of one named, typed relationship. The index filters
+/// the element it is over, and only elements the pattern names are filtered, so
+/// that element must have a name.
 pub fn can_index_scan_pattern(pattern: &Pattern) -> bool {
-    if pattern.paths.len() != 1 {
+    let [p] = pattern.paths.as_slice() else {
+        return false;
+    };
+    if p.path_variable.is_some()
+        || p.path_type != PathType::Normal
+        || p.start.property_exprs.is_some()
+    {
         return false;
     }
-    let p = &pattern.paths[0];
-    if p.path_variable.is_some() || p.segments.len() > 1 {
-        return false;
-    }
-    if let Some(seg) = p.segments.first() {
-        if seg.edge.length.is_some() || seg.edge.types.len() > 1 {
-            return false;
+    match p.segments.as_slice() {
+        [] => p.start.variable.is_some() && !p.start.labels.is_empty(),
+        [seg] => {
+            seg.edge.variable.is_some()
+                && seg.edge.types.len() == 1
+                && seg.edge.length.is_none()
+                && seg.edge.property_exprs.is_none()
+                && seg.node.property_exprs.is_none()
         }
-        // Require either a typed edge or a labeled endpoint so an index partition exists
-        let has_edge_type = !seg.edge.types.is_empty();
-        let has_label = !p.start.labels.is_empty() || !seg.node.labels.is_empty();
-        return has_edge_type || has_label;
+        _ => false,
     }
-    // Single-node pattern: require at least one label so `label_index` partition exists
-    !p.start.labels.is_empty()
 }
 
 fn eval_const_instant_ns(expr: &Expression, store: &GraphStore) -> ExecutionResult<Option<i128>> {
     let v = eval_expression(expr, &Record::new(), store)?;
     match v {
-        Value::Property(pv) => Ok(property_to_instant_ns(&pv)),
+        Value::Property(pv) => Ok(indexable_instant_ns(&pv)),
         _ => Ok(None),
     }
 }
@@ -61,14 +62,18 @@ enum ResolvedValidProbe {
     AnyCurrent,
 }
 
-impl ResolvedValidProbe {
-    fn entity_holds(&self, entry: &BiTemporalEntry<u64>, sys_opt: Option<i128>) -> bool {
-        match *self {
-            Self::Point(tv) => entry.holds_point(tv, sys_opt),
-            Self::Window { lo_ns, hi_ns } => entry.overlaps_window(lo_ns, hi_ns, sys_opt),
-            Self::AnyCurrent => entry.holds_system(sys_opt),
-        }
-    }
+/// `actual = expected` as Cypher answers it: `1` equals `1.0`.
+fn equals(actual: Option<PropertyValue>, expected: &PropertyValue) -> bool {
+    actual.is_some_and(|actual| {
+        matches!(
+            eval_binary_op(
+                &BinaryOp::Eq,
+                Value::Property(actual),
+                Value::Property(expected.clone()),
+            ),
+            Ok(Value::Property(PropertyValue::Boolean(true)))
+        )
+    })
 }
 
 fn node_matches_inline(
@@ -87,9 +92,8 @@ fn node_matches_inline(
     }
     if let Some(pmap) = props {
         for (k, expected) in pmap {
-            match store.node_property(nid, k) {
-                Some(ref actual) if actual == expected => {}
-                _ => return false,
+            if !equals(store.node_property(nid, k), expected) {
+                return false;
             }
         }
     }
@@ -103,38 +107,17 @@ fn edge_matches_inline(
 ) -> bool {
     if let Some(pmap) = props {
         for (k, expected) in pmap {
-            match store.edge_property(eid, k) {
-                Some(ref actual) if actual == expected => {}
-                _ => return false,
+            if !equals(store.edge_property(eid, k), expected) {
+                return false;
             }
         }
     }
     true
 }
 
-fn node_holds_bitemporal(
-    store: &GraphStore,
-    nid: NodeId,
-    valid: ResolvedValidProbe,
-    sys_opt: Option<i128>,
-) -> bool {
-    let (vf, vt, sf, st, unbounded) = extract_bounds_from_fn(|k| store.node_property(nid, k));
-    if unbounded {
-        return true;
-    }
-    let entry = BiTemporalEntry {
-        id: nid.as_u64(),
-        valid_from_ns: vf,
-        valid_to_ns: vt,
-        system_from_ns: sf,
-        system_to_ns: st,
-    };
-    valid.entity_holds(&entry, sys_opt)
-}
-
 /// Physical leaf operator executing bi-temporal `MATCH ... AS OF [VALID ...] [SYSTEM ...]`
-/// and `MATCH ... VALID BETWEEN ... AND ...` directly against `GraphStore.bitemporal`
-/// (`O(log N + k)`, zero full-label `NodeScan`!).
+/// and `MATCH ... VALID BETWEEN ... AND ...` against `GraphStore.bitemporal`. It returns
+/// every row that can hold and possibly some that do not; the WHERE filters those.
 pub struct BiTemporalIndexScanOperator {
     match_clause: MatchClause,
     spec: BiTemporalClause,
@@ -277,18 +260,6 @@ impl BiTemporalIndexScanOperator {
                     ) {
                         continue;
                     }
-                    // Every NAMED node endpoint must also hold the bi-temporal period (`NDS-03` semantics!)
-                    if path.start.variable.is_some()
-                        && !node_holds_bitemporal(store, start_nid, valid_probe, sys_opt)
-                    {
-                        continue;
-                    }
-                    if seg.node.variable.is_some()
-                        && !node_holds_bitemporal(store, end_nid, valid_probe, sys_opt)
-                    {
-                        continue;
-                    }
-
                     let mut rec = Record::new();
                     if let Some(ref v) = path.start.variable {
                         rec.bind(v.clone(), Value::NodeRef(start_nid));
@@ -310,134 +281,6 @@ impl BiTemporalIndexScanOperator {
                     }
                     records.push(rec);
                 }
-            }
-            return Ok(records);
-        }
-
-        // Untyped relationship with a labeled endpoint: drive from endpoint `label_index`
-        let drive_from_start = !path.start.labels.is_empty();
-        let anchor_label = if drive_from_start {
-            &path.start.labels[0]
-        } else {
-            &seg.node.labels[0]
-        };
-        let part = store.bitemporal.label_index(store, anchor_label);
-        let anchor_nids = match valid_probe {
-            ResolvedValidProbe::Point(tv) => part.query_point(tv, sys_opt),
-            ResolvedValidProbe::Window { lo_ns, hi_ns } => {
-                part.query_window(lo_ns, hi_ns, sys_opt)
-            }
-            ResolvedValidProbe::AnyCurrent => {
-                part.query_window(i128::MIN / 4, i128::MAX / 4, sys_opt)
-            }
-        };
-
-        for anchor_nid in anchor_nids {
-            let edges = if drive_from_start {
-                match seg.edge.direction {
-                    AstDirection::Outgoing => store.get_outgoing_edges(anchor_nid),
-                    AstDirection::Incoming => store.get_incoming_edges(anchor_nid),
-                    AstDirection::Both => {
-                        let mut v = store.get_outgoing_edges(anchor_nid);
-                        v.extend(
-                            store
-                                .get_incoming_edges(anchor_nid)
-                                .into_iter()
-                                .filter(|e| e.source != e.target),
-                        );
-                        v
-                    }
-                }
-            } else {
-                match seg.edge.direction {
-                    AstDirection::Outgoing => store.get_incoming_edges(anchor_nid),
-                    AstDirection::Incoming => store.get_outgoing_edges(anchor_nid),
-                    AstDirection::Both => {
-                        let mut v = store.get_outgoing_edges(anchor_nid);
-                        v.extend(
-                            store
-                                .get_incoming_edges(anchor_nid)
-                                .into_iter()
-                                .filter(|e| e.source != e.target),
-                        );
-                        v
-                    }
-                }
-            };
-
-            for edge in edges {
-                let (start_nid, end_nid) = if drive_from_start {
-                    let other = if edge.source == anchor_nid {
-                        edge.target
-                    } else {
-                        edge.source
-                    };
-                    (anchor_nid, other)
-                } else {
-                    let other = if edge.target == anchor_nid {
-                        edge.source
-                    } else {
-                        edge.target
-                    };
-                    (other, anchor_nid)
-                };
-
-                if !node_matches_inline(
-                    store,
-                    start_nid,
-                    &path.start.labels,
-                    path.start.properties.as_ref(),
-                ) || !node_matches_inline(
-                    store,
-                    end_nid,
-                    &seg.node.labels,
-                    seg.node.properties.as_ref(),
-                ) || !edge_matches_inline(store, edge.id, seg.edge.properties.as_ref())
-                {
-                    continue;
-                }
-
-                if seg.edge.variable.is_some() {
-                    let (vf, vt, sf, st, unb) =
-                        extract_bounds_from_fn(|k| store.edge_property(edge.id, k));
-                    if !unb {
-                        let ent = BiTemporalEntry {
-                            id: edge.id.as_u64(),
-                            valid_from_ns: vf,
-                            valid_to_ns: vt,
-                            system_from_ns: sf,
-                            system_to_ns: st,
-                        };
-                        if !valid_probe.entity_holds(&ent, sys_opt) {
-                            continue;
-                        }
-                    }
-                }
-                if path.start.variable.is_some()
-                    && !node_holds_bitemporal(store, start_nid, valid_probe, sys_opt)
-                {
-                    continue;
-                }
-                if seg.node.variable.is_some()
-                    && !node_holds_bitemporal(store, end_nid, valid_probe, sys_opt)
-                {
-                    continue;
-                }
-
-                let mut rec = Record::new();
-                if let Some(ref v) = path.start.variable {
-                    rec.bind(v.clone(), Value::NodeRef(start_nid));
-                }
-                if let Some(ref v) = seg.edge.variable {
-                    rec.bind(
-                        v.clone(),
-                        Value::EdgeRef(edge.id, edge.source, edge.target, edge.edge_type.clone()),
-                    );
-                }
-                if let Some(ref v) = seg.node.variable {
-                    rec.bind(v.clone(), Value::NodeRef(end_nid));
-                }
-                records.push(rec);
             }
         }
 
@@ -476,51 +319,33 @@ impl PhysicalOperator for BiTemporalIndexScanOperator {
     }
 }
 
-/// Try to plan `match_clause` via `BiTemporalIndexScanOperator` when `bitemporal_matches`
-/// carries a `BiTemporalClause` for `match_idx` and the temporal bounds evaluate to
-/// indexable temporal/numeric instants.
+/// Plan `match_clause` on the interval index, or `None` when the index cannot
+/// answer: a bound that comes from a row, or is no instant the index orders by.
+/// The WHERE answers those.
 pub fn try_plan_bitemporal_match(
     match_idx: usize,
     match_clause: &MatchClause,
     bitemporal_matches: &[(usize, BiTemporalClause)],
     where_clause: Option<&WhereClause>,
     store: &GraphStore,
-) -> ExecutionResult<Option<Box<dyn PhysicalOperator>>> {
-    let Some((_, spec)) = bitemporal_matches.iter().find(|(idx, _)| *idx == match_idx) else {
-        return Ok(None);
-    };
+) -> Option<Box<dyn PhysicalOperator>> {
+    let (_, spec) = bitemporal_matches.iter().find(|(idx, _)| *idx == match_idx)?;
+    // The rows are only candidates without the WHERE that decides.
+    let filter = where_clause?;
     if match_clause.optional || !can_index_scan_pattern(&match_clause.pattern) {
-        return Ok(None);
+        return None;
     }
-
-    // Verify all temporal bound expressions are indexable temporal/numeric instants
-    match &spec.valid {
-        Some(BiTemporalValidBound::Point(e)) => {
-            if eval_const_instant_ns(e, store)?.is_none() {
-                return Ok(None);
-            }
-        }
-        Some(BiTemporalValidBound::Between { start, end }) => {
-            if eval_const_instant_ns(start, store)?.is_none()
-                || eval_const_instant_ns(end, store)?.is_none()
-            {
-                return Ok(None);
-            }
-        }
-        None => {}
+    let bounds: Vec<&Expression> = match &spec.valid {
+        Some(BiTemporalValidBound::Point(e)) => vec![e],
+        Some(BiTemporalValidBound::Between { start, end }) => vec![start, end],
+        None => vec![],
+    };
+    let indexable = |e: &Expression| matches!(eval_const_instant_ns(e, store), Ok(Some(_)));
+    if !bounds.into_iter().chain(&spec.system).all(indexable) {
+        return None;
     }
-    if let Some(se) = &spec.system {
-        if eval_const_instant_ns(se, store)?.is_none() {
-            return Ok(None);
-        }
-    }
-
-    let mut op: Box<dyn PhysicalOperator> =
-        Box::new(BiTemporalIndexScanOperator::new(match_clause.clone(), spec.clone()));
-    if let Some(wc) = where_clause {
-        op = Box::new(FilterOperator::new(op, wc.predicate.clone()));
-    }
-    Ok(Some(op))
+    let scan = Box::new(BiTemporalIndexScanOperator::new(match_clause.clone(), spec.clone()));
+    Some(Box::new(FilterOperator::new(scan, filter.predicate.clone())))
 }
 
 /// DDL operator executing `EXCLUSIVE TEMPORAL [STRICT | SUPERSEDE] ON (:L1)-[:REL]->(:L2)`.
@@ -551,6 +376,16 @@ impl PhysicalOperator for ExclusiveTemporalDdlOperator {
             return Ok(None);
         }
         self.done = true;
+        // Rules and superseded beliefs are not in the WAL, the index catalog or
+        // a snapshot. Accepting one here would drop it at the next restart, and
+        // the data would go on being written without it.
+        if store.write_log_enabled() {
+            return Err(ExecutionError::RuntimeError(
+                "EXCLUSIVE TEMPORAL rules are held in memory only and would be lost at a restart, \
+                 so a server with a data directory does not accept them"
+                    .to_string(),
+            ));
+        }
         let mode = if self.ddl.strict {
             ExclusivityMode::Strict
         } else {

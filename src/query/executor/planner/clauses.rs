@@ -806,11 +806,14 @@ impl QueryPlanner {
                     continue;
                 }
             }
-            let has_bitemporal_index_spec = query
-                .bitemporal_matches
-                .iter()
-                .any(|(idx, _)| *idx == match_idx);
-            if !has_bitemporal_index_spec
+            let bitemporal_op = crate::query::executor::bitemporal_ops::try_plan_bitemporal_match(
+                match_idx,
+                match_clause,
+                &query.bitemporal_matches,
+                per_match_where[match_idx].as_ref(),
+                store,
+            );
+            if bitemporal_op.is_none()
                 && Self::can_pushdown_match(match_clause, &known_vars)
                 && !Self::prefers_anchored_join(match_clause, &known_vars)
                 && operator.is_some()
@@ -875,18 +878,11 @@ impl QueryPlanner {
                 }
             }
 
-            let match_op = if let Some(bt_op) =
-                crate::query::executor::bitemporal_ops::try_plan_bitemporal_match(
-                    match_idx,
-                    match_clause,
-                    &query.bitemporal_matches,
-                    per_match_where[match_idx].as_ref(),
-                    store,
-                )?
-            {
-                bt_op
-            } else {
-                self.dispatch_plan_match(match_clause, per_match_where[match_idx].as_ref(), store)?
+            let match_op = match bitemporal_op {
+                Some(op) => op,
+                None => {
+                    self.dispatch_plan_match(match_clause, per_match_where[match_idx].as_ref(), store)?
+                }
             };
 
             let clause_vars = pre_match_var_sets[match_idx].clone();

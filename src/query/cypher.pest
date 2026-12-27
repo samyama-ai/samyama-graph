@@ -259,10 +259,45 @@ as_of_clause = { bt_valid_between | bt_as_of }
 bt_valid_between = { bt_valid_kw ~ bt_between_kw ~ bt_valid_start ~ bt_and_kw ~ bt_valid_end ~ (bt_system_kw ~ bt_system_at)? }
 bt_as_of = {
     ^"AS" ~ ^"OF" ~ (
-        (bt_valid_kw ~ bt_valid_at ~ (bt_system_kw ~ bt_system_at)?) |
-        (bt_system_kw ~ bt_system_at) |
+        (bt_valid_kw ~ !bt_was_a_name ~ bt_valid_at ~ (bt_system_kw ~ bt_system_at)?) |
+        (bt_system_kw ~ !bt_was_a_name ~ bt_system_at) |
         bt_legacy_at
     )
+}
+// What can follow a variable but not open a time: `AS OF valid RETURN n` and
+// `AS OF valid - 5` read a variable called `valid`, as they did before `VALID`
+// was a word here. A negative time is written `VALID (-5)`. Each word carries its
+// own boundary because the keyword trie in parser.rs reads it from there.
+bt_was_a_name = @{
+    "." | "[" | "+" | "-" | "*" | "/" | "%" | "^" | "=" | "<" | ">" | "}" | ")" | "," | ";" | EOI |
+    ^"RETURN" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"WHERE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"WITH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"MATCH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"OPTIONAL" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"UNWIND" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"CREATE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"MERGE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"SET" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"DELETE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"DETACH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"REMOVE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"CALL" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"FOREACH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"LOAD" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"USING" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"UNION" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"ORDER" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"SKIP" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"LIMIT" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"AND" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"OR" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"XOR" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"IN" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"IS" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"STARTS" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"ENDS" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"CONTAINS" ~ !(ASCII_ALPHANUMERIC | "_")
 }
 bt_valid_kw = @{ ^"VALID" ~ !(ASCII_ALPHANUMERIC | "_") }
 bt_system_kw = @{ ^"SYSTEM" ~ !(ASCII_ALPHANUMERIC | "_") }
