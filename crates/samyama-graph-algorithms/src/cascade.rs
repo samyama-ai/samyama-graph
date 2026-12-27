@@ -8,7 +8,7 @@
 //!    (BPR) travel delay `tau_e^0 * alpha * (f_e / C_e)^beta + Q_e / C_e`, and upstream
 //!    junction spillback throttling once `Q_e >= Q_e^max`.
 //! 2. **`HeadwayKnockon` (`headway_knockon`):** Metro & rail block-occupancy knock-on delay
-//!    propagation `Delta t_v = max(0, Delta t_u - buffer_uv) * (1 + gamma * util_v)` with
+//!    propagation `Delta t_v = max(0, Delta t_u - buffer_uv)` with
 //!    physical wave-arrival `onset_sec` and post-clearing recovery. One disruption delays an
 //!    edge once: a wave that comes back round a loop is not added again.
 //! 3. **`ThresholdLoadRedistribution` (`threshold_load_redistribution`):** Overload tripping
@@ -143,8 +143,6 @@ pub struct CascadeConfig {
     pub bpr_alpha: f64,
     /// BPR beta exponent (`default = 4.0`).
     pub bpr_beta: f64,
-    /// Dwell bunching amplification factor for `HeadwayKnockon` (`default = 0.25`).
-    pub bunching_gamma: f64,
     /// Whether to emit `normal` unaffected entities in addition to impacted ones (`default = false`).
     pub include_normal: bool,
 }
@@ -157,7 +155,6 @@ impl Default for CascadeConfig {
             step_sec: 60.0,
             bpr_alpha: 0.15,
             bpr_beta: 4.0,
-            bunching_gamma: 0.25,
             include_normal: false,
         }
     }
@@ -693,7 +690,6 @@ struct WaveHit {
 fn knockon_wave(
     net: &CascadeNetwork,
     disruption: &CascadeDisruption,
-    config: &CascadeConfig,
     last_horizon: f64,
     should_stop: &dyn Fn() -> bool,
 ) -> Option<HashMap<usize, WaveHit>> {
@@ -733,12 +729,10 @@ fn knockon_wave(
             if settled.contains(&next_e) || primary.contains(&next_e) {
                 continue;
             }
-            let absorbed = from.delay - net.headway_buffer_sec[next_e];
-            if absorbed <= 0.5 {
+            let delay = from.delay - net.headway_buffer_sec[next_e];
+            if delay <= 0.5 {
                 continue;
             }
-            let util = (net.flow_per_sec[next_e] / net.cap_per_sec[next_e].max(1e-9)).min(2.0);
-            let delay = absorbed * (1.0 + config.bunching_gamma * util);
             let hit = hits.entry(next_e).or_insert(WaveHit {
                 delay: 0.0,
                 arrival_sec: f64::INFINITY,
@@ -780,7 +774,7 @@ fn simulate_headway_knockon(
     let mut active_end_sec = vec![f64::INFINITY; m];
 
     for disruption in disruptions {
-        let wave = knockon_wave(net, disruption, config, last_horizon, should_stop)?;
+        let wave = knockon_wave(net, disruption, last_horizon, should_stop)?;
         for (edge, hit) in wave {
             if hit.delay > best_delay[edge] {
                 best_delay[edge] = hit.delay;
@@ -1140,7 +1134,7 @@ mod tests {
     }
 
     /// 2 -> 4 -> 5 reaches the last edge at 120 s. 2 -> 3 -> 4 -> 5 reaches it at 180 s,
-    /// one hop and one amplification later, so it is not what that edge sees first.
+    /// one hop later, so it is not what that edge sees first.
     #[test]
     fn a_longer_way_round_does_not_add_its_delay() {
         let specs: Vec<_> = [(1, 2), (2, 3), (2, 4), (3, 4), (4, 5)]
@@ -1173,7 +1167,44 @@ mod tests {
         let out = simulate_cascade(&CascadeNetwork::from_edges(&[], &specs), &late, &config);
         let last = out.iter().find(|p| p.entity_id == 5).unwrap();
         assert_eq!(last.onset_sec, 120.0);
-        assert!((last.predicted_delay_sec - 600.0 * 1.125 * 1.125).abs() < 1e-9, "{last:?}");
+        assert!((last.predicted_delay_sec - 600.0).abs() < 1e-9, "{last:?}");
+    }
+
+    /// Buffers only absorb delay, so no edge downstream is later than the one that
+    /// caused it, however far the wave runs and however busy the line is.
+    #[test]
+    fn a_headway_delay_never_grows_downstream() {
+        let specs: Vec<_> = (1..=50u64)
+            .map(|i| CascadeEdgeSpec {
+                edge_id: i,
+                source_node_id: i,
+                target_node_id: i + 1,
+                base_cost_sec: 30.0,
+                capacity_per_hr: 1800.0,
+                flow_per_hr: 1800.0,
+                storage_limit: 100.0,
+                headway_buffer_sec: 10.0,
+            })
+            .collect();
+        let late = [CascadeDisruption {
+            target_id: 1,
+            target_kind: CascadeEntityKind::Edge,
+            kind: DisruptionKind::AddedDelaySec,
+            value: 600.0,
+            start_ms: 0,
+            duration_ms: 3_600_000,
+        }];
+        let config = CascadeConfig {
+            model: CascadeModel::HeadwayKnockon,
+            horizons_sec: vec![3_600],
+            ..Default::default()
+        };
+        let out = simulate_cascade(&CascadeNetwork::from_edges(&[], &specs), &late, &config);
+        assert_eq!(out.len(), 50);
+        for p in &out {
+            let expected = 600.0 - 10.0 * (p.entity_id - 1) as f64;
+            assert!((p.predicted_delay_sec - expected).abs() < 1e-9, "{p:?}");
+        }
     }
 
     #[test]

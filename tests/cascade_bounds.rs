@@ -30,8 +30,8 @@ fn number(batch: &RecordBatch, row: usize, column: &str) -> f64 {
     }
 }
 
-/// The two directions of one track are a loop. A delay went round it, growing by
-/// an eighth each lap, to 1e76 seconds -- and because it also moved each edge's
+/// The two directions of one track are a loop. A delay once went round it, growing
+/// by an eighth each lap, to 1e76 seconds -- and because it also moved each edge's
 /// arrival past the horizon, the call returned no rows.
 #[test]
 fn a_delay_on_a_two_way_line_does_not_feed_on_itself() {
@@ -56,12 +56,12 @@ fn a_delay_on_a_two_way_line_does_not_feed_on_itself() {
     assert_eq!(number(&batch, 0, "entity_id"), tracks[0].as_u64() as f64);
     assert_eq!(number(&batch, 0, "predicted_delay_sec"), 600.0);
     assert_eq!(number(&batch, 0, "onset_sec"), 0.0);
-    // One hop: (600 - 15) * (1 + 0.25 * 0.5), 60 seconds later.
-    assert!((number(&batch, 1, "predicted_delay_sec") - 658.125).abs() < 1e-9);
+    // One hop: 600 less the 15 second buffer, 60 seconds later.
+    assert_eq!(number(&batch, 1, "predicted_delay_sec"), 585.0);
     assert_eq!(number(&batch, 1, "onset_sec"), 60.0);
     for row in 0..6 {
         let delay = number(&batch, row, "predicted_delay_sec");
-        assert!((600.0..900.0).contains(&delay), "row {row}: {delay} s");
+        assert!((500.0..=600.0).contains(&delay), "row {row}: {delay} s");
     }
 }
 
