@@ -5946,12 +5946,24 @@ pub async fn nlq_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => match pipeline.unavailable() {
+            Some(u) => backend_unavailable(&u),
+            None => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response(),
+        },
     }
+}
+
+/// 503 for a provider that is not answering: which, why, and when to try
+/// again, in the body and in `Retry-After` (#2220).
+pub(crate) fn backend_unavailable(u: &crate::breaker::Unavailable) -> axum::response::Response {
+    let mut body = u.to_json();
+    body["error"] = json!(u.to_string());
+    let retry = [(axum::http::header::RETRY_AFTER, u.retry_after_secs().to_string())];
+    (StatusCode::SERVICE_UNAVAILABLE, retry, Json(body)).into_response()
 }
 
 #[cfg(test)]
