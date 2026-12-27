@@ -1,7 +1,4 @@
 {
-  "POST /api/agent/schema/proposals": [
-    "ST202"
-  ],
   "DELETE /api/tenants/{id}": [
     "ST103"
   ],
@@ -17,6 +14,9 @@
     "ST202"
   ],
   "PATCH /api/tenants/{id}": [
+    "ST202"
+  ],
+  "POST /api/agent/schema/proposals": [
     "ST202"
   ],
   "POST /api/auth/grants": [
@@ -41,6 +41,9 @@
     "ST202"
   ],
   "POST /api/nlq": [
+    "ST202"
+  ],
+  "POST /api/planner/diagram": [
     "ST202"
   ],
   "POST /api/queries/import": [
