@@ -7,16 +7,22 @@
 use std::collections::BTreeMap;
 
 use samyama_graph_algorithms::cascade::{
-    simulate_cascade, CascadeConfig, CascadeDisruption, CascadeEdgeSpec, CascadeEntityKind,
+    simulate_cascade_until, CascadeConfig, CascadeDisruption, CascadeEdgeSpec, CascadeEntityKind,
     CascadeModel, CascadeNetwork, CascadePrediction, DisruptionKind,
 };
 
 use crate::graph::{EdgeId, EdgeType, GraphStore, Label, PropertyValue};
 use crate::query::ast::{Expression, YieldItem};
 
-use super::operator::{OperatorDescription, PhysicalOperator};
+use super::operator::{check_deadline, stopped_error, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
+
+/// The furthest horizon a call may ask for, 30 days: the simulation steps through
+/// every interval up to it.
+const MAX_HORIZON_SEC: i64 = 30 * 24 * 3_600;
+/// The most horizons one call may ask for: each adds a row per affected edge.
+const MAX_HORIZONS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CascadeExecMode {
@@ -69,7 +75,9 @@ impl SimulateCascadeOperator {
         )
     }
 
-    /// Does `CALL algo.simulateCascade(args...)` require `&mut GraphStore` (`mode: 'write'` or `writeProperty`)?
+    /// Does `CALL algo.simulateCascade(args...)` change anything? `mode: 'mutate'` does:
+    /// it changes a projection later queries read, whether or not `mutateProperty` names
+    /// the property.
     pub fn call_writes(name: &str, args: &[Expression]) -> bool {
         if !Self::is_procedure(name) {
             return false;
@@ -82,7 +90,8 @@ impl SimulateCascadeOperator {
         }
         matches!(
             cfg.get("mode"),
-            Some(PropertyValue::String(m)) if m.eq_ignore_ascii_case("write")
+            Some(PropertyValue::String(m))
+                if m.eq_ignore_ascii_case("write") || m.eq_ignore_ascii_case("mutate")
         )
     }
 
@@ -121,13 +130,21 @@ impl SimulateCascadeOperator {
                         .to_string(),
                 ));
             };
+            if items.len() > MAX_HORIZONS {
+                return Err(ExecutionError::PlanningError(format!(
+                    "algo.simulateCascade: at most {MAX_HORIZONS} horizons, got {}",
+                    items.len()
+                )));
+            }
             let mut hs = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    PropertyValue::Integer(i) if *i > 0 => hs.push(*i as u64),
+                    PropertyValue::Integer(i) if (1..=MAX_HORIZON_SEC).contains(i) => {
+                        hs.push(*i as u64)
+                    }
                     other => {
                         return Err(ExecutionError::PlanningError(format!(
-                            "algo.simulateCascade: horizon must be a positive integer, got {other:?}"
+                            "algo.simulateCascade: a horizon must be an integer from 1 to {MAX_HORIZON_SEC} seconds, got {other:?}"
                         )))
                     }
                 }
@@ -370,7 +387,7 @@ impl SimulateCascadeOperator {
         Ok(out)
     }
 
-    fn build_network(&self, store: &GraphStore) -> CascadeNetwork {
+    fn build_network(&self, store: &GraphStore) -> ExecutionResult<CascadeNetwork> {
         let allowed_nodes: Option<std::collections::HashSet<u64>> = self
             .label_filter
             .as_ref()
@@ -397,7 +414,10 @@ impl SimulateCascadeOperator {
         };
 
         let mut specs = Vec::new();
-        for nid_raw in &nodes_vec {
+        for (done, nid_raw) in nodes_vec.iter().enumerate() {
+            if done % 4096 == 0 {
+                check_deadline()?;
+            }
             let uid = crate::graph::NodeId::new(*nid_raw);
             for edge in store.get_outgoing_edges(uid) {
                 if let Some(ref et) = wanted_et {
@@ -424,7 +444,30 @@ impl SimulateCascadeOperator {
             }
         }
 
-        CascadeNetwork::from_edges(&nodes_vec, &specs)
+        Ok(CascadeNetwork::from_edges(&nodes_vec, &specs))
+    }
+
+    /// Build the network and run the simulation.
+    fn simulate(&self, store: &GraphStore) -> ExecutionResult<(CascadeNetwork, Vec<CascadePrediction>)> {
+        let net = self.build_network(store)?;
+        for d in &self.disruptions {
+            let known = match d.target_kind {
+                CascadeEntityKind::Edge => net.edge_to_idx.contains_key(&d.target_id),
+                CascadeEntityKind::Node => net.node_to_idx.contains_key(&d.target_id),
+            };
+            if !known {
+                // Skipping it would report "no impact" for a mistyped id.
+                return Err(ExecutionError::RuntimeError(format!(
+                    "algo.simulateCascade: no {} {} in the simulated network",
+                    d.target_kind.as_str(),
+                    d.target_id
+                )));
+            }
+        }
+        let preds =
+            simulate_cascade_until(&net, &self.disruptions, &self.config, &|| check_deadline().is_err())
+                .ok_or_else(stopped_error)?;
+        Ok((net, preds))
     }
 
     fn predictions_to_records(&self, preds: &[CascadePrediction]) -> Vec<Record> {
@@ -507,21 +550,13 @@ impl SimulateCascadeOperator {
 
 impl PhysicalOperator for SimulateCascadeOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
-        if matches!(self.mode, CascadeExecMode::Write { .. }) {
+        if self.mode != CascadeExecMode::Stream {
             return Err(ExecutionError::RuntimeError(
-                "algo.simulateCascade in `write` mode requires write access".to_string(),
+                "algo.simulateCascade in `write` or `mutate` mode requires write access".to_string(),
             ));
         }
         if self.rows.is_none() {
-            let net = self.build_network(store);
-            let preds = simulate_cascade(&net, &self.disruptions, &self.config);
-            if let CascadeExecMode::Mutate {
-                ref projection,
-                ref property,
-            } = self.mode
-            {
-                self.apply_mutate(store, &net, &preds, projection, property)?;
-            }
+            let (_, preds) = self.simulate(store)?;
             self.rows = Some(self.predictions_to_records(&preds).into_iter());
         }
         Ok(self.rows.as_mut().and_then(|it| it.next()))
@@ -533,8 +568,7 @@ impl PhysicalOperator for SimulateCascadeOperator {
         _tenant: &str,
     ) -> ExecutionResult<Option<Record>> {
         if self.rows.is_none() {
-            let net = self.build_network(store);
-            let preds = simulate_cascade(&net, &self.disruptions, &self.config);
+            let (net, preds) = self.simulate(store)?;
             match &self.mode {
                 CascadeExecMode::Stream => {}
                 CascadeExecMode::Mutate {
@@ -555,16 +589,17 @@ impl PhysicalOperator for SimulateCascadeOperator {
                     }
                     for (eid_raw, (max_delay, worst_state)) in max_by_edge {
                         let eid = EdgeId::new(eid_raw);
-                        let _ = store.set_edge_property(
-                            eid,
-                            property,
-                            PropertyValue::Float(max_delay),
-                        );
-                        let _ = store.set_edge_property(
-                            eid,
-                            "cascade_state",
-                            PropertyValue::String(worst_state.to_string()),
-                        );
+                        for (key, value) in [
+                            (property.as_str(), PropertyValue::Float(max_delay)),
+                            ("cascade_state", PropertyValue::String(worst_state.to_string())),
+                        ] {
+                            // An error fails the statement, which is then undone whole.
+                            store.set_edge_property(eid, key, value).map_err(|e| {
+                                ExecutionError::GraphError(format!(
+                                    "algo.simulateCascade: failed to write `{key}` on relationship {eid_raw}: {e}"
+                                ))
+                            })?;
+                        }
                     }
                 }
             }
