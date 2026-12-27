@@ -364,13 +364,16 @@ impl EnrichmentWorker {
         *self.spent.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records one call: its usage when it answered, unknown when it failed.
-    fn record<T>(&self, call: &Result<crate::agent::signature::SignatureOutcome<T>, impl std::fmt::Debug>, started: std::time::Instant) {
+    /// Records one provider attempt: its usage when the provider answered
+    /// (even if output parsing/schema validation subsequently failed), or
+    /// `None` when the transport call itself failed (#2690).
+    fn record_attempt(
+        &self,
+        usage: Option<&crate::nlq::client::TokenUsage>,
+        latency: std::time::Duration,
+    ) {
         let mut spent = self.spent.lock().unwrap_or_else(|e| e.into_inner());
-        match call {
-            Ok(g) => spent.add(Some(&g.usage), g.latency),
-            Err(_) => spent.add(None, started.elapsed()),
-        }
+        spent.add(usage, latency);
     }
 
     /// Fill one gap from the LLM. Returns `None` when the model declines (`UNKNOWN`) or returns
@@ -388,15 +391,14 @@ impl EnrichmentWorker {
                 demos: vec![],
                 invariants: vec![],
             };
-            let started = std::time::Instant::now();
             let call = SignatureRunner::default()
-                .invoke_without_store::<_, RelationshipEnrichmentOutput>(
+                .invoke_without_store_observed::<_, RelationshipEnrichmentOutput, _>(
                     &self.client,
                     &signature,
                     &serde_json::json!({"prompt": prompt}),
+                    |usage, latency| self.record_attempt(usage, latency),
                 )
                 .await;
-            self.record(&call, started);
             let generated = call.ok()?;
             let targets: Vec<String> = generated
                 .output
@@ -430,15 +432,14 @@ impl EnrichmentWorker {
             demos: vec![],
             invariants: vec![],
         };
-        let started = std::time::Instant::now();
         let call = SignatureRunner::default()
-            .invoke_without_store::<_, ScalarEnrichmentOutput>(
+            .invoke_without_store_observed::<_, ScalarEnrichmentOutput, _>(
                 &self.client,
                 &signature,
                 &serde_json::json!({"prompt": prompt}),
+                |usage, latency| self.record_attempt(usage, latency),
             )
             .await;
-        self.record(&call, started);
         let generated = call.ok()?;
         let value = generated.output.value.trim();
         if value.is_empty() || value.eq_ignore_ascii_case("UNKNOWN") {
