@@ -1316,6 +1316,11 @@ impl HttpServer {
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
             .route(
+                "/api/subscribe",
+                get(super::subscribe::subscribe_get_handler)
+                    .post(super::subscribe::subscribe_post_handler),
+            )
+            .route(
                 "/api/subgraphs",
                 get(super::subgraphs::list_subgraphs_handler)
                     .post(super::subgraphs::create_subgraph_handler),
