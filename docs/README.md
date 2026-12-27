@@ -90,6 +90,7 @@ eight of eighteen documents (#1450).
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
+- **[LIVE-CLASSROOM-SESSIONS.md](./LIVE-CLASSROOM-SESSIONS.md)** — live classroom shared-session lifecycle (`ACTIVE` -> `HOST_DISCONNECTED` -> `STOPPED`/`EXPIRED`), 128-bit session ID + 256-bit presenter control token split, capability-grant read-only isolation, TTLs, and step-by-step presenter/participant flow (#2668).
 
 ### Sub-directories
 
