@@ -252,7 +252,6 @@ fn plan_return_projection(
 /// `every_listed_procedure_plans` keeps the list honest.
 pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.checkIntegrity",
-    "db.evict",
     "db.hybrid.search",
     "db.index.fulltext.queryNodes",
     "db.index.point.nearest",
@@ -265,12 +264,10 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.retention.set",
     "db.schema.forLLM",
     "db.schema.visualization",
-    "db.setHotBudget",
-    "db.storageTiers",
-    "db.tier",
 ];
 
-/// Named procedures outside `db.*`, offered as "did you mean" beside
+/// Named procedures that are not schema procedures (including the `db.*` storage
+/// tiering ones), offered as "did you mean" beside
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
 pub const KNOWN_OTHER_PROCEDURES: &[&str] =
@@ -278,6 +275,10 @@ pub const KNOWN_OTHER_PROCEDURES: &[&str] =
         "ai.rag.retrieve",
         "ai.rag.withheld",
         "ai.rag.verify_or_refuse",
+        "db.evict",
+        "db.setHotBudget",
+        "db.storageTiers",
+        "db.tier",
         "eval.checkConsistency",
         "eval.verifyClaim",
     ];
