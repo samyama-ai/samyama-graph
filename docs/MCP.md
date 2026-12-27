@@ -30,8 +30,9 @@ is pointed at the binary:
 
 | Option | Default | |
 |---|---|---|
-| `--snapshot <file>` | required | the `.sgsnap` to serve |
-| `--catalog <file>` | none | a question catalogue (`samyama catalog-build`); adds `graph_invoke_catalog_query` and makes its questions searchable |
+| `--snapshot <file>` | required | the `.sgsnap` to serve. Repeat it as `--snapshot name=file` to serve several graphs: see [Several graphs](#several-graphs) |
+| `--graph <name>` | `default` | the graph's name in its `samyama://{name}/...` URIs, when there is one snapshot |
+| `--catalog <file>` | none | with several graphs, `name=file`. A question catalogue (`samyama catalog-build`); adds `graph_invoke_catalog_query` and makes its questions searchable |
 | `--tool-mode M` | `auto` | `lazy`, `progressive`, `eager` or `auto` -- see [Tool modes](#tool-modes) |
 | `--max-rows N` | 20 | rows a tool returns at most |
 | `--inline-budget-bytes N` | 4096 | bytes of JSON a tool's rows may take |
@@ -469,10 +470,32 @@ Of its server scenarios, `server-initialize`, `ping`, `tools-list` and
 `dns-rebinding-protection` apply to a tools-only server; the rest need the
 suite's own test tools, or resources and prompts (#2220).
 
+## Several graphs
+
+```bash
+samyama mcp --snapshot sales=sales.sgsnap --snapshot hr=hr.sgsnap --catalog hr=hr.queries.json
+```
+
+One process serves them all, each read-only and in memory (#2523).
+
+- Every tool and prompt then has a **required** `graph` argument, listing the
+  names. A call without it, or with an unknown name, is refused with the names
+  there are: a guess would answer from the wrong graph and look right.
+- Resources are at `samyama://{name}/...`, and `samyama_read_resource` reads
+  the name from the URI. A cut answer's `resource_uri` holds its graph's name.
+- A question uses one graph; there are no queries across graphs.
+- The tool mode is `progressive` unless `lazy` is asked for. `eager` is refused:
+  it lists a tool per label of one graph.
+- Names are up to 64 letters, digits, `_`, `-` and `.`. Two graphs of one name,
+  or an unnamed one among several, is a usage error (exit 64).
+
+With one snapshot nothing changes, and `--graph` only names it.
+
 ## Not here yet
 
 - **Resources and prompts in the Python generator** (`sdk/python/samyama_mcp`):
   #2220.
 - **Per-grant capabilities**: the HTTP route is held to the server's
   Read/Write/Admin roles; finer grants are #2216.
-- **Named subgraphs and tenants**: both transports serve the default graph.
+- **Named graphs and tenants over HTTP**: `/mcp` serves the default graph.
+  Over stdio, see [Several graphs](#several-graphs).

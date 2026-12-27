@@ -257,7 +257,7 @@ impl CursorPool {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Keep `cursor` for the session `scope_id`, and return its URI; `None`
+    /// Keep `cursor` for the session `scope_id`, and return its id; `None`
     /// when the cursor alone is bigger than the whole pool. Such a cursor is
     /// not kept and evicts nothing: one session's oversized answer must not
     /// wipe every other session's paging state (#2608).
@@ -289,7 +289,7 @@ impl CursorPool {
             id.clone(),
             PoolEntry { scope_id, seq: tick, last_used_tick: tick, cursor: Arc::new(cursor) },
         );
-        Some(format!("{SCHEME}{GRAPH}/results/{id}"))
+        Some(id)
     }
 
     fn get_for_session(&self, scope_id: u64, id: &str) -> Result<Arc<Cursor>, CursorMiss> {
@@ -554,7 +554,7 @@ impl McpServer {
     /// `resources/list`: the fixed resources, and this session's cursors.
     pub(super) fn list_resources(&self, session: &Session) -> J {
         let res = |path: &str, name: &str, title: &str, description: &str| {
-            json!({"uri": format!("{SCHEME}{GRAPH}/{path}"), "name": name, "title": title,
+            json!({"uri": format!("{SCHEME}{}/{path}", self.config.graph), "name": name, "title": title,
                    "description": description, "mimeType": "application/json"})
         };
         let mut list = vec![res(
@@ -607,7 +607,7 @@ impl McpServer {
     /// `resources/templates/list`: the parameterised URIs.
     pub(super) fn resource_templates(&self) -> J {
         let t = |template: &str, name: &str, description: &str| {
-            json!({"uriTemplate": format!("{SCHEME}{GRAPH}/{template}"), "name": name,
+            json!({"uriTemplate": format!("{SCHEME}{}/{template}", self.config.graph), "name": name,
                    "description": description, "mimeType": "application/json"})
         };
         json!({"resourceTemplates": [
@@ -667,8 +667,12 @@ impl McpServer {
         let Some((graph, segs)) = segs.split_first() else {
             return Err(not_found(uri, "no graph"));
         };
-        if *graph != GRAPH {
-            return Err(not_found(uri, format!("this server serves the graph {GRAPH:?}")));
+        if *graph != self.config.graph {
+            let serves = match self.config.graphs.as_slice() {
+                [only] => format!("this server serves the graph {only:?}"),
+                several => format!("this server serves the graphs {}", several.join(", ")),
+            };
+            return Err(not_found(uri, serves));
         }
         if query.is_some() && !matches!(segs, ["results", _]) {
             return Err(not_found(uri, "only results take ?offset and ?limit"));
@@ -828,8 +832,8 @@ impl McpServer {
             Cursor::new(columns, serialized_rows, row_count, tool.to_string()),
         );
         match kept {
-            Some(uri) => {
-                obj.insert("resource_uri".into(), json!(uri));
+            Some(id) => {
+                obj.insert("resource_uri".into(), json!(format!("{SCHEME}{}/results/{id}", self.config.graph)));
             }
             None => {
                 obj.insert(
@@ -847,7 +851,7 @@ impl McpServer {
             .get("uri")
             .and_then(J::as_str)
             .ok_or((INVALID_PARAMS, "needs a uri".to_string()))?;
-        let schema = format!("{SCHEME}{GRAPH}/schema");
+        let schema = format!("{SCHEME}{}/schema", self.config.graph);
         if uri != schema && !uri.starts_with(&format!("{schema}/")) {
             return Err((INVALID_PARAMS, format!("only {schema} and {schema}/{{label}} can be subscribed to")));
         }
