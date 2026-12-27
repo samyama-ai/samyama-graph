@@ -386,7 +386,16 @@ fn tls_acceptor(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
 
-    let config = tokio_rustls::rustls::ServerConfig::builder()
+    // The aws-lc-rs provider by name rather than `ServerConfig::builder()`'s
+    // process default (#2457). The default is whichever provider rustls was
+    // built with, and if some dependency ever enabled rustls's `ring` feature
+    // as well, `builder()` would stop choosing one at all and panic here; with
+    // `ring` alone it would silently lose the hybrid post-quantum group, which
+    // `ring` does not implement. Naming the provider makes either a build
+    // error or nothing.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))

@@ -18,8 +18,11 @@ pub mod format;
 pub mod icons;
 pub mod keys;
 pub mod mapping;
+pub mod moiety;
 pub mod provenance_coverage;
+pub mod content;
 pub mod persist;
+pub mod replace;
 pub mod verify;
 pub mod results;
 #[cfg(feature = "arrow")]
