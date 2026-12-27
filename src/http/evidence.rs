@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::biomedical_evidence::{
-    audit_biomedical_compliance, execute_evidence_query, sync_external_evidence_batch,
+    audit_biomedical_compliance_within, execute_evidence_query, sync_external_evidence_batch,
     DeploymentMode, EvidenceQueryError, EvidenceSyncBatch,
 };
 use crate::http::server::AppState;
@@ -65,8 +65,9 @@ pub async fn evidence_query_handler(
         }
     };
 
+    let time_limit = state.query_time_limit(&req.graph);
     let guard = crate::store_lock::read(&state.store).await;
-    match execute_evidence_query(&guard, &req.query, &params) {
+    match execute_evidence_query(&guard, &req.query, &params, time_limit) {
         Ok(resp) => (StatusCode::OK, Json(json!(resp))).into_response(),
         Err(EvidenceQueryError::WriteRefused(msg)) => (
             StatusCode::FORBIDDEN,
@@ -120,8 +121,12 @@ pub async fn evidence_compliance_handler(
         .filter(|s| !s.is_empty())
         .collect();
 
+    // The audit reads every node and every edge, so it runs under the same deadline a
+    // query gets and says so when it stops early, rather than holding the read lock for as
+    // long as the graph takes.
+    let budget = state.engine.effective_time_limit(state.query_time_limit("default"));
     let guard = crate::store_lock::read(&state.store).await;
-    let report = audit_biomedical_compliance(&guard, mode, &overrides);
+    let report = audit_biomedical_compliance_within(&guard, mode, &overrides, budget);
     (StatusCode::OK, Json(json!(report))).into_response()
 }
 

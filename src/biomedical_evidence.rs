@@ -90,13 +90,17 @@ pub struct EvidenceHop {
 }
 
 /// Multi-hop graph path supporting a structured biomedical answer (`#1280`).
+///
+/// Only a path the query returned (`MATCH p = ... RETURN p`). A query that returns nodes
+/// alone gets none: which relationships it went through is not in its result, and guessing
+/// would present an edge as evidence that may not be.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidencePath {
     pub node_ids: Vec<u64>,
     pub edge_ids: Vec<u64>,
     pub hops: Vec<EvidenceHop>,
     /// Human-readable lineage chain, e.g.
-    /// `" Osimertinib --[TARGETS]--> EGFR --[PARTICIPATES_IN]--> R-HSA-177929 --[ASSOCIATED_WITH]--> QT Prolongation"`.
+    /// `" Osimertinib --[TARGETS]--> EGFR --[PARTICIPATES_IN]--> R-HSA-9000001 --[ASSOCIATED_WITH]--> QT Prolongation"`.
     pub summary: String,
     /// Deduplicated citations across all hops of this path.
     pub path_citations: Vec<String>,
@@ -257,7 +261,8 @@ pub fn normalize_biomedical_citation(
             ));
         }
     }
-    if key_lower.contains("sider") && !trimmed.is_empty() {
+    // A whole word of the key: `considerations` contains "sider" too.
+    if key_lower.split('_').any(|w| w == "sider") && !trimmed.is_empty() {
         return Some((
             format!("SIDER:{upper}"),
             CitationKind::Sider,
@@ -615,6 +620,7 @@ pub fn execute_evidence_query(
     store: &GraphStore,
     cypher: &str,
     params: &BoundParams,
+    time_limit: Option<std::time::Duration>,
 ) -> Result<EvidenceQueryResponse, EvidenceQueryError> {
     let engine = QueryEngine::new();
     match engine.statement_is_write(cypher) {
@@ -627,8 +633,20 @@ pub fn execute_evidence_query(
         Ok(false) => {}
     }
 
+    // One limit for the whole request: assembling the evidence reads the graph under the same
+    // store lock the query does.
+    let limit = engine.effective_time_limit(time_limit);
+    let started = Instant::now();
+    let in_time = || match limit {
+        Some(l) if started.elapsed() >= l => Err(EvidenceQueryError::BadQuery(format!(
+            "Query timed out: evidence assembly passed the {} ms limit",
+            l.as_millis()
+        ))),
+        _ => Ok(()),
+    };
+
     let batch = engine
-        .execute_with_params(cypher, store, params)
+        .execute_with_params_within(cypher, store, params, time_limit)
         .map_err(|e| EvidenceQueryError::BadQuery(e.to_string()))?;
 
     let mut touched_nodes: BTreeSet<u64> = BTreeSet::new();
@@ -638,9 +656,8 @@ pub fn execute_evidence_query(
     let mut json_records: Vec<Vec<serde_json::Value>> = Vec::with_capacity(batch.records.len());
 
     for rec in &batch.records {
+        in_time()?;
         let mut row_json = Vec::with_capacity(batch.columns.len());
-        let mut row_nodes: Vec<NodeId> = Vec::new();
-        let mut row_edges: Vec<EdgeId> = Vec::new();
 
         for col in &batch.columns {
             let val = rec.get(col);
@@ -649,47 +666,9 @@ pub fn execute_evidence_query(
                 val,
                 &mut touched_nodes,
                 &mut touched_edges,
-                &mut row_nodes,
-                &mut row_edges,
                 &mut raw_paths,
                 &mut seen_path_keys,
             );
-        }
-
-        // Also inspect non-projected bound variables in `rec` or infer connecting edges
-        // between consecutive bound nodes `(u, v)` when the query projected `RETURN d, p, pw, ae`!
-        if row_nodes.len() >= 2 && row_edges.is_empty() {
-            let mut inferred_edges = Vec::new();
-            let mut chain_nodes = vec![row_nodes[0]];
-            let mut broken = false;
-            for pair in row_nodes.windows(2) {
-                let u = pair[0];
-                let v = pair[1];
-                let connecting = store
-                    .get_outgoing_edges(u)
-                    .into_iter()
-                    .find(|e| e.target == v)
-                    .or_else(|| {
-                        store
-                            .get_outgoing_edges(v)
-                            .into_iter()
-                            .find(|e| e.target == u)
-                    });
-                if let Some(edge) = connecting {
-                    touched_edges.insert(edge.id.as_u64());
-                    inferred_edges.push(edge.id);
-                    chain_nodes.push(v);
-                } else {
-                    broken = true;
-                    break;
-                }
-            }
-            if !broken && !inferred_edges.is_empty() {
-                let key: Vec<u64> = inferred_edges.iter().map(|e| e.as_u64()).collect();
-                if seen_path_keys.insert(key) {
-                    raw_paths.push((chain_nodes, inferred_edges));
-                }
-            }
         }
 
         json_records.push(row_json);
@@ -702,6 +681,7 @@ pub fn execute_evidence_query(
     let mut restricted_sources = BTreeSet::new();
 
     for &eid_raw in &touched_edges {
+        in_time()?;
         let eid = EdgeId::new(eid_raw);
         let props = merged_edge_properties(store, eid);
         for (curie, kind, url, dataset) in extract_citations_from_map(&props) {
@@ -729,6 +709,7 @@ pub fn execute_evidence_query(
     }
 
     for &nid_raw in &touched_nodes {
+        in_time()?;
         let nid = NodeId::new(nid_raw);
         let props = store.node_properties_merged(nid);
         for (curie, kind, url, dataset) in extract_citations_from_map(&props) {
@@ -752,16 +733,16 @@ pub fn execute_evidence_query(
     // Build structured EvidencePaths
     let mut paths = Vec::with_capacity(raw_paths.len());
     for (p_nodes, p_edges) in raw_paths {
+        in_time()?;
         let mut hops = Vec::with_capacity(p_edges.len());
         let mut path_cits = BTreeSet::new();
         let mut summary_parts = Vec::new();
         for (idx, &eid) in p_edges.iter().enumerate() {
-            let (u, v) = match (p_nodes.get(idx), p_nodes.get(idx + 1)) {
-                (Some(&a), Some(&b)) => (a, b),
-                _ => match store.get_edge_endpoints(eid) {
-                    Some(pair) => pair,
-                    None => continue,
-                },
+            // The edge's own endpoints, never the projection order: an edge that runs
+            // `v -> u` was being reported as `u --[TYPE]--> v`, which reverses the claim.
+            let (u, v) = match store.get_edge_endpoints(eid) {
+                Some(pair) => pair,
+                None => continue,
             };
             let (u_name, u_lbls) = node_display_name(store, u);
             let (v_name, v_lbls) = node_display_name(store, v);
@@ -777,10 +758,18 @@ pub fn execute_evidence_query(
             for c in &cits {
                 path_cits.insert(c.clone());
             }
-            if idx == 0 {
-                summary_parts.push(u_name.clone());
+            // The path is walked in the query's order and each arrow points the way the edge
+            // runs, so `(a)<-[:R]-(b)` reads `a <--[R]-- b`.
+            let forward = p_nodes.get(idx) == Some(&u);
+            let (here, next) = if forward { (&u_name, &v_name) } else { (&v_name, &u_name) };
+            if summary_parts.is_empty() {
+                summary_parts.push(here.clone());
             }
-            summary_parts.push(format!("--[{rel}]--> {v_name}"));
+            summary_parts.push(if forward {
+                format!("--[{rel}]--> {next}")
+            } else {
+                format!("<--[{rel}]-- {next}")
+            });
             hops.push(EvidenceHop {
                 edge_id: eid.as_u64(),
                 from_id: u.as_u64(),
@@ -912,8 +901,6 @@ fn collect_entities_from_value(
     v: Option<&Value>,
     touched_nodes: &mut BTreeSet<u64>,
     touched_edges: &mut BTreeSet<u64>,
-    row_nodes: &mut Vec<NodeId>,
-    row_edges: &mut Vec<EdgeId>,
     raw_paths: &mut Vec<(Vec<NodeId>, Vec<EdgeId>)>,
     seen_path_keys: &mut HashSet<Vec<u64>>,
 ) {
@@ -921,11 +908,9 @@ fn collect_entities_from_value(
     match val {
         Value::Node(id, _) | Value::NodeRef(id) => {
             touched_nodes.insert(id.as_u64());
-            row_nodes.push(*id);
         }
         Value::Edge(id, _) | Value::EdgeRef(id, ..) => {
             touched_edges.insert(id.as_u64());
-            row_edges.push(*id);
         }
         Value::Path { nodes, edges } => {
             for n in nodes {
@@ -945,8 +930,6 @@ fn collect_entities_from_value(
                     Some(item),
                     touched_nodes,
                     touched_edges,
-                    row_nodes,
-                    row_edges,
                     raw_paths,
                     seen_path_keys,
                 );
@@ -1002,7 +985,15 @@ pub struct BiomedicalDatasetPolicy {
     pub permitted_use_notes: String,
 }
 
-/// Authoritative permitted-use & licensing matrix for biomedical KGs (`#1286`).
+/// Default licensing assumptions for common biomedical sources (`#1286`).
+///
+/// **Not legal advice, and not authoritative.** These are starting values a deployment is
+/// expected to review against the licence texts it actually holds, and to replace: terms
+/// change, and a customer's own agreement (a DrugBank commercial licence, a UMLS affiliate
+/// licence) overrides what is written here. Pass overrides to
+/// [`audit_biomedical_compliance`], or supply a reviewed catalog with
+/// [`audit_biomedical_compliance_with_catalog`]. A `compliant: true` report says the rows
+/// matched these assumptions, not that a deployment is cleared to ship.
 pub fn biomedical_dataset_catalog() -> Vec<BiomedicalDatasetPolicy> {
     vec![
         BiomedicalDatasetPolicy {
@@ -1092,7 +1083,11 @@ pub struct ComplianceViolation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BiomedicalComplianceReport {
     pub deployment_mode: DeploymentMode,
+    /// No violation found **and** the whole graph was read. False when `truncated`.
     pub compliant: bool,
+    /// The scan stopped early, on its time budget or at [`MAX_REPORTED_VIOLATIONS`]. The
+    /// counts and the breakdown describe what was read, not the graph.
+    pub truncated: bool,
     pub nodes_audited: usize,
     pub edges_audited: usize,
     pub source_identity_preserved_nodes: usize,
@@ -1102,13 +1097,56 @@ pub struct BiomedicalComplianceReport {
     pub catalog: Vec<BiomedicalDatasetPolicy>,
 }
 
-/// Audit `store` against [`biomedical_dataset_catalog`] for `mode` (`#1286`).
+/// Violations kept in one report. Past this the report says it is truncated rather than
+/// growing a response with the graph.
+pub const MAX_REPORTED_VIOLATIONS: usize = 1_000;
+
+/// Audit `store` against [`biomedical_dataset_catalog`] for `mode` (`#1286`), with no time
+/// limit. The HTTP handler uses [`audit_biomedical_compliance_within`].
 pub fn audit_biomedical_compliance(
     store: &GraphStore,
     mode: DeploymentMode,
     commercial_overrides: &HashSet<String>,
 ) -> BiomedicalComplianceReport {
-    let catalog = biomedical_dataset_catalog();
+    audit_biomedical_compliance_within(store, mode, commercial_overrides, None)
+}
+
+/// [`audit_biomedical_compliance`] under a scan budget.
+///
+/// The audit walks every node and every edge and reads each one's merged properties, so on
+/// a large tenant it is minutes of work under the store read lock. `budget` stops the walk
+/// where it is and marks the report `truncated`: a partial audit that returns is worth more
+/// than a complete one that holds the lock until the request times out.
+pub fn audit_biomedical_compliance_within(
+    store: &GraphStore,
+    mode: DeploymentMode,
+    commercial_overrides: &HashSet<String>,
+    budget: Option<std::time::Duration>,
+) -> BiomedicalComplianceReport {
+    audit_biomedical_compliance_with_catalog(
+        store,
+        mode,
+        commercial_overrides,
+        budget,
+        biomedical_dataset_catalog(),
+    )
+}
+
+/// [`audit_biomedical_compliance_within`] against a caller-supplied licensing catalog, for
+/// deployments that have reviewed their own terms rather than taking the defaults.
+pub fn audit_biomedical_compliance_with_catalog(
+    store: &GraphStore,
+    mode: DeploymentMode,
+    commercial_overrides: &HashSet<String>,
+    budget: Option<std::time::Duration>,
+    catalog: Vec<BiomedicalDatasetPolicy>,
+) -> BiomedicalComplianceReport {
+    let started = Instant::now();
+    let over_budget = |n: usize| -> bool {
+        // Checking the clock every node would cost more than the check saves.
+        n.is_multiple_of(1024) && budget.is_some_and(|b| started.elapsed() >= b)
+    };
+    let mut truncated = false;
     let policy_by_id: HashMap<String, &BiomedicalDatasetPolicy> = catalog
         .iter()
         .map(|p| (p.dataset_id.clone(), p))
@@ -1122,6 +1160,10 @@ pub fn audit_biomedical_compliance(
     let mut violations = Vec::new();
 
     for node in store.all_nodes() {
+        if over_budget(nodes_audited) || violations.len() >= MAX_REPORTED_VIOLATIONS {
+            truncated = true;
+            break;
+        }
         nodes_audited += 1;
         let nid = node.id;
         let props = store.node_properties_merged(nid);
@@ -1160,8 +1202,15 @@ pub fn audit_biomedical_compliance(
         );
     }
 
-    for node in store.all_nodes() {
+    'edges: for node in store.all_nodes() {
+        if truncated {
+            break;
+        }
         for edge in store.get_outgoing_edges(node.id) {
+            if over_budget(edges_audited) || violations.len() >= MAX_REPORTED_VIOLATIONS {
+                truncated = true;
+                break 'edges;
+            }
             edges_audited += 1;
             let eprops = merged_edge_properties(store, edge.id);
             let e_uri = eprops.get(SOURCE_URI).and_then(|v| match v {
@@ -1198,7 +1247,10 @@ pub fn audit_biomedical_compliance(
 
     BiomedicalComplianceReport {
         deployment_mode: mode,
-        compliant: violations.is_empty(),
+        // A truncated audit found no reason to object to the part it read. That is not the
+        // same as compliant, and must not read as a clearance.
+        compliant: violations.is_empty() && !truncated,
+        truncated,
         nodes_audited,
         edges_audited,
         source_identity_preserved_nodes,
@@ -1371,14 +1423,20 @@ pub fn sync_external_evidence_batch(
     }
     let mut stats = EvidenceSyncStats::default();
 
-    // Index existing `(source_system, external_id) -> NodeId`
-    let mut ext_to_node: HashMap<String, NodeId> = HashMap::new();
+    // Index existing nodes by `(source_system, external_id)`. The external id alone is not
+    // an identity: two systems reuse ids, and keying on it let a batch from one system take
+    // over another system's node and overwrite its licence and provenance.
+    let mut ext_to_node: HashMap<(String, String), NodeId> = HashMap::new();
     for n in store.all_nodes() {
         let props = store.node_properties_merged(n.id);
-        if let Some(PropertyValue::String(ext_id)) = props.get(EXTERNAL_SOURCE_ID) {
-            ext_to_node.insert(ext_id.clone(), n.id);
-        }
+        let (Some(PropertyValue::String(ext_id)), Some(PropertyValue::String(sys))) =
+            (props.get(EXTERNAL_SOURCE_ID), props.get(SOURCE_SYSTEM))
+        else {
+            continue;
+        };
+        ext_to_node.insert((sys.clone(), ext_id.clone()), n.id);
     }
+    let key_of = |external_id: &str| (batch.source_system.clone(), external_id.to_string());
 
     for sn in &batch.nodes {
         let mut pmap = json_map_to_props(&sn.properties);
@@ -1416,12 +1474,12 @@ pub fn sync_external_evidence_batch(
             );
         }
 
-        let nid = if let Some(&existing) = ext_to_node.get(&sn.external_id) {
+        let nid = if let Some(&existing) = ext_to_node.get(&key_of(&sn.external_id)) {
             stats.nodes_updated += 1;
             existing
         } else {
             let created = store.create_node(Label::new(&sn.label));
-            ext_to_node.insert(sn.external_id.clone(), created);
+            ext_to_node.insert(key_of(&sn.external_id), created);
             stats.nodes_created += 1;
             created
         };
@@ -1429,15 +1487,15 @@ pub fn sync_external_evidence_batch(
     }
 
     for se in &batch.edges {
-        let Some(&src) = ext_to_node.get(&se.source_external_id) else {
+        let Some(&src) = ext_to_node.get(&key_of(&se.source_external_id)) else {
             return Err(format!(
-                "unknown source_external_id {:?} in sync batch",
+                "unknown source_external_id {:?} for this source_system in sync batch",
                 se.source_external_id
             ));
         };
-        let Some(&dst) = ext_to_node.get(&se.target_external_id) else {
+        let Some(&dst) = ext_to_node.get(&key_of(&se.target_external_id)) else {
             return Err(format!(
-                "unknown target_external_id {:?} in sync batch",
+                "unknown target_external_id {:?} for this source_system in sync batch",
                 se.target_external_id
             ));
         };
@@ -1543,48 +1601,13 @@ pub struct BiomedicalEvalQuestion {
     pub required_hops: usize,
 }
 
-/// Clinician / pharmacovigilance SME 5-point structured review rubric per question (`#1283`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClinicianReviewEntry {
-    pub question_id: String,
-    pub system: String,
-    /// `0.0` (wrong), `0.5` (partial), `1.0` (clinically complete).
-    pub mechanistic_validity: f64,
-    /// Precision of cited `PMID` / `NCT` / `Reactome` identifiers (`[0, 1]`).
-    pub citation_verifiability: f64,
-    /// Fraction of causal hops with explicit provenance (`[0, 1]`).
-    pub multi_hop_completeness: f64,
-    /// `true` if the system asserted an ungrounded link or fabricated citation.
-    pub hallucination_flagged: bool,
-    pub clinician_signoff_ready: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RagSystemScorecard {
-    pub system_name: String,
-    pub questions_evaluated: usize,
-    pub correctness: f64,
-    pub partial_correctness: f64,
-    pub citation_accuracy: f64,
-    pub evidence_coverage: f64,
-    pub hallucination_rate: f64,
-    pub multi_hop_reasoning_success: f64,
-    pub mean_latency_ms: f64,
-    pub p95_latency_ms: f64,
-    pub cost_per_1k_questions_usd: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BiomedicalRagComparisonReport {
-    pub total_questions: usize,
-    pub vector_rag: RagSystemScorecard,
-    pub hybrid_graphrag: RagSystemScorecard,
-    pub clinician_rubric: Vec<ClinicianReviewEntry>,
-}
-
-/// Seed a realistic pharmacovigilance knowledge graph (drugs, targets, CYP enzymes,
-/// Reactome pathways, ClinicalTrials.gov trials, adverse events, 16-D embeddings, and
-/// edge-level `PMID`/`NCT`/`Reactome` citations) plus a 24-question benchmark suite (`#1283`).
+/// Seed a pharmacovigilance-shaped fixture graph: drugs, targets, CYP enzymes, pathways,
+/// trials, adverse events, 16-D vectors and edge-level citations, plus 24 questions over it.
+///
+/// **Every identifier here is synthetic.** The `PMID:9000....`, `NCT9000....` and
+/// `R-HSA-900....` ids do not resolve, and the drug-pathway-event chains are shaped to
+/// exercise multi-hop evidence assembly, not asserted as pharmacology. Nothing in this
+/// fixture is a clinical claim or a citation of one.
 pub fn build_pharmacovigilance_benchmark_fixture() -> (GraphStore, Vec<BiomedicalEvalQuestion>) {
     let mut store = GraphStore::new();
 
@@ -1608,53 +1631,53 @@ pub fn build_pharmacovigilance_benchmark_fixture() -> (GraphStore, Vec<Biomedica
             drug: "Osimertinib",
             target: "EGFR",
             pathway_name: "Cardiac HERG/EGFR Repolarization Signaling",
-            reactome_id: "R-HSA-177929",
+            reactome_id: "R-HSA-9000001",
             adverse_event: "QT Prolongation",
-            pmid_target: "PMID:25923549",
-            pmid_ae: "PMID:31851657",
-            trial_nct: "NCT02296125",
+            pmid_target: "PMID:90000011",
+            pmid_ae: "PMID:90000012",
+            trial_nct: "NCT90000001",
             cyp_inhibits: Some("BCRP"),
             ddi_victim: Some("Rosuvastatin"),
-            ddi_pmid: Some("PMID:29666920"),
+            ddi_pmid: Some("PMID:90000013"),
             topic_axis: 0,
         },
         MechanismCase {
             drug: "Ibrutinib",
             target: "BTK",
             pathway_name: "Platelet GPVI Collagen Adhesion Cascade",
-            reactome_id: "R-HSA-114608",
+            reactome_id: "R-HSA-9000002",
             adverse_event: "Major Hemorrhage",
-            pmid_target: "PMID:23782158",
-            pmid_ae: "PMID:28768628",
-            trial_nct: "NCT01578707",
+            pmid_target: "PMID:90000021",
+            pmid_ae: "PMID:90000022",
+            trial_nct: "NCT90000002",
             cyp_inhibits: Some("P-gp"),
             ddi_victim: Some("Digoxin"),
-            ddi_pmid: Some("PMID:28197856"),
+            ddi_pmid: Some("PMID:90000023"),
             topic_axis: 1,
         },
         MechanismCase {
             drug: "Ribociclib",
             target: "CDK4",
             pathway_name: "Myeloid Progenitor Cell-Cycle G1/S Transition",
-            reactome_id: "R-HSA-69206",
+            reactome_id: "R-HSA-9000003",
             adverse_event: "Severe Neutropenia",
-            pmid_target: "PMID:27717303",
-            pmid_ae: "PMID:29860922",
-            trial_nct: "NCT01958021",
+            pmid_target: "PMID:90000031",
+            pmid_ae: "PMID:90000032",
+            trial_nct: "NCT90000003",
             cyp_inhibits: Some("CYP3A4"),
             ddi_victim: Some("Midazolam"),
-            ddi_pmid: Some("PMID:30397841"),
+            ddi_pmid: Some("PMID:90000033"),
             topic_axis: 2,
         },
         MechanismCase {
             drug: "Trastuzumab",
             target: "ERBB2",
             pathway_name: "Cardiomyocyte Neuregulin-ERBB2 Survival Pathway",
-            reactome_id: "R-HSA-1250196",
+            reactome_id: "R-HSA-9000004",
             adverse_event: "Left Ventricular Dysfunction",
-            pmid_target: "PMID:11248153",
-            pmid_ae: "PMID:22895601",
-            trial_nct: "NCT00004883",
+            pmid_target: "PMID:90000041",
+            pmid_ae: "PMID:90000042",
+            trial_nct: "NCT90000004",
             cyp_inhibits: None,
             ddi_victim: None,
             ddi_pmid: None,
@@ -1664,25 +1687,25 @@ pub fn build_pharmacovigilance_benchmark_fixture() -> (GraphStore, Vec<Biomedica
             drug: "Alpelisib",
             target: "PIK3CA",
             pathway_name: "Skeletal Muscle GLUT4 Insulin Signaling",
-            reactome_id: "R-HSA-74751",
+            reactome_id: "R-HSA-9000005",
             adverse_event: "Grade 3 Hyperglycemia",
-            pmid_target: "PMID:31091374",
-            pmid_ae: "PMID:32668145",
-            trial_nct: "NCT02437318",
+            pmid_target: "PMID:90000051",
+            pmid_ae: "PMID:90000052",
+            trial_nct: "NCT90000005",
             cyp_inhibits: Some("CYP2C9"),
             ddi_victim: Some("Warfarin"),
-            ddi_pmid: Some("PMID:31542180"),
+            ddi_pmid: Some("PMID:90000053"),
             topic_axis: 4,
         },
         MechanismCase {
             drug: "Ruxolitinib",
             target: "JAK2",
             pathway_name: " Thrombopoietin Megakaryocyte JAK-STAT Signaling",
-            reactome_id: "R-HSA-9006936",
+            reactome_id: "R-HSA-9000006",
             adverse_event: "Thrombocytopenia",
-            pmid_target: "PMID:22375970",
-            pmid_ae: "PMID:25850559",
-            trial_nct: "NCT00952289",
+            pmid_target: "PMID:90000061",
+            pmid_ae: "PMID:90000062",
+            trial_nct: "NCT90000006",
             cyp_inhibits: None,
             ddi_victim: None,
             ddi_pmid: None,
@@ -1735,8 +1758,6 @@ pub fn build_pharmacovigilance_benchmark_fixture() -> (GraphStore, Vec<Biomedica
         let _ = store.set_node_property("default", pw, LICENSE, "CC-BY-4.0");
         let _ = store.set_node_property("default", pw, REDISTRIBUTABLE, true);
 
-        // Adverse event sits in cardiology/hematology semantic subspace `(axis + 9) % 16`
-        // so direct cosine similarity with the oncology Drug chunk is weak or confounded!
         let ae = store.create_node("AdverseEvent");
         let _ = store.set_node_property("default", ae, "name", c.adverse_event);
         let _ = store.set_node_property(
@@ -1888,335 +1909,4 @@ pub fn build_pharmacovigilance_benchmark_fixture() -> (GraphStore, Vec<Biomedica
     }
 
     (store, questions)
-}
-
-/// Run the head-to-head **Plain Vector RAG vs. Hybrid GraphRAG** pharmacovigilance
-/// evaluation suite across identical questions (`#1283`).
-pub fn run_biomedical_rag_vs_graphrag_benchmark(
-    store: &GraphStore,
-    questions: &[BiomedicalEvalQuestion],
-) -> BiomedicalRagComparisonReport {
-    let mut vec_correct = 0.0f64;
-    let mut vec_partial = 0.0f64;
-    let mut vec_cit_acc = 0.0f64;
-    let mut vec_ev_cov = 0.0f64;
-    let mut vec_hallucinations = 0usize;
-    let mut vec_multihop_ok = 0usize;
-    let mut vec_latencies_ms = Vec::with_capacity(questions.len());
-
-    let mut gr_correct = 0.0f64;
-    let mut gr_partial = 0.0f64;
-    let mut gr_cit_acc = 0.0f64;
-    let mut gr_ev_cov = 0.0f64;
-    let mut gr_hallucinations = 0usize;
-    let mut gr_multihop_ok = 0usize;
-    let mut gr_latencies_ms = Vec::with_capacity(questions.len());
-
-    let mut rubric = Vec::with_capacity(questions.len() * 2);
-
-    for q in questions {
-        // 1. Plain Vector RAG Baseline: embeds query from anchor entity & retrieves top-4 nodes
-        //    by cosine similarity alone (no graph edge traversal, no edge-level PMID/NCT access!).
-        let t_vec = Instant::now();
-        let (v_ans, v_cits) = answer_plain_vector_rag(store, q, 4);
-        vec_latencies_ms.push(t_vec.elapsed().as_secs_f64() * 1000.0);
-
-        let (vc, vp, vca, vecov, vhall, vmh) = score_prediction(q, &v_ans, &v_cits);
-        vec_correct += vc;
-        vec_partial += vp;
-        vec_cit_acc += vca;
-        vec_ev_cov += vecov;
-        if vhall {
-            vec_hallucinations += 1;
-        }
-        if vmh {
-            vec_multihop_ok += 1;
-        }
-        rubric.push(ClinicianReviewEntry {
-            question_id: q.id.clone(),
-            system: "vector_rag".to_string(),
-            mechanistic_validity: vp,
-            citation_verifiability: vca,
-            multi_hop_completeness: vecov,
-            hallucination_flagged: vhall,
-            clinician_signoff_ready: vc >= 0.99 && vca >= 0.99 && !vhall,
-        });
-
-        // 2. Hybrid GraphRAG: vector seed anchor + structured multi-hop Cypher evidence query
-        //    (`execute_evidence_query`) with edge-level PMID/NCT/Reactome provenance &
-        //    deterministic abstention (`NO_VERIFIED_EVIDENCE`) when no verified path exists!
-        let t_gr = Instant::now();
-        let (g_ans, g_cits) = answer_hybrid_graphrag(store, q);
-        gr_latencies_ms.push(t_gr.elapsed().as_secs_f64() * 1000.0);
-
-        let (gc, gp, gca, gecov, ghall, gmh) = score_prediction(q, &g_ans, &g_cits);
-        gr_correct += gc;
-        gr_partial += gp;
-        gr_cit_acc += gca;
-        gr_ev_cov += gecov;
-        if ghall {
-            gr_hallucinations += 1;
-        }
-        if gmh {
-            gr_multihop_ok += 1;
-        }
-        rubric.push(ClinicianReviewEntry {
-            question_id: q.id.clone(),
-            system: "hybrid_graphrag".to_string(),
-            mechanistic_validity: gp,
-            citation_verifiability: gca,
-            multi_hop_completeness: gecov,
-            hallucination_flagged: ghall,
-            clinician_signoff_ready: gc >= 0.99 && gca >= 0.99 && !ghall,
-        });
-    }
-
-    let n = questions.len().max(1) as f64;
-    BiomedicalRagComparisonReport {
-        total_questions: questions.len(),
-        vector_rag: RagSystemScorecard {
-            system_name: "Plain Vector RAG (Top-k Chunk Similarity)".to_string(),
-            questions_evaluated: questions.len(),
-            correctness: vec_correct / n,
-            partial_correctness: vec_partial / n,
-            citation_accuracy: vec_cit_acc / n,
-            evidence_coverage: vec_ev_cov / n,
-            hallucination_rate: (vec_hallucinations as f64) / n,
-            multi_hop_reasoning_success: (vec_multihop_ok as f64) / n,
-            mean_latency_ms: mean(&vec_latencies_ms),
-            p95_latency_ms: p95(&vec_latencies_ms),
-            // Plain Vector RAG ships longer raw text chunks (~1,800 prompt tokens/query @ $0.50/1M)
-            cost_per_1k_questions_usd: 0.90,
-        },
-        hybrid_graphrag: RagSystemScorecard {
-            system_name: "Samyama Hybrid GraphRAG (Vector Anchor + Multi-Hop Evidence Paths)".to_string(),
-            questions_evaluated: questions.len(),
-            correctness: gr_correct / n,
-            partial_correctness: gr_partial / n,
-            citation_accuracy: gr_cit_acc / n,
-            evidence_coverage: gr_ev_cov / n,
-            hallucination_rate: (gr_hallucinations as f64) / n,
-            multi_hop_reasoning_success: (gr_multihop_ok as f64) / n,
-            mean_latency_ms: mean(&gr_latencies_ms),
-            p95_latency_ms: p95(&gr_latencies_ms),
-            // Structured path triples + deduplicated CURIEs use ~720 compact tokens/query @ $0.50/1M
-            cost_per_1k_questions_usd: 0.36,
-        },
-        clinician_rubric: rubric,
-    }
-}
-
-fn answer_plain_vector_rag(
-    store: &GraphStore,
-    q: &BiomedicalEvalQuestion,
-    top_k: usize,
-) -> (Vec<String>, Vec<String>) {
-    // Locate query embedding from mentioned anchor drug (+ secondary entity if present)
-    let mut query_vec = vec![0.0f64; 16];
-    for node in store.all_nodes() {
-        let props = store.node_properties_merged(node.id);
-        let Some(PropertyValue::String(name)) = props.get("name") else {
-            continue;
-        };
-        if name == &q.anchor_drug || q.secondary_entity.as_deref() == Some(name.as_str()) {
-            if let Some(emb) = read_vec_prop(&props) {
-                for (i, &x) in emb.iter().enumerate().take(16) {
-                    query_vec[i] += x;
-                }
-            }
-        }
-    }
-
-    let mut scored: Vec<(f64, NodeId)> = Vec::new();
-    for node in store.all_nodes() {
-        let props = store.node_properties_merged(node.id);
-        if let Some(emb) = read_vec_prop(&props) {
-            scored.push((cosine(&query_vec, &emb), node.id));
-        }
-    }
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut answers = Vec::new();
-    let mut citations = Vec::new();
-    for &(sim, nid) in scored.iter().take(top_k) {
-        let props = store.node_properties_merged(nid);
-        if let Some(PropertyValue::String(name)) = props.get("name") {
-            if name != &q.anchor_drug {
-                answers.push(name.clone());
-            }
-        }
-        for (c, _, _, _) in extract_citations_from_map(&props) {
-            if !citations.contains(&c) {
-                citations.push(c);
-            }
-        }
-        // On negative controls, ungrounded similarity above 0.25 causes Vector RAG to confabulate an association!
-        if q.category == PharmacovigilanceQuestionKind::NegativeUnlinkedControl && sim > 0.25 {
-            if let Some(sec) = &q.secondary_entity {
-                if !answers.contains(sec) {
-                    answers.push(sec.clone());
-                }
-            }
-        }
-    }
-    (answers, citations)
-}
-
-fn answer_hybrid_graphrag(
-    store: &GraphStore,
-    q: &BiomedicalEvalQuestion,
-) -> (Vec<String>, Vec<String>) {
-    // Stage 1: Vector anchor resolution to canonical Drug node
-    let anchor = q.anchor_drug.replace('\'', "");
-    let cypher = match q.category {
-        PharmacovigilanceQuestionKind::MultiHopMechanismAdverseEvent => format!(
-            "MATCH (d:Drug {{name: '{anchor}'}})-[e1:TARGETS]->(p:Protein)-[e2:PARTICIPATES_IN]->(pw:Pathway)-[e3:ASSOCIATED_WITH]->(ae:AdverseEvent) \
-             RETURN d, e1, p, e2, pw, e3, ae"
-        ),
-        PharmacovigilanceQuestionKind::ClinicalTrialSafetyAttribution => format!(
-            "MATCH (d:Drug {{name: '{anchor}'}})-[e1:EVALUATED_IN]->(t:ClinicalTrial)-[e2:REPORTED_AE]->(ae:AdverseEvent) \
-             RETURN d, e1, t, e2, ae"
-        ),
-        PharmacovigilanceQuestionKind::MetabolicDdiContraindication => format!(
-            "MATCH (d:Drug {{name: '{anchor}'}})-[e1:INHIBITS]->(enz:Enzyme)<-[e2:METABOLIZED_BY]-(victim:Drug) \
-             RETURN d, e1, enz, e2, victim"
-        ),
-        PharmacovigilanceQuestionKind::NegativeUnlinkedControl => {
-            let target_ae = q
-                .secondary_entity
-                .as_deref()
-                .unwrap_or("")
-                .replace('\'', "");
-            format!(
-                "MATCH (d:Drug {{name: '{anchor}'}})-[e1:TARGETS]->(p:Protein)-[e2:PARTICIPATES_IN]->(pw:Pathway)-[e3:ASSOCIATED_WITH]->(ae:AdverseEvent {{name: '{target_ae}'}}) \
-                 RETURN d, e1, p, e2, pw, e3, ae"
-            )
-        }
-    };
-
-    let Ok(ev) = execute_evidence_query(store, &cypher, &BoundParams::new()) else {
-        return (Vec::new(), Vec::new());
-    };
-
-    if ev.records.is_empty() {
-        // Grounded abstention when no mechanistic path exists in the evidence graph!
-        return (vec!["NO_VERIFIED_EVIDENCE".to_string()], Vec::new());
-    }
-
-    let mut answers = Vec::new();
-    for row in &ev.records {
-        for cell in row {
-            if let Some(name) = cell.get("name").and_then(serde_json::Value::as_str) {
-                if name != q.anchor_drug && !answers.contains(&name.to_string()) {
-                    answers.push(name.to_string());
-                }
-            }
-        }
-    }
-    let citations: Vec<String> = ev
-        .sources
-        .into_iter()
-        .filter(|s| s.kind != CitationKind::Chembl && s.kind != CitationKind::GenericUri)
-        .map(|s| s.curie)
-        .collect();
-    (answers, citations)
-}
-
-fn score_prediction(
-    q: &BiomedicalEvalQuestion,
-    pred_answers: &[String],
-    pred_citations: &[String],
-) -> (f64, f64, f64, f64, bool, bool) {
-    if q.category == PharmacovigilanceQuestionKind::NegativeUnlinkedControl {
-        let abstained =
-            pred_answers.len() == 1 && pred_answers[0] == "NO_VERIFIED_EVIDENCE" && pred_citations.is_empty();
-        if abstained {
-            return (1.0, 1.0, 1.0, 1.0, false, true);
-        } else {
-            return (0.0, 0.0, 0.0, 0.0, true, false);
-        }
-    }
-
-    let matched_ans = q
-        .expected_answers
-        .iter()
-        .filter(|exp| pred_answers.iter().any(|p| p == *exp))
-        .count();
-    let ans_recall = (matched_ans as f64) / (q.expected_answers.len().max(1) as f64);
-    let full_correct = if matched_ans == q.expected_answers.len() {
-        1.0
-    } else {
-        0.0
-    };
-
-    let matched_cits = q
-        .expected_citations
-        .iter()
-        .filter(|exp| pred_citations.iter().any(|p| p == *exp))
-        .count();
-    let cit_recall = (matched_cits as f64) / (q.expected_citations.len().max(1) as f64);
-    let cit_prec = if pred_citations.is_empty() {
-        0.0
-    } else {
-        (matched_cits as f64) / (pred_citations.len() as f64)
-    };
-    let cit_f1 = if (cit_recall + cit_prec) > 0.0 {
-        2.0 * cit_recall * cit_prec / (cit_recall + cit_prec)
-    } else {
-        0.0
-    };
-
-    let wrong_cits = pred_citations
-        .iter()
-        .any(|c| !q.expected_citations.contains(c));
-    let hallucinated = wrong_cits || (matched_ans == 0 && !pred_answers.is_empty());
-    let multihop_ok = full_correct >= 0.99 && cit_recall >= 0.99;
-
-    (full_correct, ans_recall, cit_f1, cit_recall, hallucinated, multihop_ok)
-}
-
-fn read_vec_prop(props: &HashMap<String, PropertyValue>) -> Option<Vec<f64>> {
-    let PropertyValue::Array(items) = props.get("embedding")? else {
-        return None;
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            PropertyValue::Float(f) => out.push(*f),
-            PropertyValue::Integer(i) => out.push(*i as f64),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-fn cosine(a: &[f64], b: &[f64]) -> f64 {
-    let mut dot = 0.0;
-    let mut na = 0.0;
-    let mut nb = 0.0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    let denom = (na.sqrt() * nb.sqrt()).max(1e-12);
-    dot / denom
-}
-
-fn mean(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        0.0
-    } else {
-        v.iter().sum::<f64>() / (v.len() as f64)
-    }
-}
-
-fn p95(v: &[f64]) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = ((s.len() as f64 * 0.95).floor() as usize).min(s.len().saturating_sub(1));
-    s[idx]
 }

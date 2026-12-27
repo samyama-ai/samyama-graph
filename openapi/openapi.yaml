@@ -2230,10 +2230,13 @@ paths:
       operationId: getEvidenceCompliance
       summary: Audit biomedical dataset licensing and redistribution compliance
       description: >
-        Audits all nodes and edges against the biomedical dataset licensing
-        matrix (`PubMed`, `ClinicalTrials.gov`, `Reactome`, `ChEMBL`,
+        Audits nodes and edges against the default biomedical dataset licensing
+        assumptions (`PubMed`, `ClinicalTrials.gov`, `Reactome`, `ChEMBL`,
         `OpenTargets`, `SIDER`, `DrugBank`, `UMLS`) for a target deployment mode
-        (`#1286`).
+        (`#1286`). Those defaults are not legal advice and are expected to be
+        reviewed per deployment. The scan stops on the query deadline or at
+        1,000 violations and then reports `truncated: true`; a truncated report
+        is never `compliant: true` (`#1286`).
       parameters:
         - name: mode
           in: query

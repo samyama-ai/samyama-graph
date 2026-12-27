@@ -1,5 +1,5 @@
-//! Integration tests for Biomedical Evidence, Edge-Level Provenance, Vector RAG vs.
-//! Hybrid GraphRAG Evaluation, and Enterprise Dataset Compliance (`#1280`, `#1283`, `#1286`).
+//! Integration tests for the Biomedical Evidence layer: edge-level provenance, structured
+//! evidence responses, CDC sync identity, and dataset licence auditing (`#1280`, `#1286`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,8 +13,7 @@ use tower::ServiceExt;
 
 use samyama::biomedical_evidence::{
     audit_biomedical_compliance, build_pharmacovigilance_benchmark_fixture, execute_evidence_query,
-    normalize_biomedical_citation, run_biomedical_rag_vs_graphrag_benchmark,
-    upsert_edge_preserving_provenance, CitationKind, DeploymentMode,
+    normalize_biomedical_citation, upsert_edge_preserving_provenance, CitationKind, DeploymentMode,
 };
 use samyama::graph::{GraphStore, PropertyValue};
 use samyama::http::HttpServer;
@@ -36,6 +35,10 @@ fn edge_provenance_deduplicates_citations_builds_paths_and_preserves_across_upda
     let nct = normalize_biomedical_citation("nct_id", "nct01234567").expect("nct");
     assert_eq!(nct.0, "NCT01234567");
     assert_eq!(nct.1, CitationKind::ClinicalTrial);
+
+    let sider = normalize_biomedical_citation("sider_id", "C0003811").expect("sider");
+    assert_eq!(sider.0, "SIDER:C0003811");
+    assert!(normalize_biomedical_citation("considerations", "take with food").is_none());
 
     let react = normalize_biomedical_citation("pathway_id", "R-HSA-109582").expect("reactome");
     assert_eq!(react.0, "REACTOME:R-HSA-109582");
@@ -83,16 +86,20 @@ fn edge_provenance_deduplicates_citations_builds_paths_and_preserves_across_upda
 
     let resp = execute_evidence_query(
         &store,
-        "MATCH (d:Drug {name: 'Drug X'})-[r1:TARGETS]->(p:Protein)-[r2:PARTICIPATES_IN]->(pw:Pathway)-[r3:ASSOCIATED_WITH]->(ae:AdverseEvent) \
-         RETURN d, p, pw, ae",
+        "MATCH path = (d:Drug {name: 'Drug X'})-[r1:TARGETS]->(p:Protein)-[r2:PARTICIPATES_IN]->(pw:Pathway)-[r3:ASSOCIATED_WITH]->(ae:AdverseEvent) \
+         RETURN path",
         &BoundParams::new(),
+        None,
     )
     .expect("execute evidence query");
 
     assert_eq!(resp.records.len(), 1);
     assert_eq!(resp.paths.len(), 1);
     assert_eq!(resp.paths[0].hops.len(), 3);
-    assert!(resp.paths[0].summary.contains("Drug X --[TARGETS]--> Protein Y"));
+    assert_eq!(
+        resp.paths[0].summary,
+        "Drug X --[TARGETS]--> Protein Y --[PARTICIPATES_IN]--> Pathway Z --[ASSOCIATED_WITH]--> Cardiac Arrhythmia"
+    );
     assert_eq!(resp.relationship_evidence.len(), 3);
 
     // Verify deduplicated canonical sources: PMID:12345678, NCT01234567, REACTOME:R-HSA-109582 (each appearing ONCE!)
@@ -118,40 +125,52 @@ fn edge_provenance_deduplicates_citations_builds_paths_and_preserves_across_upda
     assert!(resp.compliance_summary.commercial_safe);
 }
 
+/// The fixture graph answers a multi-hop evidence query with the right edges and the right
+/// citations. This is a check on evidence assembly, not a comparison between systems: there
+/// is no retriever and no model here to compare.
 #[test]
-fn rag_vs_hybrid_graphrag_pharmacovigilance_framework_proves_multihop_and_citation_lift() {
+fn the_pharmacovigilance_fixture_assembles_multi_hop_evidence_with_edge_citations() {
     let (store, questions) = build_pharmacovigilance_benchmark_fixture();
-    assert_eq!(questions.len(), 24, "24 pharmacovigilance benchmark questions across 4 categories");
+    assert_eq!(questions.len(), 24);
 
-    let report = run_biomedical_rag_vs_graphrag_benchmark(&store, &questions);
-    assert_eq!(report.clinician_rubric.len(), 48);
+    let mechanism = questions
+        .iter()
+        .find(|q| q.anchor_drug == "Osimertinib" && !q.expected_citations.is_empty())
+        .expect("a mechanism question");
+    let resp = execute_evidence_query(
+        &store,
+        "MATCH (d:Drug {name: 'Osimertinib'})-[e1:TARGETS]->(p:Protein)-[e2:PARTICIPATES_IN]->(pw:Pathway)-[e3:ASSOCIATED_WITH]->(ae:AdverseEvent) RETURN d, e1, p, e2, pw, e3, ae",
+        &BoundParams::new(),
+        None,
+    )
+    .expect("evidence query");
+    assert!(!resp.records.is_empty(), "fixture must answer the mechanism query");
+    let cited: Vec<&str> = resp.sources.iter().map(|c| c.curie.as_str()).collect();
+    for expected in &mechanism.expected_citations {
+        assert!(
+            cited.contains(&expected.as_str()),
+            "expected citation {expected} among {cited:?}"
+        );
+    }
+    // Every identifier in the fixture is synthetic and must stay that way.
+    for c in &resp.sources {
+        assert!(
+            !c.curie.starts_with("PMID:") || c.curie.starts_with("PMID:9000"),
+            "fixture citation {} looks like a real PMID",
+            c.curie
+        );
+    }
 
-    // Hybrid GraphRAG must substantially outperform plain Vector RAG on multi-hop correctness,
-    // edge-level citation accuracy, evidence coverage, and lower hallucination rate!
-    assert!(
-        report.hybrid_graphrag.correctness > report.vector_rag.correctness + 0.40,
-        "Hybrid GraphRAG correctness ({:.2}) should exceed Vector RAG ({:.2}) by >40pp",
-        report.hybrid_graphrag.correctness,
-        report.vector_rag.correctness
-    );
-    assert!(
-        report.hybrid_graphrag.citation_accuracy > report.vector_rag.citation_accuracy + 0.50,
-        "Hybrid GraphRAG citation accuracy ({:.2}) should exceed Vector RAG ({:.2}) by >50pp",
-        report.hybrid_graphrag.citation_accuracy,
-        report.vector_rag.citation_accuracy
-    );
-    assert!(
-        report.hybrid_graphrag.evidence_coverage >= 0.99,
-        "Hybrid GraphRAG must cover 100% of verified edge citations, got {:.2}",
-        report.hybrid_graphrag.evidence_coverage
-    );
-    assert!(
-        report.hybrid_graphrag.hallucination_rate < report.vector_rag.hallucination_rate,
-        "Hybrid GraphRAG hallucination rate ({:.2}) must be strictly lower than Vector RAG ({:.2})",
-        report.hybrid_graphrag.hallucination_rate,
-        report.vector_rag.hallucination_rate
-    );
-    assert_eq!(report.hybrid_graphrag.hallucination_rate, 0.0);
+    // A negative control has no path, so the response carries no evidence to cite.
+    let negative = execute_evidence_query(
+        &store,
+        "MATCH (d:Drug {name: 'Osimertinib'})-[:TARGETS]->(p:Protein)-[:PARTICIPATES_IN]->(pw:Pathway)-[:ASSOCIATED_WITH]->(ae:AdverseEvent {name: 'Severe Neutropenia'}) RETURN d, p, pw, ae",
+        &BoundParams::new(),
+        None,
+    )
+    .expect("negative control query");
+    assert!(negative.records.is_empty());
+    assert!(negative.sources.is_empty());
 }
 
 #[tokio::test]
@@ -303,4 +322,133 @@ async fn enterprise_evidence_layer_sync_and_dataset_compliance_enforce_licensing
     let comm_override = audit_biomedical_compliance(&guard, DeploymentMode::CommercialSaas, &overrides);
     assert_eq!(comm_override.violations.len(), 1);
     assert_eq!(comm_override.violations[0].dataset_id, "sider");
+}
+
+
+/// `paths` reports what the query went through: nothing for a query that returned only
+/// nodes, the edge's own direction, and each of several relationships between a pair.
+#[test]
+fn paths_are_only_those_the_query_returned_and_keep_edge_direction() {
+    let mut store = GraphStore::new();
+    let drug = store.create_node("Drug");
+    store
+        .set_node_property("default", drug, "name", PropertyValue::String("Drug X".into()))
+        .unwrap();
+    let prot = store.create_node("Protein");
+    store
+        .set_node_property("default", prot, "name", PropertyValue::String("Protein Y".into()))
+        .unwrap();
+    // Two relationships between the same pair, running opposite ways and citing different
+    // papers. `INHIBITED_BY` runs Protein -> Drug.
+    for (from, to, rel, pmid) in [
+        (drug, prot, "TARGETS", "PMID:11111111"),
+        (prot, drug, "INHIBITED_BY", "PMID:22222222"),
+    ] {
+        let mut props = HashMap::new();
+        props.insert("pmid".to_string(), PropertyValue::String(pmid.to_string()));
+        upsert_edge_preserving_provenance(&mut store, from, to, rel, &props).unwrap();
+    }
+    let ask = |cypher: &str| {
+        execute_evidence_query(&store, cypher, &BoundParams::new(), None).expect("evidence query")
+    };
+
+    let nodes_only = ask("MATCH (d:Drug)-[:TARGETS]->(p:Protein) RETURN d, p");
+    assert_eq!(nodes_only.records.len(), 1);
+    assert!(nodes_only.paths.is_empty(), "a path was invented: {:?}", nodes_only.paths);
+    assert!(nodes_only.relationship_evidence.is_empty());
+    assert!(nodes_only.sources.is_empty(), "no paper supports an edge nobody returned");
+
+    let either_way = ask("MATCH path = (d:Drug)-[]-(p:Protein) RETURN path");
+    let mut summaries: Vec<&str> = either_way.paths.iter().map(|p| p.summary.as_str()).collect();
+    summaries.sort_unstable();
+    assert_eq!(
+        summaries,
+        ["Drug X --[TARGETS]--> Protein Y", "Drug X <--[INHIBITED_BY]-- Protein Y"]
+    );
+    let hop = either_way
+        .paths
+        .iter()
+        .flat_map(|p| &p.hops)
+        .find(|h| h.relationship == "INHIBITED_BY")
+        .expect("INHIBITED_BY hop");
+    assert_eq!((hop.from_name.as_str(), hop.to_name.as_str()), ("Protein Y", "Drug X"));
+}
+
+/// The audit stops on its time budget and at its violation cap, and a report that stopped is
+/// never a clearance.
+#[test]
+fn a_truncated_audit_is_never_compliant() {
+    use samyama::biomedical_evidence::{
+        audit_biomedical_compliance_within, MAX_REPORTED_VIOLATIONS,
+    };
+    use std::time::Duration;
+
+    let mut store = GraphStore::new();
+    for _ in 0..MAX_REPORTED_VIOLATIONS + 5 {
+        store.create_node("Unmarked");
+    }
+    let none = HashSet::new();
+    let capped = audit_biomedical_compliance(&store, DeploymentMode::PublicRedistribution, &none);
+    assert_eq!(capped.violations.len(), MAX_REPORTED_VIOLATIONS);
+    assert!(capped.truncated && !capped.compliant);
+
+    // The same graph has no violation in this mode, so only the budget can fail it.
+    let mode = DeploymentMode::AcademicResearch;
+    let whole = audit_biomedical_compliance_within(&store, mode, &none, None);
+    assert!(whole.compliant && !whole.truncated);
+    let stopped = audit_biomedical_compliance_within(&store, mode, &none, Some(Duration::ZERO));
+    assert_eq!(stopped.nodes_audited, 0);
+    assert!(stopped.truncated && !stopped.compliant);
+}
+
+/// Two source systems can use the same external id. Syncing one must not take over the
+/// other's node and overwrite its licence and provenance.
+#[tokio::test]
+async fn sync_identity_is_source_system_plus_external_id() {
+    use samyama::biomedical_evidence::{sync_external_evidence_batch, EvidenceSyncBatch};
+
+    let mut store = GraphStore::new();
+    let batch_a: EvidenceSyncBatch = serde_json::from_value(json!({
+        "source_system": "drugbank",
+        "source_version": "5.1",
+        "license": "DrugBank-Academic-NonCommercial",
+        "redistributable": false,
+        "synced_at": "2026-12-01T00:00:00Z",
+        "nodes": [{"external_id": "DB00001", "label": "Drug", "properties": {"name": "Lepirudin"}}],
+        "edges": []
+    }))
+    .unwrap();
+    sync_external_evidence_batch(&mut store, "default", &batch_a).unwrap();
+
+    let batch_b: EvidenceSyncBatch = serde_json::from_value(json!({
+        "source_system": "internal-registry",
+        "source_version": "2026.12",
+        "license": "CC0-1.0",
+        "redistributable": true,
+        "synced_at": "2026-12-02T00:00:00Z",
+        "nodes": [{"external_id": "DB00001", "label": "Drug", "properties": {"name": "Internal record 1"}}],
+        "edges": []
+    }))
+    .unwrap();
+    let stats = sync_external_evidence_batch(&mut store, "default", &batch_b).unwrap();
+    assert_eq!(stats.nodes_created, 1, "a different source system is a different node");
+    assert_eq!(stats.nodes_updated, 0);
+    assert_eq!(store.all_nodes().len(), 2);
+
+    let drugbank_node = store
+        .all_nodes()
+        .into_iter()
+        .find(|n| {
+            store.node_properties_merged(n.id).get(LICENSE)
+                == Some(&PropertyValue::String("DrugBank-Academic-NonCommercial".into()))
+        })
+        .expect("the DrugBank node keeps its own licence");
+    assert_eq!(
+        store.node_properties_merged(drugbank_node.id).get("name"),
+        Some(&PropertyValue::String("Lepirudin".into()))
+    );
+
+    // Re-syncing the same system is still idempotent.
+    let again = sync_external_evidence_batch(&mut store, "default", &batch_a).unwrap();
+    assert_eq!((again.nodes_created, again.nodes_updated), (0, 1));
 }
