@@ -725,6 +725,44 @@ mod tests {
         .is_ok());
     }
 
+    /// `ValidCypherParseable` is the weaker of the two Cypher rules: it says
+    /// the field is Cypher the engine can parse, and says nothing about
+    /// whether it writes. A signature whose job is to produce a write needs
+    /// this one; `ValidCypherReadOnly` would refuse its output (#2130).
+    #[test]
+    fn parseable_cypher_allows_a_write_that_read_only_refuses() {
+        let write = json!({"query":"MATCH (n) DELETE n"});
+        let parseable = OutputInvariant::ValidCypherParseable {
+            field: "query".into(),
+        };
+        let read_only = OutputInvariant::ValidCypherReadOnly {
+            field: "query".into(),
+        };
+        assert!(
+            validate_invariant(&write, &parseable, None).is_ok(),
+            "a parseable write was refused as unparseable"
+        );
+        assert!(
+            validate_invariant(&write, &read_only, None)
+                .unwrap_err()
+                .contains("write operations"),
+            "the two rules did not differ on a write"
+        );
+
+        // Both still refuse what is not Cypher at all, and what is not a
+        // string: a rule that accepts anything is not a rule.
+        for invariant in [&parseable, &read_only] {
+            assert!(
+                validate_invariant(&json!({"query":"SELECT * FROM nodes"}), invariant, None)
+                    .unwrap_err()
+                    .contains("not parseable Cypher")
+            );
+            assert!(validate_invariant(&json!({"query":7}), invariant, None)
+                .unwrap_err()
+                .contains("must be a Cypher string"));
+        }
+    }
+
     #[test]
     fn tool_arguments_must_be_encoded_json_objects() {
         let rule = OutputInvariant::ValidJsonObjectsInArray {

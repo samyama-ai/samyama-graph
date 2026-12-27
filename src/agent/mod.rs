@@ -5,6 +5,7 @@
 pub mod consolidate;
 pub mod enrich;
 pub mod executor;
+pub mod extraction;
 pub mod lifetime;
 pub mod memory;
 pub mod memory_dir;
