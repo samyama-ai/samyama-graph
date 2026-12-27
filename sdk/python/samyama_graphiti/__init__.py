@@ -1,17 +1,13 @@
 # Copyright 2026 Samyama Graph Database Team
 # SPDX-License-Identifier: Apache-2.0
-"""Apache-2.0 Samyama GraphDriver adapter for ``graphiti-core`` (Zep Bi-Temporal Agent Memory).
+"""A ``graphiti-core`` driver for Samyama (Zep's bi-temporal agent memory).
 
-Drop-in 1-line replacement for ``FalkorDriver`` or ``Neo4jDriver`` supporting
-both remote Samyama servers and zero-server in-process ``.sgsnap`` embedded mode::
+    from samyama_graphiti import SamyamaDriver
 
-    from samyama_graphiti import SamyamaDriver, SamyamaGraphitiDriver
+    driver = SamyamaDriver.embedded(path="agent_mem.sgsnap")  # in process
+    driver = SamyamaDriver(url="http://localhost:8080")       # a server
 
-    # Zero-server embedded mode with portable .sgsnap persistence:
-    driver = SamyamaDriver.embedded(path="agent_mem.sgsnap")
-
-    # Or remote multi-tenant Samyama server:
-    driver = SamyamaDriver(url="http://localhost:8080", database="agent_prod")
+:mod:`samyama_graphiti.driver` lists what differs from Graphiti's Neo4j driver.
 """
 
 from .driver import (

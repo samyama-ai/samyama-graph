@@ -2,18 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """Apache-2.0 Samyama GraphDriver & GraphDriverSession for ``graphiti-core`` (#2657).
 
-Bridges Zep's ``graphiti-core`` bi-temporal agent memory interface directly to
-Samyama's pure-Rust OpenCypher engine, HNSW cosine vector index, and native BM25
-full-text search — in both remote multi-tenant server mode and zero-server
-in-process ``SamyamaClient.embedded()`` mode with portable ``.sgsnap`` snapshots.
+Runs ``graphiti-core`` on a Samyama server or on an in-process
+``SamyamaClient.embedded()`` graph. ``graphiti-core`` writes Neo4j Cypher; the
+driver rewrites the Neo4j-only parts of it (index DDL, vector property
+procedures, dynamic labels, batched deletes, full-text calls) before sending it.
 
-``samyama-graph`` core crates remain 100% pure Rust with zero dependency on
-Graphiti. When ``graphiti-core`` is installed (`pip install 'samyama[graphiti]'`),
-:class:`SamyamaDriver` and :class:`SamyamaDriverSession` subclass
-``graphiti_core.driver.driver.GraphDriver`` and ``GraphDriverSession`` directly;
-when ``graphiti-core`` is absent, compatible ABC shims expose the identical
-async driver, episodic ingestion, entity deduplication, bi-temporal contradiction
-invalidation, and hybrid RRF retrieval surface.
+What differs from Neo4j:
+
+* Relationships have no full-text index in Samyama. Text search over facts
+  reads the facts of the searched groups and scores them here (BM25), so it
+  costs one pass over those facts per search.
+* ``transaction()`` is atomic in embedded mode only. Over HTTP each statement
+  commits on its own, as with Graphiti's FalkorDB driver.
+* ``clone()`` stays on the same graph, as with Graphiti's Neo4j driver: groups
+  are told apart by ``group_id``, not by one graph per group.
+* No credentials are sent. ``user`` / ``password`` are refused.
+* Parameters are written into the query text as literals, so a statement grows
+  with the embeddings it carries.
+
+Without ``graphiti-core`` installed the module still imports, and the driver's
+own methods (:meth:`SamyamaDriver.add_episode`, :meth:`~SamyamaDriver.facts_as_of`,
+:meth:`~SamyamaDriver.hybrid_search`) work; the ``*_ops`` properties are ``None``.
 """
 
 from __future__ import annotations
@@ -22,6 +31,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import uuid as _uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -35,7 +45,6 @@ from samyama_integrations._cypher import (
     identifier,
     inline_params,
     literal,
-    node_properties,
     rows,
 )
 
@@ -53,10 +62,16 @@ try:  # pragma: no cover - depends on whether graphiti-core extra is installed
     from graphiti_core.driver.query_executor import (  # type: ignore[import-not-found]
         Transaction as _BaseTransaction,
     )
+    from graphiti_core.driver.operations.graph_ops import (  # type: ignore[import-not-found]
+        GraphMaintenanceOperations as _BaseGraphOps,
+    )
 
     _HAS_GRAPHITI_CORE = True
 except ImportError:
     _HAS_GRAPHITI_CORE = False
+
+    class _BaseGraphOps:  # type: ignore[no-redef]
+        pass
 
     class _GraphProvider:  # type: ignore[no-redef]
         NEO4J = "neo4j"
@@ -129,6 +144,8 @@ def _sanitize_value(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, str):
         return value.replace("\x00", "")
+    if hasattr(value, "to_native"):  # neo4j.time types
+        return _sanitize_value(value.to_native())
     if isinstance(value, Mapping):
         return {str(k).replace("\x00", ""): _sanitize_value(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -136,6 +153,18 @@ def _sanitize_value(value: Any) -> Any:
     if isinstance(value, tuple):
         return [_sanitize_value(v) for v in value]
     return value
+
+
+def _timestamp(value: str | datetime) -> str:
+    """A point in time as the fixed-width UTC text the driver stores.
+
+    Timestamps are compared as text, so ``...00Z``, ``...00.000000Z`` and an
+    offset form of the same instant must not differ. A time without a zone is
+    taken as UTC.
+    """
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    return str(_sanitize_value(value))
 
 
 def _collapse_ws(text: str) -> str:
@@ -167,6 +196,105 @@ def _extract_balanced(text: str, start: int, open_ch: str, close_ch: str) -> tup
                     return text[start + 1 : i], i + 1
         i += 1
     return None
+
+
+_VECTOR_PROPERTY = re.compile(
+    r"""CALL\s+db\.create\.set(?:Node|Relationship)VectorProperty\(\s*(\w+)\s*,\s*["'](\w+)["']\s*,\s*([\w.$]+)\s*\)"""
+)
+_BATCHED_DELETE = re.compile(
+    r"CALL\s*\(\w+\)\s*\{\s*((?:DETACH\s+)?DELETE\s+\w+)\s*\}\s*IN\s+TRANSACTIONS\s+OF\s+\$\w+\s+ROWS"
+)
+_DYNAMIC_LABELS = re.compile(r"UNWIND\s+\$(\w+)\s+AS\s+(\w+)\b.*?:\$\(\2\.labels\)", re.DOTALL)
+_PARAM_PROPERTY = re.compile(r"\$(\w+)\.(\w+)")
+_FULLTEXT_CALL = re.compile(
+    r"""CALL\s+db\.index\.fulltext\.query(Nodes|Relationships)\(\s*["'](\w+)["']\s*,\s*\$query\s*,\s*\{limit:\s*\$limit\}\s*\)"""
+    r"\s*YIELD\s+(?:node|relationship)\s+AS\s+(\w+)\s*,\s*score\b"
+)
+#: The engine cuts hits off before the group filter, so it is asked for all of them.
+_ALL_HITS = 2**31 - 1
+_EITHER_LABEL = re.compile(r"\((\w+):(\w+) \| (\w+) \{uuid: \$(\w+)\}\)")
+_GROUP_CLAUSE = re.compile(r'^\((?:group_id:"[^"]*"(?: OR )?)+\) AND ')
+
+#: The full-text indexes Graphiti names, and the properties each covers. A
+#: Samyama index covers one property: the first has the index's own name, each
+#: later one is ``<name>.<property>``.
+_FULLTEXT_INDEXES = {
+    "episode_content": ("Episodic", ("content", "source_description")),
+    "node_name_and_summary": ("Entity", ("name", "summary")),
+    "community_name": ("Community", ("name", "summary")),
+}
+
+
+def _split_by_labels(
+    cypher: str, params: Mapping[str, Any]
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """One statement per distinct label set, for ``SET n:$(node.labels)``.
+
+    Samyama takes labels as text, not from a row, so the rows are grouped by
+    the labels they carry.
+    """
+    m = _DYNAMIC_LABELS.search(cypher)
+    if m is None:
+        return [(cypher, params)]
+    param, row = m.groups()
+    groups: dict[tuple[str, ...], list[Any]] = {}
+    for item in params[param]:
+        groups.setdefault(tuple(sorted(item["labels"])), []).append(item)
+    return [
+        (
+            cypher.replace(f"$({row}.labels)", ":".join(identifier(label) for label in labels)),
+            {**params, param: items},
+        )
+        for labels, items in groups.items()
+    ]
+
+
+def _inline_param_properties(cypher: str, params: Mapping[str, Any]) -> str:
+    """``$node.uuid`` -> the value, for a map parameter."""
+
+    def value(m: re.Match[str]) -> str:
+        holder = params.get(m.group(1))
+        return literal(holder.get(m.group(2))) if isinstance(holder, Mapping) else m.group(0)
+
+    return _PARAM_PROPERTY.sub(value, cypher)
+
+
+def _search_text(lucene: str) -> str:
+    """The words of a Lucene query built by Graphiti: its group clause (the
+    group filter is applied in Cypher) and its escapes removed."""
+    return _GROUP_CLAUSE.sub("", lucene).replace("\\", "")
+
+
+def _terms(text: str) -> list[str]:
+    """Split text as the engine's full-text index does (``src/index/fulltext.rs``)."""
+    out = []
+    for word in "".join(c if c.isalnum() else " " for c in text).split():
+        word = word.lower()
+        for suffix, keep, tail in (("ies", 2, "y"), ("ing", 3, ""), ("ed", 3, ""), ("es", 3, ""), ("s", 3, "")):
+            if word.endswith(suffix) and len(word.encode()) - len(suffix) >= keep:
+                word = word[: -len(suffix)] + tail
+                break
+        out.append(word)
+    return out
+
+
+def _bm25(query: str, documents: Sequence[str]) -> list[float]:
+    """BM25 score of each document, with the engine's constants."""
+    docs = [_terms(d) for d in documents]
+    average = sum(map(len, docs)) / len(docs) if docs else 0.0
+    if not average:
+        return [0.0] * len(docs)
+    scores = [0.0] * len(docs)
+    for term in set(_terms(query)):
+        counts = [d.count(term) for d in docs]
+        df = sum(1 for c in counts if c)
+        if not df:
+            continue
+        idf = math.log(1.0 + (len(docs) - df + 0.5) / (df + 0.5))
+        for i, tf in enumerate(counts):
+            norm = 1.0 - 0.75 + 0.75 * len(docs[i]) / average
+            scores[i] += idf * tf * 2.2 / (tf + 1.2 * norm)
+    return scores
 
 
 def normalize_graphiti_cypher(cypher: str) -> str | None:
@@ -224,7 +352,14 @@ def normalize_graphiti_cypher(cypher: str) -> str | None:
                         if label and prop:
                             return f"CREATE INDEX ON {identifier(label)}({identifier(prop)})"
 
-    # 4. Neo4j 3-arg map options on `db.index.fulltext.queryNodes(idx, q, {limit: expr})`
+    # 4. Vector properties are ordinary list properties here:
+    #    `WITH n CALL db.create.setNodeVectorProperty(n, "p", expr)` -> `WITH n SET n.p = expr`
+    cypher = _VECTOR_PROPERTY.sub(r"SET \1.\2 = \3", cypher)
+
+    # 5. `CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF k ROWS` -> `DETACH DELETE n`
+    cypher = _BATCHED_DELETE.sub(r"\1", cypher)
+
+    # 6. Neo4j 3-arg map options on `db.index.fulltext.queryNodes(idx, q, {limit: expr})`
     #    -> Samyama's `db.index.fulltext.queryNodes(idx, q, expr)`
     marker = "db.index.fulltext.queryNodes("
     mpos = cypher.find(marker)
@@ -347,7 +482,7 @@ class EpisodeIngestResult:
 
 @dataclass
 class HybridSearchHit:
-    """Reciprocal Rank Fusion (BM25 + HNSW cosine) entity search hit."""
+    """One entity found by :meth:`SamyamaDriver.hybrid_search`."""
 
     uuid: str
     name: str
@@ -363,7 +498,7 @@ class HybridSearchHit:
 # ---------------------------------------------------------------------------
 
 
-class _SamyamaGraphMaintenanceOps:
+class _SamyamaGraphMaintenanceOps(_BaseGraphOps):
     """Provisions Samyama B-Tree, BM25 Full-Text, and HNSW Vector indexes."""
 
     def __init__(self, vector_dimensions: int = 1536) -> None:
@@ -387,9 +522,8 @@ class _SamyamaGraphMaintenanceOps:
             "CREATE INDEX ON :Saga(uuid)",
         ]
         fulltext_ddls = [
-            "CREATE FULLTEXT INDEX episode_content FOR (e:Episodic) ON EACH [e.content, e.source_description]",
-            "CREATE FULLTEXT INDEX node_name_and_summary FOR (n:Entity) ON EACH [n.name, n.summary]",
-            "CREATE FULLTEXT INDEX community_name FOR (n:Community) ON EACH [n.name, n.summary]",
+            f"CREATE FULLTEXT INDEX {name} FOR (n:{label}) ON EACH [{', '.join('n.' + p for p in props)}]"
+            for name, (label, props) in _FULLTEXT_INDEXES.items()
         ]
         vector_ddls = [
             (
@@ -402,7 +536,7 @@ class _SamyamaGraphMaintenanceOps:
             await executor._execute_ddl_idempotent(ddl)
 
     async def delete_all_indexes(self, executor: SamyamaDriver) -> None:
-        for ft_name in ("episode_content", "node_name_and_summary", "community_name"):
+        for ft_name in _FULLTEXT_INDEXES:
             try:
                 await executor.execute_query(f"DROP FULLTEXT INDEX {ft_name}")
             except Exception:
@@ -414,8 +548,15 @@ class _SamyamaGraphMaintenanceOps:
 # ---------------------------------------------------------------------------
 
 
+class _Result(tuple):  # type: ignore[type-arg]
+    """``(records, header, None)``, with the ``consume()`` of a Neo4j session result."""
+
+    async def consume(self) -> None:
+        return None
+
+
 class _SamyamaBranchTransaction(_BaseTransaction):
-    """Wraps a Samyama session (and an MVCC ``Branch`` checkpoint in embedded mode)."""
+    """Runs statements in the session of :meth:`SamyamaDriver.transaction`."""
 
     def __init__(self, session: SamyamaDriverSession) -> None:
         self._session = session
@@ -457,8 +598,8 @@ class SamyamaDriverSession(_BaseGraphDriverSession):
                     str(cypher), database_=self._database, **merged
                 )
             return last
-        return await self._driver.execute_query(
-            str(query), database_=self._database, **kwargs
+        return _Result(
+            await self._driver.execute_query(str(query), database_=self._database, **kwargs)
         )
 
 
@@ -470,16 +611,17 @@ class SamyamaDriverSession(_BaseGraphDriverSession):
 class SamyamaDriver(_BaseGraphDriver):
     """Apache-2.0 Samyama ``GraphDriver`` for Zep ``graphiti-core`` (#2657).
 
-    Supports both remote multi-tenant Samyama servers and zero-server in-process
-    embedded mode with portable ``.sgsnap`` persistence::
+    Runs against a Samyama server, or in process with ``.sgsnap`` persistence.
+    See the module docstring for what differs from Neo4j::
 
-        # 1. Zero-server embedded mode (unique to Samyama vs Neo4j/FalkorDB):
+        # 1. In process, no server:
         driver = SamyamaDriver.embedded(path="agent_mem.sgsnap")
 
-        # 2. Remote Samyama HTTP server:
+        # 2. A Samyama server over HTTP. A server serves the graphs it was
+        #    configured with and refuses other `database` names:
         driver = SamyamaDriver(url="http://localhost:8080", database="default")
 
-        # 3. Drop-in host/port alias for FalkorDriver / Neo4jDriver callers:
+        # 3. The same, by host and port:
         driver = SamyamaDriver(host="localhost", port=8080, database="default")
     """
 
@@ -508,13 +650,17 @@ class SamyamaDriver(_BaseGraphDriver):
         if vector_dimensions <= 0:
             raise ValueError(f"vector_dimensions must be positive, got {vector_dimensions}")
 
-        # Credentials kept out of logs; reserved for authenticated HTTP clients.
-        self._auth_user = user or username
-        self._auth_password = password
+        if user or username or password:
+            raise ValueError(
+                "SamyamaDriver sends no credentials, so `user`/`password` would be ignored; "
+                "build a SamyamaClient that authenticates and pass it as `client=`"
+            )
         self._database = database or "default"
         self._vector_dimensions = int(vector_dimensions)
         self._snapshot_path: Path | None = Path(snapshot_path) if snapshot_path is not None else None
         self._is_embedded = bool(is_embedded)
+        self._tx_lock = asyncio.Lock()
+        self._tx_task: asyncio.Task[Any] | None = None
 
         if client is not None:
             self.client = client
@@ -561,49 +707,21 @@ class SamyamaDriver(_BaseGraphDriver):
         self._next_episode_edge_ops: Any = None
         self._search_ops: Any = None
 
-        if _HAS_GRAPHITI_CORE:  # pragma: no cover - optional dependency
-            try:
-                from graphiti_core.driver.neo4j.operations.community_edge_ops import (
-                    Neo4jCommunityEdgeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.community_node_ops import (
-                    Neo4jCommunityNodeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.entity_edge_ops import (
-                    Neo4jEntityEdgeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.entity_node_ops import (
-                    Neo4jEntityNodeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.episode_node_ops import (
-                    Neo4jEpisodeNodeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.episodic_edge_ops import (
-                    Neo4jEpisodicEdgeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.has_episode_edge_ops import (
-                    Neo4jHasEpisodeEdgeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.next_episode_edge_ops import (
-                    Neo4jNextEpisodeEdgeOperations,
-                )
-                from graphiti_core.driver.neo4j.operations.saga_node_ops import (
-                    Neo4jSagaNodeOperations,
-                )
-                from graphiti_core.driver.operations.search_ops import SearchOperations
+        if not _HAS_GRAPHITI_CORE:
+            return
+        from graphiti_core.driver.neo4j import operations as neo4j_ops
+        from graphiti_core.driver.operations.search_ops import SearchOperations
 
-                self._entity_node_ops = Neo4jEntityNodeOperations()
-                self._episode_node_ops = Neo4jEpisodeNodeOperations()
-                self._community_node_ops = Neo4jCommunityNodeOperations()
-                self._saga_node_ops = Neo4jSagaNodeOperations()
-                self._entity_edge_ops = Neo4jEntityEdgeOperations()
-                self._episodic_edge_ops = Neo4jEpisodicEdgeOperations()
-                self._community_edge_ops = Neo4jCommunityEdgeOperations()
-                self._has_episode_edge_ops = Neo4jHasEpisodeEdgeOperations()
-                self._next_episode_edge_ops = Neo4jNextEpisodeEdgeOperations()
-                self._search_ops = SearchOperations()
-            except ImportError:
-                pass
+        self._entity_node_ops = neo4j_ops.Neo4jEntityNodeOperations()
+        self._episode_node_ops = neo4j_ops.Neo4jEpisodeNodeOperations()
+        self._community_node_ops = neo4j_ops.Neo4jCommunityNodeOperations()
+        self._saga_node_ops = neo4j_ops.Neo4jSagaNodeOperations()
+        self._entity_edge_ops = neo4j_ops.Neo4jEntityEdgeOperations()
+        self._episodic_edge_ops = neo4j_ops.Neo4jEpisodicEdgeOperations()
+        self._community_edge_ops = neo4j_ops.Neo4jCommunityEdgeOperations()
+        self._has_episode_edge_ops = neo4j_ops.Neo4jHasEpisodeEdgeOperations()
+        self._next_episode_edge_ops = neo4j_ops.Neo4jNextEpisodeEdgeOperations()
+        self._search_ops = SearchOperations()
 
     @classmethod
     def embedded(
@@ -710,16 +828,15 @@ class SamyamaDriver(_BaseGraphDriver):
         return SamyamaDriverSession(self, target_db)
 
     def clone(self, database: str) -> SamyamaDriver:
-        """Return a shallow driver view targeting *database* (multi-tenant graph)."""
-        if database == self._database:
-            return self
-        return SamyamaDriver(
-            client=self.client,
-            database=database,
-            snapshot_path=self._snapshot_path,
-            vector_dimensions=self._vector_dimensions,
-            is_embedded=self._is_embedded,
-        )
+        """Return this driver, as Graphiti's Neo4j driver does.
+
+        Graphiti calls ``clone(database=group_id)`` when it writes and not when
+        it searches, so a clone on another graph would hide the writes from the
+        search. ``group_id`` keeps groups apart. For another graph, build a
+        driver with that ``database``, or use ``session(database=...)``.
+        """
+        del database
+        return self
 
     def build_fulltext_query(
         self,
@@ -732,22 +849,29 @@ class SamyamaDriver(_BaseGraphDriver):
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[_SamyamaBranchTransaction]:
-        """Atomic MVCC checkpoint transaction in embedded mode; session wrapper remotely."""
+        """Run statements together.
+
+        Embedded: all are kept, or none if the block raises. Transactions on
+        one driver run one after another. A write made on the driver outside
+        the block while it is open is undone with it.
+
+        Remote: every statement commits on its own, and an exception undoes
+        nothing. The server exposes no transaction over HTTP.
+        """
         session = self.session()
-        branch = self.client.branch() if hasattr(self.client, "branch") else None
-        if branch is not None:
-            branch.__enter__()
-        try:
+        if not self._is_embedded:
             yield _SamyamaBranchTransaction(session)
-            if branch is not None:
-                branch.commit()
-                branch.__exit__(None, None, None)
-        except BaseException as exc:
-            if branch is not None:
-                branch.__exit__(type(exc), exc, exc.__traceback__)
-            raise
-        finally:
-            await session.close()
+            return
+        if self._tx_task is asyncio.current_task():
+            raise RuntimeError("a transaction is already open in this task")
+        async with self._tx_lock:
+            self._tx_task = asyncio.current_task()
+            try:
+                with self.client.branch() as branch:
+                    yield _SamyamaBranchTransaction(session)
+                    branch.commit()
+            finally:
+                self._tx_task = None
 
     async def execute_write(
         self, func: Any, /, *args: Any, timeout: float | None = None, **kwargs: Any
@@ -806,12 +930,42 @@ class SamyamaDriver(_BaseGraphDriver):
             merged_params.update(explicit_params)
         merged_params.update(kwargs)
 
+        merged_params.pop("routing_", None)  # Neo4j read/write routing
         sanitized_params = _sanitize_value(merged_params)
-        normalized_cypher = normalize_graphiti_cypher(cypher_query_)
+
+        fulltext = _FULLTEXT_CALL.search(cypher_query_)
+        if fulltext is not None:
+            cypher_query_, sanitized_params = self._resolve_fulltext(
+                cypher_query_, fulltext, sanitized_params, database
+            )
+
+        either = _EITHER_LABEL.search(cypher_query_)
+        if either is not None:
+            # Samyama has no `(n:A | B {..})`: name the label the node has.
+            var, first, second, param = either.groups()
+            found, _, _ = self._run(
+                f"MATCH (n:{first} {{uuid: $uuid}}) RETURN n.uuid AS uuid",
+                {"uuid": sanitized_params[param]},
+                database,
+            )
+            cypher_query_ = cypher_query_.replace(
+                either.group(0), f"({var}:{first if found else second} {{uuid: ${param}}})"
+            )
+
+        result: tuple[list[dict[str, Any]], list[str], None] = ([], [], None)
+        for cypher, params in _split_by_labels(cypher_query_, sanitized_params):
+            records, header, _ = self._run(cypher, params, database)
+            result = (result[0] + records, header, None)
+        return result
+
+    def _run(
+        self, cypher: str, params: Mapping[str, Any], database: str
+    ) -> tuple[list[dict[str, Any]], list[str], None]:
+        normalized_cypher = normalize_graphiti_cypher(cypher)
         if normalized_cypher is None:
             return [], [], None
 
-        bound_cypher = inline_params(normalized_cypher, sanitized_params)
+        bound_cypher = inline_params(_inline_param_properties(normalized_cypher, params), params)
         try:
             raw_result = self.client.query(bound_cypher, graph=database)
         except Exception as exc:
@@ -820,11 +974,11 @@ class SamyamaDriver(_BaseGraphDriver):
                 "already exists" in msg_lower or "already indexed" in msg_lower
             ):
                 return [], [], None
-            # Log parameter keys only — never parameter values (sensitive PII guard).
+            # Log parameter keys only: values are the user's data.
             logger.error(
                 "Error executing Samyama Graphiti query (%s); parameter keys: %s",
                 type(exc).__name__,
-                sorted(sanitized_params.keys()),
+                sorted(params.keys()),
             )
             raise
 
@@ -834,10 +988,81 @@ class SamyamaDriver(_BaseGraphDriver):
             records.append({col: _normalize_cell(val) for col, val in raw_row.items()})
         return records, header, None
 
+    def _resolve_fulltext(
+        self, cypher: str, call: re.Match[str], params: Mapping[str, Any], database: str
+    ) -> tuple[str, dict[str, Any]]:
+        """Replace Graphiti's full-text call by the hits it would have yielded.
+
+        The hits are looked up first and passed to the statement: an engine
+        index covers one property and all groups, so its hits have to be added
+        up per node and cut off after the group filter; and relationships have
+        no full-text index at all.
+        """
+        kind, index, var = call.groups()
+        rest = cypher[call.end() :]
+        text, limit = _search_text(params["query"]), int(params["limit"])
+        groups = params.get("group_ids")
+        if kind == "Relationships":
+            scope = {"group_ids": groups}
+            where = "WHERE r.group_id IN $group_ids " if groups is not None else ""
+            facts, _, _ = self._run(
+                f"MATCH (n:Entity)-[r:RELATES_TO]->(m:Entity) {where}"
+                "RETURN r.uuid AS uuid, n.uuid AS source, r.name AS name, r.fact AS fact",
+                scope,
+                database,
+            )
+            scores = _bm25(text, [f"{f['name'] or ''} {f['fact'] or ''}" for f in facts])
+            hits = [{"uuid": f["uuid"], "source": f["source"], "score": s} for f, s in zip(facts, scores)]
+            # Start from the hit's own node, which is indexed, not from every node.
+            rest = rest.replace(
+                f"(n:Entity)-[e:RELATES_TO {{uuid: {var}.uuid}}]",
+                f"(n:Entity {{uuid: {var}.source}})-[e:RELATES_TO {{uuid: {var}.uuid}}]",
+            )
+            bind = f"AS {var} WITH {var}, {var}.score AS score"
+        else:
+            label = _FULLTEXT_INDEXES[index][0]
+            hits = self._fulltext_nodes(index, text, groups, database)
+            bind = f"AS hit MATCH ({var}:{label} {{uuid: hit.uuid}}) WITH {var}, hit.score AS score"
+        hits = sorted((h for h in hits if h["score"] > 0), key=lambda h: (-h["score"], h["uuid"]))
+        return f"{cypher[: call.start()]}UNWIND $hits {bind}{rest}", {**params, "hits": hits[:limit]}
+
+    def _fulltext_nodes(
+        self, index: str, text: str, groups: Sequence[str] | None, database: str
+    ) -> list[dict[str, Any]]:
+        """Every node of *groups* matching *text*, scores added over the index's properties."""
+        words = " ".join("".join(c if c.isalnum() else " " for c in text).split())
+        if not words:
+            return []
+        where = "WHERE node.group_id IN $groups " if groups is not None else ""
+        scores: dict[str, float] = {}
+        for i, prop in enumerate(_FULLTEXT_INDEXES[index][1]):
+            found, _, _ = self._run(
+                "CALL db.index.fulltext.queryNodes($index, $words, $k) YIELD node, score "
+                f"{where}RETURN node.uuid AS uuid, score",
+                {"index": index if i == 0 else f"{index}.{prop}", "words": words, "k": _ALL_HITS, "groups": groups},
+                database,
+            )
+            for row in found:
+                scores[row["uuid"]] = scores.get(row["uuid"], 0.0) + float(row["score"])
+        return [{"uuid": u, "score": s} for u, s in scores.items()]
+
     # -----------------------------------------------------------------------
     # Native Samyama Bi-Temporal Episodic Ingestion, Entity Deduplication,
     # Contradiction Invalidation & Hybrid RRF (HNSW + BM25) Search
     # -----------------------------------------------------------------------
+
+    async def _refuse_foreign_uuids(self, label: str, uuids: list[str], group_id: str) -> None:
+        """Raise if another group holds one: ``MERGE`` on it would move that node here."""
+        if not uuids:
+            return
+        taken, _, _ = await self.execute_query(
+            f"MATCH (n:{label}) WHERE n.uuid IN $uuids AND n.group_id <> $group_id "
+            "RETURN n.uuid AS uuid",
+            uuids=uuids,
+            group_id=group_id,
+        )
+        if taken:
+            raise ValueError(f"{label} uuid {taken[0]['uuid']!r} belongs to another group")
 
     async def add_episode(
         self,
@@ -863,13 +1088,24 @@ class SamyamaDriver(_BaseGraphDriver):
            ``valid_at``, ``invalid_at``, ``created_at``, ``expired_at``. When
            ``fact.exclusive`` is true (or ``fact.supersedes_uuid`` is set), any
            currently active conflicting fact ``(source)-[r:RELATES_TO {name}]->(*)``
-           whose ``fact`` text or target differs is invalidated atomically
-           (``r.invalid_at = valid_at``, ``r.expired_at = now_iso``).
+           whose ``fact`` text or target differs is invalidated
+           (``r.invalid_at = valid_at``, ``r.expired_at = now_iso``). A fact
+           dated before the active one ends where the active one begins, and
+           leaves it active.
+
+        Each step is its own statement. To keep all or none (embedded mode
+        only), call it inside ``async with driver.transaction():``.
+
+        A ``uuid`` already used by another group raises ``ValueError`` before
+        anything is written.
         """
         gid = group_id if group_id is not None else (self.default_group_id or "default")
         now_iso = _utc_now_iso()
-        ref_iso = str(_sanitize_value(reference_time)) if reference_time is not None else now_iso
+        ref_iso = _timestamp(reference_time) if reference_time is not None else now_iso
         ep_uuid = episode_uuid or str(_uuid.uuid4())
+        if episode_uuid:
+            await self._refuse_foreign_uuids("Episodic", [episode_uuid], gid)
+        await self._refuse_foreign_uuids("Entity", [e.uuid for e in entities if e.uuid], gid)
 
         await self.execute_query(
             "MERGE (ep:Episodic {uuid: $uuid}) "
@@ -1003,9 +1239,9 @@ class SamyamaDriver(_BaseGraphDriver):
                     )
                 entity_uuids[fact.target_name] = dst_uuid
 
-            valid_iso = str(_sanitize_value(fact.valid_at)) if fact.valid_at is not None else ref_iso
+            valid_iso = _timestamp(fact.valid_at) if fact.valid_at is not None else ref_iso
             invalid_iso = (
-                str(_sanitize_value(fact.invalid_at)) if fact.invalid_at is not None else None
+                _timestamp(fact.invalid_at) if fact.invalid_at is not None else None
             )
 
             # Bi-temporal contradiction invalidation: supersede prior active edges!
@@ -1013,7 +1249,8 @@ class SamyamaDriver(_BaseGraphDriver):
                 inv_rows, _, _ = await self.execute_query(
                     "MATCH (:Entity)-[r:RELATES_TO {uuid: $sup_uuid, group_id: $group_id}]->(:Entity) "
                     "WHERE r.invalid_at IS NULL "
-                    "SET r.invalid_at = $valid_at, r.expired_at = $expired_at "
+                    "SET r.invalid_at = CASE WHEN r.valid_at > $valid_at THEN r.valid_at ELSE $valid_at END, "
+                    "r.expired_at = $expired_at "
                     "RETURN r.uuid AS uuid",
                     sup_uuid=fact.supersedes_uuid,
                     group_id=gid,
@@ -1025,17 +1262,23 @@ class SamyamaDriver(_BaseGraphDriver):
                 active_rows, _, _ = await self.execute_query(
                     "MATCH (s:Entity {uuid: $src_uuid})-[r:RELATES_TO {name: $rel_name, group_id: $group_id}]->(t:Entity) "
                     "WHERE r.invalid_at IS NULL "
-                    "RETURN r.uuid AS uuid, t.uuid AS target_uuid, r.fact AS fact",
+                    "RETURN r.uuid AS uuid, t.uuid AS target_uuid, r.fact AS fact, r.valid_at AS valid_at",
                     src_uuid=src_uuid,
                     rel_name=fact.name,
                     group_id=gid,
                 )
                 for arow in active_rows:
-                    if arow.get("target_uuid") != dst_uuid or arow.get("fact") != fact.fact:
+                    if arow.get("target_uuid") == dst_uuid and arow.get("fact") == fact.fact:
+                        continue
+                    began = arow.get("valid_at")
+                    if began is not None and began > valid_iso:
+                        invalid_iso = began if invalid_iso is None else min(invalid_iso, began)
+                    else:
                         await self.execute_query(
-                            "MATCH (:Entity)-[r:RELATES_TO {uuid: $ruuid}]->(:Entity) "
+                            "MATCH (:Entity)-[r:RELATES_TO {uuid: $ruuid, group_id: $group_id}]->(:Entity) "
                             "SET r.invalid_at = $valid_at, r.expired_at = $expired_at",
                             ruuid=arow["uuid"],
+                            group_id=gid,
                             valid_at=valid_iso,
                             expired_at=now_iso,
                         )
@@ -1077,33 +1320,37 @@ class SamyamaDriver(_BaseGraphDriver):
         system_at: str | datetime | None = None,
         group_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Bi-temporal point-in-time query over ``RELATES_TO`` agent memory facts."""
-        gid = group_id if group_id is not None else (self.default_group_id or "default")
-        v_iso = str(_sanitize_value(valid_at))
-        if system_at is None:
-            recs, _, _ = await self.execute_query(
-                "MATCH (s:Entity)-[r:RELATES_TO {group_id: $group_id}]->(t:Entity) "
-                "WHERE r.valid_at <= $valid_at AND (r.invalid_at IS NULL OR r.invalid_at > $valid_at) "
-                "AND r.expired_at IS NULL "
-                "RETURN r.uuid AS uuid, s.name AS source, r.name AS predicate, "
-                "t.name AS target, r.fact AS fact, r.valid_at AS valid_at, r.invalid_at AS invalid_at",
-                group_id=gid,
-                valid_at=v_iso,
-            )
-            return recs
+        """The facts true at *valid_at*, as known at *system_at* (default: now).
 
-        s_iso = str(_sanitize_value(system_at))
+        ``valid_at`` / ``invalid_at`` say when a fact held; ``created_at`` /
+        ``expired_at`` say when it was recorded and when its end was. So a
+        superseded fact is still returned for a time at which it held, and a
+        *system_at* before the end was recorded returns it with no end.
+        """
+        gid = group_id if group_id is not None else (self.default_group_id or "default")
+        known = "r.created_at <= $system_at AND " if system_at is not None else ""
+        ended = "r.expired_at <= $system_at" if system_at is not None else "r.expired_at IS NOT NULL"
         recs, _, _ = await self.execute_query(
             "MATCH (s:Entity)-[r:RELATES_TO {group_id: $group_id}]->(t:Entity) "
-            "WHERE r.valid_at <= $valid_at AND (r.invalid_at IS NULL OR r.invalid_at > $valid_at) "
-            "AND r.created_at <= $system_at AND (r.expired_at IS NULL OR r.expired_at > $system_at) "
+            f"WHERE {known}r.valid_at <= $valid_at "
             "RETURN r.uuid AS uuid, s.name AS source, r.name AS predicate, "
-            "t.name AS target, r.fact AS fact, r.valid_at AS valid_at, r.invalid_at AS invalid_at",
+            "t.name AS target, r.fact AS fact, r.valid_at AS valid_at, r.invalid_at AS invalid_at, "
+            f"r.expired_at IS NOT NULL AND {ended} AS end_known, r.expired_at IS NOT NULL AS expired",
             group_id=gid,
-            valid_at=v_iso,
-            system_at=s_iso,
+            valid_at=_timestamp(valid_at),
+            system_at=_timestamp(system_at) if system_at is not None else None,
         )
-        return recs
+        at = _timestamp(valid_at)
+        held = []
+        for rec in recs:
+            end_known, expired = rec.pop("end_known"), rec.pop("expired")
+            if expired and not end_known:
+                rec["invalid_at"] = None
+            elif expired and rec["invalid_at"] is None:
+                continue  # withdrawn, with no time at which it stopped holding
+            if rec["invalid_at"] is None or rec["invalid_at"] > at:
+                held.append(rec)
+        return held
 
     async def search_entities_bm25(
         self,
@@ -1111,63 +1358,29 @@ class SamyamaDriver(_BaseGraphDriver):
         *,
         limit: int = 10,
         group_id: str | None = None,
-        index_name: str = "node_name_and_summary",
     ) -> list[dict[str, Any]]:
-        """Query Samyama's native BM25 full-text index (``src/index/fulltext.rs``).
-
-        In Samyama, ``CREATE FULLTEXT INDEX node_name_and_summary FOR (n:Entity)
-        ON EACH [n.name, n.summary]`` registers ``node_name_and_summary`` on
-        ``n.name`` and ``node_name_and_summary.summary`` on ``n.summary``; both
-        sub-indexes are probed and combined by entity ``uuid``.
-        """
-        sanitized = self.build_fulltext_query(query_text)
-        if not sanitized or limit <= 0:
+        """The entities of *group_id* (default group if ``None``) matching the
+        words of *query_text* in ``name`` or ``summary``, best first."""
+        gid = group_id if group_id is not None else (self.default_group_id or "default")
+        text = self.build_fulltext_query(query_text)
+        if limit <= 0:
             return []
-        where_clause = "WHERE node.group_id = $group_id " if group_id is not None else ""
-        sub_indexes = (
-            [index_name, f"{index_name}.summary"]
-            if index_name == "node_name_and_summary"
-            else [index_name]
+        scores = {
+            h["uuid"]: h["score"]
+            for h in self._fulltext_nodes("node_name_and_summary", text, [gid], self._database)
+        }
+        best = sorted(scores, key=lambda u: (-scores[u], u))[:limit]
+        if not best:
+            return []
+        recs, _, _ = await self.execute_query(
+            "MATCH (n:Entity) WHERE n.uuid IN $uuids AND n.group_id = $group_id "
+            "RETURN n.uuid AS uuid, n.name AS name, n.summary AS summary, n.group_id AS group_id",
+            uuids=best,
+            group_id=gid,
         )
-        by_uuid: dict[str, dict[str, Any]] = {}
-        for sub_idx in sub_indexes:
-            params: dict[str, Any] = {
-                "idx": sub_idx,
-                "q": sanitized,
-                "k": int(limit) * 2,
-            }
-            if group_id is not None:
-                params["group_id"] = group_id
-            try:
-                recs, _, _ = await self.execute_query(
-                    "CALL db.index.fulltext.queryNodes($idx, $q, $k) "
-                    "YIELD node, score "
-                    f"{where_clause}"
-                    "RETURN node.uuid AS uuid, node.name AS name, node.summary AS summary, "
-                    "node.group_id AS group_id, score "
-                    "ORDER BY score DESC",
-                    **params,
-                )
-            except Exception as exc:
-                if sub_idx != index_name and "no full-text index named" in str(exc).lower():
-                    continue
-                raise
-            for row in recs:
-                uid = str(row.get("uuid") or "")
-                if not uid:
-                    continue
-                sc = float(row.get("score") or 0.0)
-                if uid in by_uuid:
-                    by_uuid[uid]["score"] = float(by_uuid[uid]["score"]) + sc
-                else:
-                    by_uuid[uid] = dict(row)
-                    by_uuid[uid]["score"] = sc
-
-        merged_rows = sorted(
-            by_uuid.values(),
-            key=lambda r: (-float(r.get("score") or 0.0), str(r.get("uuid") or "")),
-        )
-        return merged_rows[:limit]
+        for rec in recs:
+            rec["score"] = scores[rec["uuid"]]
+        return sorted(recs, key=lambda r: (-r["score"], r["uuid"]))
 
     async def search_entities_vector(
         self,
@@ -1175,26 +1388,36 @@ class SamyamaDriver(_BaseGraphDriver):
         *,
         limit: int = 10,
         group_id: str | None = None,
-        index_name: str = "entity_name_embedding",
     ) -> list[dict[str, Any]]:
-        """Query Samyama's HNSW cosine vector index on ``:Entity(name_embedding)``."""
+        """The entities of *group_id* (default group if ``None``) nearest to
+        *query_embedding* by cosine, nearest first.
+
+        The HNSW index covers all groups and cuts off before the group filter,
+        so it answers only when all of its hits are in the group. Otherwise
+        every embedding of the group is compared.
+        """
         if not query_embedding or limit <= 0:
             return []
-        where_clause = "WHERE node.group_id = $group_id " if group_id is not None else ""
-        params: dict[str, Any] = {
-            "idx": index_name,
-            "k": int(limit),
+        found = "n.uuid AS uuid, n.name AS name, n.summary AS summary, n.group_id AS group_id, score"
+        params = {
+            "group_id": group_id if group_id is not None else (self.default_group_id or "default"),
             "vec": [float(x) for x in query_embedding],
+            "limit": int(limit),
         }
-        if group_id is not None:
-            params["group_id"] = group_id
+        try:
+            recs, _, _ = await self.execute_query(
+                "CALL db.index.vector.queryNodes('entity_name_embedding', $limit, $vec) "
+                f"YIELD node AS n, score WHERE n.group_id = $group_id RETURN {found} ORDER BY score DESC, uuid",
+                **params,
+            )
+            if len(recs) >= limit:
+                return recs
+        except Exception as exc:  # no index, or one of another dimension
+            logger.debug("vector index not used: %s", type(exc).__name__)
         recs, _, _ = await self.execute_query(
-            "CALL db.index.vector.queryNodes($idx, $k, $vec) "
-            "YIELD node, score "
-            f"{where_clause}"
-            "RETURN node.uuid AS uuid, node.name AS name, node.summary AS summary, "
-            "node.group_id AS group_id, score "
-            "ORDER BY score DESC",
+            "MATCH (n:Entity {group_id: $group_id}) WHERE n.name_embedding IS NOT NULL "
+            "WITH n, vector.similarity.cosine(n.name_embedding, $vec) AS score "
+            f"RETURN {found} ORDER BY score DESC, uuid LIMIT $limit",
             **params,
         )
         return recs
@@ -1208,7 +1431,7 @@ class SamyamaDriver(_BaseGraphDriver):
         group_id: str | None = None,
         rrf_k: int = 60,
     ) -> list[HybridSearchHit]:
-        """Hybrid Reciprocal Rank Fusion (RRF) over native BM25 + HNSW cosine search."""
+        """Reciprocal rank fusion of :meth:`search_entities_bm25` and :meth:`search_entities_vector`."""
         if limit <= 0:
             return []
         candidate_k = max(limit * 3, 20)

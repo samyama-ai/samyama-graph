@@ -260,7 +260,9 @@ jobs:
           # stop registering and this job would stay green.
           # langchain-core and llama-index-core: the LangChain and LlamaIndex
           # adapters' engine suite (#1285), installed for the same reason.
-          .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core
+          # graphiti-core: pinned, because its suite runs the statements that
+          # release writes (#2657).
+          .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core graphiti-core==1.0.1
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
       - name: Tests that need the compiled binding
@@ -275,6 +277,7 @@ jobs:
             tests/test_nlq_embedded.py \
             tests/test_env.py \
             tests/test_integrations_embedded.py \
+            tests/test_graphiti_core_embedded.py \
             | tee /tmp/pytest.out
           if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
             echo "::error::a suite skipped. These tests exist because the thing \

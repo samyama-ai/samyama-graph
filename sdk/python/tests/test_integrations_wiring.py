@@ -141,8 +141,7 @@ def test_graphiti_driver_routes_tenants_and_normalizes_neo4j_ddl():
 
     async def _exercise():
         await driver.build_indices_and_constraints()
-        cloned = driver.clone("mem_tenant_2")
-        async with cloned.session() as s:
+        async with driver.session("mem_tenant_2") as s:
             await s.run("MATCH (n:Entity {uuid: $u}) RETURN n", u="o'brien")
 
     asyncio.run(_exercise())

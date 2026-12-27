@@ -29,7 +29,8 @@ mcp-legacy = [
 # retired upstream.
 langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.12"]
-graphiti = ["graphiti-core>=0.5"]
+# The driver binds graphiti-core's own operation classes, which 1.0 introduced.
+graphiti = ["graphiti-core>=1.0.1,<2"]
 
 [project.scripts]
 samyama = "samyama_cli:main"
