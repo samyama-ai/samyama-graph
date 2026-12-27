@@ -962,8 +962,12 @@ pub(super) fn borrowed_str_comparison(
     if !borrowable(left) || !borrowable(right) {
         return None;
     }
-    if let Some(ans) = cold_str_literal_comparison(op, left, right, record, store) {
-        return Some(ans);
+    // Only with tiering on: otherwise no column can be cold, and this would
+    // repeat the lookups below for every row of every string filter.
+    if store.cold_string_cache().is_some() {
+        if let Some(ans) = cold_str_literal_comparison(op, left, right, record, store) {
+            return Some(ans);
+        }
     }
     let l = borrowed_str(left, record, store)?;
     let r = borrowed_str(right, record, store)?;

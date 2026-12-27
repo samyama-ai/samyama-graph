@@ -395,7 +395,7 @@ pub enum Column {
     Float(ColumnData<f64>),
     String(ColumnData<String>),
     /// Hybrid RAM/disk tiered string column (`#1656`, `#2420`, `PERF-11` / `HW-01`):
-    /// compact 16 B prefix or 8 B offset directory in RAM + `pread` `.strblob` file.
+    /// compact 16 B prefix or 8 B offset directory in RAM + an unnamed file read by `pread`.
     ColdString(ColdStringColumn),
     Bool(ColumnData<bool>),
     /// Anything the typed columns cannot hold, kept as whole values.
@@ -485,6 +485,10 @@ impl Column {
             (Column::Other(m), value) => {
                 m.insert(idx, value);
             }
+            // A value the typed column cannot hold. Promote the whole column
+            // rather than drop it: silently discarding here is what made row
+            // storage load-bearing, because the value was only readable from
+            // the copy kept there (#545).
             (_, value) => {
                 self.promote_to_other();
                 if let Column::Other(m) = self {
@@ -716,7 +720,7 @@ impl ColumnStore {
             .sum()
     }
 
-    /// On-disk bytes written to `.strblob` files across all `Column::ColdString` columns.
+    /// On-disk bytes written to cold blob files across all `Column::ColdString` columns.
     pub fn cold_string_disk_bytes(&self) -> u64 {
         self.columns
             .iter()

@@ -12,8 +12,8 @@
 //!    `CALL db.tier()`, `CALL db.storageTiers()`, `CALL db.evict()`,
 //!    `CALL db.setHotBudget(n)`).
 //! 3. Unindexed sequential scan (`CONTAINS`) bypasses `HotStringCache` without
-//!    evicting hot working-set entries or inflating RSS, and meets `PERF-11`'s
-//!    `<= 5x` cold-query penalty on `LIMIT k` filtered queries.
+//!    evicting hot working-set entries. `PERF-11`'s `<= 5x` cold-query penalty
+//!    is a timing and is not measured here.
 //! 4. `GraphStore::memory_report()` attributes `cold_string_index_bytes` (RAM),
 //!    `cold_string_cache_bytes` (RAM), and `cold_string_disk_bytes` (disk)
 //!    separately.
@@ -372,4 +372,133 @@ async fn cli_flags_env_cypher_procedures_and_http_tiers_endpoint_all_work() {
         serde_json::from_slice(&post_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(post_body["hot_budget_bytes"], 131072);
     assert_eq!(post_body["cold_string_cache_bytes"], 0);
+}
+
+fn cold_store(dir: &std::path::Path, header_mode: ColdHeaderMode) -> GraphStore {
+    let mut store = GraphStore::new();
+    store
+        .configure_tiering(
+            &TieringConfig {
+                mode: TieringMode::Cold,
+                header_mode,
+                hot_budget_bytes: 64 * 1024,
+                min_cold_string_bytes: 0,
+                cold_path: Some(dir.to_path_buf()),
+            },
+            None,
+        )
+        .unwrap();
+    store
+}
+
+/// An empty string shares offset 0 with the first stored string. With that one
+/// cached, a filter on the empty string used to compare the wrong value.
+#[test]
+fn an_empty_cold_string_is_compared_as_empty() {
+    for mode in [ColdHeaderMode::Compact8, ColdHeaderMode::Prefix16] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = cold_store(dir.path(), mode);
+        for (i, name) in ["zebra", ""].into_iter().enumerate() {
+            let n = store.create_node("P");
+            store.set_node_property("default", n, "i", i as i64).unwrap();
+            store.set_node_property("default", n, "name", name).unwrap();
+        }
+        let engine = QueryEngine::new();
+        let ids = |w: &str| {
+            let q = format!("MATCH (n:P) WHERE {w} RETURN n.i AS i ORDER BY i");
+            let rows = engine.execute(&q, &store).unwrap().records;
+            rows.iter()
+                .map(|r| r.get("i").unwrap().as_property().unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        // Puts "zebra" in the cache.
+        engine.execute("MATCH (n:P) RETURN n.name AS s", &store).unwrap();
+        let empty = vec![PropertyValue::Integer(1)];
+        let zebra = vec![PropertyValue::Integer(0)];
+        assert_eq!(ids("n.name = ''"), empty, "{mode:?}");
+        assert_eq!(ids("'' = n.name"), empty, "{mode:?}");
+        assert_eq!(ids("n.name <> ''"), zebra, "{mode:?}");
+        assert_eq!(ids("n.name < 'm'"), empty, "{mode:?}");
+        assert_eq!(ids("n.name CONTAINS 'zeb'"), zebra, "{mode:?}");
+    }
+}
+
+/// Two servers given the same `--cold-path` must not write over each other.
+#[test]
+fn two_stores_can_share_a_cold_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = cold_store(dir.path(), ColdHeaderMode::Prefix16);
+    let a = first.create_node("P");
+    first.set_node_property("default", a, "s", "the first store's text").unwrap();
+    let mut second = cold_store(dir.path(), ColdHeaderMode::Prefix16);
+    let b = second.create_node("P");
+    second.set_node_property("default", b, "s", "SECOND STORE'S OWN TEXT").unwrap();
+    assert_eq!(first.node_property(a, "s"), Some("the first store's text".into()));
+    assert_eq!(second.node_property(b, "s"), Some("SECOND STORE'S OWN TEXT".into()));
+}
+
+/// A full cold disk must cost RAM, not values. The limit is set with
+/// `RLIMIT_FSIZE` in a child process, where writes past it fail with `EFBIG`.
+#[cfg(target_os = "linux")]
+#[test]
+fn strings_survive_a_cold_disk_that_refuses_writes() {
+    const CHILD: &str = "SAMYAMA_TEST_COLD_WRITE_FAILURE";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "strings_survive_a_cold_disk_that_refuses_writes", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    // SAFETY: plain libc calls on this process, which runs only this test.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        let lim = libc::rlimit { rlim_cur: 8 * 1024, rlim_max: 8 * 1024 };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &lim), 0);
+    }
+    let text = |i: usize| format!("{i:03} {}", "body ".repeat(60));
+    for mode in [ColdHeaderMode::Prefix16, ColdHeaderMode::Compact8] {
+        let dir = tempfile::tempdir().unwrap();
+        // Half the rows are in RAM when tiering is switched on, as `POST
+        // /api/tiers` does on a live server, and half arrive afterwards.
+        let mut store = GraphStore::new();
+        let mut ids = Vec::new();
+        for i in 0..200 {
+            if i == 100 {
+                let cfg = TieringConfig {
+                    mode: TieringMode::Cold,
+                    header_mode: mode,
+                    hot_budget_bytes: 64 * 1024,
+                    min_cold_string_bytes: 0,
+                    cold_path: Some(dir.path().to_path_buf()),
+                };
+                store.configure_tiering(&cfg, None).unwrap();
+            }
+            let n = store.create_node("P");
+            store.set_node_property("default", n, "s", text(i)).unwrap();
+            ids.push(n);
+        }
+        assert!(store.memory_report().cold_string_disk_bytes <= 8 * 1024);
+        for (i, &n) in ids.iter().enumerate() {
+            assert_eq!(store.node_property(n, "s"), Some(text(i).into()), "{mode:?} row {i}");
+        }
+        let hits = QueryEngine::new()
+            .execute("MATCH (n:P) WHERE n.s STARTS WITH '150' RETURN n.s AS s", &store)
+            .unwrap();
+        assert_eq!(hits.records.len(), 1, "{mode:?}");
+        // A value of another type rewrites the column; nothing may drop out.
+        store.set_node_property("default", ids[0], "s", 1i64).unwrap();
+        for (i, &n) in ids.iter().enumerate().skip(1) {
+            assert_eq!(store.node_property(n, "s"), Some(text(i).into()), "{mode:?} row {i}");
+        }
+        store.remove_node_property(ids[150], "s");
+        assert_eq!(store.node_property(ids[150], "s"), None);
+    }
 }

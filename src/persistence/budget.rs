@@ -214,7 +214,7 @@ impl RuntimeBudget {
         let tier_desc = if self.tiering.is_enabled() {
             let max_mem = self
                 .max_memory_bytes
-                .map(|m| format!(", max-memory {} MiB", mib(m)))
+                .map(|m| format!(", sized from --max-memory {} MiB (process memory is not capped)", mib(m)))
                 .unwrap_or_default();
             let cold_dir = self
                 .tiering

@@ -828,6 +828,12 @@ pub enum StorageTierAction {
     SetHotBudget(usize),
 }
 
+/// Whether calling `name` changes the tiering cache, which every tenant's
+/// queries share: not something a read-only credential may do.
+pub(crate) fn storage_tier_call_writes(name: &str) -> bool {
+    name.eq_ignore_ascii_case("db.evict") || name.eq_ignore_ascii_case("db.setHotBudget")
+}
+
 /// Storage tiering introspection and control operator (`PERF-11`, `#1656`, `#2420`).
 pub struct StorageTierOperator {
     action: StorageTierAction,

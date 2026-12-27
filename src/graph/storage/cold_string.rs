@@ -2,8 +2,16 @@
 //!
 //! Keeps graph topology, numeric/temporal columns, and compact string offset/prefix
 //! directories resident in RAM while storing heavy string payloads in per-column
-//! append-only `.strblob` files read via `pread` (`FileExt::read_at` / `seek_read`)
+//! append-only files read via `pread` (`FileExt::read_at` / `seek_read`)
 //! behind a shared byte-bounded LRU cache (`--hot-budget`).
+//!
+//! The files are a cache of what the server already holds elsewhere, not a store:
+//! each is unnamed (`tempfile_in`), so it belongs to one process, is never reused
+//! after a restart, and is freed by the OS when its column goes or the process dies.
+//!
+//! A string that cannot be written (disk full, IO error) stays in RAM in
+//! [`ColdStringColumn`]'s `unwritten` map: running out of cold storage costs memory,
+//! never a value.
 //!
 //! Deliberately avoids `mmap` (`#2420` Trap B): faulted `mmap` pages count directly
 //! against process `VmRSS` (`/proc/self/status`) and an unindexed string scan would
@@ -18,8 +26,7 @@
 //!   leave `VmRSS` bounded.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +40,7 @@ use super::columnar::ColumnData;
 pub enum ColdHeaderMode {
     /// 16 B/row "German string" header: `(offset: u64, len: u32, prefix: [u8; 4])`.
     /// Used by `workstation` and `--hot-budget`-enabled `server`.
-    /// Strings `<= 4` bytes live inline in `prefix` with zero `.strblob` bytes.
+    /// Strings `<= 4` bytes live inline in `prefix` with zero blob bytes.
     Prefix16,
     /// 8 B/row compact header: `(offset_u48 | (len_u16 << 48))`.
     /// Used by `edge` and `micro` profiles for maximum RAM density.
@@ -56,9 +63,9 @@ pub enum TieringMode {
     #[default]
     Hot,
     /// Keep short strings (`< min_cold_string_bytes`) in RAM or inline, and tier
-    /// heavy strings (`>= min_cold_string_bytes`) into `.strblob` files.
+    /// heavy strings (`>= min_cold_string_bytes`) into blob files.
     Hybrid,
-    /// Tier all non-inline string columns into `.strblob` files.
+    /// Tier all non-inline string columns into blob files.
     Cold,
 }
 
@@ -96,7 +103,7 @@ pub struct TieringConfig {
     pub hot_budget_bytes: usize,
     /// Minimum UTF-8 byte length that triggers `ColdString` tiering (`0` tiers all strings).
     pub min_cold_string_bytes: usize,
-    /// Directory for `.strblob` files (`--cold-path`), or `None` to use
+    /// Directory for blob files (`--cold-path`), or `None` to use
     /// `<data_path>/cold_strings` / an ephemeral temp directory.
     pub cold_path: Option<PathBuf>,
 }
@@ -145,7 +152,7 @@ struct LruInner {
     used_bytes: usize,
 }
 
-/// Shared byte-bounded hot string cache and `.strblob` directory manager.
+/// Shared byte-bounded hot string cache and blob directory manager.
 pub struct HotStringCache {
     mode: TieringMode,
     header_mode: ColdHeaderMode,
@@ -276,16 +283,9 @@ impl HotStringCache {
         }
     }
 
-    fn allocate_blob(&self) -> std::io::Result<(u64, PathBuf, File)> {
+    fn allocate_blob(&self) -> std::io::Result<(u64, File)> {
         let id = self.next_blob_id.fetch_add(1, Ordering::Relaxed);
-        let path = self.root_dir.join(format!("col_{id:06}.strblob"));
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        Ok((id, path, file))
+        Ok((id, tempfile::tempfile_in(&self.root_dir)?))
     }
 
     fn lookup(&self, key: (u64, u64)) -> Option<Arc<str>> {
@@ -427,17 +427,16 @@ enum ColdDirectory {
 
 struct BlobFile {
     id: u64,
-    path: PathBuf,
-    reader: File,
-    writer: Mutex<(File, u64)>,
+    file: File,
+    /// Bytes written so far: where the next string goes.
+    end: Mutex<u64>,
 }
 
 impl std::fmt::Debug for BlobFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let len = self.writer.lock().map(|g| g.1).unwrap_or(0);
+        let len = *self.end.lock().unwrap_or_else(|p| p.into_inner());
         f.debug_struct("BlobFile")
             .field("id", &self.id)
-            .field("path", &self.path)
             .field("bytes", &len)
             .finish()
     }
@@ -450,7 +449,10 @@ fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Res
         #[cfg(unix)]
         let n = {
             use std::os::unix::fs::FileExt;
-            file.read_at(buf, offset)?
+            match file.read_at(buf, offset) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => other?,
+            }
         };
         #[cfg(windows)]
         let n = {
@@ -458,19 +460,43 @@ fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Res
             file.seek_read(buf, offset)?
         };
         #[cfg(not(any(unix, windows)))]
-        let n = {
-            let mut dup = file.try_clone()?;
-            dup.seek(SeekFrom::Start(offset))?;
-            std::io::Read::read(&mut dup, buf)?
-        };
+        let n = return Err(std::io::ErrorKind::Unsupported.into());
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "truncated .strblob cold string segment",
+                "truncated cold cold string segment",
             ));
         }
         offset += n as u64;
         buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+/// Platform `pwrite` of all of `buf` at `offset`.
+fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            file.write_at(buf, offset)
+        };
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            file.seek_write(buf, offset)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let n: std::io::Result<usize> = Err(std::io::ErrorKind::Unsupported.into());
+        match n {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                offset += n as u64;
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -505,6 +531,9 @@ fn advise_dontneed(file: &File, offset: u64, len: usize) {
 #[derive(Debug)]
 pub struct ColdStringColumn {
     dir: ColdDirectory,
+    /// Rows whose string could not be written to the blob, kept whole. A row is
+    /// here or in `dir`, never both. Empty unless a write has failed.
+    unwritten: FxHashMap<usize, String>,
     blob: Arc<BlobFile>,
     cache: Arc<HotStringCache>,
 }
@@ -512,9 +541,10 @@ pub struct ColdStringColumn {
 impl Clone for ColdStringColumn {
     fn clone(&self) -> Self {
         // Clone snapshots the in-RAM directory and shares the immutable prefixes
-        // of the underlying append-only `.strblob` file.
+        // of the underlying append-only blob file.
         Self {
             dir: self.dir.clone(),
+            unwritten: self.unwritten.clone(),
             blob: Arc::clone(&self.blob),
             cache: Arc::clone(&self.cache),
         }
@@ -523,27 +553,26 @@ impl Clone for ColdStringColumn {
 
 impl ColdStringColumn {
     pub fn new(cache: Arc<HotStringCache>) -> std::io::Result<Self> {
-        let (id, path, writer_file) = cache.allocate_blob()?;
-        let reader = OpenOptions::new().read(true).open(&path)?;
+        let (id, file) = cache.allocate_blob()?;
         let dir = match cache.header_mode() {
             ColdHeaderMode::Prefix16 => ColdDirectory::Prefix16(ColumnData::new()),
             ColdHeaderMode::Compact8 => ColdDirectory::Compact8(ColumnData::new()),
         };
         Ok(Self {
             dir,
-            blob: Arc::new(BlobFile {
-                id,
-                path,
-                reader,
-                writer: Mutex::new((writer_file, 0)),
-            }),
+            unwritten: FxHashMap::default(),
+            blob: Arc::new(BlobFile { id, file, end: Mutex::new(0) }),
             cache,
         })
     }
 
-    /// Resident RAM bytes of this column's offset/prefix directory (excludes `.strblob` disk bytes).
+    /// Resident RAM bytes of this column's offset/prefix directory (excludes disk bytes),
+    /// plus any strings held in RAM because they could not be written.
     pub fn ram_index_bytes(&self) -> usize {
-        match &self.dir {
+        let unwritten = self.unwritten.capacity()
+            * (std::mem::size_of::<usize>() + std::mem::size_of::<String>() + 1)
+            + self.unwritten.values().map(String::len).sum::<usize>();
+        unwritten + match &self.dir {
             ColdDirectory::Prefix16(d) => d.heap_bytes(std::mem::size_of::<PrefixColdRef>(), |_| 0),
             ColdDirectory::Compact8(d) => {
                 d.heap_bytes(std::mem::size_of::<CompactColdRef>(), |_| 0)
@@ -551,16 +580,33 @@ impl ColdStringColumn {
         }
     }
 
-    /// Bytes written to this column's `.strblob` file on disk.
+    /// Bytes written to this column's blob file on disk.
     pub fn disk_bytes(&self) -> u64 {
-        self.blob
-            .writer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .1
+        *self.blob.end.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Store `val` for row `idx`, on disk or, if the write fails, in RAM.
     pub fn set(&mut self, idx: usize, val: &str) {
+        match self.write(idx, val) {
+            Ok(()) => {
+                if !self.unwritten.is_empty() {
+                    self.unwritten.remove(&idx);
+                }
+            }
+            Err(e) => {
+                if self.unwritten.is_empty() {
+                    tracing::error!("cold string tier: write failed, keeping strings in RAM: {e}");
+                }
+                match &mut self.dir {
+                    ColdDirectory::Prefix16(d) => d.remove(idx),
+                    ColdDirectory::Compact8(d) => d.remove(idx),
+                }
+                self.unwritten.insert(idx, val.to_string());
+            }
+        }
+    }
+
+    fn write(&mut self, idx: usize, val: &str) -> std::io::Result<()> {
         let bytes = val.as_bytes();
         match &mut self.dir {
             ColdDirectory::Prefix16(d) => {
@@ -577,9 +623,9 @@ impl ColdStringColumn {
                             prefix,
                         },
                     );
-                    return;
+                    return Ok(());
                 }
-                let offset = Self::append_blob(&self.blob, bytes, None);
+                let offset = Self::append_blob(&self.blob, bytes, None)?;
                 d.set(
                     idx,
                     PrefixColdRef {
@@ -592,34 +638,42 @@ impl ColdStringColumn {
             ColdDirectory::Compact8(d) => {
                 if bytes.is_empty() {
                     d.set(idx, CompactColdRef::new(0, 0));
-                    return;
+                    return Ok(());
                 }
                 if bytes.len() < COMPACT_SPILL_LEN as usize {
-                    let offset = Self::append_blob(&self.blob, bytes, None);
+                    let offset = Self::append_blob(&self.blob, bytes, None)?;
                     d.set(idx, CompactColdRef::new(offset, bytes.len() as u16));
                 } else {
                     let len32 = (bytes.len() as u32).to_le_bytes();
-                    let offset = Self::append_blob(&self.blob, bytes, Some(&len32));
+                    let offset = Self::append_blob(&self.blob, bytes, Some(&len32))?;
                     d.set(idx, CompactColdRef::new(offset, COMPACT_SPILL_LEN));
                 }
             }
         }
+        Ok(())
     }
 
-    fn append_blob(blob: &BlobFile, payload: &[u8], len_prefix: Option<&[u8; 4]>) -> u64 {
-        let mut guard = blob.writer.lock().unwrap_or_else(|p| p.into_inner());
-        let start = guard.1;
-        let _ = guard.0.seek(SeekFrom::Start(start));
+    /// Append `payload`, returning its offset. A failed write leaves `end` where
+    /// it was, so the next string overwrites whatever part of this one landed.
+    fn append_blob(
+        blob: &BlobFile,
+        payload: &[u8],
+        len_prefix: Option<&[u8; 4]>,
+    ) -> std::io::Result<u64> {
+        let mut end = blob.end.lock().unwrap_or_else(|p| p.into_inner());
+        let start = *end;
+        let mut at = start;
         if let Some(lp) = len_prefix {
-            let _ = guard.0.write_all(lp);
-            guard.1 += lp.len() as u64;
+            pwrite_all(&blob.file, at, lp)?;
+            at += lp.len() as u64;
         }
-        let _ = guard.0.write_all(payload);
-        guard.1 += payload.len() as u64;
-        start
+        pwrite_all(&blob.file, at, payload)?;
+        *end = at + payload.len() as u64;
+        Ok(start)
     }
 
     pub fn remove(&mut self, idx: usize) {
+        self.unwritten.remove(&idx);
         match &mut self.dir {
             ColdDirectory::Prefix16(d) => d.remove(idx),
             ColdDirectory::Compact8(d) => d.remove(idx),
@@ -627,14 +681,15 @@ impl ColdStringColumn {
     }
 
     pub fn has(&self, idx: usize) -> bool {
-        match &self.dir {
+        let on_disk = match &self.dir {
             ColdDirectory::Prefix16(d) => d.has(idx),
             ColdDirectory::Compact8(d) => d.has(idx),
-        }
+        };
+        on_disk || self.unwritten.contains_key(&idx)
     }
 
     pub fn len(&self) -> usize {
-        match &self.dir {
+        self.unwritten.len() + match &self.dir {
             ColdDirectory::Prefix16(d) => d.len(),
             ColdDirectory::Compact8(d) => d.len(),
         }
@@ -661,6 +716,9 @@ impl ColdStringColumn {
     }
 
     fn read_owned(&self, idx: usize, populate_cache: bool) -> Option<String> {
+        if let Some(s) = self.unwritten.get(&idx) {
+            return Some(s.clone());
+        }
         let (offset, len) = match &self.dir {
             ColdDirectory::Prefix16(d) => {
                 let r = d.get(idx)?;
@@ -676,7 +734,7 @@ impl ColdStringColumn {
             }
             ColdDirectory::Compact8(d) => {
                 let r = d.get(idx)?;
-                self.resolve_compact_span(*r)
+                self.resolve_compact_span(*r)?
             }
         };
         if len == 0 {
@@ -694,10 +752,10 @@ impl ColdStringColumn {
             }
         }
         let mut buf = vec![0u8; len];
-        pread_exact(&self.blob.reader, offset, &mut buf).ok()?;
+        self.read_at(offset, &mut buf)?;
         self.cache.note_disk_read();
         if !populate_cache {
-            advise_dontneed(&self.blob.reader, offset, len);
+            advise_dontneed(&self.blob.file, offset, len);
         }
         let s = String::from_utf8(buf).ok()?;
         if populate_cache {
@@ -706,20 +764,29 @@ impl ColdStringColumn {
         Some(s)
     }
 
-    fn resolve_compact_span(&self, r: CompactColdRef) -> (u64, usize) {
+    /// Fill `buf` from the blob, or log why not. A caller has no way to return the
+    /// error, and a string that reads as absent must not do so quietly.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Option<()> {
+        pread_exact(&self.blob.file, offset, buf)
+            .map_err(|e| {
+                tracing::error!("cold string tier: read of {} B at {offset} failed: {e}", buf.len());
+            })
+            .ok()
+    }
+
+    /// Where a compact row's bytes are; `None` if its spilled length cannot be read.
+    fn resolve_compact_span(&self, r: CompactColdRef) -> Option<(u64, usize)> {
         let l16 = r.len16();
         if l16 == 0 {
-            return (0, 0);
+            return Some((0, 0));
         }
         if l16 != COMPACT_SPILL_LEN {
-            return (r.offset(), l16 as usize);
+            return Some((r.offset(), l16 as usize));
         }
         let mut len_buf = [0u8; 4];
-        if pread_exact(&self.blob.reader, r.offset(), &mut len_buf).is_err() {
-            return (0, 0);
-        }
+        self.read_at(r.offset(), &mut len_buf)?;
         self.cache.note_disk_read();
-        (r.offset() + 4, u32::from_le_bytes(len_buf) as usize)
+        Some((r.offset() + 4, u32::from_le_bytes(len_buf) as usize))
     }
 
     /// Prefix-accelerated and cache-bypassing predicate evaluation against a
@@ -740,6 +807,12 @@ impl ColdStringColumn {
     ) -> Option<bool> {
         use crate::query::ast::BinaryOp;
         let lit_bytes = lit.as_bytes();
+        let in_ram = |s: &str| {
+            if prop_on_left { eval_str_op(op, s, lit) } else { eval_str_op(op, lit, s) }
+        };
+        if let Some(s) = self.unwritten.get(&idx) {
+            return in_ram(s);
+        }
 
         let (offset, len) = match &self.dir {
             ColdDirectory::Prefix16(d) => {
@@ -747,7 +820,7 @@ impl ColdStringColumn {
                 let len = r.len as usize;
                 if len <= 4 {
                     let inline_s = std::str::from_utf8(&r.prefix[..len]).ok()?;
-                    return eval_str_op(op, if prop_on_left { inline_s } else { lit }, if prop_on_left { lit } else { inline_s });
+                    return in_ram(inline_s);
                 }
                 let cmp_n = lit_bytes.len().min(4);
                 let prop_prefix = &r.prefix[..cmp_n];
@@ -793,7 +866,13 @@ impl ColdStringColumn {
             }
             ColdDirectory::Compact8(d) => {
                 let r = d.get(idx)?;
-                let (off, len) = self.resolve_compact_span(*r);
+                let (off, len) = self.resolve_compact_span(*r)?;
+                // An empty string has no bytes in the blob. Its offset is 0, which
+                // is also where the first stored string is, so it must not reach
+                // the cache lookup below.
+                if len == 0 {
+                    return in_ram("");
+                }
                 match op {
                     BinaryOp::Eq if len != lit_bytes.len() => return Some(false),
                     BinaryOp::Ne if len != lit_bytes.len() => return Some(true),
@@ -819,11 +898,7 @@ impl ColdStringColumn {
                 let s = Arc::clone(cached);
                 drop(guard);
                 self.cache.hits.fetch_add(1, Ordering::Relaxed);
-                return eval_str_op(
-                    op,
-                    if prop_on_left { &s } else { lit },
-                    if prop_on_left { lit } else { &s },
-                );
+                return in_ram(&s);
             }
         }
 
@@ -835,15 +910,11 @@ impl ColdStringColumn {
         SCAN_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.resize(len, 0);
-            pread_exact(&self.blob.reader, offset, &mut scratch).ok()?;
+            self.read_at(offset, &mut scratch)?;
             self.cache.note_disk_read();
-            advise_dontneed(&self.blob.reader, offset, len);
+            advise_dontneed(&self.blob.file, offset, len);
             let s = std::str::from_utf8(&scratch).ok()?;
-            let res = eval_str_op(
-                op,
-                if prop_on_left { s } else { lit },
-                if prop_on_left { lit } else { s },
-            );
+            let res = in_ram(s);
             if scratch.capacity() > 256 * 1024 {
                 *scratch = Vec::new();
             }
@@ -853,6 +924,9 @@ impl ColdStringColumn {
 
     /// Visit every `(row_idx, String)` without polluting [`HotStringCache`].
     pub fn for_each_no_cache(&self, mut visit: impl FnMut(usize, String)) {
+        for (idx, s) in &self.unwritten {
+            visit(*idx, s.clone());
+        }
         let mut pairs: Vec<(usize, u64, usize)> = Vec::with_capacity(self.len());
         match &self.dir {
             ColdDirectory::Prefix16(d) => {
@@ -869,7 +943,7 @@ impl ColdStringColumn {
             }
             ColdDirectory::Compact8(d) => {
                 d.for_each(|idx, r| {
-                    let (off, len) = self.resolve_compact_span(*r);
+                    let Some((off, len)) = self.resolve_compact_span(*r) else { return };
                     if len == 0 {
                         visit(idx, String::new());
                     } else {
@@ -878,7 +952,7 @@ impl ColdStringColumn {
                 });
             }
         }
-        // Sort by physical `.strblob` offset so disk reads stream sequentially in 256 KiB windows.
+        // Sort by physical blob offset so disk reads stream sequentially in 256 KiB windows.
         pairs.sort_unstable_by_key(|&(_, off, _)| off);
         const CHUNK: usize = 256 * 1024;
         let mut window_buf = Vec::new();
@@ -896,15 +970,17 @@ impl ColdStringColumn {
             }
             if window_end > window_start {
                 advise_dontneed(
-                    &self.blob.reader,
+                    &self.blob.file,
                     window_start,
                     (window_end - window_start) as usize,
                 );
             }
             let read_len = ((total_blob_len.saturating_sub(off)) as usize)
                 .min(CHUNK.max(len));
+            // Nothing is in the buffer until the read below succeeds.
+            (window_start, window_end) = (0, 0);
             window_buf.resize(read_len, 0);
-            if pread_exact(&self.blob.reader, off, &mut window_buf).is_ok() {
+            if self.read_at(off, &mut window_buf).is_some() {
                 self.cache.note_disk_read();
                 window_start = off;
                 window_end = off + (read_len as u64);
@@ -915,7 +991,7 @@ impl ColdStringColumn {
         }
         if window_end > window_start {
             advise_dontneed(
-                &self.blob.reader,
+                &self.blob.file,
                 window_start,
                 (window_end - window_start) as usize,
             );

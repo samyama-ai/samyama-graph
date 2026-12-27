@@ -214,6 +214,9 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         || path == "/api/retract"
         || path.starts_with("/api/agent/changes")
         || path == "/api/slowlog"
+        // Storage tiering is one setting for the whole process: enabling it moves
+        // every tenant's strings to disk, and reading it names a server directory.
+        || path == "/api/tiers"
         || path.starts_with("/api/algorithms/running")
     {
         return Role::Admin;
@@ -1674,6 +1677,8 @@ mod role_tests {
             (Method::PUT, "/api/enrich/policy"),
             (Method::POST, "/api/retract"),
             (Method::GET, "/api/slowlog"),
+            (Method::GET, "/api/tiers"),
+            (Method::POST, "/api/tiers"),
             (Method::GET, "/api/algorithms/running"),
             (Method::POST, "/api/algorithms/running/7/cancel"),
             (Method::POST, "/api/auth/grants"),
