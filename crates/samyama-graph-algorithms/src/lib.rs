@@ -36,6 +36,7 @@ pub mod negative_sampling;
 pub mod community_detect;
 pub mod metrics;
 pub mod pathfinding_extra;
+pub mod td_routing;
 pub mod traversal;
 pub mod temporal;
 pub mod embeddings;
