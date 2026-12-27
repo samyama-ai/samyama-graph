@@ -307,7 +307,7 @@ pub fn generate_hybrid_keypair() -> Result<(HybridPublicKey, HybridPrivateKey), 
 }
 
 /// Key material capable of decrypting an encrypted `.sgsnap` (`v1` or `v2`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SnapshotDecryptionKey {
     /// Raw 32-byte symmetric key (`v1`, or `v2` with `kek_alg_id == 0x00`).
     Symmetric([u8; KEY_BYTES]),
@@ -315,14 +315,32 @@ pub enum SnapshotDecryptionKey {
     HybridPrivate(HybridPrivateKey),
 }
 
+impl std::fmt::Debug for SnapshotDecryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symmetric(_) => write!(f, "Symmetric([REDACTED])"),
+            Self::HybridPrivate(k) => f.debug_tuple("HybridPrivate").field(k).finish(),
+        }
+    }
+}
+
 /// Encryption target for writing an `SGSNAPENC\0\0\x02` stream (`#2458`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SnapshotEncryptionRecipient {
     /// `kek_alg_id = 0x00` — direct 32-byte symmetric key.
     Symmetric([u8; KEY_BYTES]),
     /// `kek_alg_id = 0x01` — hybrid `X25519 + ML-KEM-768` public key wrapping a
     /// fresh random per-snapshot 256-bit DEK.
     HybridPublic(HybridPublicKey),
+}
+
+impl std::fmt::Debug for SnapshotEncryptionRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symmetric(_) => write!(f, "Symmetric([REDACTED])"),
+            Self::HybridPublic(k) => f.debug_tuple("HybridPublic").field(k).finish(),
+        }
+    }
 }
 
 /// Is this the start of an encrypted snapshot (`v1`, `v2`, or any `SGSNAPENC` version)?
@@ -1111,6 +1129,21 @@ mod tests {
 
     fn key() -> [u8; KEY_BYTES] {
         [7u8; KEY_BYTES]
+    }
+
+    /// A symmetric key in a log line is the key. Both enums carry one.
+    #[test]
+    fn debug_output_never_prints_a_symmetric_key() {
+        let k = [0xA7u8; KEY_BYTES];
+        for shown in [
+            format!("{:?}", SnapshotDecryptionKey::Symmetric(k)),
+            format!("{:#?}", SnapshotDecryptionKey::Symmetric(k)),
+            format!("{:?}", SnapshotEncryptionRecipient::Symmetric(k)),
+            format!("{:#?}", SnapshotEncryptionRecipient::Symmetric(k)),
+        ] {
+            assert!(shown.contains("REDACTED"), "{shown}");
+            assert!(!shown.contains("167") && !shown.to_lowercase().contains("a7"), "{shown}");
+        }
     }
 
     fn seal(data: &[u8], k: &[u8; KEY_BYTES]) -> Vec<u8> {
