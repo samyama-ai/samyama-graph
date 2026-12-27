@@ -4,9 +4,9 @@
 //! 1. Categorical node and edge string columns stay dictionary-encoded (`u16` up
 //!    to 65,535 distinct values, widening to `u32` above) and cut resident column
 //!    bytes by >85% compared to unpooled `String` headers + heap contents.
-//! 2. High-cardinality string columns (`U / N > 0.50` once `>= 1,024` entries)
-//!    automatically spill to unpooled `Plain` storage without retaining a reverse
-//!    hash table.
+//! 2. High-cardinality string columns stay unpooled, and an encoded column whose
+//!    values stop repeating (`U / N > 0.50`) returns to unpooled storage without
+//!    retaining a reverse hash table.
 //! 3. `dense_is_smaller` promotes categorical `u16` columns (`2 B` codes, break-even
 //!    ~0.17) and `u32` columns (`4 B` codes, break-even ~0.28) to dense arrays at
 //!    moderate fill factors (`0.25` / `0.35`) where `24 B` `String` headers remain
@@ -380,4 +380,75 @@ fn label_node_count_sanity_on_categorical_store() {
         s.node_property(id, "biotype"),
         Some(PropertyValue::String("protein_coding".into()))
     );
+}
+
+/// Overwritten values must leave the arena by size, not only by count: 300
+/// rewrites of one 100 KB value in a 2,048-row column are far below the
+/// distinct-count limit and used to leave 30 MB behind.
+#[test]
+fn overwritten_large_values_do_not_accumulate() {
+    let mut col = Column::new_string();
+    for i in 0..2048 {
+        col.set(i, PropertyValue::String(["NEW", "RUN", "DONE"][i % 3].to_string()));
+    }
+    assert!(col.is_dictionary_encoded());
+    for step in 0..300usize {
+        let doc = format!("{step:06}{}", "x".repeat(100_000));
+        col.set(7, PropertyValue::String(doc));
+        assert!(
+            col.heap_bytes() < 1_000_000,
+            "one live 100 KB value, but the column holds {} B after {step} rewrites",
+            col.heap_bytes()
+        );
+    }
+    assert_eq!(col.get_str(7).map(|s| &s[..6]), Some("000299"));
+    for i in (0..2048).filter(|&i| i != 7) {
+        assert_eq!(col.get_str(i), Some(["NEW", "RUN", "DONE"][i % 3]), "row {i}");
+    }
+}
+
+#[test]
+fn a_small_column_does_not_keep_overwritten_documents() {
+    let mut col = Column::new_string();
+    for step in 0..200usize {
+        col.set(0, PropertyValue::String(format!("{step:04}{}", "y".repeat(100_000))));
+    }
+    assert!(col.heap_bytes() < 1_000_000, "{} B", col.heap_bytes());
+    assert_eq!(col.get_str(0).map(|s| &s[..4]), Some("0199"));
+}
+
+#[test]
+fn deleting_every_row_releases_the_dictionary() {
+    let mut col = Column::new_string();
+    let long = "z".repeat(50_000);
+    for i in 0..1024 {
+        col.set(i, PropertyValue::String(format!("{}{long}", i % 4)));
+    }
+    assert!(col.is_dictionary_encoded());
+    for i in 0..1024 {
+        col.remove(i);
+    }
+    assert_eq!(col.len(), 0);
+    assert_eq!(col.heap_bytes(), 0);
+}
+
+/// The first rows of a load may be unlike the rest, so the choice is made again
+/// each time the column doubles.
+#[test]
+fn a_column_that_starts_unique_is_encoded_once_it_repeats() {
+    let mut col = Column::new_string();
+    for i in 0..1024 {
+        col.set(i, PropertyValue::String(format!("unique-{i}")));
+    }
+    assert!(!col.is_dictionary_encoded());
+    for i in 1024..8192 {
+        col.set(i, PropertyValue::String(["A", "B", "C"][i % 3].to_string()));
+    }
+    assert!(col.is_dictionary_encoded());
+    for i in 0..1024 {
+        assert_eq!(col.get(i), PropertyValue::String(format!("unique-{i}")));
+    }
+    for i in 1024..8192 {
+        assert_eq!(col.get_str(i), Some(["A", "B", "C"][i % 3]));
+    }
 }

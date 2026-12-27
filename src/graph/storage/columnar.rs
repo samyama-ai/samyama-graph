@@ -392,8 +392,8 @@ pub enum Column {
     /// through a hash probe per row. Packed like `Int`.
     DateTime(IntData),
     Float(ColumnData<f64>),
-    /// Adaptive per-column dictionary-encoded string storage (`u16` / `u32`
-    /// codes with automatic `U / N > 0.50` fallback to unpooled `String`, #2417).
+    /// Unpooled strings, or `u16` / `u32` dictionary codes once the column is
+    /// large enough and its values repeat (#2417).
     String(StringData),
     Bool(ColumnData<bool>),
     /// Anything the typed columns cannot hold, kept as whole values.

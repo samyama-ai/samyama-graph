@@ -834,9 +834,11 @@ fn main() {
     let _ = build; // the shared fixture builder is kept for future LDBC wiring
 }
 
-/// Categorical-heavy node + edge string fixture (#2417): compares adaptive
-/// dictionary encoding against unpooled `StringData::Plain` columns in the same
-/// binary under the counting global allocator and Linux RSS.
+/// Categorical-heavy node + edge string fixture (#2417): measures dictionary
+/// encoded columns under the counting global allocator and Linux RSS, and prints
+/// a computed floor for unpooled storage beside them (24 B per `String` header
+/// plus its bytes, no allocator rounding). The floor is arithmetic, not a second
+/// measured run.
 fn measure_categorical_fixture(scale: usize, avg_degree: usize, json_out: Option<String>) {
     use samyama::graph::PropertyValue;
 
@@ -908,7 +910,7 @@ fn measure_categorical_fixture(scale: usize, avg_degree: usize, json_out: Option
     let node_col_bytes = store.node_columns.heap_bytes();
     let edge_col_bytes = store.edge_columns.heap_bytes();
 
-    // Unpooled baseline for the five categorical columns (3 node + 2 edge).
+    // Computed unpooled floor for the five categorical columns (3 node + 2 edge).
     let unpooled_cat_bytes: usize = (0..scale)
         .map(|i| {
             3 * 24
@@ -940,7 +942,7 @@ fn measure_categorical_fixture(scale: usize, avg_degree: usize, json_out: Option
     println!("node_columns.heap_bytes():    {node_col_bytes}");
     println!("edge_columns.heap_bytes():    {edge_col_bytes}");
     println!("5 categorical columns (dict): {dict_cat_bytes} B");
-    println!("5 categorical columns (raw):  {unpooled_cat_bytes} B");
+    println!("5 categorical columns (computed unpooled floor): {unpooled_cat_bytes} B");
     println!(
         "categorical column savings:   {:.1}%",
         100.0 * (1.0 - dict_cat_bytes as f64 / unpooled_cat_bytes.max(1) as f64)
