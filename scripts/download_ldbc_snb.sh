@@ -3,9 +3,9 @@
 # Download the LDBC SNB Interactive SF1 dataset (CsvBasic, LongDateFormatter).
 #
 # Used by:
-#   examples/ldbc_loader.rs
-#   benches/ldbc_benchmark.rs     (SNB Interactive: IS1-IS7, IC1-IC14, INS1-INS8, DEL1-DEL8)
-#   benches/ldbc_bi_benchmark.rs  (SNB Business Intelligence: BI-1 through BI-20)
+#   crates/samyama-examples/examples/ldbc_loader.rs
+#   crates/samyama-examples/benches/ldbc_benchmark.rs     (SNB Interactive: IS1-IS7, IC1-IC14, INS1-INS8, DEL1-DEL8)
+#   crates/samyama-examples/benches/ldbc_bi_benchmark.rs  (SNB Business Intelligence: BI-1 through BI-20)
 #
 # All three expect the extracted dataset at:
 #   data/ldbc-sf1/social_network-sf1-CsvBasic-LongDateFormatter/

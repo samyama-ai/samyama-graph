@@ -360,7 +360,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.parquet", "result.parquet"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -371,7 +371,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.arrow.stream", "result.arrows"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -521,11 +521,27 @@ pub async fn import_parquet_handler(
             Json(json!({ "error": e.to_string(), "stats": null })),
         )
             .into_response(),
+        // A build without the `arrow` feature (the Edge build, #1623).
+        Err(e @ crate::export::ExportError::NotInThisBuild(_)) => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": e.to_string(), "stats": null })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// The status for an export that could not be produced: 501 when this build
+/// has no code for the format (built without the `arrow` feature, #1623), 500
+/// for a failure in the encoder itself.
+fn export_error_status(e: &crate::export::ExportError) -> StatusCode {
+    match e {
+        crate::export::ExportError::NotInThisBuild(_) => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -4195,6 +4211,16 @@ pub async fn export_snapshot_handler(
         )
             .into_response();
     }
+    // v3 is Parquet; a build without `arrow` (the Edge build, #1623) refuses
+    // it by name, as it does Parquet export and import.
+    #[cfg(not(feature = "arrow"))]
+    if opts.version == crate::snapshot::v3::VERSION {
+        return (
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "snapshot version 3 (Parquet) is not in this build: it was built without the `arrow` feature, as the Edge build is; export version 2, or use a build with default features" })),
+        )
+            .into_response();
+    }
     let store_guard = crate::store_lock::read(&state.store).await;
 
     let mut buf = Vec::new();
@@ -4256,6 +4282,95 @@ pub struct SnapshotImportParams {
     pub dedup_allow_conflicts: bool,
     #[serde(default)]
     pub merge_edges: crate::snapshot::MergeEdges,
+    /// Replace the graph's reference data with this snapshot instead of adding
+    /// it, matching nodes on this property (#2217). Nodes with none of the
+    /// snapshot's labels are local data and are left alone.
+    #[serde(default)]
+    pub replace_key: Option<String>,
+}
+
+/// `POST /api/snapshot/import?replace_key=<key>`: swap the graph's reference
+/// data for the uploaded snapshot's (#2217).
+///
+/// The file is read whole into a scratch store first, with no lock held, so a
+/// truncated, corrupt or wrongly keyed upload is refused while queries keep
+/// running and the graph is untouched. Only the swap itself takes the write
+/// lock, and it lands whole or not at all.
+async fn replace_reference_from_upload(
+    state: &AppState,
+    data: &[u8],
+    key: &str,
+) -> axum::response::Response {
+    let mut incoming = crate::graph::GraphStore::new();
+    if let Err(e) = crate::snapshot::import_tenant_maybe_encrypted(
+        &mut incoming,
+        std::io::Cursor::new(data),
+        state.snapshot_key.as_deref(),
+    ) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("the snapshot could not be read, nothing was replaced: {e}") })),
+        )
+            .into_response();
+    }
+
+    let mut store_guard = crate::store_lock::write(&state.store).await;
+    if state.persistence.is_some() {
+        store_guard.enable_write_log();
+    }
+    let admission = state
+        .persistence
+        .as_ref()
+        .and_then(|pm| pm.write_admission(&default_graph()))
+        .map(|mut a| {
+            a.nodes_used = a.nodes_used.max(store_guard.node_count() as u64);
+            a.edges_used = a.edges_used.max(store_guard.edge_count() as u64);
+            a
+        });
+    let replaced = store_guard.with_write_admission(admission, |store| {
+        crate::snapshot::replace::replace_reference(store, &incoming, key)
+    });
+    let journal = if state.persistence.is_some() {
+        store_guard.take_write_log()
+    } else {
+        Vec::new()
+    };
+    let stats = match replaced {
+        Ok(stats) => stats,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("nothing was replaced: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    if let Some(pm) = &state.persistence {
+        if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
+            crate::persistence::health::mark_degraded(e.to_string());
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": format!(
+                        "the reference data was replaced but could not be saved, \
+                         so it will not survive a restart: {e}"
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
+    Json(json!({
+        "status": "ok",
+        "replaced_on": key,
+        "nodes_updated": stats.nodes_updated,
+        "nodes_added": stats.nodes_added,
+        "nodes_removed": stats.nodes_removed,
+        "edges_removed": stats.edges_removed,
+        "edges_added": stats.edges_added,
+        "local_edges_cut": stats.local_edges_cut,
+    }))
+    .into_response()
 }
 
 /// POST /api/snapshot/import — import a .sgsnap snapshot
@@ -4302,6 +4417,17 @@ pub async fn restore_snapshot_handler(
                 .into_response()
         }
     };
+
+    if let Some(key) = params.replace_key.as_deref() {
+        if params.dedup_key.is_some() {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "replace_key and dedup_key cannot be combined: a replace matches on its own key" })),
+            )
+                .into_response();
+        }
+        return replace_reference_from_upload(&state, &data, key).await;
+    }
 
     // #1495: a file whose header declares more than the quota allows is
     // refused whole, before any of it is written. This is only the early
