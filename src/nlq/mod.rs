@@ -245,6 +245,19 @@ impl NLQPipeline {
         question: &str,
         schema_summary: &str,
     ) -> Result<Translation, TranslationError> {
+        self.translate_observed(question, schema_summary, |_| {}).await
+    }
+
+    /// [`Self::translate_detailed`], reporting every model call as it returns:
+    /// `Some(&usage)` when the provider answered, `None` when the call failed.
+    /// Calls behind a translation that is then refused are reported too, which
+    /// the returned error cannot say (#2689).
+    pub async fn translate_observed(
+        &self,
+        question: &str,
+        schema_summary: &str,
+        mut on_call: impl FnMut(Option<&client::TokenUsage>) + Send,
+    ) -> Result<Translation, TranslationError> {
         let key = cache::CacheKey::new(question, schema_summary, &self.model);
         if let Some(cypher) = self.cache.get(&key) {
             return Ok(Translation {
@@ -262,11 +275,11 @@ impl NLQPipeline {
             latency: llm_latency,
             decoding,
         } = if self.client.supports_response_schema() {
-            self.translate_structured(question, schema_summary)
+            self.translate_structured(question, schema_summary, &mut on_call)
                 .await
                 .map_err(TranslationError::from)?
         } else {
-            self.translate_as_text(question, schema_summary)
+            self.translate_as_text(question, schema_summary, &mut on_call)
                 .await
                 .map_err(TranslationError::from)?
         };
@@ -309,6 +322,7 @@ impl NLQPipeline {
         &self,
         question: &str,
         schema_summary: &str,
+        on_call: &mut (impl FnMut(Option<&client::TokenUsage>) + Send),
     ) -> NLQResult<Decoded> {
         let signature = crate::agent::signature::SignatureSpec {
             id: "smriti.nlq_cypher.v1",
@@ -327,10 +341,11 @@ impl NLQPipeline {
             ],
         };
         let outcome = crate::agent::signature::SignatureRunner::default()
-            .invoke_without_store::<_, StructuredCypherOutput>(
+            .invoke_without_store_observed::<_, StructuredCypherOutput, _>(
                 &self.client,
                 &signature,
                 &serde_json::json!({"question":question, "schema_summary":schema_summary}),
+                |usage, _| on_call(usage),
             )
             .await;
 
@@ -353,7 +368,7 @@ impl NLQPipeline {
             // that has already failed, and cannot pass anything unsafe: the
             // salvaged text goes through `is_safe_query` like any other.
             Err(crate::agent::AgentError::ExecutionError(message)) => {
-                match self.translate_as_text(question, schema_summary).await {
+                match self.translate_as_text(question, schema_summary, on_call).await {
                     Ok(text) if !text.cypher.is_empty() => Ok(Decoded {
                         decoding: Decoding::SchemaIgnored,
                         ..text
@@ -375,9 +390,16 @@ impl NLQPipeline {
     /// schema, and the mock calls no model, so asking either for JSON cannot
     /// be enforced -- and as [`Self::translate_structured`]'s salvage when a
     /// provider that accepted a schema answers with text anyway.
-    async fn translate_as_text(&self, question: &str, schema_summary: &str) -> NLQResult<Decoded> {
+    async fn translate_as_text(
+        &self,
+        question: &str,
+        schema_summary: &str,
+        on_call: &mut (impl FnMut(Option<&client::TokenUsage>) + Send),
+    ) -> NLQResult<Decoded> {
         let prompt = Self::build_prompt(question, schema_summary, false);
-        let completion = self.client.complete(&prompt).await?;
+        let completion = self.client.complete(&prompt).await;
+        on_call(completion.as_ref().ok().map(|c| &c.usage));
+        let completion = completion?;
         Ok(Decoded {
             cypher: Self::extract_cypher(&completion.text),
             usage: completion.usage,

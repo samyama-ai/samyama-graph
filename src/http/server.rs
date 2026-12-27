@@ -21,8 +21,8 @@ use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
-    set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
-    nlq_handler, algorithm_catalog_handler,
+    set_enrich_policy_handler, tenant_enrich_handler, verify_handler, retract_handler,
+    tenant_nlq_handler, algorithm_catalog_handler,
 };
 use super::vector::{list_indexes_handler, create_index_handler, search_handler};
 use super::structure::{
@@ -1299,14 +1299,14 @@ impl HttpServer {
                 post(import_parquet_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
             )
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
-            .route("/api/enrich", post(enrich_handler))
+            .route("/api/enrich", post(tenant_enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
             .route("/api/agent/schema/proposals/:id/apply", post(super::handler::apply_agent_schema_proposal_handler))
-            .route("/api/nlq", post(nlq_handler))
+            .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
             .route("/api/changes", get(changes_handler))

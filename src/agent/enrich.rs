@@ -329,6 +329,15 @@ impl Spent {
         self.completion_tokens = sum(self.completion_tokens, usage.and_then(|u| u.completion_tokens));
     }
 
+    /// Add another total to this one; an unknown count stays unknown.
+    pub(crate) fn merge(&mut self, other: Spent) {
+        let sum = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a + b);
+        self.calls += other.calls;
+        self.latency += other.latency;
+        self.prompt_tokens = sum(self.prompt_tokens, other.prompt_tokens);
+        self.completion_tokens = sum(self.completion_tokens, other.completion_tokens);
+    }
+
     /// The totals as the token counts a provider reports.
     pub fn usage(&self) -> crate::nlq::client::TokenUsage {
         crate::nlq::client::TokenUsage {
@@ -362,6 +371,11 @@ impl EnrichmentWorker {
     /// What this worker's calls have cost so far.
     pub fn spent(&self) -> Spent {
         *self.spent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Self::spent`], starting again from zero.
+    pub(crate) fn take_spent(&self) -> Spent {
+        std::mem::take(&mut *self.spent.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Records one provider attempt: its usage when the provider answered

@@ -2095,6 +2095,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The credential is bound to another tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No tenant has the name given in `graph`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '429':
           description: Per-tenant AI budget exceeded
           content:
@@ -2309,6 +2321,9 @@ paths:
                 question:
                   type: string
                   description: The natural-language question to translate.
+                graph:
+                  type: string
+                  description: Tenant whose NLQ config and AI budget to use (defaults to "default").
             examples:
               ask:
                 summary: Ask for equipment by work-order count
@@ -2388,6 +2403,18 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
           description: NLQ provider configuration error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The credential is bound to another tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No tenant has the name given in `graph`
           content:
             application/json:
               schema:

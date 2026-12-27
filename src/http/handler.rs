@@ -4717,42 +4717,26 @@ pub async fn restore_snapshot_handler(
 // ─────────────────────────── governed GAK endpoints (epic #696: #699-#701)
 use crate::agent::enrich::{self, EnrichConfig};
 
-thread_local! {
-    /// Carries optional `graph` (tenant ID) parsed during `EnrichRequest`
-    /// deserialization without adding a semver-breaking field to `EnrichRequest` (#2689).
-    static LAST_ENRICH_GRAPH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
 /// Request carrying a Cypher query that surfaces the nodes to act on.
+#[derive(Deserialize)]
 pub struct EnrichRequest {
     pub query: String,
     /// Attribute this lifecycle operation to the calling agent. When present,
     /// the request requires the audit log and its response returns a change ID
     /// that can be looked up or reverted through `/api/agent/changes`.
+    #[serde(default)]
     pub agent_id: Option<String>,
 }
 
+/// [`EnrichRequest`] naming the tenant whose AI config and budget pay for it.
 #[derive(Deserialize)]
-struct EnrichRequestWire {
-    query: String,
-    #[serde(default)]
-    agent_id: Option<String>,
-    #[serde(default)]
-    graph: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for EnrichRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = EnrichRequestWire::deserialize(deserializer)?;
-        LAST_ENRICH_GRAPH.with(|g| *g.borrow_mut() = wire.graph);
-        Ok(Self {
-            query: wire.query,
-            agent_id: wire.agent_id,
-        })
-    }
+pub struct TenantEnrichRequest {
+    #[serde(flatten)]
+    pub request: EnrichRequest,
+    /// The paying tenant. The writes always go to the one graph this build
+    /// serves. Defaults to "default".
+    #[serde(default = "default_graph")]
+    pub graph: String,
 }
 
 #[derive(Deserialize)]
@@ -5433,35 +5417,75 @@ pub async fn set_enrich_policy_handler(Json(cfg): Json<EnrichConfig>) -> impl In
         .into_response()
 }
 
+/// Refuse an AI request `graph` may not pay for, or `None` to proceed.
+///
+/// A credential bound to a tenant spends only that tenant's budget. A name no
+/// tenant has is refused: it carries no budget, so serving it would let any
+/// caller past every limit by making one up.
+fn refuse_ai_tenant(
+    state: &AppState,
+    subject: &Option<Extension<Subject>>,
+    graph: &str,
+) -> Option<axum::response::Response> {
+    if let Some(Extension(Subject(user))) = subject {
+        if let Err(e) = user.authorize_graph(graph) {
+            return Some((StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response());
+        }
+    }
+    let tm = state.tenant_manager.as_ref()?;
+    if tm.get_tenant(graph).is_err() {
+        return Some(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": format!("unknown tenant '{graph}'"),
+                    "error_kind": "unknown_tenant",
+                })),
+            )
+                .into_response(),
+        );
+    }
+    let refusal = tm.check_ai_budget(graph).err()?;
+    crate::nlq::metrics::record_budget_refusal();
+    Some(
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": refusal,
+                "error_kind": "budget_exceeded",
+                "tenant": graph,
+            })),
+        )
+            .into_response(),
+    )
+}
+
+/// [`tenant_enrich_handler`] for the default tenant and no credential.
+pub async fn enrich_handler(
+    state: State<AppState>,
+    audit_enabled: Option<Extension<AuditEnabled>>,
+    Json(request): Json<EnrichRequest>,
+) -> axum::response::Response {
+    let request = TenantEnrichRequest { request, graph: default_graph() };
+    tenant_enrich_handler(state, audit_enabled, None, Json(request)).await
+}
+
 /// POST /api/enrich — run `query` to surface nodes, detect declared-enrichable gaps on them,
 /// fill each from the LLM, and **quarantine** under `_enrichment` (honest-decline on UNKNOWN).
 /// Real properties are untouched until POST /api/verify.
-pub async fn enrich_handler(
+pub async fn tenant_enrich_handler(
     State(state): State<AppState>,
     audit_enabled: Option<Extension<AuditEnabled>>,
-    Json(req): Json<EnrichRequest>,
+    subject: Option<Extension<Subject>>,
+    Json(TenantEnrichRequest { request: req, graph }): Json<TenantEnrichRequest>,
 ) -> axum::response::Response {
-    let graph = LAST_ENRICH_GRAPH
-        .with(|g| g.borrow_mut().take())
-        .unwrap_or_else(default_graph);
     let capture_audit = audit_enabled.is_some();
     let agent_id = match validate_agent_attribution(req.agent_id, capture_audit) {
         Ok(agent_id) => agent_id,
         Err(response) => return response,
     };
-    if let Some(tm) = state.tenant_manager.as_ref() {
-        if let Err(refusal) = tm.check_ai_budget(&graph) {
-            crate::nlq::metrics::record_budget_refusal();
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": refusal,
-                    "error_kind": "budget_exceeded",
-                    "tenant": graph,
-                })),
-            )
-                .into_response();
-        }
+    if let Some(refusal) = refuse_ai_tenant(&state, &subject, &graph) {
+        return refusal;
     }
     let statement = req.query;
     let cfg = enrich::global_config().read().unwrap().clone();
@@ -5516,7 +5540,7 @@ pub async fn enrich_handler(
     };
     let mut outcomes = Vec::new();
     let mut declined = 0usize;
-    let mut prev_spent = worker.spent();
+    let mut spent = enrich::Spent::default();
     for g in &gaps {
         if let Some(tm) = state.tenant_manager.as_ref() {
             if tm.check_ai_budget(&graph).is_err() {
@@ -5529,31 +5553,20 @@ pub async fn enrich_handler(
             Some(o) => outcomes.push(o),
             None => declined += 1,
         }
-        let now_spent = worker.spent();
+        // Taken per gap: one call with an unknown token count makes only its
+        // own gap's total unknown, not every later one's.
+        let gap_spent = worker.take_spent();
         if let Some(tm) = state.tenant_manager.as_ref() {
-            let delta_calls = now_spent.calls.saturating_sub(prev_spent.calls);
-            if delta_calls > 0 {
-                let delta_prompt = now_spent
-                    .prompt_tokens
-                    .zip(prev_spent.prompt_tokens)
-                    .map(|(a, b)| a.saturating_sub(b));
-                let delta_completion = now_spent
-                    .completion_tokens
-                    .zip(prev_spent.completion_tokens)
-                    .map(|(a, b)| a.saturating_sub(b));
-                let delta_usage = crate::nlq::client::TokenUsage {
-                    prompt_tokens: delta_prompt,
-                    completion_tokens: delta_completion,
-                    total_tokens: delta_prompt.zip(delta_completion).map(|(p, c)| p + c),
-                };
-                let delta_cost = crate::nlq::pricing::cost_usd(&delta_usage, worker.model());
-                tm.record_ai_spend(&graph, delta_calls, &delta_usage, delta_cost);
-            }
+            let usage = gap_spent.usage();
+            let cost = crate::nlq::pricing::cost_usd(&usage, worker.model());
+            tm.record_ai_spend(&graph, gap_spent.calls, &usage, cost);
         }
-        prev_spent = now_spent;
+        spent.merge(gap_spent);
     }
 
-    // Write phase: quarantine.
+    // Write phase: quarantine. Always the default graph, whoever pays: the
+    // store holds one graph, and `mutate` persists under the name it is given,
+    // so another name would save these nodes a second time as that tenant's.
     let mut node_ids: Vec<crate::graph::NodeId> = outcomes
         .iter()
         .map(|outcome| crate::graph::NodeId(outcome.node_id))
@@ -5561,7 +5574,7 @@ pub async fn enrich_handler(
     node_ids.sort_unstable();
     node_ids.dedup();
     let (filled, before, after) = state
-        .mutate(&graph, |store| {
+        .mutate("default", |store| {
             let before = capture_audit.then(|| agent_data_audit_snapshot(store, &node_ids));
             let mut filled = 0usize;
             for o in &outcomes {
@@ -5577,7 +5590,6 @@ pub async fn enrich_handler(
     // What the model calls cost (AI-15, #1732): every call this request made,
     // summed. A token total is null when any call left its count unknown, and
     // `cost_usd` is null when the model has no price in `NLQ_PRICES`.
-    let spent = worker.spent();
     let usage = spent.usage();
     let mut response = (
         StatusCode::OK,
@@ -5938,6 +5950,14 @@ pub struct NlqRequest {
     pub graph: String,
 }
 
+/// [`tenant_nlq_handler`] for a server with no credentials.
+pub async fn nlq_handler(
+    state: State<AppState>,
+    payload: Json<NlqRequest>,
+) -> impl IntoResponse {
+    tenant_nlq_handler(state, None, payload).await
+}
+
 /// POST /api/nlq -- translate a natural-language question into read-only Cypher using the
 /// schema-grounded NLQ pipeline, and return it. Execution is left to the caller (`/api/query`)
 /// so this stays a thin, side-effect-free translation endpoint.
@@ -5947,25 +5967,15 @@ pub struct NlqRequest {
 /// sent to OpenAI), `NLQ_MODEL` (default `gpt-4o`), the provider's own key variable
 /// (`OPENAI_API_KEY`, `GEMINI_API_KEY`), optional `NLQ_API_BASE_URL`. `text_to_cypher`
 /// already rejects any generated query that contains write operations.
-pub async fn nlq_handler(
+pub async fn tenant_nlq_handler(
     State(state): State<AppState>,
+    subject: Option<Extension<Subject>>,
     Json(payload): Json<NlqRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     use crate::nlq::NLQPipeline;
 
-    if let Some(tm) = state.tenant_manager.as_ref() {
-        if let Err(refusal) = tm.check_ai_budget(&payload.graph) {
-            crate::nlq::metrics::record_budget_refusal();
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": refusal,
-                    "error_kind": "budget_exceeded",
-                    "tenant": payload.graph,
-                })),
-            )
-                .into_response();
-        }
+    if let Some(refusal) = refuse_ai_tenant(&state, &subject, &payload.graph) {
+        return refusal;
     }
 
     // The tenant's own `nlq_config` first, the environment when it has none
@@ -6007,7 +6017,19 @@ pub async fn nlq_handler(
         store_guard.schema_summary()
     };
 
-    match pipeline.translate_detailed(&payload.question, &schema).await {
+    // Charged per model call, not per answer: a question the pipeline refuses
+    // after its repair attempts has still been paid for.
+    let charge = |usage: Option<&crate::nlq::client::TokenUsage>| {
+        if let Some(tm) = state.tenant_manager.as_ref() {
+            let usage = usage.cloned().unwrap_or_default();
+            let cost = crate::nlq::pricing::cost_usd(&usage, &model);
+            tm.record_ai_spend(&payload.graph, 1, &usage, cost);
+        }
+    };
+    let translated = pipeline
+        .translate_observed(&payload.question, &schema, charge)
+        .await;
+    match translated {
         // What the call cost, so a caller can account for it per access
         // method (COST-07 #1790, AI-15 #1732): tokens, latency and dollars.
         // `cost_usd` is priced from `NLQ_PRICES` for the model that ran, and is
@@ -6020,11 +6042,6 @@ pub async fn nlq_handler(
             } else {
                 crate::nlq::pricing::cost_usd(&t.usage, &model)
             };
-            if !t.cached {
-                if let Some(tm) = state.tenant_manager.as_ref() {
-                    tm.record_ai_spend(&payload.graph, 1, &t.usage, cost_usd);
-                }
-            }
             (
                 StatusCode::OK,
                 Json(json!({

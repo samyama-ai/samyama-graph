@@ -20,7 +20,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use samyama::graph::GraphStore;
 use samyama::http::handler::{
-    enrich_handler, metrics_handler, nlq_handler, query_handler, set_enrich_policy_handler,
+    metrics_handler, query_handler, set_enrich_policy_handler, tenant_enrich_handler,
+    tenant_nlq_handler,
 };
 use samyama::http::server::AppState;
 use samyama::nlq::client::TokenUsage;
@@ -45,7 +46,9 @@ fn start_counting_ollama_stub() -> (String, Arc<AtomicUsize>) {
             hits_bg.fetch_add(1, Ordering::SeqCst);
 
             // Return valid JSON matching either `cypher` (NLQ) or `value` (enrich)
-            let answer = if req_text.contains("smriti.gak_enrich_scalar") {
+            let answer = if req_text.contains("refuse me") {
+                r#"{"cypher":"CREATE (n) RETURN n"}"#
+            } else if req_text.contains("smriti.gak_enrich_scalar") {
                 r#"{"value":"Industrial centrifugal pump."}"#
             } else {
                 r#"{"cypher":"MATCH (n) RETURN count(n)"}"#
@@ -187,9 +190,9 @@ async fn nlq_and_enrich_enforce_per_tenant_budgets_leave_siblings_unaffected_and
     let app = || {
         Router::new()
             .route("/api/query", post(query_handler))
-            .route("/api/nlq", post(nlq_handler))
+            .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
-            .route("/api/enrich", post(enrich_handler))
+            .route("/api/enrich", post(tenant_enrich_handler))
             .route("/metrics", get(metrics_handler))
             .with_state(state.clone())
             .merge(samyama::http::tenants::router(
@@ -327,4 +330,106 @@ async fn nlq_and_enrich_enforce_per_tenant_budgets_leave_siblings_unaffected_and
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{nlq_after_reset}");
+}
+
+/// A state over `tm` whose `payer` tenant uses the stub, saving to `dir`.
+fn persistent_state(dir: &std::path::Path, base_url: &str) -> (AppState, Arc<TenantManager>) {
+    let pm = Arc::new(samyama::persistence::PersistenceManager::new(dir).expect("persistence"));
+    let tm = Arc::new(TenantManager::new());
+    for manager in [&*tm, pm.tenants()] {
+        manager.create_tenant("payer".into(), "Payer".into(), None).unwrap();
+    }
+    tm.update_nlq_config(
+        "payer",
+        Some(NLQConfig {
+            enabled: true,
+            provider: LLMProvider::Ollama,
+            model: "budget-priced-model".into(),
+            api_key: None,
+            api_base_url: Some(base_url.to_string()),
+            system_prompt: None,
+        }),
+    )
+    .unwrap();
+    let state = AppState {
+        store: Arc::new(RwLock::new(GraphStore::new())),
+        engine: Arc::new(QueryEngine::new()),
+        data_path: None,
+        tenant_manager: Some(Arc::clone(&tm)),
+        embed_pipeline: None,
+        embed_cache: Arc::new(RwLock::new(HashMap::new())),
+        persistence: Some(pm),
+        snapshot_key: None,
+        transactions: Default::default(),
+        query_catalogs: Default::default(),
+    };
+    (state, tm)
+}
+
+fn ai_app(state: &AppState) -> Router {
+    Router::new()
+        .route("/api/query", post(query_handler))
+        .route("/api/nlq", post(tenant_nlq_handler))
+        .route("/api/enrich", post(tenant_enrich_handler))
+        .route("/api/enrich/policy", post(set_enrich_policy_handler))
+        .with_state(state.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_paying_tenant_does_not_get_a_copy_of_the_graph_on_disk() {
+    let (base_url, _) = start_counting_ollama_stub();
+    let dir = tempfile::tempdir().unwrap();
+    let (state, tm) = persistent_state(dir.path(), &base_url);
+    let policy = json!({ "policies": {
+        "Pump": { "description": { "sources": ["llm"], "trust_floor": 0.5 } }
+    } });
+    let (st, body) = send_json(ai_app(&state), "POST", "/api/enrich/policy", Some(policy)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let create = json!({ "query": "CREATE (:Pump {name: 'P-9'})" });
+    let (st, body) = send_json(ai_app(&state), "POST", "/api/query", Some(create)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let enrich = json!({ "query": "MATCH (p:Pump) RETURN p", "graph": "payer" });
+    let (st, body) = send_json(ai_app(&state), "POST", "/api/enrich", Some(enrich)).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["filled"], 1, "{body}");
+    assert_eq!(tm.ai_spend("payer").tokens_used, 500, "`payer` pays");
+
+    let pm = state.persistence.as_ref().unwrap();
+    assert_eq!(pm.recover("payer").expect("recover").0.len(), 0, "saved under the payer");
+    assert_eq!(pm.recover("default").expect("recover").0.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_made_up_or_foreign_tenant_is_refused_before_the_model_is_called() {
+    let (base_url, hits) = start_counting_ollama_stub();
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = persistent_state(dir.path(), &base_url);
+    let user = samyama::auth::Credential::parse(&format!("ana:{}:tenant=default", "0".repeat(64)))
+        .unwrap()
+        .unwrap();
+    let bound = ai_app(&state).layer(axum::Extension(samyama::http::server::Subject(user)));
+
+    for (uri, field) in [("/api/nlq", "question"), ("/api/enrich", "query")] {
+        let body = |graph: &str| Some(json!({ field: "MATCH (n) RETURN n", "graph": graph }));
+        let (st, reply) = send_json(ai_app(&state), "POST", uri, body("no-such")).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{uri}: {reply}");
+        let (st, reply) = send_json(bound.clone(), "POST", uri, body("payer")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {reply}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_translation_is_charged_for_every_call_it_made() {
+    let (base_url, hits) = start_counting_ollama_stub();
+    let dir = tempfile::tempdir().unwrap();
+    let (state, tm) = persistent_state(dir.path(), &base_url);
+    let ask = json!({ "question": "refuse me", "graph": "payer" });
+    let (st, reply) = send_json(ai_app(&state), "POST", "/api/nlq", Some(ask)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{reply}");
+    let calls = hits.load(Ordering::SeqCst) as u64;
+    assert!(calls > 1, "the pipeline retries: {calls}");
+    let spend = tm.ai_spend("payer");
+    assert_eq!((spend.calls, spend.tokens_used), (calls, calls * 500));
 }
