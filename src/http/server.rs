@@ -1045,6 +1045,9 @@ impl AppState {
                 Err(e) => {
                     tracing::warn!("failed to persist {} mutations: {e}", mutations.len());
                     crate::persistence::health::mark_degraded(e.to_string());
+                    // Under this same lock, so no retry can be answered with
+                    // the success this write is about to be refused (#2176).
+                    store.idempotency_mut().forget(&keys);
                     return Err((out, e));
                 }
             }

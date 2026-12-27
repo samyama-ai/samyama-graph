@@ -1002,16 +1002,7 @@ async fn run_query(
     (snapshot_version, snapshot_hash) = version;
     let full_props = props;
     if let (Ok(_), Some(e)) = (&result, persist_err) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": format!(
-                    "[Samyama.DatabaseError.Transaction.TransactionCommitFailed] \
-                     write could not be saved to disk and will not survive a restart: {e}"
-                )
-            })),
-        )
-            .into_response();
+        return not_saved(&e);
     }
 
     let mut response = render_query_result(
@@ -1731,6 +1722,20 @@ pub(crate) fn answer_seen(seen: crate::idempotency::Lookup) -> Option<axum::resp
     }
 }
 
+/// The reply to a write that is in memory and did not reach disk (#1655).
+fn not_saved(e: &crate::persistence::PersistenceError) -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": format!(
+                "[Samyama.DatabaseError.Transaction.TransactionCommitFailed] \
+                 write could not be saved to disk and will not survive a restart: {e}"
+            )
+        })),
+    )
+        .into_response()
+}
+
 /// An autocommit write sent with an `Idempotency-Key` (#2176).
 ///
 /// The key is looked up and recorded under the store's write lock, in the same
@@ -1781,7 +1786,7 @@ async fn keyed_write(
     let want_hash = payload.include_snapshot_hash;
     let asked = std::time::Instant::now();
     let outcome = state
-        .mutate(&payload.graph, |store| {
+        .try_mutate(&payload.graph, |store| {
             stats.lock_wait_ms = ms(asked.elapsed());
             let seen =
                 store
@@ -1822,8 +1827,10 @@ async fn keyed_write(
         })
         .await;
     match outcome {
-        Ok((status, body)) => json_bytes(status, body),
-        Err(reply) => *reply,
+        // Undone in the key's log too, so a retry is not told it succeeded.
+        Err((Ok((status, _)), e)) if status.is_success() => not_saved(&e),
+        Ok(Ok((status, body))) | Err((Ok((status, body)), _)) => json_bytes(status, body),
+        Ok(Err(reply)) | Err((Err(reply), _)) => *reply,
     }
 }
 
