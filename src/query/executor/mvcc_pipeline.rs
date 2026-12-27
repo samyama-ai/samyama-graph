@@ -195,12 +195,12 @@ pub fn execute_id_late_pipeline(
                         } else if !store.is_node_visible_at_version(nbr_id, snap) {
                             continue;
                         }
-                        for c in 0..batch.node_cols.len() {
-                            next_nodes[c].push(batch.node_cols[c][row]);
+                        for (next, col) in next_nodes.iter_mut().zip(&batch.node_cols) {
+                            next.push(col[row]);
                         }
                         next_nodes[new_ncol].push(nbr_id);
-                        for ec in 0..batch.edge_cols.len() {
-                            next_edges[ec].push(batch.edge_cols[ec][row]);
+                        for (next, col) in next_edges.iter_mut().zip(&batch.edge_cols) {
+                            next.push(col[row]);
                         }
                         next_edges[new_ecol].push(eid);
                     }
@@ -294,12 +294,12 @@ pub fn execute_id_late_pipeline(
                                     store.is_node_visible_at_version(cand, snap)
                                 };
                                 if ok {
-                                    for c in 0..batch.node_cols.len() {
-                                        next_nodes[c].push(batch.node_cols[c][row]);
+                                    for (next, col) in next_nodes.iter_mut().zip(&batch.node_cols) {
+                                        next.push(col[row]);
                                     }
                                     next_nodes[new_ncol].push(cand);
-                                    for ec in 0..batch.edge_cols.len() {
-                                        next_edges[ec].push(batch.edge_cols[ec][row]);
+                                    for (next, col) in next_edges.iter_mut().zip(&batch.edge_cols) {
+                                        next.push(col[row]);
                                     }
                                 }
                             }
