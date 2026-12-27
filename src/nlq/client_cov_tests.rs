@@ -795,7 +795,7 @@ async fn claude_code_subprocess_reports_stdout_and_exit_status_on_failure_and_ki
 // ------------------------------------------------------------ Anthropic Messages API (#2693)
 
 #[tokio::test]
-async fn anthropic_messages_builds_request_extracts_usage_and_supports_tool_schema() {
+async fn anthropic_messages_builds_request_extracts_usage_and_supports_output_schema() {
     let text_reply = serde_json::json!({
         "id": "msg_01",
         "type": "message",
@@ -813,12 +813,11 @@ async fn anthropic_messages_builds_request_extracts_usage_and_supports_tool_sche
         "id": "msg_02",
         "type": "message",
         "role": "assistant",
-        "content": [{
-            "type": "tool_use",
-            "id": "toolu_01",
-            "name": "cypher_answer",
-            "input": { "cypher": "MATCH (n) RETURN count(n)" }
-        }],
+        "stop_reason": "end_turn",
+        "content": [
+            { "type": "thinking", "thinking": "", "signature": "sig" },
+            { "type": "text", "text": "{\"cypher\":\"MATCH (n) RETURN count(n)\"}" }
+        ],
         "usage": { "input_tokens": 120, "output_tokens": 14 }
     })
     .to_string();
@@ -844,7 +843,7 @@ async fn anthropic_messages_builds_request_extracts_usage_and_supports_tool_sche
     assert_eq!(c1.usage.completion_tokens, Some(22));
     assert_eq!(c1.usage.total_tokens, Some(422));
 
-    // 2) Structured schema completion via forced tool_choice
+    // 2) Structured schema completion via output_config.format
     let c2 = client
         .complete_structured("count nodes", Some(&schema()))
         .await
@@ -871,12 +870,81 @@ async fn anthropic_messages_builds_request_extracts_usage_and_supports_tool_sche
     assert_eq!(b0["model"], "test-model");
     assert_eq!(b0["system"], "Graph specialist.");
     assert_eq!(b0["messages"][0]["role"], "user");
-    assert!(b0.get("tools").is_none());
+    assert!(b0.get("output_config").is_none());
 
     let b1 = reqs[1].json();
-    assert_eq!(b1["tools"][0]["name"], "cypher_answer");
-    assert_eq!(b1["tool_choice"]["type"], "tool");
-    assert_eq!(b1["tool_choice"]["name"], "cypher_answer");
+    let format = &b1["output_config"]["format"];
+    assert_eq!(format["type"], "json_schema");
+    assert_eq!(format["schema"]["additionalProperties"], false);
+    assert_eq!(format["schema"]["properties"]["cypher"]["type"], "string");
+
+    // Current Claude models answer any of these with a 400.
+    for body in [&b0, &b1] {
+        for field in ["temperature", "top_p", "top_k", "tools", "tool_choice"] {
+            assert!(body.get(field).is_none(), "`{field}` was sent: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_stop_reasons_without_an_answer_are_errors() {
+    for reason in ["refusal", "max_tokens", "schema_enforcement_failed"] {
+        let reply = serde_json::json!({
+            "content": [{ "type": "text", "text": "MATCH (n" }],
+            "stop_reason": reason,
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        let srv = MockHttp::serve(vec![(200, reply.to_string())]);
+        let client =
+            NLQClient::new(&cfg(LLMProvider::Anthropic, &srv.base_url, Some("k"), None)).unwrap();
+        let err = client.complete("q").await.unwrap_err();
+        assert!(
+            matches!(err, NLQError::ApiError(ref m) if m.contains(reason)),
+            "{reason}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_schema_closes_objects_and_drops_limits() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["rows"],
+        "properties": { "rows": {
+            "type": "array", "minItems": 1,
+            "items": { "type": "object", "properties": {
+                "minimum": { "type": "integer", "minimum": 0 }
+            } }
+        } }
+    });
+    assert_eq!(
+        provider_schema(&schema, &LLMProvider::Anthropic).unwrap(),
+        serde_json::json!({
+            "type": "object",
+            "required": ["rows"],
+            "additionalProperties": false,
+            "properties": { "rows": {
+                "type": "array",
+                "items": { "type": "object", "additionalProperties": false, "properties": {
+                    "minimum": { "type": "integer" }
+                } }
+            } }
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_gemini_network_error_does_not_carry_the_api_key() {
+    let client = NLQClient::new(&cfg(
+        LLMProvider::Gemini,
+        &dead_base_url(),
+        Some("gemini-key-placeholder"),
+        None,
+    ))
+    .unwrap();
+    let err = client.complete("q").await.unwrap_err();
+    assert!(matches!(err, NLQError::NetworkError(_)), "{err:?}");
+    assert!(!err.to_string().contains("gemini-key-placeholder"), "{err}");
 }
 
 #[tokio::test]

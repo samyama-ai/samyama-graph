@@ -70,7 +70,7 @@ returns `decoding`, which says how the model produced its answer:
 
 | `decoding` | What happened |
 |---|---|
-| `json_schema` | The provider was sent a JSON Schema and the model answered in it: constrained while it wrote. `openai`, `anthropic` (via forced `tool_choice` `input_schema`), `ollama` and `gemini` are asked this way. |
+| `json_schema` | The provider was sent a JSON Schema and the model answered in it: constrained while it wrote. `openai`, `anthropic` (via `output_config.format`), `ollama` and `gemini` are asked this way. |
 | `schema_ignored` | A schema was sent, but the endpoint answered with text anyway (LocalAI, llama.cpp and gateways that strip the field do this). The text was read as Cypher. |
 | `unconstrained` | The provider takes no schema (`claudecode`, `mock`), so it was asked for text. |
 | `cached` | No model was called; the answer came from the translation cache. |

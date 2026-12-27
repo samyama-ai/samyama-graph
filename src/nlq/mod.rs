@@ -438,7 +438,7 @@ pub fn api_key_var(provider: &LLMProvider) -> Option<&'static str> {
 }
 
 /// The NLQ configuration the process environment describes: `NLQ_PROVIDER`
-/// (no default), `NLQ_MODEL` (default `gpt-4o`), the provider's own key
+/// (no default), `NLQ_MODEL` (default `gpt-4o`, or `claude-opus-5-6` for Anthropic), the provider's own key
 /// variable (see [`api_key_var`]) and optional `NLQ_API_BASE_URL`.
 ///
 /// One reader for `POST /api/nlq`, `GRAPH.NLQ` and the enrichment worker, so
@@ -469,10 +469,15 @@ pub fn config_from(get: impl Fn(&str) -> Option<String>) -> Result<NLQConfig, St
             }
         },
     };
+    // A default must be a model the provider serves.
+    let default_model = match provider {
+        LLMProvider::Anthropic => "claude-opus-5-6",
+        _ => "gpt-4o",
+    };
     Ok(NLQConfig {
         enabled: true,
         provider,
-        model: get("NLQ_MODEL").unwrap_or_else(|| "gpt-4o".to_string()),
+        model: get("NLQ_MODEL").unwrap_or_else(|| default_model.to_string()),
         api_key,
         api_base_url: get("NLQ_API_BASE_URL"),
         system_prompt: None,

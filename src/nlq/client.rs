@@ -62,13 +62,14 @@ pub struct Completion {
 /// A JSON Schema an answer must satisfy, for schema-constrained decoding
 /// (`EVAL-09`, #1743; the runner that uses it is #2130).
 ///
-/// The same schema is spelled three ways by the three HTTP providers, and
+/// The same schema is spelled differently by each HTTP provider, and
 /// **they do not accept the same dialect**:
 ///
 /// | provider | field | dialect |
 /// |---|---|---|
 /// | OpenAI / vLLM | `response_format.json_schema` | JSON Schema, and `strict` requires `additionalProperties: false` with every property listed in `required` |
 /// | Ollama | `format` | JSON Schema |
+/// | Anthropic | `output_config.format` | JSON Schema, with `additionalProperties: false` on every object and no size or range limits |
 /// | Gemini | `generationConfig.responseSchema` | an OpenAPI 3.0 subset, which rejects `additionalProperties` among others |
 ///
 /// Callers provide the common supported subset. The client closes objects
@@ -106,16 +107,51 @@ pub fn supports_response_schema(provider: &LLMProvider) -> bool {
 /// Convert the common signature schema subset to the dialect a provider
 /// accepts. OpenAI strict mode requires closed objects and every property to
 /// be required; Gemini uses uppercase OpenAPI types and rejects
-/// `additionalProperties`; Ollama and Anthropic tool `input_schema` accept
-/// JSON Schema objects directly.
+/// `additionalProperties`; Anthropic requires closed objects and rejects size
+/// and range limits; Ollama accepts JSON Schema objects directly.
 fn provider_schema(schema: &Value, provider: &LLMProvider) -> NLQResult<Value> {
     match provider {
         LLMProvider::OpenAI => normalize_openai_schema(schema, "$"),
         LLMProvider::Gemini => normalize_gemini_schema(schema, "$"),
-        LLMProvider::Ollama | LLMProvider::Anthropic => Ok(schema.clone()),
+        LLMProvider::Anthropic => Ok(normalize_anthropic_schema(schema)),
+        LLMProvider::Ollama => Ok(schema.clone()),
         _ => Ok(schema.clone()),
     }
     .map_err(|message| NLQError::ConfigError(format!("unsupported response schema: {message}")))
+}
+
+/// Close every object and drop the limits Anthropic refuses. Dropping them
+/// loses no check: `SignatureRunner` validates the answer against the caller's
+/// own schema.
+fn normalize_anthropic_schema(schema: &Value) -> Value {
+    let Some(source) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut result = Map::new();
+    for (key, value) in source {
+        match key.as_str() {
+            "minimum" | "maximum" | "minLength" | "maxLength" | "minItems" | "maxItems" => {}
+            "properties" => {
+                let properties = value.as_object().map(|properties| {
+                    properties
+                        .iter()
+                        .map(|(name, property)| (name.clone(), normalize_anthropic_schema(property)))
+                        .collect()
+                });
+                result.insert(key.clone(), properties.map_or_else(|| value.clone(), Value::Object));
+            }
+            "items" => {
+                result.insert(key.clone(), normalize_anthropic_schema(value));
+            }
+            _ => {
+                result.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if source.get("type").and_then(Value::as_str) == Some("object") {
+        result.insert("additionalProperties".into(), Value::Bool(false));
+    }
+    Value::Object(result)
 }
 
 fn normalize_openai_schema(schema: &Value, path: &str) -> Result<Value, String> {
@@ -676,6 +712,10 @@ impl NLQClient {
         prompt: &str,
         schema: Option<&ResponseSchema>,
     ) -> NLQResult<(String, TokenUsage)> {
+        /// Room for the answer and for the thinking current models do first,
+        /// which counts against the same limit.
+        const MAX_TOKENS: u32 = 16_000;
+
         #[derive(Serialize)]
         struct Message<'a> {
             role: &'static str,
@@ -683,30 +723,28 @@ impl NLQClient {
         }
 
         #[derive(Serialize)]
-        struct Tool<'a> {
-            name: &'a str,
-            description: &'static str,
-            input_schema: &'a serde_json::Value,
+        struct OutputFormat<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            schema: &'a serde_json::Value,
         }
 
         #[derive(Serialize)]
-        struct ToolChoice<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
-            name: &'a str,
+        struct OutputConfig<'a> {
+            format: OutputFormat<'a>,
         }
 
+        // No `temperature` and no forced `tool_choice`: current Claude models
+        // answer either with a 400. `output_config.format` is the field that
+        // holds the answer to a schema on every supported model.
         #[derive(Serialize)]
         struct Request<'a> {
             model: &'a str,
             max_tokens: u32,
-            temperature: f32,
             system: String,
             messages: Vec<Message<'a>>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            tools: Option<Vec<Tool<'a>>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tool_choice: Option<ToolChoice<'a>>,
+            output_config: Option<OutputConfig<'a>>,
         }
 
         #[derive(Deserialize)]
@@ -715,6 +753,8 @@ impl NLQClient {
             content: Vec<ContentBlock>,
             #[serde(default)]
             usage: Option<Usage>,
+            #[serde(default)]
+            stop_reason: Option<String>,
         }
 
         #[derive(Deserialize)]
@@ -722,8 +762,6 @@ impl NLQClient {
         enum ContentBlock {
             #[serde(rename = "text")]
             Text { text: String },
-            #[serde(rename = "tool_use")]
-            ToolUse { input: serde_json::Value },
             #[serde(other)]
             Other,
         }
@@ -757,23 +795,17 @@ impl NLQClient {
             .header("anthropic-version", "2023-06-01")
             .json(&Request {
                 model: &self.config.model,
-                max_tokens: 2048,
-                temperature: 0.0,
+                max_tokens: MAX_TOKENS,
                 system: system_prompt,
                 messages: vec![Message {
                     role: "user",
                     content: prompt,
                 }],
-                tools: schema.map(|s| {
-                    vec![Tool {
-                        name: &s.name,
-                        description: "Return structured output matching the required JSON schema.",
-                        input_schema: &s.schema,
-                    }]
-                }),
-                tool_choice: schema.map(|s| ToolChoice {
-                    kind: "tool",
-                    name: &s.name,
+                output_config: schema.map(|s| OutputConfig {
+                    format: OutputFormat {
+                        kind: "json_schema",
+                        schema: &s.schema,
+                    },
                 }),
             })
             .send()
@@ -805,15 +837,15 @@ impl NLQClient {
             TokenUsage::from_counts(prompt, u.output_tokens, None)
         });
 
-        // Prefer structured `tool_use.input` when schema-constrained tool use was returned;
-        // otherwise concatenate text blocks.
-        for block in &result.content {
-            if let ContentBlock::ToolUse { input } = block {
-                let encoded = serde_json::to_string(input)
-                    .map_err(|e| NLQError::SerializationError(e.to_string()))?;
-                return Ok((encoded, usage));
-            }
+        // These arrive as HTTP 200 with a partial or empty answer.
+        if let Some(reason @ ("refusal" | "max_tokens" | "schema_enforcement_failed")) =
+            result.stop_reason.as_deref()
+        {
+            return Err(NLQError::ApiError(format!(
+                "Anthropic stopped without a usable answer (stop_reason: {reason})"
+            )));
         }
+
         let mut texts = Vec::new();
         for block in result.content {
             if let ContentBlock::Text { text } = block {
@@ -937,7 +969,8 @@ impl NLQClient {
             })
             .send()
             .await
-            .map_err(|e| NLQError::NetworkError(e.to_string()))?;
+            // The key is in the URL, and a reqwest error prints its URL.
+            .map_err(|e| NLQError::NetworkError(e.without_url().to_string()))?;
 
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
