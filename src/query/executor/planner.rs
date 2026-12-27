@@ -251,7 +251,6 @@ fn plan_return_projection(
 /// Offered as "did you mean" for an unknown procedure (DX-06);
 /// `every_listed_procedure_plans` keeps the list honest.
 pub const KNOWN_DB_PROCEDURES: &[&str] = &[
-    "db.backup",
     "db.checkIntegrity",
     "db.hybrid.search",
     "db.index.fulltext.queryNodes",
@@ -260,7 +259,6 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.labels",
     "db.propertyKeys",
     "db.relationshipTypes",
-    "db.restoreToPointInTime",
     "db.retention.drop",
     "db.retention.list",
     "db.retention.set",
@@ -276,6 +274,8 @@ pub const KNOWN_OTHER_PROCEDURES: &[&str] =
         "ai.rag.retrieve",
         "ai.rag.withheld",
         "ai.rag.verify_or_refuse",
+        "db.backup",
+        "db.restoreToPointInTime",
         "eval.checkConsistency",
         "eval.verifyClaim",
         "snapshot.incremental",

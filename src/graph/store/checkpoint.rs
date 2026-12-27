@@ -957,6 +957,12 @@ impl GraphStore {
         self.enable_pitr(retention_ms);
     }
 
+    fn pin_current_version_no_advance(&mut self) -> u64 {
+        let v = self.current_version;
+        *self.checkpoints.pins.entry(v).or_insert(0) += 1;
+        v
+    }
+
     /// Enable the PITR timeline with `retention_ms` milliseconds of retained history.
     pub fn enable_pitr(&mut self, retention_ms: i64) {
         let retention_ms = retention_ms.max(1_000);
@@ -965,13 +971,7 @@ impl GraphStore {
             return;
         }
         let boot_was_empty = self.node_count() == 0 && self.edge_count() == 0;
-        let base_v = if self.session_txn.is_none() {
-            self.checkpoint().unwrap_or(self.current_version)
-        } else {
-            let v = self.current_version;
-            *self.checkpoints.pins.entry(v).or_insert(0) += 1;
-            v
-        };
+        let base_v = self.pin_current_version_no_advance();
         let now = now_epoch_ms();
         let mut points = std::collections::VecDeque::with_capacity(64);
         points.push_back((now, base_v));
@@ -1036,9 +1036,7 @@ impl GraphStore {
                 return;
             }
         }
-        let Ok(v) = self.checkpoint() else {
-            return;
-        };
+        let v = self.pin_current_version_no_advance();
         let mut to_release = Vec::new();
         if let Some(pitr) = self.pitr.as_mut() {
             let monotonic_ts = pitr

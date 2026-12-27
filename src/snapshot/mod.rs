@@ -1508,6 +1508,10 @@ fn import_with_undo(
     // truncated snapshot returned "unexpected end of file" *and* several million nodes,
     // so the caller saw an error and a partially-populated graph, with no way to tell how
     // much of it had landed (#199). Track what this import creates and undo it on failure.
+    let bumped_for_pitr = store.pitr_enabled() && store.session_transaction_version().is_none();
+    if bumped_for_pitr {
+        store.current_version += 1;
+    }
     let mut created_nodes: Vec<crate::graph::NodeId> = Vec::new();
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
@@ -1531,6 +1535,9 @@ fn import_with_undo(
             // Reverse order so edges go with their endpoints.
             for id in created_nodes.iter().rev() {
                 let _ = store.delete_node("default", *id);
+            }
+            if bumped_for_pitr {
+                store.current_version = store.current_version.saturating_sub(1);
             }
             Err(e)
         }

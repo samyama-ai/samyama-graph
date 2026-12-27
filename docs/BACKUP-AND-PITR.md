@@ -64,6 +64,8 @@ curl http://127.0.0.1:8080/api/pitr
 - **Cypher:**
   ```cypher
   CALL db.restoreToPointInTime('2026-01-02T15:04:05Z')
+  ```
+  ```cypher
   RESTORE DATABASE TO TIMESTAMP '2026-01-02T15:04:05Z'
   ```
 - **Offline CLI:**
