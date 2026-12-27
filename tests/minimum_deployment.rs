@@ -187,7 +187,15 @@ fn a_graph_is_served_from_its_data_folder() {
     }
     let json = serde_json::to_string(&report).unwrap();
     let back: Report = serde_json::from_str(&json).unwrap();
-    assert_eq!((back.knows, &back.served), (workload.knows, &report.served), "`pick` reads what `measure` wrote");
+    // JSON may give a float back one last binary digit away, so times are
+    // compared as printed to a nanosecond.
+    let to_the_nanosecond = |served: &Served| {
+        let ms = |l: &Latency| [l.p50_ms, l.p95_ms, l.p99_ms].map(|ms| format!("{ms:.6}"));
+        Kind::ALL.map(|k| (served.by_kind[&k].answered, ms(&served.by_kind[&k])))
+    };
+    let reread = back.served.as_ref().unwrap();
+    assert_eq!((back.knows, reread.failed), (workload.knows, 0), "`pick` reads what `measure` wrote");
+    assert_eq!(to_the_nanosecond(reread), to_the_nanosecond(served), "`pick` reads what `measure` wrote");
 
     // Questions about another graph are an error, not a slow host.
     let mut other = workload.clone();
