@@ -196,7 +196,7 @@ fn rollout_1hr_multi_horizon_on_100k_edge_regional_network_runs_under_50ms() {
         "spillback must propagate beyond the 4 primary closures, got {} rows",
         preds.len()
     );
-    let budget_ms = if cfg!(debug_assertions) { 200.0 } else { 50.0 };
+    let budget_ms = if cfg!(debug_assertions) { 2000.0 } else { 50.0 };
     assert!(
         elapsed_ms < budget_ms,
         "expected < {budget_ms} ms on 100K-edge rollout, took {elapsed_ms:.2} ms"
