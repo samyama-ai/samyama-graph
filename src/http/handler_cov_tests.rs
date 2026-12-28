@@ -503,6 +503,34 @@ async fn a_credential_bound_to_another_tenant_cannot_query() {
         .contains("bound to tenant 'acme'"));
 }
 
+/// NLQ runs no query, but it reads the graph's schema and sends it to the
+/// model, so another tenant's credential is refused before that (#2209).
+/// No NLQ provider is configured here: the refusal must come first, or the
+/// reply would be the missing-provider 400 instead.
+#[tokio::test]
+async fn a_credential_bound_to_another_tenant_cannot_ask_nlq() {
+    let app = routes_as(state(), &format!("b:{D}:tenant=acme"));
+    let r = post_json(app, "/api/nlq", json!({ "question": "what is here?" })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+    assert!(r.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("bound to tenant 'acme'"));
+}
+
+/// Enrichment writes the default graph, so a writer bound to another tenant
+/// is refused before the statement runs (#2209).
+#[tokio::test]
+async fn a_credential_bound_to_another_tenant_cannot_enrich() {
+    let app = routes_as(state(), &format!("b:{D}:tenant=acme:roles=write"));
+    let r = post_json(app, "/api/enrich", json!({ "query": "MATCH (n) RETURN n" })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+    assert!(r.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("bound to tenant 'acme'"));
+}
+
 #[tokio::test]
 async fn a_parameter_the_query_never_uses_is_a_400() {
     let r = post_json(

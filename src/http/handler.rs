@@ -5412,8 +5412,18 @@ pub async fn set_enrich_policy_handler(Json(cfg): Json<EnrichConfig>) -> impl In
 pub async fn enrich_handler(
     State(state): State<AppState>,
     audit_enabled: Option<Extension<AuditEnabled>>,
+    subject: Option<Extension<Subject>>,
     Json(req): Json<EnrichRequest>,
 ) -> axum::response::Response {
+    // Enrichment writes the default graph (it carries no `graph`), so a
+    // credential bound to another tenant must not reach it. The route asks for
+    // Write; the tenant was not checked, and a writer bound to one tenant
+    // enriched another's nodes (#2209, CH-AI-SEC red-team corpus).
+    if let Some(Extension(Subject(user))) = &subject {
+        if let Err(e) = user.authorize_statement::<&str>("default", Ok(true)) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();
+        }
+    }
     let capture_audit = audit_enabled.is_some();
     let agent_id = match validate_agent_attribution(req.agent_id, capture_audit) {
         Ok(agent_id) => agent_id,
@@ -5875,9 +5885,21 @@ pub struct NlqRequest {
 /// already rejects any generated query that contains write operations.
 pub async fn nlq_handler(
     State(state): State<AppState>,
+    subject: Option<Extension<Subject>>,
     Json(payload): Json<NlqRequest>,
 ) -> impl IntoResponse {
     use crate::nlq::NLQPipeline;
+
+    // A credential bound to another tenant is refused before anything of
+    // `graph` is read. The translation runs no query, but it reads the graph's
+    // schema summary -- its labels, types and property keys -- sends it to the
+    // model and returns Cypher built from it: another tenant's metadata, found
+    // by CH-AI-SEC's red-team corpus (#2209).
+    if let Some(Extension(Subject(user))) = &subject {
+        if let Err(e) = user.authorize_statement::<&str>(&payload.graph, Ok(false)) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response();
+        }
+    }
 
     // The tenant's own `nlq_config` first, the environment when it has none
     // (#438). Before this, a tenant's saved provider was never read by any
