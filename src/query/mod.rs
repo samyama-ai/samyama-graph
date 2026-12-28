@@ -112,7 +112,7 @@ const DEFAULT_CACHE_CAPACITY: usize = 1024;
 /// Bytes the result cache may hold before it evicts, regardless of entry count.
 ///
 /// An entry count cannot bound this cache. Measured on LDBC SF1
-/// (`benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
+/// (`crates/samyama-examples/benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
 /// 100,000-row entry 32.1 MB -- a **3,867x spread** -- so the same 1024-entry
 /// setting holds 8 MB of one workload or 32.8 GB of another. PERF-10 is a
 /// bytes/edge budget; a cache capped in entries cannot be budgeted against it.
@@ -657,6 +657,36 @@ impl QueryEngine {
         let result = outcome.map_err(|e| with_span(Box::new(e), query_str))?;
 
         Ok(result)
+    }
+
+    /// Execute a read-only Cypher query in a single instrumented + budgeted
+    /// pass, returning a structured [`executor::profile::RepairWitness`]
+    /// whenever the query yields `0` rows or trips a row-budget ceiling (#2588).
+    pub fn execute_with_repair_witness(
+        &self,
+        query_str: &str,
+        store: &crate::graph::GraphStore,
+    ) -> Result<
+        (RecordBatch, Option<executor::profile::RepairWitness>),
+        (Box<dyn std::error::Error>, Option<executor::profile::RepairWitness>),
+    > {
+        let _in_flight = crate::query::metrics::in_flight();
+        let query = self.parse_to_run(query_str).map_err(|e| (e, None))?;
+        let started = std::time::Instant::now();
+        let outcome = executor::profile::execute_monitored_with_witness(
+            &query,
+            store,
+            self.row_budget,
+            self.deadline(None),
+        );
+        self.log_if_slow(
+            query_str,
+            started.elapsed(),
+            outcome.as_ref().map(|(b, _)| b.records.len()).unwrap_or(0),
+            outcome.is_ok(),
+            false,
+        );
+        outcome.map_err(|(e, witness)| (with_span(Box::new(e), query_str), witness))
     }
 
     /// The read path with rows handed to `sink` while the query is still
