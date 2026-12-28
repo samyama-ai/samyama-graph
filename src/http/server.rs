@@ -21,8 +21,8 @@ use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, memory_estimate_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
-    set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
-    nlq_handler, algorithm_catalog_handler,
+    set_enrich_policy_handler, tenant_enrich_handler, verify_handler, retract_handler,
+    tenant_nlq_handler, algorithm_catalog_handler,
 };
 use super::vector::{list_indexes_handler, create_index_handler, search_handler};
 use super::structure::{
@@ -900,6 +900,8 @@ async fn refuse_writes(
 }
 
 fn cors_layer(origins: &[String]) -> CorsLayer {
+    use axum::http::{header, HeaderName};
+
     if origins.is_empty() {
         return CorsLayer::new();
     }
@@ -913,17 +915,33 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
             }
         })
         .collect();
+    // WHATWG Fetch §3.2.2 excludes `Authorization` from a wildcard (`*`)
+    // `Access-Control-Allow-Headers` response, causing spec-strict browsers
+    // (Firefox, Safari) to reject authenticated preflights (#2610). List
+    // permitted request headers explicitly instead.
+    let allowed_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+        HeaderName::from_static(crate::idempotency::HEADER),
+        HeaderName::from_static("traceparent"),
+        HeaderName::from_static("tracestate"),
+        HeaderName::from_static("mcp-session-id"),
+        HeaderName::from_static("last-event-id"),
+    ];
     CorsLayer::new()
         .allow_origin(parsed)
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(allowed_headers)
         // A browser hides response headers from script unless they are
         // exposed; the request id is for the caller to read (#2076).
         // ...and an MCP client in a browser must read the session id
         // `initialize` answers with, to send it back (#2215).
         .expose_headers([
-            axum::http::HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
-            axum::http::HeaderName::from_static(super::mcp::SESSION_HEADER),
+            HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+            HeaderName::from_static(crate::idempotency::REPLAYED_HEADER),
+            HeaderName::from_static(super::mcp::SESSION_HEADER),
         ])
 }
 
@@ -1399,14 +1417,14 @@ impl HttpServer {
                 post(import_parquet_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
             )
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
-            .route("/api/enrich", post(enrich_handler))
+            .route("/api/enrich", post(tenant_enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
             .route("/api/agent/schema/proposals/:id/apply", post(super::handler::apply_agent_schema_proposal_handler))
-            .route("/api/nlq", post(nlq_handler))
+            .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
             .route("/api/changes", get(changes_handler))
@@ -1427,6 +1445,7 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            .route("/api/planner/diagram", post(super::plan_diagram::plan_diagram_handler))
             // MCP over Streamable HTTP (#2215): read-only tools, so the
             // default Read role.
             .route("/mcp", {

@@ -140,6 +140,12 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("DELETE", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("GET", "/api/algorithms/catalog") => vec![bare("catalog", "/api/algorithms/catalog")],
+        ("POST", "/api/planner/diagram") => vec![
+            json("default json diagram", "/api/planner/diagram", r#"{"grid_size": 8}"#),
+            json("svg diagram", "/api/planner/diagram", r#"{"grid_size": 8, "format": "svg"}"#),
+            json("invalid grid size", "/api/planner/diagram", r#"{"grid_size": 1}"#),
+            json("broken JSON", "/api/planner/diagram", BROKEN),
+        ],
         ("POST", "/api/import/csv") => vec![
             raw("not multipart", "/api/import/csv", "application/json", "{}"),
             raw(
