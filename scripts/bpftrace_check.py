@@ -175,7 +175,14 @@ def main() -> int:
             problems.append("tail-latency: bpftrace reported an error")
 
         # 3. Page faults of a large write, against its spans.
-        t = Trace(BT / "samyama-mmap-faults.bt", server.pid, "500")
+        # The threshold is 1, not a round number: the assertion below is that a
+        # fault line exists for *both* spans, and the query span of this write
+        # takes far fewer faults than the persist span does. At 500 the persist
+        # span reported (minor=17102) and the query span did not, which failed
+        # the check for a reason that is the threshold's and not the engine's
+        # (#2643). `0` would not work -- `samyama-mmap-faults.bt` reads
+        # `@min = $1 > 0 ? $1 : 1000`, so zero selects the 1000 default.
+        t = Trace(BT / "samyama-mmap-faults.bt", server.pid, "1")
         query(http, "UNWIND range(1, 100000) AS i CREATE (:F {i: i, s: toString(i)})")
         out = t.stop()
         print(out[:3000])

@@ -131,6 +131,7 @@ fn every_cargo_manifest_carries_the_version_of_record() {
         "crates/samyama-convert/Cargo.toml",
         "crates/samyama-optimization/Cargo.toml",
         "crates/samyama-graph-algorithms/Cargo.toml",
+        "crates/samyama-examples/Cargo.toml",
         "sdk/python/Cargo.toml",
     ] {
         let found = cargo_package_version(rel)
