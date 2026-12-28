@@ -6857,7 +6857,7 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
         }
         // The path with positions (x, x^2, x) under a 3D structure, so
         // every node can be routed and 0 - 2 is a close, unjoined pair.
-        "structural.astar" | "structural.stress" | "structural.spatiallouvain" => {
+        "structural.astar" | "structural.stress" | "structural.spatiallouvain" | "structural.motif" => {
             use crate::index::structure::{ManifoldSpec, StructuralConvention};
             path.structure_registry.upsert(StructuralConvention {
                 name: "pos".to_string(),
@@ -6876,6 +6876,17 @@ fn catalogue_call(canonical: &str) -> (GraphStore, Vec<Expression>) {
             });
             if canonical == "structural.astar" {
                 vec![node(0), node(3)]
+            } else if canonical == "structural.motif" {
+                let pair = PropertyValue::Array(vec![
+                    PropertyValue::Integer(0),
+                    PropertyValue::Integer(1),
+                    PropertyValue::Float(0.0),
+                    PropertyValue::Float(10.0),
+                ]);
+                vec![lmap(&[
+                    ("nodes", PropertyValue::Array(vec![pstr("V"), pstr("V")])),
+                    ("distances", PropertyValue::Array(vec![pair])),
+                ])]
             } else {
                 vec![]
             }
