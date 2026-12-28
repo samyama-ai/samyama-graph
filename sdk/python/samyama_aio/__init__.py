@@ -156,11 +156,18 @@ class AsyncSamyamaClient:
 
     # ── queries ─────────────────────────────────────────────────────────────
 
-    async def query(self, cypher: str, graph: str = "default") -> Any:
-        return await _cancellable(self._client.query, cypher, graph)
+    async def query(
+        self, cypher: str, graph: str = "default", params: Optional[Dict[str, Any]] = None
+    ) -> Any:
+        """``params`` are bound as ``$name``; see ``SamyamaClient.query``."""
+        return await _cancellable(self._client.query, cypher, graph, params=params)
 
-    async def query_readonly(self, cypher: str, graph: str = "default") -> Any:
-        return await _cancellable(self._client.query_readonly, cypher, graph)
+    async def query_readonly(
+        self, cypher: str, graph: str = "default", params: Optional[Dict[str, Any]] = None
+    ) -> Any:
+        """A read-only query; ``params`` are bound as ``$name``. See
+        ``SamyamaClient.query_readonly``."""
+        return await _cancellable(self._client.query_readonly, cypher, graph, params=params)
 
     async def query_arrow(self, cypher: str, graph: str = "default") -> Any:
         """A read query's result as a ``pyarrow.Table`` (#2267); see
