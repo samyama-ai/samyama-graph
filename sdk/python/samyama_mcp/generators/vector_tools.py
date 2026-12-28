@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 
 from samyama_mcp.escape import validate_identifier
-from samyama_mcp.generators.base import ToolGenerator, to_dicts
+from samyama_mcp.generators.base import ToolGenerator, register_tool, to_dicts
 
 #: Provenance keys ``ai.rag.retrieve`` reports, and the names the envelope
 #: gives them (the reserved ``__`` prefix dropped).
@@ -72,7 +72,7 @@ class VectorToolGenerator(ToolGenerator):
                 fn = make(vi.label, vi.property)
                 if fn is None:
                     continue
-                mcp.tool()(fn)
+                register_tool(mcp, fn)
                 names.append(fn.__name__)
         return names
 
