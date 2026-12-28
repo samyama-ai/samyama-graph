@@ -25,6 +25,7 @@ pub mod buffer;
 pub mod cdlp;
 pub mod context;
 pub mod error;
+pub mod fault;
 pub mod lcc;
 pub mod pagerank;
 pub mod pca;
