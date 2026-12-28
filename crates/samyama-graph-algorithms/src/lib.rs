@@ -27,6 +27,7 @@ pub mod topology;
 pub mod cdlp;
 pub mod lcc;
 pub mod pca;
+pub mod gsp;
 pub mod centrality;
 pub mod centrality_extra;
 pub mod link_prediction;
