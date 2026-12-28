@@ -244,6 +244,32 @@ impl QueryPlanner {
             return Ok(Box::new(crate::query::executor::shacl_call::ShaclValidateOperator::new(shapes, base, &yields)?));
         }
 
+        if call_clause.procedure_name.eq_ignore_ascii_case("sgi.rollup4d")
+            || call_clause
+                .procedure_name
+                .eq_ignore_ascii_case("db.index.structure.rollup4d")
+        {
+            return Ok(Box::new(
+                crate::query::executor::structure_ops::SgiRollup4dCallOperator::from_call(
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
+        if call_clause.procedure_name.eq_ignore_ascii_case("sgi.encounters")
+            || call_clause
+                .procedure_name
+                .eq_ignore_ascii_case("db.index.structure.encounters")
+        {
+            return Ok(Box::new(
+                crate::query::executor::structure_ops::SgiEncountersCallOperator::from_call(
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
         if call_clause.procedure_name.eq_ignore_ascii_case("db.index.point.nearest") {
             // (label, property, point, k) YIELD node, distance (#1618).
             let args = &call_clause.arguments;
