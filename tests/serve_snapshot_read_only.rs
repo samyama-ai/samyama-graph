@@ -47,6 +47,9 @@ const READ_POSTS: &[&str] = &[
     "POST /api/queries/{id}/run",
     // MCP's tools are read-only (#2215); listed ahead of that route landing.
     "POST /mcp",
+    // Ends the caller's own MCP session, which is held in memory; the graph is
+    // not touched.
+    "DELETE /mcp",
 ];
 
 fn people() -> GraphStore {
