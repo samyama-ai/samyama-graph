@@ -902,12 +902,13 @@ mod tests {
             let c = check_nlq_endpoint(nlq_env(p, None), t);
             assert_eq!(c.verdict, Verdict::Skipped, "{p}: {}", c.detail);
         }
-        // Azure and Anthropic are refused as not implemented, which `nlq
-        // config` reports; there is no endpoint to try.
-        for p in ["azure", "anthropic"] {
+        // Azure is refused as not implemented, which `nlq config` reports;
+        // there is no endpoint to try.
+        for p in ["azure"] {
             assert!(samyama::nlq::config_from(nlq_env(p, None)).is_err(), "{p}");
             assert_eq!(check_nlq_endpoint(nlq_env(p, None), t).verdict, Verdict::Skipped, "{p}");
         }
+        assert!(samyama::nlq::config_from(nlq_env("anthropic", None)).is_ok());
     }
 
     #[test]

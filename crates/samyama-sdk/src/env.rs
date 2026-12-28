@@ -191,6 +191,22 @@ pub struct Score {
     pub postconditions: Vec<PostconditionResult>,
 }
 
+impl Score {
+    /// This score as the outcome of one agent run, for the teleprompter
+    /// (#2131): the run's telemetry, found by `question_id` and `trace_id`
+    /// (`PlanExecutor::execute_traced`), gets this reward on the calls the
+    /// answer used. Write it with `PlanExecutor::record_outcome` or
+    /// `CALL agent.optimizer.record_outcome`.
+    pub fn outcome(
+        &self,
+        question_id: impl Into<String>,
+        trace_id: impl Into<String>,
+        used_slots: Option<Vec<usize>>,
+    ) -> samyama::agent::optimizer::Outcome {
+        samyama::agent::optimizer::Outcome::verified(question_id, trace_id, self.reward, used_slots)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct AnswerScore {
     pub precision: f64,
