@@ -159,7 +159,8 @@ fn cmd_mcp(argv: &[String]) -> i32 {
     /// stdin or stdout failed while serving.
     const EX_IOERR: i32 = 74;
     const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
-        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N]";
+        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N] \
+        [--injection-guard off|flag|wrap|wrap-all]";
     // The process is the caller's own, so its slow-query log is too.
     let mut config = samyama::mcp::McpConfig { diagnostics: true, ..samyama::mcp::McpConfig::default() };
     let mut snapshot: Option<String> = None;
@@ -200,6 +201,12 @@ fn cmd_mcp(argv: &[String]) -> i32 {
                 value(a).and_then(|v| number(a, v)).map(|n| config.inline_budget_bytes = n)
             }
             "--max-row-bytes" => value(a).and_then(|v| number(a, v)).map(|n| config.max_row_bytes = n),
+            "--injection-guard" => value(a).and_then(|v| {
+                samyama::mcp::guard::GuardMode::parse(&v).map(|m| config.injection_guard = m).map_err(|e| {
+                    eprintln!("{e}\n{USAGE}");
+                    EX_USAGE
+                })
+            }),
             "--timeout-ms" => value(a)
                 .and_then(|v| number(a, v))
                 .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),
