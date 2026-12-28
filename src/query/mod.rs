@@ -112,7 +112,7 @@ const DEFAULT_CACHE_CAPACITY: usize = 1024;
 /// Bytes the result cache may hold before it evicts, regardless of entry count.
 ///
 /// An entry count cannot bound this cache. Measured on LDBC SF1
-/// (`benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
+/// (`crates/samyama-examples/benches/result_cache_gain.rs`), a 256-row entry costs 8.3 KB and a
 /// 100,000-row entry 32.1 MB -- a **3,867x spread** -- so the same 1024-entry
 /// setting holds 8 MB of one workload or 32.8 GB of another. PERF-10 is a
 /// bytes/edge budget; a cache capped in entries cannot be budgeted against it.
@@ -245,6 +245,9 @@ struct ResultKey {
     /// `GraphStore::features`' generation: a `feature.get` answered before
     /// the latest materialization is not served after it (ML-07).
     features: u64,
+    /// The user-function registry's generation (LANG-10, #1674): an answer
+    /// computed before a function was replaced or removed is not served after.
+    udf: u64,
     /// The GraphRAG retrieval rules the answer was computed under (#2233), so
     /// one principal's retrieval is never served to another with fewer rules.
     rag_policy: Option<String>,
@@ -590,7 +593,9 @@ impl QueryEngine {
         dialect: crate::query::ast::Dialect,
         subgraph: Option<&executor::operator::SubgraphScopeRef>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, false);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, false)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let parse_started = std::time::Instant::now();
         let mut query = self.parse_to_run(query_str)?;
@@ -654,6 +659,36 @@ impl QueryEngine {
         Ok(result)
     }
 
+    /// Execute a read-only Cypher query in a single instrumented + budgeted
+    /// pass, returning a structured [`executor::profile::RepairWitness`]
+    /// whenever the query yields `0` rows or trips a row-budget ceiling (#2588).
+    pub fn execute_with_repair_witness(
+        &self,
+        query_str: &str,
+        store: &crate::graph::GraphStore,
+    ) -> Result<
+        (RecordBatch, Option<executor::profile::RepairWitness>),
+        (Box<dyn std::error::Error>, Option<executor::profile::RepairWitness>),
+    > {
+        let _in_flight = crate::query::metrics::in_flight();
+        let query = self.parse_to_run(query_str).map_err(|e| (e, None))?;
+        let started = std::time::Instant::now();
+        let outcome = executor::profile::execute_monitored_with_witness(
+            &query,
+            store,
+            self.row_budget,
+            self.deadline(None),
+        );
+        self.log_if_slow(
+            query_str,
+            started.elapsed(),
+            outcome.as_ref().map(|(b, _)| b.records.len()).unwrap_or(0),
+            outcome.is_ok(),
+            false,
+        );
+        outcome.map_err(|(e, witness)| (with_span(Box::new(e), query_str), witness))
+    }
+
     /// The read path with rows handed to `sink` while the query is still
     /// running, at most `chunk_rows` per call (API-07, #1393).
     ///
@@ -687,7 +722,9 @@ impl QueryEngine {
         sink: &mut dyn FnMut(&[String], Vec<executor::Record>) -> Result<(), String>,
         time_limit: Option<std::time::Duration>,
     ) -> Result<StreamedResult, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, false);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, false)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
 
@@ -787,6 +824,7 @@ impl QueryEngine {
             epoch: store.epoch(),
             projections: store.graph_projections.generation(),
             features: store.features.generation(),
+            udf: crate::udf::generation(),
             rag_policy: executor::rag_policy::active_fingerprint(),
         };
 
@@ -816,6 +854,7 @@ impl QueryEngine {
         if store.epoch() == key.epoch
             && store.graph_projections.generation() == key.projections
             && store.features.generation() == key.features
+            && crate::udf::generation() == key.udf
         {
             self.insert_with_budget(key, batch.clone());
         }
@@ -952,7 +991,9 @@ impl QueryEngine {
         params: &BoundParams,
         time_limit: Option<std::time::Duration>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
-        let traced = crate::usdt::query_start(query_str, true);
+        // `|`, not `||`: the sampler counts every query (#2077).
+        let traced = crate::usdt::query_start(query_str, true)
+            | executor::operator_trace::sample();
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
         let deadline = self.deadline(time_limit);
