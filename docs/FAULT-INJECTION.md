@@ -69,11 +69,32 @@ FAILPOINTS='storage::commit_rows=1*off->return(eio);wal::sync=sleep(2000)' \
   target/release/samyama --data-path /tmp/fp-data
 ```
 
-Entries are `point=actions`, separated by `;`. A point not in the table above,
+Entries are `point=actions`, separated by `;`. A point not in the tables here,
 an entry with no `=` or an action `fail` cannot parse stops the server with
 exit code 2 and names the entry: a fault run that starts unarmed tests nothing.
 The armed points are logged as a warning. Without the feature there are no
 points and the variable is ignored. Pinned by `tests/failpoints_env.rs`.
+
+### A lost or busy GPU
+
+One more point lives in the `samyama-gpu` crate, not in `src/failpoints.rs`,
+because the kernels are there (HW-10, #2260):
+
+| Point | Where | Fault |
+|---|---|---|
+| `gpu::readback` | every kernel's read-back: `buffer::download_f32` / `download_u32` (wgpu) and their CUDA twins, after the kernel was submitted | `return(lost)` (the default): a failed buffer map naming an injected lost device; `return(timeout)`: `GpuError::Timeout`, a busy device |
+
+The engine's `failpoints` feature arms it in a `gpu` build too. Its test,
+`crates/samyama-graph-algorithms/tests/gpu_device_loss.rs`, runs PageRank,
+CDLP, LCC and triangle count through their public entry points on a graph
+routed to the GPU. It checks that each answer equals the CPU path's and that
+each warning carries the injected error. The warning is the proof the fault
+was reached. The test needs a GPU (a software Vulkan driver such as lavapipe
+will do) and skips without one, unless `SAMYAMA_REQUIRE_GPU=1`:
+
+```bash
+cargo test -p samyama-graph-algorithms --features gpu,failpoints --test gpu_device_loss
+```
 
 ### What the failpoint suite checks
 

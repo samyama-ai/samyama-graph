@@ -874,6 +874,12 @@ impl PersistenceManager {
         }
         wal.sync()?;
         self.storage.commit_rows(rows)?;
+        // Once the batch is committed in RocksDB (the recovery source, #1592),
+        // rotate full WAL segments and prune older closed segments so `wal/`
+        // stays bounded under continuous churn (#2506).
+        if let Err(e) = wal.rotate_and_prune_committed() {
+            warn!("WAL post-commit segment rotation/prune warning: {e}");
+        }
         if let Some(f) = feed.as_mut() {
             if f.meta != f.committed {
                 f.wrote = true;
@@ -1166,6 +1172,44 @@ impl PersistenceManager {
         Ok(())
     }
 
+    /// Persist a graph's uploaded `.sgqueries` catalog bytes and SHA-256 (#2679).
+    pub fn save_query_catalog(
+        &self,
+        tenant: &str,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<(), PersistenceError> {
+        Ok(self.storage.put_query_catalog(tenant, sha256, bytes)?)
+    }
+
+    /// Read one graph's persisted `.sgqueries` catalog `(sha256, bytes)` (#2679).
+    pub fn load_query_catalog(
+        &self,
+        tenant: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, PersistenceError> {
+        Ok(self
+            .storage
+            .get_query_catalog(tenant)?
+            .map(|c| (c.sha256, c.bytes)))
+    }
+
+    /// Delete one graph's persisted `.sgqueries` catalog (#2679).
+    pub fn delete_query_catalog(&self, tenant: &str) -> Result<(), PersistenceError> {
+        Ok(self.storage.delete_query_catalog(tenant)?)
+    }
+
+    /// Scan all persisted `.sgqueries` catalogs `(tenant, sha256, bytes)` (#2679).
+    pub fn load_all_query_catalogs(
+        &self,
+    ) -> Result<Vec<(String, String, Vec<u8>)>, PersistenceError> {
+        Ok(self
+            .storage
+            .scan_query_catalogs()?
+            .into_iter()
+            .map(|(t, c)| (t, c.sha256, c.bytes))
+            .collect())
+    }
+
     /// Re-declare a tenant's indexes and build them from the rows already in
     /// `store` (#1477).
     ///
@@ -1233,26 +1277,34 @@ impl PersistenceManager {
         Ok(loaded)
     }
 
-    /// Create a checkpoint
+    /// Create a checkpoint and truncate pre-checkpoint logical WAL segments (#2506).
     pub fn checkpoint(&self) -> Result<(), PersistenceError> {
         info!("Creating checkpoint");
 
-        // Flush WAL
+        // Flush WAL before flushing storage so both logs are caught up.
         self.wal.lock().unwrap().flush()?;
 
         // Flush storage
         self.storage.flush()?;
 
-        // Create WAL checkpoint with the actual current sequence number
-        // Previously this was hardcoded to 0, which caused misleading output
-        // in the banking demo where WAL checkpoint always showed "sequence 0"
-        // even after writing thousands of entries
-        let sequence = self.wal.lock().unwrap().current_sequence();
-        self.wal.lock().unwrap().checkpoint(sequence)?;
+        // Record checkpoint and delete pre-checkpoint WAL segments under one lock.
+        {
+            let mut wal = self.wal.lock().unwrap();
+            let sequence = wal.current_sequence();
+            wal.checkpoint(sequence)?;
+        }
 
         info!("Checkpoint created successfully");
 
         Ok(())
+    }
+
+    /// Override WAL segment rotation and retention limits (primarily for tests
+    /// and embedded callers tuning `wal/` disk ceiling, #2506).
+    pub fn set_wal_retention_limits(&self, max_segment_bytes: u64, max_retained_bytes: Option<u64>) {
+        let mut wal = self.wal.lock().unwrap();
+        wal.set_max_segment_bytes(max_segment_bytes);
+        wal.set_max_retained_bytes(max_retained_bytes);
     }
 
     /// Flush all pending writes

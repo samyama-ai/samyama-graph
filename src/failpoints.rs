@@ -42,7 +42,12 @@ pub const ALL: &[&str] = &[
     SNAPSHOT_EXPORT_WRITE,
     SNAPSHOT_FILE_SYNC,
     SNAPSHOT_IMPORT_RECORD,
+    GPU_READBACK,
 ];
+
+/// Every GPU kernel's read-back, in the `samyama-gpu` crate (HW-10, #2260).
+/// Named here so `FAILPOINTS` accepts it; it fires only in a `gpu` build.
+pub const GPU_READBACK: &str = "gpu::readback";
 
 /// Arm the points `spec` names, in `FAILPOINTS`' format:
 /// `name=actions[;name=actions...]`, with `actions` in `fail`'s grammar
@@ -128,6 +133,8 @@ mod tests {
         let e = arm("wal::sync=nonsense(").unwrap_err();
         assert!(e.contains("wal::sync=nonsense("), "{e}");
         assert_eq!(arm("").unwrap(), Vec::<String>::new());
+        // The GPU crate's point is accepted too, though only a `gpu` build reaches it.
+        assert_eq!(arm("gpu::readback=off").unwrap(), ["gpu::readback=off"]);
 
         for p in ALL {
             fail::remove(p);
