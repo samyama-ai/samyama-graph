@@ -77,6 +77,20 @@ print(len(result))      # 1
 `graph` argument, which defaults to `"default"`; this build serves a single
 graph and rejects any other name.
 
+Pass values as `params` and refer to them as `$name`; a value is bound, never
+written into the query text, so a quote in it is just a character:
+
+```python
+client.query_readonly(
+    "MATCH (p:Person) WHERE p.name = $name RETURN p.name",
+    params={"name": "O'Brien"},
+)
+```
+
+A value may be `None`, a `bool`, an `int` (64-bit), a finite `float`, a `str`,
+or a `list`, `tuple` or `dict` (with `str` keys) of these, nested up to 64
+deep. `AsyncSamyamaClient` takes the same `params`.
+
 A `QueryResult` exposes `columns`, `records`, `nodes`, `edges`, and `len()`.
 
 Other methods on the client: `status()` (returns a `ServerStatus` with
@@ -110,6 +124,45 @@ open("people.parquet", "wb").write(raw)
   refuses one.
 - **Async and cancellable.** Both methods take `cancel=`, and `samyama_aio` has
   both.
+
+## PyTorch and HuggingFace datasets
+
+`samyama_torch` turns a query result into a PyTorch dataset, and `samyama_hf`
+into a HuggingFace `datasets.Dataset`. Both start from `query_arrow`, so the
+rows come across as Arrow and are never parsed from text.
+
+```python
+from samyama_torch import GraphDataset
+
+ds = GraphDataset.from_query(
+    "MATCH (p:Paper) RETURN id(p) AS node, p.year AS year, p.embedding AS emb, p.field AS field",
+    client=client, features=["year", "emb"], label="field", id_column="node",
+)
+for x, y in ds.dataloader(batch_size=64, shuffle=True):
+    ...                           # x: float32 [64, 1 + dim(emb)], y: int64 [64]
+ds.classes                        # the text labels, in index order
+
+from samyama_hf import load_dataset
+
+hf = load_dataset("MATCH (d:Doc) RETURN d.text AS text, d.topic AS label", client=client)
+splits = hf.train_test_split(test_size=0.2, seed=0)
+```
+
+- **Features** are numbers, booleans and lists of numbers (embeddings), joined
+  into one `float32` row in the order you name them. **Labels** are integers or
+  booleans (classes), floats (regression), or text (classes, sorted, kept in
+  `classes`).
+- **Nothing is filled in for you.** A null, a ragged embedding or a text column
+  used as a feature raises `ValueError` naming the column and the fix to make in
+  the query (`coalesce`, a `WHERE`).
+- **PyTorch is needed only for `dataloader()` and `tensors()`.** The dataset is
+  NumPy arrays, and a `DataLoader` turns them into tensors.
+- **The HuggingFace dataset shares the result's memory.** It is built on the same
+  Arrow buffers, with no copy, and the whole `datasets` API applies from there
+  (`map`, `filter`, `with_format("torch")`, `push_to_hub`).
+- Without `client=`, both read the server's export over HTTP, through
+  `samyama_arrow`.
+- Install what you use: `pip install "samyama[torch]"` or `pip install "samyama[hf]"`.
 
 ## Snapshots
 
