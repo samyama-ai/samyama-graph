@@ -337,12 +337,12 @@ fault injection on one page: **[docs/QUALITY.md](docs/QUALITY.md)**.
 
 ## Knowledge graphs
 
-Thirty-four public knowledge graphs are built for Samyama, each in its own
+Thirty-five public knowledge graphs are built for Samyama, each in its own
 repository with its loader and source-data notes. They are what the demos above
 and the research below are measured on. Twenty-six are in the catalogue below;
-eight are newer and not catalogued yet: `amr-kg`, `bio-curie-kg`, `cell-kg`,
-`crime-justice-kg`, `cybersec-kg`, `exposome-tox-kg`, `food-nutrient-kg` and
-`freight-audit-kg`.
+nine are newer and not catalogued yet: `ai-eval-kg`, `amr-kg`, `bio-curie-kg`,
+`cell-kg`, `crime-justice-kg`, `cybersec-kg`, `exposome-tox-kg`,
+`food-nutrient-kg` and `freight-audit-kg`.
 
 For the twenty-six in the catalogue:
 
@@ -405,7 +405,7 @@ This repository is the engine. Around it:
 |---|---|
 | **The Book** | [graph.samyama.cloud/book](https://graph.samyama.cloud/book/) — the long-form documentation, benchmarks, KG catalog and papers |
 | **Visualizer** | [graph.samyama.cloud](https://graph.samyama.cloud/) — hosted browser UI; point it at your own server |
-| **Knowledge graphs** | 34 repositories, one per graph — [catalog](docs/KG-CATALOG.md) (26 catalogued so far) |
+| **Knowledge graphs** | 35 repositories, one per graph — [catalog](docs/KG-CATALOG.md) (26 catalogued so far) |
 | **[graphrag-rs](https://github.com/samyama-ai/graphrag-rs)** | Ingests a folder of docs, extracts entities and relationships with an LLM, then serves the result as an MCP server. **Builds** a graph, where `samyama mcp` **serves** one that exists |
 | **[biomedqa](https://github.com/samyama-ai/biomedqa)** | The 40-question pharmacology benchmark above, across three KGs |
 | **[optimization_algorithms](https://github.com/samyama-ai/optimization_algorithms)** | Rao-family metaheuristics, on PyPI as `rao-algorithms` — the optimizers behind `algo.or.solve` |
@@ -455,10 +455,6 @@ Questions? [Join the community chat](https://chat.whatsapp.com/Jjjkb3uWRDi1YMdff
 Every issue gets a first response within 2 business days
 ([SUPPORT.md](SUPPORT.md)); what is accepted for a date is in
 [ROADMAP.md](ROADMAP.md).
-
-## Canonical Repository & Release Pinning
-
-GitHub ([`samyama-ai/samyama-graph`](https://github.com/samyama-ai/samyama-graph)) is the canonical repository (`dev` for pull requests, `main` for tagged `vX.Y.Z` releases); downstream mirrors (such as `gitlab.com/samyama-ai/samyama-graph`) track `main` and `refs/tags/v*` strictly by fast-forward. Domain knowledge-graph specs and benchmark manifests should pin a released semver tag (e.g. `v1.19.0`) rather than a remote-specific commit SHA and record the server's reported engine version — see [CONTRIBUTING.md](CONTRIBUTING.md#canonical-remote-mirrors-and-spec-version-pinning).
 
 ## License
 
