@@ -1,0 +1,1092 @@
+//! Graph-Native Cascading Disruption & Queue-Spillback Simulator (`ALGO-14` / `ALGO-15`, #2648).
+//!
+//! Models non-linear capacity-driven cascades across transport, logistics, and
+//! infrastructure networks:
+//! 1. **`BprSpillback` (`bpr_spillback`):** Cell-transmission / kinematic-wave queue
+//!    accumulation `dQ_e/dt = inflow_e - discharge_e`, non-linear Bureau of Public Roads
+//!    (BPR) travel delay `tau_e^0 * alpha * (f_e / C_e)^beta + Q_e / C_e`, and upstream
+//!    junction spillback throttling once `Q_e >= Q_e^max`.
+//! 2. **`HeadwayKnockon` (`headway_knockon`):** Metro & rail block-occupancy knock-on delay
+//!    propagation `Delta t_v = max(0, Delta t_u - buffer_uv) * (1 + gamma * util_v)` with
+//!    physical wave-arrival `onset_sec` and post-clearing recovery.
+//! 3. **`ThresholdLoadRedistribution` (`threshold_load_redistribution`):** Overload tripping
+//!    and capacity-weighted flow redistribution across surviving parallel/adjacent corridors
+//!    with exact flow/shed conservation.
+
+use std::collections::{HashMap, VecDeque};
+
+/// Physics regime used by [`simulate_cascade`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CascadeModel {
+    BprSpillback,
+    HeadwayKnockon,
+    ThresholdLoadRedistribution,
+}
+
+impl CascadeModel {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bpr_spillback" | "bpr" | "spillback" => Ok(Self::BprSpillback),
+            "headway_knockon" | "headway" | "knockon" => Ok(Self::HeadwayKnockon),
+            "threshold_load_redistribution" | "threshold" | "load_redistribution" => {
+                Ok(Self::ThresholdLoadRedistribution)
+            }
+            other => Err(format!(
+                "unknown cascade model {other:?}: expected 'bpr_spillback', 'headway_knockon', or 'threshold_load_redistribution'"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BprSpillback => "bpr_spillback",
+            Self::HeadwayKnockon => "headway_knockon",
+            Self::ThresholdLoadRedistribution => "threshold_load_redistribution",
+        }
+    }
+}
+
+/// Whether a disruption or prediction applies to a graph node or directed edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CascadeEntityKind {
+    Node,
+    Edge,
+}
+
+impl CascadeEntityKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "node" | "vertex" | "station" | "hub" => Ok(Self::Node),
+            "edge" | "rel" | "relationship" | "corridor" | "link" => Ok(Self::Edge),
+            other => Err(format!(
+                "invalid cascade target_kind {other:?}: expected 'node' or 'edge'"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+/// Type of primary exogenous disruption injected into the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisruptionKind {
+    /// Complete outage / closure (`effective_capacity = 0`).
+    Closed,
+    /// Multiplicative capacity degradation (`effective_capacity = factor * base_capacity`, `factor in [0, 1]`).
+    CapacityFactor,
+    /// Direct primary delay injection in seconds (e.g. signal fault, lock stall, dwell hold).
+    AddedDelaySec,
+}
+
+impl DisruptionKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "closed" | "outage" | "blocked" => Ok(Self::Closed),
+            "capacity_factor" | "capacity" | "degraded" => Ok(Self::CapacityFactor),
+            "added_delay_sec" | "delay" | "delay_sec" => Ok(Self::AddedDelaySec),
+            other => Err(format!(
+                "unknown disruption kind {other:?}: expected 'closed', 'capacity_factor', or 'added_delay_sec'"
+            )),
+        }
+    }
+}
+
+/// One primary disruption event supplied to [`simulate_cascade`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CascadeDisruption {
+    pub target_id: u64,
+    pub target_kind: CascadeEntityKind,
+    pub kind: DisruptionKind,
+    /// Unused for `Closed`; `[0.0, 1.0]` multiplier for `CapacityFactor`; seconds for `AddedDelaySec`.
+    pub value: f64,
+    /// Relative start offset in milliseconds from simulation `t = 0` (`<= 0` means active at `t = 0`).
+    pub start_ms: i64,
+    /// Duration of the primary disruption in milliseconds (`<= 0` means persistent across all horizons).
+    pub duration_ms: i64,
+}
+
+/// Operational congestion state of an entity at a forecast horizon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CascadeState {
+    Normal,
+    Congested,
+    SpillbackBlocked,
+}
+
+impl CascadeState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Congested => "congested",
+            Self::SpillbackBlocked => "spillback_blocked",
+        }
+    }
+}
+
+/// Simulation hyperparameters and horizon schedule.
+#[derive(Debug, Clone)]
+pub struct CascadeConfig {
+    pub model: CascadeModel,
+    /// Forecast horizons in seconds (sorted ascending; defaults to `[300, 900, 1800, 3600]`).
+    pub horizons_sec: Vec<u64>,
+    /// Integration time step in seconds (defaults to `60.0`).
+    pub step_sec: f64,
+    /// BPR alpha coefficient (`default = 0.15`).
+    pub bpr_alpha: f64,
+    /// BPR beta exponent (`default = 4.0`).
+    pub bpr_beta: f64,
+    /// Dwell bunching amplification factor for `HeadwayKnockon` (`default = 0.25`).
+    pub bunching_gamma: f64,
+    /// Whether to emit `normal` unaffected entities in addition to impacted ones (`default = false`).
+    pub include_normal: bool,
+}
+
+impl Default for CascadeConfig {
+    fn default() -> Self {
+        Self {
+            model: CascadeModel::BprSpillback,
+            horizons_sec: vec![300, 900, 1800, 3600],
+            step_sec: 60.0,
+            bpr_alpha: 0.15,
+            bpr_beta: 4.0,
+            bunching_gamma: 0.25,
+            include_normal: false,
+        }
+    }
+}
+
+/// One horizon forecast row emitted by [`simulate_cascade`] (`ALGO-14` / `ALGO-15`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CascadePrediction {
+    pub entity_id: u64,
+    pub entity_kind: CascadeEntityKind,
+    pub horizon_sec: u64,
+    pub predicted_delay_sec: f64,
+    pub utilization_pct: f64,
+    pub queue_len: f64,
+    pub state: CascadeState,
+    /// Seconds from `t = 0` when congestion/knock-on first reached this entity.
+    pub onset_sec: f64,
+    /// Estimated vehicles / trains / shipments / passengers impacted up to `horizon_sec`.
+    pub affected_agents: f64,
+    /// Supporting causal path of entity IDs from root disruption to this entity (`ALGO-15`).
+    pub causal_path: Vec<u64>,
+}
+
+/// Input specification for one directed corridor edge when building a [`CascadeNetwork`].
+#[derive(Debug, Clone, Copy)]
+pub struct CascadeEdgeSpec {
+    pub edge_id: u64,
+    pub source_node_id: u64,
+    pub target_node_id: u64,
+    /// Free-flow traversal time in seconds (`> 0`).
+    pub base_cost_sec: f64,
+    /// Nominal flow capacity in agents/vehicles per hour (`> 0`).
+    pub capacity_per_hr: f64,
+    /// Baseline demand inflow in agents/vehicles per hour (`>= 0`).
+    pub flow_per_hr: f64,
+    /// Maximum queue storage capacity (vehicles/trains/ships) before upstream spillback trips.
+    pub storage_limit: f64,
+    /// Scheduled headway / timetable slack buffer in seconds (used by `HeadwayKnockon`).
+    pub headway_buffer_sec: f64,
+}
+
+/// CSR-indexed physical flow network for sub-50ms multi-horizon cascade simulation.
+#[derive(Debug, Clone)]
+pub struct CascadeNetwork {
+    pub node_ids: Vec<u64>,
+    pub node_to_idx: HashMap<u64, usize>,
+    pub edge_ids: Vec<u64>,
+    pub edge_to_idx: HashMap<u64, usize>,
+    pub edge_source: Vec<usize>,
+    pub edge_target: Vec<usize>,
+    pub out_offsets: Vec<usize>,
+    pub out_edges: Vec<usize>,
+    pub in_offsets: Vec<usize>,
+    pub in_edges: Vec<usize>,
+    pub base_cost_sec: Vec<f64>,
+    /// Capacity converted to units per second (`capacity_per_hr / 3600.0`).
+    pub cap_per_sec: Vec<f64>,
+    /// Baseline inflow converted to units per second (`flow_per_hr / 3600.0`).
+    pub flow_per_sec: Vec<f64>,
+    pub storage_limit: Vec<f64>,
+    pub headway_buffer_sec: Vec<f64>,
+}
+
+impl CascadeNetwork {
+    pub fn from_edges(node_ids_hint: &[u64], edges: &[CascadeEdgeSpec]) -> Self {
+        let mut node_ids: Vec<u64> = node_ids_hint.to_vec();
+        for e in edges {
+            node_ids.push(e.source_node_id);
+            node_ids.push(e.target_node_id);
+        }
+        node_ids.sort_unstable();
+        node_ids.dedup();
+
+        let mut node_to_idx = HashMap::with_capacity(node_ids.len());
+        for (i, &nid) in node_ids.iter().enumerate() {
+            node_to_idx.insert(nid, i);
+        }
+
+        let m = edges.len();
+        let n = node_ids.len();
+        let mut edge_ids = Vec::with_capacity(m);
+        let mut edge_to_idx = HashMap::with_capacity(m);
+        let mut edge_source = Vec::with_capacity(m);
+        let mut edge_target = Vec::with_capacity(m);
+        let mut base_cost_sec = Vec::with_capacity(m);
+        let mut cap_per_sec = Vec::with_capacity(m);
+        let mut flow_per_sec = Vec::with_capacity(m);
+        let mut storage_limit = Vec::with_capacity(m);
+        let mut headway_buffer_sec = Vec::with_capacity(m);
+
+        let mut out_deg = vec![0usize; n];
+        let mut in_deg = vec![0usize; n];
+
+        for (eidx, spec) in edges.iter().enumerate() {
+            let u = node_to_idx[&spec.source_node_id];
+            let v = node_to_idx[&spec.target_node_id];
+            edge_ids.push(spec.edge_id);
+            edge_to_idx.insert(spec.edge_id, eidx);
+            edge_source.push(u);
+            edge_target.push(v);
+            out_deg[u] += 1;
+            in_deg[v] += 1;
+
+            base_cost_sec.push(spec.base_cost_sec.max(1.0));
+            let c_sec = (spec.capacity_per_hr.max(1e-3)) / 3600.0;
+            let f_sec = (spec.flow_per_hr.max(0.0)) / 3600.0;
+            cap_per_sec.push(c_sec);
+            flow_per_sec.push(f_sec);
+            storage_limit.push(spec.storage_limit.max(1.0));
+            headway_buffer_sec.push(spec.headway_buffer_sec.max(0.0));
+        }
+
+        let mut out_offsets = vec![0usize; n + 1];
+        let mut in_offsets = vec![0usize; n + 1];
+        for i in 0..n {
+            out_offsets[i + 1] = out_offsets[i] + out_deg[i];
+            in_offsets[i + 1] = in_offsets[i] + in_deg[i];
+        }
+
+        let mut out_edges = vec![0usize; m];
+        let mut in_edges = vec![0usize; m];
+        let mut out_cur = out_offsets[..n].to_vec();
+        let mut in_cur = in_offsets[..n].to_vec();
+        for eidx in 0..m {
+            let u = edge_source[eidx];
+            let v = edge_target[eidx];
+            out_edges[out_cur[u]] = eidx;
+            out_cur[u] += 1;
+            in_edges[in_cur[v]] = eidx;
+            in_cur[v] += 1;
+        }
+
+        Self {
+            node_ids,
+            node_to_idx,
+            edge_ids,
+            edge_to_idx,
+            edge_source,
+            edge_target,
+            out_offsets,
+            out_edges,
+            in_offsets,
+            in_edges,
+            base_cost_sec,
+            cap_per_sec,
+            flow_per_sec,
+            storage_limit,
+            headway_buffer_sec,
+        }
+    }
+
+    #[inline]
+    pub fn outgoing_edges(&self, u: usize) -> &[usize] {
+        &self.out_edges[self.out_offsets[u]..self.out_offsets[u + 1]]
+    }
+
+    #[inline]
+    pub fn incoming_edges(&self, v: usize) -> &[usize] {
+        &self.in_edges[self.in_offsets[v]..self.in_offsets[v + 1]]
+    }
+}
+
+/// Reconstruct the causal chain of entity IDs leading to edge `eidx`.
+fn reconstruct_edge_causal_path(
+    net: &CascadeNetwork,
+    parent_edge: &[Option<usize>],
+    root_entity: &[Option<u64>],
+    eidx: usize,
+) -> Vec<u64> {
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = Some(eidx);
+    let mut guard = 0usize;
+    while let Some(c) = cur {
+        let eid = net.edge_ids[c];
+        if chain.contains(&eid) || guard > 64 {
+            break;
+        }
+        chain.push(eid);
+        if parent_edge[c].is_none() {
+            if let Some(root_id) = root_entity[c] {
+                if root_id != eid {
+                    chain.push(root_id);
+                }
+            }
+        }
+        cur = parent_edge[c];
+        guard += 1;
+    }
+    chain.reverse();
+    chain
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedEdgeDisruption {
+    edge_idx: usize,
+    root_entity_id: u64,
+    kind: DisruptionKind,
+    value: f64,
+    start_sec: f64,
+    end_sec: f64,
+}
+
+fn expand_disruptions(
+    net: &CascadeNetwork,
+    disruptions: &[CascadeDisruption],
+) -> Vec<ResolvedEdgeDisruption> {
+    let mut out = Vec::new();
+    for d in disruptions {
+        let start_sec = if d.start_ms <= 0 {
+            0.0
+        } else {
+            (d.start_ms as f64) * 1e-3
+        };
+        let end_sec = if d.duration_ms <= 0 {
+            f64::INFINITY
+        } else {
+            start_sec + (d.duration_ms as f64) * 1e-3
+        };
+        match d.target_kind {
+            CascadeEntityKind::Edge => {
+                if let Some(&eidx) = net.edge_to_idx.get(&d.target_id) {
+                    out.push(ResolvedEdgeDisruption {
+                        edge_idx: eidx,
+                        root_entity_id: d.target_id,
+                        kind: d.kind,
+                        value: d.value,
+                        start_sec,
+                        end_sec,
+                    });
+                }
+            }
+            CascadeEntityKind::Node => {
+                // A disrupted station / hub / port degrades all incoming & outgoing corridors!
+                if let Some(&nidx) = net.node_to_idx.get(&d.target_id) {
+                    for &eidx in net
+                        .incoming_edges(nidx)
+                        .iter()
+                        .chain(net.outgoing_edges(nidx).iter())
+                    {
+                        out.push(ResolvedEdgeDisruption {
+                            edge_idx: eidx,
+                            root_entity_id: d.target_id,
+                            kind: d.kind,
+                            value: d.value,
+                            start_sec,
+                            end_sec,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Run a deterministic multi-horizon cascade rollout over `net`.
+pub fn simulate_cascade(
+    net: &CascadeNetwork,
+    disruptions: &[CascadeDisruption],
+    config: &CascadeConfig,
+) -> Vec<CascadePrediction> {
+    let m = net.edge_ids.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut horizons = if config.horizons_sec.is_empty() {
+        vec![300, 900, 1800, 3600]
+    } else {
+        config.horizons_sec.clone()
+    };
+    horizons.sort_unstable();
+    horizons.dedup();
+
+    match config.model {
+        CascadeModel::BprSpillback => simulate_bpr_spillback(net, disruptions, config, &horizons),
+        CascadeModel::HeadwayKnockon => {
+            simulate_headway_knockon(net, disruptions, config, &horizons)
+        }
+        CascadeModel::ThresholdLoadRedistribution => {
+            simulate_threshold_redistribution(net, disruptions, config, &horizons)
+        }
+    }
+}
+
+fn simulate_bpr_spillback(
+    net: &CascadeNetwork,
+    disruptions: &[CascadeDisruption],
+    config: &CascadeConfig,
+    horizons: &[u64],
+) -> Vec<CascadePrediction> {
+    let m = net.edge_ids.len();
+    let n = net.node_ids.len();
+    let max_h = *horizons.last().unwrap_or(&3600) as f64;
+    let dt = config.step_sec.clamp(1.0, 300.0);
+
+    let resolved = expand_disruptions(net, disruptions);
+    let mut edge_disruptions: HashMap<usize, Vec<ResolvedEdgeDisruption>> = HashMap::new();
+    for rd in &resolved {
+        edge_disruptions.entry(rd.edge_idx).or_default().push(*rd);
+    }
+
+    let mut queue = vec![0.0_f64; m];
+    let mut delay_sec = vec![0.0_f64; m];
+    let mut util_pct = vec![0.0_f64; m];
+    let mut cum_affected = vec![0.0_f64; m];
+    let mut state = vec![CascadeState::Normal; m];
+    let mut onset_sec: Vec<Option<f64>> = vec![None; m];
+    let mut parent_edge: Vec<Option<usize>> = vec![None; m];
+    let mut root_entity: Vec<Option<u64>> = vec![None; m];
+
+    // Active-cone frontier keeps sparse regional disruptions O(|cone|) on 100K-edge graphs!
+    let mut in_active = vec![false; m];
+    let mut active_list: Vec<usize> = Vec::new();
+    for (eidx, (&f, &c)) in net.flow_per_sec.iter().zip(net.cap_per_sec.iter()).enumerate() {
+        if f > c {
+            in_active[eidx] = true;
+            active_list.push(eidx);
+            onset_sec[eidx] = Some(0.0);
+            root_entity[eidx] = Some(net.edge_ids[eidx]);
+        }
+    }
+
+    // Track node-level spillback throttle factor `theta_node in [0.0, 1.0]` (`1.0` = unthrottled).
+    let mut node_throttle = vec![1.0_f64; n];
+    let mut node_blocker_edge: Vec<Option<usize>> = vec![None; n];
+    let mut dirty_nodes: Vec<usize> = Vec::new();
+
+    let mut results = Vec::new();
+    let mut h_idx = 0usize;
+    let mut t = 0.0_f64;
+
+    while t < max_h - 1e-9 && h_idx < horizons.len() {
+        let next_h = horizons[h_idx] as f64;
+        let step = dt.min(next_h - t);
+
+        // 1. Activate any primary disruptions whose window has started.
+        for rd in &resolved {
+            if rd.start_sec <= t + 1e-9 && t < rd.end_sec {
+                if !in_active[rd.edge_idx] {
+                    in_active[rd.edge_idx] = true;
+                    active_list.push(rd.edge_idx);
+                }
+                if onset_sec[rd.edge_idx].is_none() {
+                    onset_sec[rd.edge_idx] = Some(t);
+                    root_entity[rd.edge_idx] = Some(rd.root_entity_id);
+                }
+            }
+        }
+
+        // 2. Compute junction spillback throttle from active edges whose queue >= 85% of storage_limit.
+        for &u in &dirty_nodes {
+            node_throttle[u] = 1.0;
+            node_blocker_edge[u] = None;
+        }
+        dirty_nodes.clear();
+
+        let mut newly_woken: Vec<usize> = Vec::new();
+        for &eidx in &active_list {
+            let occ = queue[eidx] / net.storage_limit[eidx];
+            if occ >= 0.85 {
+                let u = net.edge_source[eidx];
+                // Linear ramp from 1.0 at 85% storage occupancy down to 0.0 at 100% storage limit.
+                let theta = ((1.0 - occ) / 0.15).clamp(0.0, 1.0);
+                if node_blocker_edge[u].is_none() {
+                    dirty_nodes.push(u);
+                }
+                if theta < node_throttle[u] {
+                    node_throttle[u] = theta;
+                    node_blocker_edge[u] = Some(eidx);
+                }
+                // Wake upstream edges entering junction `u` when spillback throttles `u`!
+                for &up_e in net.incoming_edges(u) {
+                    if !in_active[up_e] && net.flow_per_sec[up_e] > 0.0 {
+                        in_active[up_e] = true;
+                        newly_woken.push(up_e);
+                        if onset_sec[up_e].is_none() {
+                            onset_sec[up_e] = Some(t);
+                            parent_edge[up_e] = Some(eidx);
+                        }
+                    }
+                }
+            }
+        }
+        active_list.extend(newly_woken);
+
+        // 3. Advance queue conservation & BPR travel delay on all active edges.
+        for &eidx in &active_list {
+            let mut cap_mult = 1.0_f64;
+            let mut added_delay = 0.0_f64;
+            if let Some(rds) = edge_disruptions.get(&eidx) {
+                for rd in rds {
+                    if rd.start_sec <= t + 1e-9 && t < rd.end_sec {
+                        match rd.kind {
+                            DisruptionKind::Closed => cap_mult = 0.0,
+                            DisruptionKind::CapacityFactor => {
+                                cap_mult = cap_mult.min(rd.value.clamp(0.0, 1.0));
+                            }
+                            DisruptionKind::AddedDelaySec => {
+                                added_delay += rd.value.max(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let v = net.edge_target[eidx];
+            let downstream_theta = node_throttle[v];
+            if downstream_theta < 1.0 && onset_sec[eidx].is_none() {
+                onset_sec[eidx] = Some(t);
+                parent_edge[eidx] = node_blocker_edge[v];
+            }
+
+            let eff_cap_sec = net.cap_per_sec[eidx] * cap_mult * downstream_theta;
+            let inflow_sec = net.flow_per_sec[eidx];
+
+            // Exact cell-transmission mass conservation:
+            // available = Q(t) + inflow * step; discharged = min(available, eff_cap * step);
+            // Q(t + step) = available - discharged.
+            let available = queue[eidx] + inflow_sec * step;
+            let max_discharge = eff_cap_sec * step;
+            let discharged = available.min(max_discharge);
+            let q_next = (available - discharged).max(0.0);
+            queue[eidx] = q_next;
+
+            let nom_cap = net.cap_per_sec[eidx].max(1e-9);
+            let util_ratio = if eff_cap_sec <= 1e-9 {
+                if inflow_sec > 0.0 || q_next > 0.0 {
+                    9.99
+                } else {
+                    0.0
+                }
+            } else {
+                inflow_sec / eff_cap_sec
+            };
+            util_pct[eidx] = (util_ratio * 100.0).min(999.9);
+
+            // BPR congestion curve + queue discharge wait time.
+            let bpr_extra = if util_ratio > 0.01 {
+                net.base_cost_sec[eidx]
+                    * config.bpr_alpha
+                    * util_ratio.min(10.0).powf(config.bpr_beta)
+            } else {
+                0.0
+            };
+            let discharge_denom = eff_cap_sec.max(0.05 * nom_cap);
+            let queue_wait = q_next / discharge_denom;
+            delay_sec[eidx] = added_delay + bpr_extra + queue_wait;
+
+            if delay_sec[eidx] > 1.0 || q_next > 1e-6 {
+                cum_affected[eidx] += inflow_sec * step;
+            }
+
+            let blocked_by_spillback =
+                (downstream_theta <= 0.05 && q_next > 1e-6) || q_next >= net.storage_limit[eidx];
+            state[eidx] = if cap_mult == 0.0 || blocked_by_spillback {
+                CascadeState::SpillbackBlocked
+            } else if delay_sec[eidx] >= 5.0 || util_ratio >= 0.85 || q_next > 1e-3 {
+                CascadeState::Congested
+            } else {
+                CascadeState::Normal
+            };
+        }
+
+        t += step;
+        while h_idx < horizons.len() && (horizons[h_idx] as f64) <= t + 1e-9 {
+            let h = horizons[h_idx];
+            emit_horizon_snapshot(
+                net,
+                h,
+                config.include_normal,
+                &active_list,
+                &in_active,
+                &delay_sec,
+                &util_pct,
+                &queue,
+                &state,
+                &onset_sec,
+                &cum_affected,
+                &parent_edge,
+                &root_entity,
+                &mut results,
+            );
+            h_idx += 1;
+        }
+    }
+
+    results
+}
+
+fn simulate_headway_knockon(
+    net: &CascadeNetwork,
+    disruptions: &[CascadeDisruption],
+    config: &CascadeConfig,
+    horizons: &[u64],
+) -> Vec<CascadePrediction> {
+    let m = net.edge_ids.len();
+    let resolved = expand_disruptions(net, disruptions);
+
+    // Compute primary delay and earliest wave arrival time across track/turnaround corridors via BFS/Dijkstra-like wave propagation.
+    let mut best_delay = vec![0.0_f64; m];
+    let mut arrival_sec = vec![f64::INFINITY; m];
+    let mut parent_edge: Vec<Option<usize>> = vec![None; m];
+    let mut root_entity: Vec<Option<u64>> = vec![None; m];
+    let mut active_end_sec = vec![f64::INFINITY; m];
+
+    let mut q: VecDeque<usize> = VecDeque::new();
+    for rd in &resolved {
+        let primary_d = match rd.kind {
+            DisruptionKind::AddedDelaySec => rd.value.max(0.0),
+            DisruptionKind::Closed => 1_800.0,
+            DisruptionKind::CapacityFactor => {
+                let loss = (1.0 - rd.value.clamp(0.0, 1.0)).max(0.0);
+                loss * 900.0
+            }
+        };
+        if primary_d > best_delay[rd.edge_idx] {
+            best_delay[rd.edge_idx] = primary_d;
+            arrival_sec[rd.edge_idx] = rd.start_sec;
+            parent_edge[rd.edge_idx] = None;
+            root_entity[rd.edge_idx] = Some(rd.root_entity_id);
+            active_end_sec[rd.edge_idx] = rd.end_sec;
+            q.push_back(rd.edge_idx);
+        }
+    }
+
+    while let Some(u_edge) = q.pop_front() {
+        let d_u = best_delay[u_edge];
+        let t_arrive_next = arrival_sec[u_edge] + net.base_cost_sec[u_edge];
+        let v_node = net.edge_target[u_edge];
+
+        for &next_e in net.outgoing_edges(v_node) {
+            let absorbed = (d_u - net.headway_buffer_sec[next_e]).max(0.0);
+            if absorbed <= 0.5 {
+                continue;
+            }
+            let base_util = (net.flow_per_sec[next_e] / net.cap_per_sec[next_e].max(1e-9)).min(2.0);
+            let amplified = absorbed * (1.0 + config.bunching_gamma * base_util);
+            // Dampen slightly across hops when buffers are zero to guarantee cycle termination.
+            let propagated = if net.headway_buffer_sec[next_e] == 0.0 {
+                amplified * 0.92
+            } else {
+                amplified
+            };
+            if propagated > best_delay[next_e] + 0.5 && t_arrive_next <= 86_400.0 {
+                best_delay[next_e] = propagated;
+                arrival_sec[next_e] = t_arrive_next;
+                parent_edge[next_e] = Some(u_edge);
+                root_entity[next_e] = root_entity[u_edge];
+                active_end_sec[next_e] = active_end_sec[u_edge] + propagated;
+                q.push_back(next_e);
+            }
+        }
+    }
+
+    let impacted: Vec<usize> = (0..m).filter(|&e| best_delay[e] > 0.5).collect();
+    let mut results = Vec::new();
+
+    for &h in horizons {
+        let hf = h as f64;
+        let iter_indices: Box<dyn Iterator<Item = usize>> = if config.include_normal {
+            Box::new(0..m)
+        } else {
+            Box::new(impacted.iter().copied())
+        };
+
+        for eidx in iter_indices {
+            let base_util_pct =
+                ((net.flow_per_sec[eidx] / net.cap_per_sec[eidx].max(1e-9)) * 100.0).min(999.9);
+            if arrival_sec[eidx] > hf || best_delay[eidx] <= 0.5 {
+                if config.include_normal {
+                    results.push(CascadePrediction {
+                        entity_id: net.edge_ids[eidx],
+                        entity_kind: CascadeEntityKind::Edge,
+                        horizon_sec: h,
+                        predicted_delay_sec: 0.0,
+                        utilization_pct: base_util_pct,
+                        queue_len: 0.0,
+                        state: CascadeState::Normal,
+                        onset_sec: 0.0,
+                        affected_agents: 0.0,
+                        causal_path: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            // Post-disruption recovery at buffer dissipation rate (10s of delay recovered per minute).
+            let cur_delay = if hf <= active_end_sec[eidx] {
+                best_delay[eidx]
+            } else {
+                let elapsed_after = hf - active_end_sec[eidx];
+                (best_delay[eidx] - elapsed_after * (10.0 / 60.0)).max(0.0)
+            };
+            if cur_delay <= 0.5 && !config.include_normal {
+                continue;
+            }
+            let active_dur = (hf - arrival_sec[eidx]).max(0.0);
+            let q_trains = cur_delay * net.flow_per_sec[eidx];
+            let st = if q_trains >= net.storage_limit[eidx] || cur_delay >= 900.0 {
+                CascadeState::SpillbackBlocked
+            } else if cur_delay >= 15.0 {
+                CascadeState::Congested
+            } else {
+                CascadeState::Normal
+            };
+            results.push(CascadePrediction {
+                entity_id: net.edge_ids[eidx],
+                entity_kind: CascadeEntityKind::Edge,
+                horizon_sec: h,
+                predicted_delay_sec: cur_delay,
+                utilization_pct: (base_util_pct * (1.0 + cur_delay / 600.0)).min(999.9),
+                queue_len: q_trains,
+                state: st,
+                onset_sec: arrival_sec[eidx],
+                affected_agents: net.flow_per_sec[eidx] * active_dur,
+                causal_path: reconstruct_edge_causal_path(
+                    net,
+                    &parent_edge,
+                    &root_entity,
+                    eidx,
+                ),
+            });
+        }
+    }
+
+    results
+}
+
+fn simulate_threshold_redistribution(
+    net: &CascadeNetwork,
+    disruptions: &[CascadeDisruption],
+    config: &CascadeConfig,
+    horizons: &[u64],
+) -> Vec<CascadePrediction> {
+    let m = net.edge_ids.len();
+    let resolved = expand_disruptions(net, disruptions);
+    let mut results = Vec::new();
+
+    for &h in horizons {
+        let hf = h as f64;
+        let mut eff_cap = net.cap_per_sec.clone();
+        let mut cur_flow = net.flow_per_sec.clone();
+        let mut tripped = vec![false; m];
+        let mut onset = vec![None; m];
+        let mut parent_edge: Vec<Option<usize>> = vec![None; m];
+        let mut root_entity: Vec<Option<u64>> = vec![None; m];
+
+        // Seed primary outages / capacity drops active by horizon `hf`.
+        for rd in &resolved {
+            if rd.start_sec <= hf && hf <= rd.end_sec {
+                match rd.kind {
+                    DisruptionKind::Closed => {
+                        eff_cap[rd.edge_idx] = 0.0;
+                        tripped[rd.edge_idx] = true;
+                        onset[rd.edge_idx] = Some(rd.start_sec);
+                        root_entity[rd.edge_idx] = Some(rd.root_entity_id);
+                    }
+                    DisruptionKind::CapacityFactor => {
+                        eff_cap[rd.edge_idx] *= rd.value.clamp(0.0, 1.0);
+                        onset[rd.edge_idx] = Some(rd.start_sec);
+                        root_entity[rd.edge_idx] = Some(rd.root_entity_id);
+                    }
+                    DisruptionKind::AddedDelaySec => {
+                        onset[rd.edge_idx] = Some(rd.start_sec);
+                        root_entity[rd.edge_idx] = Some(rd.root_entity_id);
+                    }
+                }
+            }
+        }
+
+        // Iteratively trip overloaded edges and redistribute displaced load across surviving
+        // parallel/sibling outgoing corridors from the same source hub `u`!
+        let max_waves = (hf / 60.0).ceil() as usize;
+        let mut redistributed_from = vec![false; m];
+        for wave in 0..max_waves.clamp(1, 32) {
+            let wave_time = (wave as f64) * 60.0;
+            if wave_time > hf {
+                break;
+            }
+            let mut any_new_trip = false;
+            for eidx in 0..m {
+                if !tripped[eidx] && cur_flow[eidx] > eff_cap[eidx] + 1e-12 {
+                    tripped[eidx] = true;
+                    if onset[eidx].is_none() {
+                        onset[eidx] = Some(wave_time);
+                    }
+                    any_new_trip = true;
+                }
+            }
+            for eidx in 0..m {
+                if tripped[eidx] && !redistributed_from[eidx] {
+                    redistributed_from[eidx] = true;
+                    let displaced = (cur_flow[eidx] - eff_cap[eidx]).max(0.0);
+                    cur_flow[eidx] = eff_cap[eidx];
+                    if displaced <= 1e-12 {
+                        continue;
+                    }
+                    let u = net.edge_source[eidx];
+                    let siblings: Vec<usize> = net
+                        .outgoing_edges(u)
+                        .iter()
+                        .copied()
+                        .filter(|&sib| !tripped[sib] && eff_cap[sib] > 1e-12)
+                        .collect();
+                    if siblings.is_empty() {
+                        // Unserved / shed load stays queued at `eidx`.
+                        continue;
+                    }
+                    let total_sib_cap: f64 = siblings.iter().map(|&s| eff_cap[s]).sum();
+                    for sib in siblings {
+                        let share = displaced * (eff_cap[sib] / total_sib_cap);
+                        cur_flow[sib] += share;
+                        if onset[sib].is_none() {
+                            onset[sib] = Some((wave_time + 30.0).min(hf));
+                            parent_edge[sib] = Some(eidx);
+                        }
+                    }
+                    any_new_trip = true;
+                }
+            }
+            if !any_new_trip {
+                break;
+            }
+        }
+
+        for eidx in 0..m {
+            let impacted =
+                tripped[eidx] || onset[eidx].is_some() || (cur_flow[eidx] - net.flow_per_sec[eidx]).abs() > 1e-9;
+            if !impacted && !config.include_normal {
+                continue;
+            }
+            let util_ratio = if eff_cap[eidx] <= 1e-12 {
+                if tripped[eidx] { 9.99 } else { 0.0 }
+            } else {
+                cur_flow[eidx] / eff_cap[eidx]
+            };
+            let st = if tripped[eidx] {
+                CascadeState::SpillbackBlocked
+            } else if util_ratio >= 0.85 || impacted {
+                CascadeState::Congested
+            } else {
+                CascadeState::Normal
+            };
+            let delay = if tripped[eidx] {
+                (hf - onset[eidx].unwrap_or(0.0)).max(60.0)
+            } else if util_ratio > 0.01 {
+                net.base_cost_sec[eidx] * config.bpr_alpha * util_ratio.min(10.0).powf(config.bpr_beta)
+            } else {
+                0.0
+            };
+            let shed_queue = if tripped[eidx] {
+                (net.flow_per_sec[eidx] - eff_cap[eidx]).max(0.0)
+                    * (hf - onset[eidx].unwrap_or(0.0)).max(0.0)
+            } else {
+                0.0
+            };
+            results.push(CascadePrediction {
+                entity_id: net.edge_ids[eidx],
+                entity_kind: CascadeEntityKind::Edge,
+                horizon_sec: h,
+                predicted_delay_sec: delay,
+                utilization_pct: (util_ratio * 100.0).min(999.9),
+                queue_len: shed_queue,
+                state: st,
+                onset_sec: onset[eidx].unwrap_or(0.0),
+                affected_agents: cur_flow[eidx] * (hf - onset[eidx].unwrap_or(0.0)).max(0.0) + shed_queue,
+                causal_path: if impacted {
+                    reconstruct_edge_causal_path(net, &parent_edge, &root_entity, eidx)
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+    }
+
+    results
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_horizon_snapshot(
+    net: &CascadeNetwork,
+    horizon_sec: u64,
+    include_normal: bool,
+    active_list: &[usize],
+    in_active: &[bool],
+    delay_sec: &[f64],
+    util_pct: &[f64],
+    queue: &[f64],
+    state: &[CascadeState],
+    onset_sec: &[Option<f64>],
+    cum_affected: &[f64],
+    parent_edge: &[Option<usize>],
+    root_entity: &[Option<u64>],
+    out: &mut Vec<CascadePrediction>,
+) {
+    if include_normal {
+        for eidx in 0..net.edge_ids.len() {
+            if in_active[eidx] {
+                out.push(CascadePrediction {
+                    entity_id: net.edge_ids[eidx],
+                    entity_kind: CascadeEntityKind::Edge,
+                    horizon_sec,
+                    predicted_delay_sec: delay_sec[eidx],
+                    utilization_pct: util_pct[eidx],
+                    queue_len: queue[eidx],
+                    state: state[eidx],
+                    onset_sec: onset_sec[eidx].unwrap_or(0.0),
+                    affected_agents: cum_affected[eidx],
+                    causal_path: reconstruct_edge_causal_path(
+                        net,
+                        parent_edge,
+                        root_entity,
+                        eidx,
+                    ),
+                });
+            } else {
+                let base_u =
+                    ((net.flow_per_sec[eidx] / net.cap_per_sec[eidx].max(1e-9)) * 100.0).min(999.9);
+                out.push(CascadePrediction {
+                    entity_id: net.edge_ids[eidx],
+                    entity_kind: CascadeEntityKind::Edge,
+                    horizon_sec,
+                    predicted_delay_sec: 0.0,
+                    utilization_pct: base_u,
+                    queue_len: 0.0,
+                    state: CascadeState::Normal,
+                    onset_sec: 0.0,
+                    affected_agents: 0.0,
+                    causal_path: Vec::new(),
+                });
+            }
+        }
+    } else {
+        let mut sorted_active = active_list.to_vec();
+        sorted_active.sort_unstable();
+        for eidx in sorted_active {
+            if state[eidx] == CascadeState::Normal && delay_sec[eidx] < 1.0 && queue[eidx] < 1e-3 {
+                continue;
+            }
+            out.push(CascadePrediction {
+                entity_id: net.edge_ids[eidx],
+                entity_kind: CascadeEntityKind::Edge,
+                horizon_sec,
+                predicted_delay_sec: delay_sec[eidx],
+                utilization_pct: util_pct[eidx],
+                queue_len: queue[eidx],
+                state: state[eidx],
+                onset_sec: onset_sec[eidx].unwrap_or(0.0),
+                affected_agents: cum_affected[eidx],
+                causal_path: reconstruct_edge_causal_path(net, parent_edge, root_entity, eidx),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bpr_spillback_conserves_queue_mass_and_propagates_upstream() {
+        // 3-link corridor 1 -> 2 -> 3 -> 4:
+        // Edge 10 (1->2), Edge 20 (2->3), Edge 30 (3->4).
+        // Each carries 1800 veh/hr (0.5 veh/s) with nominal capacity 3600 veh/hr (1.0 veh/s),
+        // and tight ramp/block storage_limit = 60 vehicles on Edge 30.
+        // Closing Edge 30 (`Closed`) fills Edge 30's 60-vehicle storage in 120s (`60 / 0.5`),
+        // then spills back upstream across node 3 onto Edge 20, and then across node 2 onto Edge 10!
+        let net = CascadeNetwork::from_edges(
+            &[1, 2, 3, 4],
+            &[
+                CascadeEdgeSpec {
+                    edge_id: 10,
+                    source_node_id: 1,
+                    target_node_id: 2,
+                    base_cost_sec: 60.0,
+                    capacity_per_hr: 3600.0,
+                    flow_per_hr: 1800.0,
+                    storage_limit: 60.0,
+                    headway_buffer_sec: 0.0,
+                },
+                CascadeEdgeSpec {
+                    edge_id: 20,
+                    source_node_id: 2,
+                    target_node_id: 3,
+                    base_cost_sec: 60.0,
+                    capacity_per_hr: 3600.0,
+                    flow_per_hr: 1800.0,
+                    storage_limit: 60.0,
+                    headway_buffer_sec: 0.0,
+                },
+                CascadeEdgeSpec {
+                    edge_id: 30,
+                    source_node_id: 3,
+                    target_node_id: 4,
+                    base_cost_sec: 60.0,
+                    capacity_per_hr: 3600.0,
+                    flow_per_hr: 1800.0,
+                    storage_limit: 60.0,
+                    headway_buffer_sec: 0.0,
+                },
+            ],
+        );
+
+        let disruptions = vec![CascadeDisruption {
+            target_id: 30,
+            target_kind: CascadeEntityKind::Edge,
+            kind: DisruptionKind::Closed,
+            value: 0.0,
+            start_ms: 0,
+            duration_ms: 3_600_000,
+        }];
+        let cfg = CascadeConfig {
+            model: CascadeModel::BprSpillback,
+            horizons_sec: vec![120, 600],
+            step_sec: 30.0,
+            ..Default::default()
+        };
+
+        let preds = simulate_cascade(&net, &disruptions, &cfg);
+        // At t = 120s, Edge 30 has accumulated exactly 0.5 veh/s * 120s = 60.0 queued vehicles!
+        let p30_120 = preds
+            .iter()
+            .find(|p| p.entity_id == 30 && p.horizon_sec == 120)
+            .expect("edge 30 at 120s");
+        assert!((p30_120.queue_len - 60.0).abs() < 1e-6);
+        assert_eq!(p30_120.state, CascadeState::SpillbackBlocked);
+
+        // By t = 600s, spillback has propagated upstream from 30 -> 20 -> 10 with causal path [30, 20, 10]!
+        let p10_600 = preds
+            .iter()
+            .find(|p| p.entity_id == 10 && p.horizon_sec == 600)
+            .expect("upstream edge 10 impacted by spillback at 600s");
+        assert!(p10_600.queue_len > 0.0);
+        assert_eq!(p10_600.causal_path, vec![30, 20, 10]);
+    }
+}
