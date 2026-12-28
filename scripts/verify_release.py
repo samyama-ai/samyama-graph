@@ -55,6 +55,7 @@ IMAGE = "ghcr.io/samyama-ai/samyama-graph"
 PROVENANCE = "https://slsa.dev/provenance/v1"
 SPDX = "https://spdx.dev/Document/v2.3"
 RELEASE_GATE = "https://samyama.ai/attestations/release-gate/v1"
+DOCS = "https://docs.rs"  # a crate's docs row: whether docs.rs built them, not an attestation
 KINDS = ("release", "image", "crates")
 
 # A release asset is a subject if a user installs it. The .sha256 files are
@@ -207,21 +208,52 @@ def crate_published(name: str, version: str) -> bool:
         raise
 
 
+def docs_rs_built(name: str, version: str) -> bool | None:
+    """Did docs.rs build this crate version's documentation? None: no build yet.
+
+    docs.rs builds the docs some minutes after a publish, in its own image, so a
+    crate that publishes cleanly can still have no docs page: its GCC 15 rejected
+    RocksDB 8.10's C++, and samyama, samyama-cli and samyama-sdk had none from
+    1.14.0 on (#1757).
+    """
+    req = urllib.request.Request(
+        f"https://docs.rs/crate/{name}/{version}/status.json",
+        headers={"User-Agent": "samyama-graph verify_release.py"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return bool(json.load(r).get("doc_status"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
 def crate_checks(version: str, crates: list[str], workdir: Path,
-                 published: Callable[[str, str], bool], runner: Runner) -> tuple[list[Check], list[Result]]:
-    checks, missing = [], []
+                 published: Callable[[str, str], bool], runner: Runner,
+                 docs: Callable[[str, str], "bool | None"] = docs_rs_built) -> tuple[list[Check], list[Result]]:
+    """The .crate files to verify, and the rows already decided: a version
+    crates.io lacks, and whether docs.rs built each published crate's docs."""
+    checks, reported = [], []
     for c in crates:
         f = f"{c}-{version}.crate"
         if not published(c, version):
-            missing.append(Result(Check("crates", f, f, "publish-crate.yml"), "not published",
-                                  "crates.io has no such version"))
+            reported.append(Result(Check("crates", f, f, "publish-crate.yml"), "not published",
+                                   "crates.io has no such version"))
             continue
+        page = f"https://docs.rs/crate/{c}/{version}"
+        built = docs(c, version)
+        if built is not True:
+            doc = Check("crates", page, f"docs.rs {c} {version}", "docs.rs", predicate=DOCS)
+            reported.append(Result(doc, "failed", f"docs.rs could not build the docs: {page}/builds")
+                            if built is False else
+                            Result(doc, "not published", "docs.rs has not built the docs yet"))
         path = workdir / f
         rc, out = runner(["curl", "-sfL", "-o", str(path), f"https://static.crates.io/crates/{c}/{f}"])
         if rc != 0:
             raise RuntimeError(f"crates.io lists {f} but serving it failed: {out}")
         checks.append(Check("crates", str(path), f, "publish-crate.yml"))
-    return checks, missing
+    return checks, reported
 
 
 def summarize(version: str, commit: str, results: list[Result]) -> str:
@@ -231,7 +263,7 @@ def summarize(version: str, commit: str, results: list[Result]) -> str:
              "GitHub-hosted runner.", "",
              "| | artifact | signer | predicate | detail |", "|---|---|---|---|---|"]
     for r in results:
-        pred = {SPDX: "SBOM", RELEASE_GATE: "release gate"}.get(r.check.predicate, "provenance")
+        pred = {SPDX: "SBOM", RELEASE_GATE: "release gate", DOCS: "docs"}.get(r.check.predicate, "provenance")
         lines.append(f"| {icon[r.status]} | `{r.check.label}` | `{r.check.workflow}` | {pred} | {r.detail} |")
     n = {s: sum(r.status == s for r in results) for s in icon}
     lines += ["", f"{n['verified']} verified, {n['failed']} failed, {n['not published']} not published"]
@@ -239,7 +271,8 @@ def summarize(version: str, commit: str, results: list[Result]) -> str:
 
 
 def main(argv: list[str] | None = None, runner: Runner = run,
-         published: Callable[[str, str], bool] = crate_published) -> int:
+         published: Callable[[str, str], bool] = crate_published,
+         docs: Callable[[str, str], "bool | None"] = docs_rs_built) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", required=True, help="e.g. 1.19.0, no leading v")
     ap.add_argument("--only", choices=KINDS, action="append",
@@ -253,14 +286,15 @@ def main(argv: list[str] | None = None, runner: Runner = run,
     kinds = a.only or list(KINDS)
 
     try:
-        return _verify(a, kinds, runner, published)
+        return _verify(a, kinds, runner, published, docs)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
 
 def _verify(a: argparse.Namespace, kinds: list[str], runner: Runner,
-            published: Callable[[str, str], bool]) -> int:
+            published: Callable[[str, str], bool],
+            docs: Callable[[str, str], "bool | None"] = docs_rs_built) -> int:
     commit = tag_commit(a.version, runner)
     results: list[Result] = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -272,10 +306,10 @@ def _verify(a: argparse.Namespace, kinds: list[str], runner: Runner,
             checks += image_checks(a.version)
         if "crates" in kinds:
             yml = (Path(a.repo_root) / ".github/workflows/publish-crate.yml").read_text()
-            c, missing = crate_checks(a.version, crate_names(yml), work, published, runner)
+            c, reported = crate_checks(a.version, crate_names(yml), work, published, runner, docs)
             checks += c
-            results += missing
-            for r in missing:
+            results += reported
+            for r in reported:
                 print(f"{r.status:>13}  {r.check.label}  ({r.detail})")
         if not checks and not results:
             print(f"error: v{a.version} has nothing to verify for {kinds}", file=sys.stderr)
