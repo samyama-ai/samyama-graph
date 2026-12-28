@@ -19,7 +19,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from triage_sla import TZ, Event, Issue, GitHub, business_days, judge, policy_publication
+from triage_sla import (
+    TZ,
+    Event,
+    GitHub,
+    Issue,
+    PendingWorkflowRun,
+    business_days,
+    filter_external_items,
+    judge,
+    policy_publication,
+    render,
+)
 
 # release-bot has write access, as an app installed on the repo can.
 TEAM = {"maint", "release-bot"}
@@ -155,6 +166,131 @@ except RuntimeError:
     check("ambiguous custom read-based roles cannot silently produce an SLA verdict", True)
 else:
     check("ambiguous custom read-based roles cannot silently produce an SLA verdict", False)
+
+# --- External PR tracking, PR response kinds & action_required runs (#2660) ---
+
+ext_pr = Issue(
+    number=2627,
+    title="fix: external contributor PR",
+    author="external-contributor",
+    created_at=ist(2026, 12, 18, 11, 0).astimezone(timezone.utc),  # Friday 11:00 IST
+    url="https://github.com/samyama-ai/samyama-graph/pull/2627",
+    is_pr=True,
+)
+# Checked on Tuesday 2026-12-22 14:00 IST (> 2 business days, 0 comments/reviews):
+pr_breach = judge(ext_pr, [], is_maintainer, ist(2026, 10, 1), ist(2026, 12, 22, 14, 0))
+check(
+    "unanswered external PR past 2 business days is flagged as an SLA breach",
+    pr_breach.in_scope and not pr_breach.met and pr_breach.status == "no response (missed)",
+)
+
+# PR review (even an approval with empty prose body), inline review_comment, and merge count:
+v_rev = judge(
+    ext_pr,
+    [ev("review", "maint", ist(2026, 12, 21, 10, 0), body="")],
+    is_maintainer,
+    ist(2026, 10, 1),
+    ist(2026, 12, 22, 14, 0),
+)
+check("a maintainer PR review (even without prose body) counts as first response", v_rev.met and v_rev.response.kind == "review")
+
+v_rc = judge(
+    ext_pr,
+    [ev("review_comment", "maint", ist(2026, 12, 21, 12, 0), body="Please target dev.")],
+    is_maintainer,
+    ist(2026, 10, 1),
+    ist(2026, 12, 22, 14, 0),
+)
+check("a maintainer inline PR review comment counts as first response", v_rc.met and v_rc.response.kind == "review_comment")
+
+v_merge = judge(
+    ext_pr,
+    [ev("merged", "maint", ist(2026, 12, 21, 13, 0), body="merged")],
+    is_maintainer,
+    ist(2026, 10, 1),
+    ist(2026, 12, 22, 14, 0),
+)
+check("a maintainer merge counts as first response", v_merge.met and v_merge.response.kind == "merged")
+
+# GitHub.issues() includes PRs; filter_external_items skips maintainer PRs and bots
+stub_gh = GitHub("owner/repo", None)
+stub_routes = {
+    "issues?state=all&per_page=100&sort=created&direction=asc": [
+        {
+            "number": 10,
+            "title": "Outside issue",
+            "user": {"login": "outsider", "type": "User"},
+            "created_at": "2026-12-18T05:30:00Z",
+            "html_url": "https://example/issues/10",
+        },
+        {
+            "number": 2627,
+            "title": "Outside PR",
+            "user": {"login": "outsider", "type": "User"},
+            "created_at": "2026-12-18T06:00:00Z",
+            "html_url": "https://example/pull/2627",
+            "pull_request": {"url": "https://api.example/pulls/2627"},
+        },
+        {
+            "number": 2630,
+            "title": "Maintainer PR",
+            "user": {"login": "maint", "type": "User"},
+            "created_at": "2026-12-18T07:00:00Z",
+            "html_url": "https://example/pull/2630",
+            "pull_request": {"url": "https://api.example/pulls/2630"},
+        },
+        {
+            "number": 2631,
+            "title": "Dependabot PR",
+            "user": {"login": "dependabot[bot]", "type": "Bot"},
+            "created_at": "2026-12-18T08:00:00Z",
+            "html_url": "https://example/pull/2631",
+            "pull_request": {"url": "https://api.example/pulls/2631"},
+        },
+    ],
+    "issues/2627/comments?per_page=100": [],
+    "pulls/2627/reviews?per_page=100": [
+        {
+            "user": {"login": "maint", "type": "User"},
+            "state": "COMMENTED",
+            "body": "LGTM once rebased onto dev",
+            "submitted_at": "2026-12-19T10:00:00Z",
+        }
+    ],
+    "pulls/2627/comments?per_page=100": [],
+    "pulls/2627": {"merged_at": None, "merged_by": None},
+    "actions/runs?status=action_required&per_page=100": {
+        "total_count": 1,
+        "workflow_runs": [
+            {
+                "id": 999123,
+                "name": "CI",
+                "actor": {"login": "outsider"},
+                "head_branch": "fix/typo",
+                "created_at": "2026-12-18T06:01:00Z",
+                "html_url": "https://example/actions/runs/999123",
+            }
+        ],
+    },
+}
+stub_gh._get = lambda url: (stub_routes[url], None)
+fetched_items = stub_gh.issues()
+ext_items = filter_external_items(fetched_items, {"maint"})
+check(
+    "GitHub.issues() keeps outside issues and outside PRs while excluding maintainer and bot PRs",
+    [(i.number, i.is_pr) for i in ext_items] == [(10, False), (2627, True)],
+)
+pr_events = stub_gh.events(2627, is_pr=True)
+check(
+    "GitHub.events(is_pr=True) collects PR reviews",
+    len(pr_events) == 1 and pr_events[0].kind == "review" and pr_events[0].actor == "maint",
+)
+pending = stub_gh.action_required_runs()
+rendered = render([pr_breach], ist(2026, 10, 1).astimezone(timezone.utc), pending)
+check(
+    "render() surfaces action_required fork workflow runs and PR rows",
+    "action_required`): 1" in rendered and "CI #999123" in rendered and "| PR |" in rendered,
+)
 
 if FAILURES:
     print(f"\n{len(FAILURES)} failed")
