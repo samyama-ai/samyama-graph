@@ -1830,6 +1830,8 @@ paths:
       responses:
         '400':
           $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
         '200':
           description: The nearest neighbours, closest first
           content:
@@ -2474,6 +2476,8 @@ paths:
                 value:
                   question: "Which chillers have more than 100 work orders?"
       responses:
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
         '200':
           description: Cypher generated successfully
           content:
@@ -2541,12 +2545,6 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '502':
           description: Upstream LLM provider unreachable, timed out, or returned an invalid/error response
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '503':
-          description: NLQ provider configuration error
           content:
             application/json:
               schema:
@@ -3134,6 +3132,36 @@ components:
         enum: [default]
         default: default
   responses:
+    ProviderUnavailable:
+      description: >
+        The embedding or language-model provider this needs is not answering
+        (`alive: false`, with when to try again here and in `Retry-After`), or
+        none is configured (`error` alone).
+      headers:
+        Retry-After:
+          description: Seconds until a call may go through again.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+              error_kind:
+                type: string
+                description: On `/api/nlq`, what kind of error it was, e.g. `network_error`.
+              backend:
+                type: string
+                description: The provider, e.g. `embedding (Ollama)`.
+              alive:
+                type: boolean
+              reason:
+                type: string
+              retry_after_ms:
+                type: integer
     BadRequest:
       description: |
         The request could not be read or acted on: broken JSON, a missing or

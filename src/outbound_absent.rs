@@ -16,6 +16,12 @@ impl Error {
     pub fn without_url(self) -> Self {
         self
     }
+    pub fn is_timeout(&self) -> bool {
+        false
+    }
+    pub fn is_connect(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -32,17 +38,20 @@ impl Client {
     pub fn timeout(self, _: Duration) -> Self {
         self
     }
+    pub fn connect_timeout(self, _: Duration) -> Self {
+        self
+    }
     pub fn build(self) -> Result<Self, Error> {
         Ok(self)
     }
-    pub fn post(&self, _url: &str) -> Request {
-        Request
+    pub fn post(&self, _url: &str) -> RequestBuilder {
+        RequestBuilder
     }
 }
 
-pub struct Request;
+pub struct RequestBuilder;
 
-impl Request {
+impl RequestBuilder {
     pub fn header(self, _name: &str, _value: impl AsRef<str>) -> Self {
         self
     }
@@ -57,13 +66,17 @@ impl Request {
 /// Has no values, because no request is ever answered.
 pub struct Response(Infallible);
 
-pub struct Status(Infallible);
+#[derive(Debug, Clone, Copy)]
+pub struct StatusCode(Infallible);
 
 impl Response {
-    pub fn status(&self) -> Status {
+    pub fn status(&self) -> StatusCode {
         match self.0 {}
     }
     pub async fn text(self) -> Result<String, Error> {
+        match self.0 {}
+    }
+    pub async fn bytes(self) -> Result<Vec<u8>, Error> {
         match self.0 {}
     }
     pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
@@ -71,13 +84,16 @@ impl Response {
     }
 }
 
-impl Status {
+impl StatusCode {
+    pub fn is_server_error(&self) -> bool {
+        match self.0 {}
+    }
     pub fn is_success(&self) -> bool {
         match self.0 {}
     }
 }
 
-impl std::fmt::Display for Status {
+impl std::fmt::Display for StatusCode {
     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {}
     }

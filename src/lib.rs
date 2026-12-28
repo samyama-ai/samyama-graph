@@ -149,6 +149,8 @@ pub(crate) use reqwest as outbound;
 #[cfg(not(feature = "server"))]
 #[path = "outbound_absent.rs"]
 pub(crate) mod outbound;
+/// Circuit-breakers for embedding and language-model providers
+pub mod breaker;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod allocator;

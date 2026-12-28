@@ -5,7 +5,10 @@ use crate::persistence::tenant::{LLMProvider, NLQConfig};
 use crate::outbound::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::sync::Arc;
 use crate::clock::{Duration, Instant};
+
+use crate::breaker::{self, Breaker, Permit, Unavailable};
 
 /// Tokens a model reports for one call (COST-07, #1790).
 ///
@@ -329,6 +332,9 @@ pub struct NLQClient {
     client: Client,
     config: NLQConfig,
     api_base_url: String,
+    breaker: Arc<Breaker>,
+    /// Nobody waits for the answer, so calls are not refused.
+    background: bool,
     cli_timeout: Duration,
 }
 
@@ -386,17 +392,33 @@ impl NLQClient {
         let timeout = Duration::from_secs(timeout_secs);
         let client = Client::builder()
             .timeout(timeout)
+            .connect_timeout(breaker::CONNECT_TIMEOUT)
             .build()
             .map_err(|e| NLQError::ConfigError(e.to_string()))?;
 
         let api_base_url = api_base_url(config);
 
+        let breaker = breaker::for_backend(&format!("language model ({:?})", config.provider), &api_base_url);
         Ok(Self {
             client,
+            breaker,
+            background: false,
             config: config.clone(),
             api_base_url,
             cli_timeout: timeout,
         })
+    }
+
+    /// For work nobody waits on: calls go out even while the provider is
+    /// known to be failing (see [`crate::breaker`]).
+    pub fn for_background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
+    /// Why calls are being refused without being sent, if they are.
+    pub fn unavailable(&self) -> Option<Unavailable> {
+        self.breaker.unavailable()
     }
 
     /// The model's answer to `prompt`. See [`Self::complete`] for its tokens
@@ -456,6 +478,13 @@ impl NLQClient {
             })
             .transpose()?;
         let sent = prepared_schema.as_ref();
+        // Before the metrics: a refused call reached no model, and would count
+        // as a very fast one.
+        let permit = if self.background {
+            self.breaker.admit_background()
+        } else {
+            self.breaker.admit().map_err(|u| NLQError::NetworkError(u.to_string()))?
+        };
         // One span per model call (#2077), so a trace shows an NLQ request's
         // time in the provider beside the graph work. Tokens and latency are
         // recorded once the answer is in.
@@ -469,10 +498,10 @@ impl NLQClient {
             failed = tracing::field::Empty,
         );
         let answer = tracing::Instrument::instrument(async { match self.config.provider {
-            LLMProvider::OpenAI => self.openai_chat(prompt, sent).await,
-            LLMProvider::Anthropic => self.anthropic_chat(prompt, sent).await,
-            LLMProvider::Ollama => self.ollama_chat(prompt, sent).await,
-            LLMProvider::Gemini => self.gemini_chat(prompt, sent).await,
+            LLMProvider::OpenAI => self.openai_chat(prompt, sent, &permit).await,
+            LLMProvider::Anthropic => self.anthropic_chat(prompt, sent, &permit).await,
+            LLMProvider::Ollama => self.ollama_chat(prompt, sent, &permit).await,
+            LLMProvider::Gemini => self.gemini_chat(prompt, sent, &permit).await,
             LLMProvider::ClaudeCode => self.claude_code_generate(prompt).await,
             LLMProvider::Mock => Ok((
                 schema.map_or_else(
@@ -519,6 +548,7 @@ impl NLQClient {
         &self,
         prompt: &str,
         schema: Option<&ResponseSchema>,
+        permit: &Permit,
     ) -> NLQResult<(String, TokenUsage)> {
         #[derive(Serialize)]
         struct Message {
@@ -593,7 +623,7 @@ impl NLQClient {
             .unwrap_or_else(|| "You are a Cypher expert.".to_string());
 
         let url = format!("{}/chat/completions", self.api_base_url);
-        let resp = self
+        let request = self
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
@@ -618,21 +648,17 @@ impl NLQClient {
                         strict: true,
                     },
                 }),
-            })
-            .send()
-            .await
-            .map_err(|e| NLQError::NetworkError(e.to_string()))?;
+            });
+        let resp = permit.send(request).await.map_err(NLQError::NetworkError)?;
 
-        if !resp.status().is_success() {
+        if !resp.status.is_success() {
             return Err(NLQError::ApiError(format!(
                 "OpenAI error: {}",
-                resp.status()
+                resp.status
             )));
         }
 
-        let result: Response = resp
-            .json()
-            .await
+        let result: Response = resp.json()
             .map_err(|e| NLQError::SerializationError(e.to_string()))?;
         let usage = result.usage.map_or_else(TokenUsage::default, |u| {
             TokenUsage::from_counts(u.prompt_tokens, u.completion_tokens, u.total_tokens)
@@ -649,6 +675,7 @@ impl NLQClient {
         &self,
         prompt: &str,
         schema: Option<&ResponseSchema>,
+        permit: &Permit,
     ) -> NLQResult<(String, TokenUsage)> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -678,7 +705,7 @@ impl NLQClient {
             .unwrap_or_else(|| "You are a Cypher expert.".to_string());
 
         let url = format!("{}/api/generate", self.api_base_url);
-        let resp = self
+        let request = self
             .client
             .post(&url)
             .json(&Request {
@@ -687,21 +714,17 @@ impl NLQClient {
                 system: system_prompt,
                 stream: false,
                 format: schema.map(|s| &s.schema),
-            })
-            .send()
-            .await
-            .map_err(|e| NLQError::NetworkError(e.to_string()))?;
+            });
+        let resp = permit.send(request).await.map_err(NLQError::NetworkError)?;
 
-        if !resp.status().is_success() {
+        if !resp.status.is_success() {
             return Err(NLQError::ApiError(format!(
                 "Ollama error: {}",
-                resp.status()
+                resp.status
             )));
         }
 
-        let result: Response = resp
-            .json()
-            .await
+        let result: Response = resp.json()
             .map_err(|e| NLQError::SerializationError(e.to_string()))?;
         let usage = TokenUsage::from_counts(result.prompt_eval_count, result.eval_count, None);
         Ok((result.response, usage))
@@ -711,6 +734,7 @@ impl NLQClient {
         &self,
         prompt: &str,
         schema: Option<&ResponseSchema>,
+        permit: &Permit,
     ) -> NLQResult<(String, TokenUsage)> {
         /// Room for the answer and for the thinking current models do first,
         /// which counts against the same limit.
@@ -788,7 +812,7 @@ impl NLQClient {
             .unwrap_or_else(|| "You are a Cypher expert.".to_string());
 
         let url = format!("{}/messages", self.api_base_url);
-        let resp = self
+        let request = self
             .client
             .post(&url)
             .header("x-api-key", api_key)
@@ -807,14 +831,12 @@ impl NLQClient {
                         schema: &s.schema,
                     },
                 }),
-            })
-            .send()
-            .await
-            .map_err(|e| NLQError::NetworkError(e.to_string()))?;
+            });
+        let resp = permit.send(request).await.map_err(NLQError::NetworkError)?;
 
-        let status = resp.status();
+        let status = resp.status;
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text();
             let excerpt = truncate_diagnostic(&body);
             let detail = if excerpt.is_empty() {
                 format!("Anthropic error: {status}")
@@ -824,9 +846,7 @@ impl NLQClient {
             return Err(NLQError::ApiError(detail));
         }
 
-        let result: Response = resp
-            .json()
-            .await
+        let result: Response = resp.json()
             .map_err(|e| NLQError::SerializationError(e.to_string()))?;
 
         let usage = result.usage.map_or_else(TokenUsage::default, |u| {
@@ -887,6 +907,7 @@ impl NLQClient {
         &self,
         prompt: &str,
         schema: Option<&ResponseSchema>,
+        permit: &Permit,
     ) -> NLQResult<(String, TokenUsage)> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -961,7 +982,7 @@ impl NLQClient {
             self.api_base_url, self.config.model, api_key
         );
 
-        let resp = self
+        let request = self
             .client
             .post(&url)
             .json(&Request {
@@ -974,20 +995,15 @@ impl NLQClient {
                     response_mime_type: schema.map(|_| "application/json"),
                     response_schema: schema.map(|s| &s.schema),
                 },
-            })
-            .send()
-            .await
-            // The key is in the URL, and a reqwest error prints its URL.
-            .map_err(|e| NLQError::NetworkError(e.without_url().to_string()))?;
+            });
+        let resp = permit.send(request).await.map_err(NLQError::NetworkError)?;
 
-        if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
+        if !resp.status.is_success() {
+            let text = resp.text();
             return Err(NLQError::ApiError(format!("Gemini error: {}", text)));
         }
 
-        let result: Response = resp
-            .json()
-            .await
+        let result: Response = resp.json()
             .map_err(|e| NLQError::SerializationError(e.to_string()))?;
         let usage = result.usage_metadata.map_or_else(TokenUsage::default, |u| {
             TokenUsage::from_counts(

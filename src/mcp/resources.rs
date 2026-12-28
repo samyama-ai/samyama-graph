@@ -10,6 +10,7 @@
 //! | `samyama://default/node/{id}/provenance` | where that node came from: source, licence, derivation path |
 //! | `samyama://default/results/{cursor}?offset=N&limit=M` | a page of a tool answer that was cut |
 //! | `samyama://default/diagnostics/slowlog` | the slow-query log, to an operator only |
+//! | `samyama://default/diagnostics/backends` | which embedding and model providers are answering |
 //! | `samyama://default/sdk/tools.d.ts` | the session's tools as TypeScript declarations |
 //!
 //! **Result cursors.** A tool answer cut by `max_rows` or the byte budget
@@ -570,6 +571,12 @@ impl McpServer {
         );
         sdk["mimeType"] = json!(TYPESCRIPT);
         list.push(sdk);
+        list.push(res(
+            "diagnostics/backends",
+            "backends",
+            "Outside services",
+            "Which embedding and language-model providers are answering, and when to retry one that is not.",
+        ));
         if self.config.catalog.is_some() {
             list.push(res(
                 "catalog/queries",
@@ -710,6 +717,8 @@ impl McpServer {
                     })?;
                 self.page(&c, query).map_err(|e| not_found(uri, e))
             }
+            // Names and states only, no addresses: for any caller.
+            ["diagnostics", "backends"] => Ok(crate::breaker::report()),
             ["diagnostics", "slowlog"] if self.config.diagnostics => Ok(json!({
                 "entries": crate::query::slowlog::recent(SLOWLOG_ENTRIES),
                 "kept": crate::query::slowlog::len(),

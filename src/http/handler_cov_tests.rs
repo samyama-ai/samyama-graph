@@ -2794,6 +2794,29 @@ async fn nlq_prices_a_call_from_nlq_prices_for_the_model_that_ran() {
     assert!((cost - 0.0075).abs() < 1e-12, "{cost}");
 }
 
+/// Three calls to a dead provider open its breaker; the third and later say so.
+#[tokio::test]
+async fn nlq_says_a_dead_provider_is_unavailable_and_stops_calling_it() {
+    let dead = crate::nlq::test_http::dead_base_url();
+    let ask = |n: usize| {
+        let dead = dead.clone();
+        async move { post_json(routes(state_asking(&dead)), "/api/nlq", json!({ "question": format!("q{n}") })).await }
+    };
+    for n in 1..crate::breaker::FAILURES_TO_OPEN as usize {
+        assert_eq!(ask(n).await.status, StatusCode::BAD_GATEWAY);
+    }
+    for n in 10..12 {
+        let r = ask(n).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+        let j = r.json();
+        assert_eq!(j["alive"], false);
+        assert_eq!(j["backend"], "language model (OpenAI)");
+        assert_eq!(j["error_kind"], "network_error");
+        assert!(j["retry_after_ms"].as_u64().unwrap() > 0, "{j}");
+        assert!(!r.text().contains(&dead), "the provider's address is not the caller's business: {j}");
+    }
+}
+
 #[tokio::test]
 async fn nlq_says_null_when_the_provider_reported_no_tokens() {
     let srv = crate::nlq::test_http::MockHttp::serve(vec![(
