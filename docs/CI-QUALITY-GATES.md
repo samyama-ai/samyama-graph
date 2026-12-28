@@ -47,6 +47,11 @@ runs. [VERSIONING.md](./VERSIONING.md) says which release a break may ship in.
 rustdoc's JSON output, whose format moves with the compiler, and the pinned
 0.51.0 is known to support 1.99. Move both together.
 
+`semver` has to build the base commit too. If `dev` itself does not compile, a
+crate is skipped with a warning, and only when the pull request compiles it and
+the base fails with a compiler error (`scripts/ci_semver.sh`). Otherwise the
+pull request that repairs `dev` could not merge.
+
 ## The report-only signals
 
 **Diff coverage** is the share of the lines a pull request adds or changes that
