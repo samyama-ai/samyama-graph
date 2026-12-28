@@ -147,6 +147,15 @@ parse-cache entry, which is kept on purpose; every later run keeps 0.
      at least twice the grant. This repeats work, so a cap close to the size of
      one common query costs throughput. A write, or a stream that has already
      sent rows, cannot be run again and is refused instead.
+   * The cap is an estimate, not a hard limit on the heap. Leave room above it.
+     - It counts what operators report, not what the allocator hands out. Eight
+       concurrent `collect(a.name)` over 25,000 nodes peaked at 1.2 to 1.5 times
+       a 17 MB cap in every one of 210 rounds.
+     - A reservation ends when the query returns, so a result its caller still
+       holds is not counted unless it fits in the 15% kept free. Eight full
+       sorts of 25,000 rows stayed under a 42 MB cap when each result was
+       dropped at once, bar one CI run at 1.01 times. They peaked at up to 1.7
+       times when callers kept each result for 100 ms.
 
 ## Recommendations
 

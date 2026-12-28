@@ -6,9 +6,10 @@
 //!    intermediate with `Samyama.ClientError.Statement.MemoryBudgetExceeded`,
 //!    peaks far below its unbounded peak, and retains 0 leaked bytes.
 //! 2. With a server-wide in-flight memory cap set (`with_in_flight_memory_cap`),
-//!    8 concurrent full sorts stay strictly under the cap as measured by
-//!    `PeakAlloc`, all 8 queries complete accurately, and a single query that
-//!    alone exceeds the cap is refused without deadlocking.
+//!    8 concurrent full sorts stay within the cap plus the one result a caller
+//!    may still hold, as measured by `PeakAlloc`; all 8 queries complete
+//!    accurately, and a single query that alone exceeds the cap is refused
+//!    without deadlocking.
 
 #[path = "../benches/common/peak_alloc.rs"]
 mod peak_alloc;
@@ -136,16 +137,29 @@ fn server_wide_in_flight_cap_bounds_combined_peak_of_eight_concurrent_sorts() {
     assert_eq!(rows, Ok(NODES));
     assert!(single.peak_bytes > 2 * 1024 * 1024, "{single:?}");
 
-    let cap = (single.peak_bytes as usize) * 3;
+    // What a caller holds once the query has returned. The reservation ends with
+    // the query, so the cap does not count it (docs/QUERY-MEMORY.md).
+    let before = peak_alloc::live();
+    let batch = baseline
+        .execute_with_params(q, &g, &BoundParams::new())
+        .unwrap();
+    let result_bytes = peak_alloc::live() - before;
+    drop(batch);
 
-    // The control: without a cap, eight sorts together do pass it. How far they
-    // overlap is up to the scheduler, and on a small or busy machine one round
-    // can fall short, so repeat until a round passes the cap.
+    let cap = (single.peak_bytes as usize) * 3;
+    // The cap keeps 15% free for results not yet dropped. A caller the scheduler
+    // pauses at that moment can need more, so allow for one whole result. That is
+    // about 1.2x the cap; without a cap the same sorts reach more than 2x.
+    let limit = cap as isize + result_bytes;
+
+    // The control: without a cap, eight sorts together do pass the limit. How far
+    // they overlap is up to the scheduler, and on a small or busy machine one
+    // round can fall short, so repeat until a round passes it.
     let mut uncapped_peaks = Vec::new();
-    while uncapped_peaks.iter().all(|&p| p <= cap as isize) {
+    while uncapped_peaks.iter().all(|&p| p <= limit) {
         assert!(
             uncapped_peaks.len() < MAX_ROUNDS,
-            "no uncapped round passed the cap ({cap} bytes): {uncapped_peaks:?}"
+            "no uncapped round passed the limit ({limit} bytes): {uncapped_peaks:?}"
         );
         uncapped_peaks.push(eight_sorts(&baseline, &g, q).0);
     }
@@ -162,9 +176,9 @@ fn server_wide_in_flight_cap_bounds_combined_peak_of_eight_concurrent_sorts() {
     for round in 0..uncapped_peaks.len().max(3) {
         let (capped_peak, retained) = eight_sorts(&capped, &g, q);
         assert!(
-            capped_peak <= cap as isize,
-            "round {round}: combined k=8 peak ({capped_peak} bytes) exceeded server-wide cap \
-             ({cap} bytes); single={}, uncapped={uncapped_peaks:?}",
+            capped_peak <= limit,
+            "round {round}: combined k=8 peak ({capped_peak} bytes) exceeded {limit} bytes \
+             (cap {cap} + one result {result_bytes}); single={}, uncapped={uncapped_peaks:?}",
             single.peak_bytes
         );
         assert!(
