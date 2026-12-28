@@ -19,9 +19,10 @@ name: CI
 
 on:
   pull_request:
-    # Not `edited`: every title or description change would restart this run.
-    # A change of base branch is checked by pr-base-retarget.yml (#2659).
-    types: [opened, synchronize, reopened]
+    # Include `edited` so changing a PR's base branch dropdown (e.g. retargeting
+    # between `main` and `dev`) triggers `base-branch` and recomputes `ci-ok`
+    # against the new base (#2659).
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   # The merge queue builds the prospective merge of a pull request with dev
