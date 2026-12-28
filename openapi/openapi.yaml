@@ -1954,7 +1954,8 @@ paths:
       operationId: importQueryCatalog
       summary: Load a .sgqueries catalog for a graph
       description: >
-        Replaces the graph's catalog. Held in memory: a restart drops it.
+        Replaces the graph's catalog. Saved with the graph, so it survives a
+        restart, unless the server runs with `--ephemeral`.
         Refused whole if any entry's query writes, is assembled by string
         substitution, or declares parameters that do not match it. Needs write
         permission.
@@ -3813,9 +3814,13 @@ components:
     CatalogLinkState:
       type: object
       description: >-
-        `linked: false` is a snapshot whose header names no catalog.
-        `linked: true, loaded: false` means the client should ask for the file.
+        `embedded: true, loaded: true` is a snapshot whose header carries its
+        `.sgqueries` catalog directly (`catalog`, #2680). Otherwise
+        `linked: false` is a snapshot whose header names no catalog, and
+        `linked: true, loaded: false` means the client should upload the linked
+        sidecar file.
       properties:
+        embedded: {type: boolean}
         linked: {type: boolean}
         expected_file: {type: [string, 'null']}
         sha256: {type: [string, 'null']}
