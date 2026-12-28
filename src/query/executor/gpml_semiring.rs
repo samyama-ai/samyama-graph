@@ -11,6 +11,7 @@
 //!   allocations whenever only endpoint bindings/counts are observed.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::graph::{EdgeId, EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::query::ast::{Direction, PathSelector};
@@ -30,13 +31,13 @@ pub struct GpmlSegmentSpec {
     pub min_hops: usize,
     pub max_hops: usize,
     pub edge_properties: HashMap<String, PropertyValue>,
-    pub rel_variable: Option<String>,
+    pub rel_variable: Option<Arc<str>>,
     pub rel_is_list: bool,
-    pub target_var: String,
+    pub target_var: Arc<str>,
     pub target_var_named: bool,
     pub target_labels: Vec<Label>,
     pub target_props: Vec<(String, PropertyValue)>,
-    pub target_ids: Option<HashSet<NodeId>>,
+    pub target_ids: Option<Arc<HashSet<NodeId>>>,
 }
 
 impl GpmlSegmentSpec {

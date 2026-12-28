@@ -4299,6 +4299,7 @@ dependencies = [
  "argon2",
  "arrow",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "bincode",
  "bytes",
@@ -4434,6 +4435,7 @@ version = "1.21.0"
 dependencies = [
  "bytemuck",
  "cudarc",
+ "fail",
  "pollster",
  "tracing",
  "wgpu",
@@ -4443,6 +4445,7 @@ dependencies = [
 name = "samyama-graph-algorithms"
 version = "1.21.0"
 dependencies = [
+ "fail",
  "ndarray",
  "rand 0.8.8",
  "rayon",

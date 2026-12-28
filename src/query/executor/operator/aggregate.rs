@@ -923,6 +923,47 @@ impl RowReader {
             RowReader::General(expr) => AggregateOperator::evaluate_expression(expr, record, store),
         }
     }
+
+    /// Feed this row's value to `state`.
+    ///
+    /// `count(v)` asks only whether `v` is null, so it looks at the binding in
+    /// place. Reading it clones it, and for `count(p)` over paths that copied
+    /// every node and relationship of every path.
+    fn update(&mut self, state: &mut AggregatorState, record: &Record, store: &GraphStore) -> ExecutionResult<()> {
+        if let (AggregatorState::Count(_), RowReader::General(Expression::Variable(var))) = (&*state, &*self) {
+            if let Some(value) = record.get(var) {
+                state.update(value);
+                return Ok(());
+            }
+        }
+        state.update(&self.read(record, store)?);
+        Ok(())
+    }
+
+    /// `update`, applied `weight` times, without the loop (#2596).
+    ///
+    /// Keeps both halves of the merge: the `count(v)` shortcut above, which
+    /// looks at the binding in place rather than cloning it, and the
+    /// factorized multiplicity the GPML walk engine folds in.
+    fn update_weighted(
+        &mut self,
+        state: &mut AggregatorState,
+        record: &Record,
+        store: &GraphStore,
+        weight: i64,
+    ) -> ExecutionResult<()> {
+        if let (AggregatorState::Count(_), RowReader::General(Expression::Variable(var))) =
+            (&*state, &*self)
+        {
+            if let Some(value) = record.get(var) {
+                state.update_weighted(value, weight);
+                return Ok(());
+            }
+        }
+        let value = self.read(record, store)?;
+        state.update_weighted(&value, weight);
+        Ok(())
+    }
 }
 
 /// The group key of a row, before the key expressions are evaluated.
@@ -1065,8 +1106,7 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update_weighted(&val, w);
+                        reader.update_weighted(&mut states[i], &record, store, w)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -1173,8 +1213,7 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update_weighted(&val, w);
+                        reader.update_weighted(&mut states[i], &record, store, w)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -1229,8 +1268,7 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update_weighted(&val, w);
+                        reader.update_weighted(&mut states[i], &record, store, w)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
@@ -1279,8 +1317,7 @@ impl AggregateOperator {
                 for record in batch.records {
                     let w = record.multiplicity() as i64;
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        let val = reader.read(&record, store)?;
-                        states[i].update_weighted(&val, w);
+                        reader.update_weighted(&mut states[i], &record, store, w)?;
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
