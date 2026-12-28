@@ -1,10 +1,16 @@
-# What queries cost
+# What it costs to run
 
-Dollars per million queries for three workloads, and how to measure them
-(COST-02, #1714).
+Two figures and how to measure them:
 
-**No dollar figure is published yet.** One needs a run on a host with a known
-price, and there has not been one. The command below makes it.
+- [dollars per million queries](#dollars-per-million-queries), for three
+  workloads (COST-02, #1714);
+- [the smallest machine for 10 million relationships](#the-smallest-machine-for-10-million-relationships),
+  and its price a month (COST-05, #1789).
+
+**No dollar figure is published yet, for either.** They need runs on hosts with
+a known price, and there have not been any. The commands below make them.
+
+# Dollars per million queries
 
 ## The workloads
 
@@ -73,3 +79,89 @@ An earlier 20-second run did not count for the aggregation: its last third ran
 at 79% of its first. macOS was holding the CPU to between 54% and 79% of its
 speed because of heat, and the 40-second run above held its rate. Measure on a
 server, not a laptop.
+
+# The smallest machine for 10 million relationships
+
+The cheapest machine that serves a graph of 10 million relationships with a p95
+under 50 ms.
+
+## What it has to serve
+
+1,010,000 people with about 10 million `KNOWS` between them, from a data folder
+on disk, so the graph is still there after a restart. 20 queries a second for 5
+minutes, in this mix:
+
+| Share | Query |
+|---|---|
+| 60% | Point read, as above |
+| 30% | 3-hop traversal, as above |
+| 10% | Aggregation: how many of the people three `KNOWS` away live in each city, and their average age |
+
+- **Each kind needs its own p95 under 50 ms.** One p95 over the whole mix would
+  let half of the aggregations be slow.
+- **The aggregation is around one person**, not over the whole graph as in
+  COST-02. Reading a million people is a report, not something to expect of a
+  small machine in 50 ms.
+- **Queries are sent on a timetable**, whether or not earlier ones have been
+  answered. Time spent waiting for a busy server counts.
+
+The requirement gives the size and the p95. The rate, the graph and the
+aggregation are choices made here; change them for all machines or none.
+
+## Measure it
+
+Once, on a machine with plenty of memory (tried with 32 GB) and the same architecture (x86
+or Arm) and operating system as the candidates:
+
+```bash
+cargo bench --bench minimum_deployment -- prepare --dir kit
+```
+
+That fills `kit` (about 1.4 GB) with the graph, 1,000 questions and their
+answers, the server and this program. Copy it to each candidate, which needs no
+Rust, and run:
+
+```bash
+kit/minimum_deployment measure --dir kit --json <instance>.json \
+    --instance "<type region on-demand>" --price-per-hour <dollars> --disk-per-month <dollars> \
+    --price-source <https link to the price> --price-date <YYYY-MM-DD>
+```
+
+Use a fresh copy of `kit` on each one. Then, with all the results in one place:
+
+```bash
+kit/minimum_deployment pick *.json
+```
+
+`pick` names the cheapest machine that passed, **only if a cheaper one was tried
+and failed**. Otherwise it is just the cheapest one tried.
+
+A machine fails if any reply is wrong, any p95 is 50 ms or more, or Linux kills
+the server, which is what it does when memory runs out. A server that stops for
+another reason is an error, not a result.
+
+**Machines on CPU credits** (AWS `t3`, `t4g` and the like) can run fast for five
+minutes and then slow down for the rest of the month. For those the run asks for
+`--baseline-cpu`, the percentage they may use without spending credits, and
+fails one that used more.
+
+The monthly price is 730 hours plus the disk. Network traffic, a public address
+and backups are extra.
+
+## Seen on a laptop
+
+This shows that the measurement works, and which limit matters. It has no price
+and ran for one minute, so it is not a result.
+
+2026-12-27, on the same laptop: 10,096,571 relationships, 20 queries a second.
+
+| Query | p50 | p95 |
+|---|---|---|
+| Point read | 0.6 ms | 0.9 ms |
+| 3-hop traversal | 1.5 ms | 2.4 ms |
+| Aggregation | 3.5 ms | 5.4 ms |
+
+The server took 26 seconds to load the graph and then held **4.2 GiB of
+memory**. So memory, more than speed, is likely to decide the smallest machine:
+4 GB looks too small and 8 GB is the first size to try. The peak while loading
+may be higher, and is recorded on Linux only.
