@@ -54,6 +54,7 @@
 
 pub mod catalog;
 pub mod civil;
+pub mod dual_csr;
 pub mod edge;
 pub mod feature;
 pub mod node;
