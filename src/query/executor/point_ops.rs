@@ -190,8 +190,14 @@ impl PhysicalOperator for PointIndexScanOperator {
     }
 
     fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
-        // The region's share of the index's own extent is not tracked, so the
-        // estimate is the conventional range selectivity over the label.
+        if let Some((count, sel)) = store
+            .point_index
+            .with(self.label.as_str(), &self.property, |i| {
+                (i.len(), i.estimate_box_selectivity(&self.region))
+            })
+        {
+            return Some((count as f64 * sel).round());
+        }
         Some(store.label_node_count(&self.label) as f64 * 0.1)
     }
 
@@ -267,6 +273,14 @@ impl PhysicalOperator for PointNearestOperator {
 
     fn reset(&mut self) {
         self.results = None;
+    }
+
+    fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
+        let indexed = store
+            .point_index
+            .with(&self.label, &self.property, |i| i.len())
+            .unwrap_or_else(|| store.label_node_count(&Label::new(self.label.as_str())));
+        Some(self.k.min(indexed) as f64)
     }
 
     fn describe(&self) -> OperatorDescription {

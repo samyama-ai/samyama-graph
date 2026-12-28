@@ -285,7 +285,7 @@ pub async fn search_handler(
                 }
                 Err(e) => {
                     if let Some(u) = pipeline.unavailable() {
-                        return crate::http::handler::backend_unavailable(&u);
+                        return crate::http::handler::backend_unavailable(&u, None);
                     }
                     return (
                         axum::http::StatusCode::BAD_REQUEST,

@@ -1214,8 +1214,11 @@ mod tests {
         assert!(e.contains("OPENAI_API_KEY"), "{e}");
         let e = settings(Some("nope"), None).resolve_from(&none).unwrap_err();
         assert!(e.contains("unknown NLQ_PROVIDER \"nope\""), "{e}");
-        let e = settings(Some("anthropic"), Some("k")).resolve_from(&none).unwrap_err();
+        let e = settings(Some("azure"), Some("k")).resolve_from(&none).unwrap_err();
         assert!(e.contains("not implemented"), "{e}");
+        let e = settings(Some("anthropic"), None).resolve_from(&none).unwrap_err();
+        assert!(e.contains("ANTHROPIC_API_KEY"), "{e}");
+        assert!(settings(Some("anthropic"), Some("k")).resolve_from(&none).is_ok());
     }
 
     #[test]

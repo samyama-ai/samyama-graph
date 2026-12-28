@@ -93,6 +93,9 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("catalog-gate") => std::process::exit(cmd_catalog_gate(&argv)),
         Some("auth-token") => std::process::exit(cmd_auth_token(&argv)),
         Some("snapshot-key") => std::process::exit(cmd_snapshot_key()),
+        Some("snapshot-keygen") => std::process::exit(cmd_snapshot_keygen(&argv)),
+        Some("snapshot-encrypt") => std::process::exit(cmd_snapshot_encrypt(&argv)),
+        Some("snapshot-decrypt") => std::process::exit(cmd_snapshot_decrypt(&argv)),
         Some("grant-key") => std::process::exit(cmd_grant_key()),
         Some("grant-attenuate") => std::process::exit(cmd_grant_attenuate(&argv)),
         Some("schema") => std::process::exit(cmd_schema(&argv)),
@@ -122,8 +125,13 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     println!("==========================================");
     println!();
 
-    demo_property_graph();
-    demo_cypher_queries();
+    // Not when serving a snapshot (#1679): each demo builds a graph of its
+    // own, and on a 512 MB device the memory a run measures should be what
+    // serving costs.
+    if !argv.iter().any(|a| a == "--serve-snapshot") {
+        demo_property_graph();
+        demo_cypher_queries();
+    }
 
     println!("\n=== Starting RESP Server ===");
     println!("Connect with: redis-cli");
@@ -1012,6 +1020,195 @@ fn cmd_snapshot_key() -> i32 {
         }
         Err(e) => {
             eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `samyama snapshot-keygen [--hybrid-pqc] [--out-public <pub.key> --out-private <priv.key>]`
+///
+/// Generates a hybrid `X25519 + ML-KEM-768` (FIPS 203) public/private keypair
+/// via `aws-lc-rs` (#2458) so CI/export pipelines can seal archival snapshots
+/// using only `--encrypt-pubkey` without holding decryption authority.
+fn cmd_snapshot_keygen(argv: &[String]) -> i32 {
+    const USAGE: &str = "usage: samyama snapshot-keygen --hybrid-pqc \
+        [--out-public <pub.key> --out-private <priv.key>]";
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
+    let hybrid = argv.iter().any(|a| a == "--hybrid-pqc");
+    if !hybrid {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let out_pub = flag("--out-public");
+    let out_priv = flag("--out-private");
+    if out_pub.is_some() != out_priv.is_some() {
+        eprintln!("snapshot-keygen: pass both --out-public and --out-private (or neither)\n{USAGE}");
+        return 64;
+    }
+    let (pub_key, priv_key) = match samyama::snapshot::encryption::generate_hybrid_keypair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("snapshot-keygen: {e}");
+            return 1;
+        }
+    };
+    if let (Some(pub_path), Some(priv_path)) = (out_pub, out_priv) {
+        if let Err(e) = std::fs::write(pub_path, pub_key.to_hex_file()) {
+            eprintln!("snapshot-keygen: could not write {pub_path}: {e}");
+            return 73;
+        }
+        if let Err(e) = std::fs::write(priv_path, priv_key.to_hex_file()) {
+            eprintln!("snapshot-keygen: could not write {priv_path}: {e}");
+            return 73;
+        }
+        println!("wrote hybrid X25519+ML-KEM-768 public key to {pub_path} and private key to {priv_path}");
+    } else {
+        print!("{}", pub_key.to_hex_file());
+        print!("{}", priv_key.to_hex_file());
+    }
+    0
+}
+
+/// `samyama snapshot-encrypt <in.sgsnap> <out.sgsnap.enc> (--encrypt-pubkey <pub.key> | --key <sym.key>) [--aead chacha20-poly1305|aes-256-gcm]`
+fn cmd_snapshot_encrypt(argv: &[String]) -> i32 {
+    use samyama::snapshot::encryption::{
+        encrypt_stream_v2, read_hybrid_public_key, read_key, AeadAlgorithm,
+        SnapshotEncryptionRecipient,
+    };
+    use std::str::FromStr;
+
+    const USAGE: &str = "usage: samyama snapshot-encrypt <in.sgsnap> <out.sgsnap.enc> \
+        (--encrypt-pubkey <pub.key> | --key <sym.key>) [--aead chacha20-poly1305|aes-256-gcm]";
+    let (Some(input), Some(output)) = (
+        argv.get(2).filter(|s| !s.starts_with("--")),
+        argv.get(3).filter(|s| !s.starts_with("--")),
+    ) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
+    let pubkey_path = flag("--encrypt-pubkey");
+    let symkey_path = flag("--key");
+    if pubkey_path.is_some() == symkey_path.is_some() {
+        eprintln!("snapshot-encrypt: specify exactly one of --encrypt-pubkey or --key\n{USAGE}");
+        return 64;
+    }
+    let aead = match flag("--aead") {
+        None => AeadAlgorithm::ChaCha20Poly1305,
+        Some(raw) => match AeadAlgorithm::from_str(raw) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 64;
+            }
+        },
+    };
+    let recipient = if let Some(p) = pubkey_path {
+        match read_hybrid_public_key(std::path::Path::new(p)) {
+            Ok(pk) => SnapshotEncryptionRecipient::HybridPublic(pk),
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 66;
+            }
+        }
+    } else if let Some(p) = symkey_path {
+        match read_key(std::path::Path::new(p)) {
+            Ok(k) => SnapshotEncryptionRecipient::Symmetric(k),
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 66;
+            }
+        }
+    } else {
+        unreachable!()
+    };
+
+    let src = match std::fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-encrypt: could not open {input}: {e}");
+            return 66;
+        }
+    };
+    let dst = match std::fs::File::create(output) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-encrypt: could not create {output}: {e}");
+            return 73;
+        }
+    };
+    match encrypt_stream_v2(
+        std::io::BufReader::new(src),
+        std::io::BufWriter::new(dst),
+        aead,
+        &recipient,
+    ) {
+        Ok(bytes) => {
+            println!("encrypted {input} -> {output} (SGSNAPENC v2, {}, {bytes} plaintext bytes)", aead.as_str());
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(output);
+            eprintln!("snapshot-encrypt: {e}");
+            1
+        }
+    }
+}
+
+/// `samyama snapshot-decrypt <in.sgsnap.enc> <out.sgsnap> --decrypt-key <priv_or_sym.key>`
+fn cmd_snapshot_decrypt(argv: &[String]) -> i32 {
+    use samyama::snapshot::encryption::{decrypt_stream, read_decryption_key};
+
+    const USAGE: &str =
+        "usage: samyama snapshot-decrypt <in.sgsnap.enc> <out.sgsnap> --decrypt-key <key>";
+    let (Some(input), Some(output)) = (
+        argv.get(2).filter(|s| !s.starts_with("--")),
+        argv.get(3).filter(|s| !s.starts_with("--")),
+    ) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let Some(key_path) = argv
+        .iter()
+        .position(|a| a == "--decrypt-key" || a == "--snapshot-key")
+        .and_then(|i| argv.get(i + 1))
+    else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let cred = match read_decryption_key(std::path::Path::new(key_path)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: {e}");
+            return 66;
+        }
+    };
+    let src = match std::fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: could not open {input}: {e}");
+            return 66;
+        }
+    };
+    let dst = match std::fs::File::create(output) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: could not create {output}: {e}");
+            return 73;
+        }
+    };
+    match decrypt_stream(
+        std::io::BufReader::new(src),
+        std::io::BufWriter::new(dst),
+        &cred,
+    ) {
+        Ok(bytes) => {
+            println!("decrypted {input} -> {output} ({bytes} plaintext bytes)");
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(output);
+            eprintln!("snapshot-decrypt: {e}");
             1
         }
     }
@@ -2841,6 +3038,35 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         config.data_path = Some(path);
     }
 
+    // `--serve-snapshot <file.sgsnap>` (HW-04, #1679): load the snapshot into
+    // memory and serve it read-only. Nothing is written anywhere -- no data
+    // directory, no WAL, no RocksDB -- and every request that would change the
+    // graph is refused, over HTTP and RESP. What a Micro-tier device (one core,
+    // 512 MB) runs: docs/HARDWARE-TIERS.md.
+    let serve_snapshot: Option<String> = if std::env::args().any(|a| a == "--serve-snapshot") {
+        let path = std::env::args()
+            .position(|a| a == "--serve-snapshot")
+            .and_then(|pos| std::env::args().nth(pos + 1))
+            .filter(|p| !p.starts_with("--"));
+        let Some(path) = path else {
+            eprintln!("FATAL: --serve-snapshot needs a .sgsnap file");
+            std::process::exit(2);
+        };
+        for clash in ["--data-path", "--demo"] {
+            if std::env::args().any(|a| a == clash) {
+                eprintln!(
+                    "FATAL: --serve-snapshot serves {path} read-only from memory, so {clash} \
+                     has nothing to do; leave one of them out"
+                );
+                std::process::exit(2);
+            }
+        }
+        config.data_path = None;
+        Some(path)
+    } else {
+        None
+    };
+
     // Parse --import-dir <dir>: the directory `LOAD CSV` and `LOAD PARQUET` may read
     // under (LANG-09).
     //
@@ -3045,6 +3271,28 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         }
     }
 
+    if let Some(path) = &serve_snapshot {
+        let loaded = std::fs::File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                samyama::snapshot::import_tenant_maybe_encrypted(
+                    &mut graph,
+                    std::io::BufReader::new(f),
+                    snapshot_key.as_deref(),
+                )
+                .map_err(|e| e.to_string())
+            });
+        match loaded {
+            Ok(stats) => println!(
+                "Serving {path} read-only: {} nodes, {} edges",
+                stats.node_count, stats.edge_count
+            ),
+            Err(e) => {
+                eprintln!("FATAL: cannot load {path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     // The agent_memory/ folder (#2244): a file a crash left without its
     // `.committed` marker is removed before anything reads the folder. It is
     // not created here -- only by the first file written to it -- and
@@ -3307,6 +3555,7 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     let http_tls = tls_pem.clone();
     let http_audit = audit_log.clone();
     let http_snapshot_key = snapshot_key.clone();
+    let http_read_only = serve_snapshot.clone();
     tokio::spawn(async move {
         let mut http_server = HttpServer::new(http_store, http_port)
             .with_data_path(http_data_path)
@@ -3323,6 +3572,9 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         }
         if let Some(log) = http_audit {
             http_server = http_server.with_audit_log(log);
+        }
+        if let Some(what) = http_read_only {
+            http_server = http_server.with_read_only(what);
         }
         if let Some(k) = http_snapshot_key {
             http_server = http_server.with_snapshot_key(k);
@@ -3348,6 +3600,9 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     }
     if let Some(log) = audit_log {
         server = server.with_audit_log(log);
+    }
+    if let Some(what) = serve_snapshot {
+        server = server.with_read_only(what);
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");
