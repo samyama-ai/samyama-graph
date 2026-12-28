@@ -1605,8 +1605,9 @@ paths:
         to page through the rest. Every tool is read-only, every value is
         bound as a parameter, and each answer is cut to a bounded number of
         rows and bytes. Which tools are listed is the tool mode
-        (`SAMYAMA_MCP_TOOL_MODE`: `lazy` lists only `samyama_search_tools` and `samyama_read_resource`
-        and adds what a session finds; `progressive` lists the eight
+        (`SAMYAMA_MCP_TOOL_MODE`: `lazy` lists only `samyama_search_tools`,
+        `samyama_execute_plan` and `samyama_read_resource`
+        and adds what a session finds; `progressive` lists the nine
         meta-tools; `eager` adds `find_<Label>` and `expand_<TYPE>` per label
         and relationship type; `auto`, the default, is `eager` up to 12
         labels and types and `progressive` above).

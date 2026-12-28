@@ -10,6 +10,7 @@
 //! | `samyama://default/node/{id}/provenance` | where that node came from: source, licence, derivation path |
 //! | `samyama://default/results/{cursor}?offset=N&limit=M` | a page of a tool answer that was cut |
 //! | `samyama://default/diagnostics/slowlog` | the slow-query log, to an operator only |
+//! | `samyama://default/sdk/tools.d.ts` | the session's tools as TypeScript declarations |
 //!
 //! **Result cursors.** A tool answer cut by `max_rows` or the byte budget
 //! keeps its first rows, and in a session it also carries a `resource_uri`
@@ -57,6 +58,9 @@ pub const GRAPH: &str = "default";
 
 /// MCP's error code for a resource that does not exist.
 pub const RESOURCE_NOT_FOUND: i64 = -32002;
+
+/// The MIME type of `sdk/tools.d.ts`.
+const TYPESCRIPT: &str = "application/typescript";
 
 /// Result cursors one session keeps; the oldest is dropped past this.
 pub const MAX_CURSORS: usize = 16;
@@ -558,6 +562,14 @@ impl McpServer {
             "Graph schema",
             "Labels with counts, property types and samples, relationship triples, an example query.",
         )];
+        let mut sdk = res(
+            "sdk/tools.d.ts",
+            "tools.d.ts",
+            "Tool declarations",
+            "This session's tools as TypeScript declarations, for writing code that calls them.",
+        );
+        sdk["mimeType"] = json!(TYPESCRIPT);
+        list.push(sdk);
         if self.config.catalog.is_some() {
             list.push(res(
                 "catalog/queries",
@@ -612,10 +624,15 @@ impl McpServer {
             .and_then(J::as_str)
             .ok_or((INVALID_PARAMS, "resources/read needs a uri".to_string()))?;
         let value = self.resource_value(uri, session, store, engine)?;
-        Ok(json!({"contents": [{"uri": uri, "mimeType": "application/json", "text": value.to_string()}]}))
+        let (mime, text) = match value {
+            // Source text, not a JSON string of it.
+            J::String(source) => (TYPESCRIPT, source),
+            value => ("application/json", value.to_string()),
+        };
+        Ok(json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}))
     }
 
-    /// The JSON a resource holds.
+    /// The JSON a resource holds; a string for `tools.d.ts`, which is source.
     pub(super) fn resource_value(
         &self,
         uri: &str,
@@ -647,6 +664,10 @@ impl McpServer {
         match segs {
             ["schema"] => tool(self.discover_schema(&json!({}), store, engine)),
             ["schema", label] => tool(label_schema(store, label)),
+            ["sdk", "tools.d.ts"] => {
+                let mode = session.mode().or(self.config.tool_mode).unwrap_or_else(|| super::auto_mode(store));
+                Ok(J::String(super::dts::declarations(&self.listed_tools(mode, session, store))))
+            }
             ["catalog", "queries"] => match &self.config.catalog {
                 Some(c) => Ok(json!({"entries": c.entries.iter().map(|e| json!({
                     "entry_id": e.id, "question": e.question, "paraphrases": e.paraphrases,
@@ -853,7 +874,11 @@ impl McpServer {
         engine: &QueryEngine,
     ) -> ToolResult {
         let uri = str_arg(args, "uri")?.ok_or("uri is required")?;
-        self.resource_value(&uri, session, store, engine).map_err(|(_, e)| ToolError(e))
+        match self.resource_value(&uri, session, store, engine) {
+            // A tool's structured answer is an object.
+            Ok(J::String(source)) => Ok(json!({"text": source})),
+            other => other.map_err(|(_, e)| ToolError(e)),
+        }
     }
 }
 
