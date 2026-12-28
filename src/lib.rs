@@ -173,7 +173,6 @@ pub mod sparql;
 pub mod vector;
 pub mod algo;
 pub mod index;
-#[cfg(feature = "server")]
 pub mod sharding;
 #[cfg(feature = "server")]
 pub mod http;
@@ -184,9 +183,11 @@ pub mod agent;
 pub mod migrate;
 pub mod snapshot;
 pub mod convert;
+pub mod mcp;
 pub use auth::{Credential, Secret, Role, read_credentials};
 pub mod optimization;
 pub mod udf;
+pub mod cellgemma;
 
 // Re-export main types for convenience
 pub use graph::{

@@ -49,5 +49,7 @@ def is_readonly_cypher(cypher: str) -> bool:
     """
     cleaned = re.sub(r'"[^"]*"', "", cypher)
     cleaned = re.sub(r"'[^']*'", "", cleaned)
-    tokens = cleaned.upper().split()
+    # Words, not whitespace-separated runs: ``MATCH (n)SET n.x = 1`` and
+    # ``CREATE(n)`` hide the keyword from a split on spaces.
+    tokens = re.findall(r"[A-Z_][A-Z0-9_]*", cleaned.upper())
     return not any(token in _WRITE_KEYWORDS for token in tokens)
