@@ -620,7 +620,27 @@ CALL algo.structural.stress({structure: 'pdb', radius: 8.0}) YIELD source, targe
   0.69; on a sparse graph (5 per node) neither does, and on a dense one both
   do. It gives every pair a value, so it is limited to 2,000 positioned nodes.
 
-All three walk or group **only nodes with a position** under the structure, over relationships
+- **`algo.structural.motif({...})`** finds every placement of a small
+  pattern: up to 8 nodes, each a label or a map of `label` and property
+  values, the distances between them as `[a, b, min, max]`, and optionally
+  relationships as `[a, b]` or `[a, b, 'TYPE']` (either way). Only distances
+  are compared, so a match does not depend on how the structure is turned or
+  moved (SE(3)-invariant): a catalytic triad is found in any protein whatever
+  its orientation. Each row is `nodes` (node ids in pattern order) and
+  `distances` (in the order given). Every node must be tied to the others by
+  a distance -- an untied node could be anywhere -- and the bounds prune the
+  search: each node after the first is looked for only near one already
+  placed. A pattern that still tests more than 10 million placements is
+  refused as too loose.
+
+```cypher
+CALL algo.structural.motif({structure: 'pdb',
+  nodes: [{label: 'Residue', name: 'HIS'}, {name: 'ASP'}, {name: 'SER'}],
+  distances: [[0, 1, 4.0, 7.0], [0, 2, 4.0, 7.0], [1, 2, 5.0, 9.0]],
+  limit: 100}) YIELD nodes, distances
+```
+
+All four walk, group or place **only nodes with a position** under the structure, over relationships
 between two such nodes (`edgeType` narrows them further). A node without a
 position could be a shortcut the guide cannot measure, which would make a path
 that is not shortest look shortest. Distances are the structure's own:
@@ -633,6 +653,7 @@ exactly one 3D or geographic structure.
 |---|---|---|---|---|---|---|---|
 | Structure-guided shortest path | structural.astar | Undirected by default; `undirected: false` follows relationships as stored | The straight-line length between a relationship's ends (`cost: 'length'`), or 1 per relationship (`cost: 'hops'`); property weights are not read | Walked at length 0; never on a shortest path | No row when no path joins source and target | Equal routes: the one reached by the lower-priority, longer-so-far entry, then the lower node index, the same on every run | `stretch` = path length / straight-line distance, null when source and target coincide |
 | Spatial Louvain | structural.spatialLouvain | Undirected: a relationship either way joins a pair once | Ignored: the null model counts pairs, so property weights are not read | Ignored | Each component is grouped on its own; an isolated node is its own community | Nodes are moved in id order and ties go to the lower community id, so the same graph gives the same communities; ids are numbered from 0 in order of first appearance | `modularity` is spatial modularity: (edges inside communities - their expected number under the measured deterrence) / 2m; null with no relationships |
+| Structural motif | structural.motif | Distances are symmetric; a pattern edge matches a relationship either way | Straight-line distances between positions; property weights are not read | A pattern node is never placed on the same graph node as another | A node with no position is never placed; matches need not be connected by relationships unless `edges` asks | Node id order of the first placed node, then of each next; two pattern nodes asking for the same thing give each match in both orders | `distances` are the structure's own distances, in its units (metres for geographic positions) |
 | Structural stress | structural.stress | Undirected: closeness in space is symmetric | Straight-line lengths, as above | Ignored: a node is never paired with itself; coincident nodes are skipped | Pairs no path joins are returned first, with null `pathLength`, `hops`, `stretch` | Unreachable first, then highest stretch, then node ids | `stretch` = shortest path length / straight-line distance, at least 1 |
 
 ## Not a graph algorithm
