@@ -25,9 +25,10 @@ the targets. This page owns what the engine does about them.
 
 | Tier | Figure | State | Measured by |
 |---|---|---|---|
-| Server tier | four algorithms at 1B edges, each inside its [budget](./ALGORITHM-SCALE.md) | not measured; 250M edges is the largest run | ALGO-07, #1685 |
+| Server tier | an algorithm at 1B edges | not measured | ALGO-07, #1685 |
 | Server tier | cold start under 2 s at 10M edges | not measured; restore dominates time to first answer | HW-06, #1174 |
 | Server tier | binary ≤50 MB | not measured as a gate | HW-05, #1623 |
+| Server tier | four algorithms at 1B edges, each inside its [budget](./ALGORITHM-SCALE.md) | not measured; 250M edges is the largest run | ALGO-07, #1685 |
 | Workstation tier | 100M edges on 16–64 GB | not measured | — |
 | Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured; no Pi reachable, no query set yet | HW-03, #1678 |
 | Edge tier | feature-minimal build ≤15 MB | no such build exists | HW-05, #1623 |
