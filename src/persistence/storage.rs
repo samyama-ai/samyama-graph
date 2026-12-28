@@ -96,6 +96,13 @@ struct StoredNode {
     updated_at: i64,
 }
 
+/// Persisted `.sgqueries` bytes and their uploaded SHA-256 (#2679).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredQueryCatalog {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Serialized edge for storage
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredEdge {
@@ -123,7 +130,8 @@ pub struct RowBatch {
 }
 
 impl RowBatch {
-    /// Rows staged since the last commit.
+    /// Writes staged since the last commit: rows, and the idempotency
+    /// records that ride with them (#2176).
     pub fn len(&self) -> usize {
         self.rows
     }
@@ -712,6 +720,85 @@ impl PersistentStorage {
         Ok(out)
     }
 
+    /// Where a tenant's idempotency records start in the `indices` column
+    /// family (#2176). The tenant is length-prefixed so that one tenant's name
+    /// cannot be a prefix of another's range.
+    fn idempotency_prefix(tenant: &str) -> String {
+        format!("idem:{}:{}:", tenant.len(), tenant)
+    }
+
+    /// Stage an idempotency record into the same commit as a statement's rows,
+    /// so the write and its key reach the disk together (#2176).
+    pub fn stage_put_idempotency(
+        &self,
+        batch: &mut RowBatch,
+        tenant: &str,
+        key: &str,
+        record: &crate::idempotency::Record,
+    ) -> StorageResult<()> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let k = format!("{}{}", Self::idempotency_prefix(tenant), key);
+        batch
+            .inner
+            .put_cf(&cf, k.as_bytes(), bincode::serialize(record)?);
+        batch.rows += 1;
+        Ok(())
+    }
+
+    /// Stage the removal of an expired idempotency record.
+    pub fn stage_delete_idempotency(
+        &self,
+        batch: &mut RowBatch,
+        tenant: &str,
+        key: &str,
+    ) -> StorageResult<()> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let k = format!("{}{}", Self::idempotency_prefix(tenant), key);
+        batch.inner.delete_cf(&cf, k.as_bytes());
+        batch.rows += 1;
+        Ok(())
+    }
+
+    /// A tenant's idempotency records, as `(key, record)`, for recovery.
+    pub fn scan_idempotency(
+        &self,
+        tenant: &str,
+    ) -> StorageResult<Vec<(String, crate::idempotency::Record)>> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let prefix = Self::idempotency_prefix(tenant);
+        let mut out = Vec::new();
+        let iter = self.db.iterator_cf(
+            &cf,
+            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+        );
+        for item in iter {
+            let (k, v) = item?;
+            let Some(key) = k.strip_prefix(prefix.as_bytes()) else {
+                break;
+            };
+            let key = String::from_utf8_lossy(key).into_owned();
+            out.push((key, bincode::deserialize(&v)?));
+        }
+        Ok(out)
+    }
+
+    /// Remove an idempotency record now, outside any statement: an expired
+    /// one found at start-up.
+    pub fn delete_idempotency(&self, tenant: &str, key: &str) -> StorageResult<()> {
+        let mut batch = RowBatch::default();
+        self.stage_delete_idempotency(&mut batch, tenant, key)?;
+        self.commit_rows(&mut batch)
+    }
+
     /// Create a snapshot
     pub fn create_snapshot(&self) -> rocksdb::Snapshot<'_> {
         self.db.snapshot()
@@ -810,6 +897,103 @@ impl PersistentStorage {
             Some(bytes) => Ok(bincode::deserialize(&bytes)?),
             None => Ok(Default::default()),
         }
+    }
+
+    /// Persist a tenant's uploaded `.sgqueries` catalog bytes and SHA-256 (#2679).
+    ///
+    /// Stored verbatim (exact uploaded bytes) in the `indices` column family
+    /// under `query_catalog:<tenant>` with `self.write_opts`, so `sha256` is
+    /// unchanged after a restart and honours `SAMYAMA_FSYNC`.
+    pub fn put_query_catalog(
+        &self,
+        tenant: &str,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> StorageResult<()> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let key = format!("query_catalog:{tenant}");
+        let record = StoredQueryCatalog {
+            sha256: sha256.to_string(),
+            bytes: bytes.to_vec(),
+        };
+        let value = bincode::serialize(&record)?;
+        self.db
+            .put_cf_opt(&cf, key.as_bytes(), value, &self.write_opts)?;
+        debug!(
+            "Wrote query catalog ({} bytes, sha256 {}) for {}",
+            bytes.len(),
+            sha256,
+            tenant
+        );
+        Ok(())
+    }
+
+    /// Read one tenant's persisted `.sgqueries` catalog, if present (#2679).
+    pub fn get_query_catalog(
+        &self,
+        tenant: &str,
+    ) -> StorageResult<Option<StoredQueryCatalog>> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let key = format!("query_catalog:{tenant}");
+        match self.db.get_cf(&cf, key.as_bytes())? {
+            Some(bytes) => Ok(Some(bincode::deserialize(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete one tenant's persisted `.sgqueries` catalog (#2679).
+    pub fn delete_query_catalog(&self, tenant: &str) -> StorageResult<()> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let key = format!("query_catalog:{tenant}");
+        self.db
+            .delete_cf_opt(&cf, key.as_bytes(), &self.write_opts)?;
+        debug!("Deleted query catalog for {}", tenant);
+        Ok(())
+    }
+
+    /// Scan every tenant's persisted `.sgqueries` catalog (#2679).
+    ///
+    /// A corrupt entry is logged and skipped so it cannot block other tenants
+    /// or stop the server from starting.
+    pub fn scan_query_catalogs(&self) -> StorageResult<Vec<(String, StoredQueryCatalog)>> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let prefix = b"query_catalog:";
+        let iter = self.db.iterator_cf(
+            &cf,
+            rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
+        );
+        let mut out = Vec::new();
+        for item in iter {
+            let (key, value) = item?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let Ok(tenant) = std::str::from_utf8(&key[prefix.len()..]) else {
+                tracing::warn!("Skipping query catalog entry with non-UTF-8 tenant key");
+                continue;
+            };
+            match bincode::deserialize::<StoredQueryCatalog>(&value) {
+                Ok(stored) => out.push((tenant.to_string(), stored)),
+                Err(e) => tracing::warn!(
+                    "Skipping unreadable persisted query catalog for '{}': {}",
+                    tenant,
+                    e
+                ),
+            }
+        }
+        Ok(out)
     }
 
     /// Get all nodes for a tenant (for recovery)

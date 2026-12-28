@@ -33,30 +33,43 @@ use samyama::query::parser::parse_query;
 /// behavioural sample.
 #[test]
 fn every_parent_operator_implements_next_mut() {
-    let src = include_str!("../src/query/executor/operator.rs");
+    // `operator.rs` and its `operator/` submodules (#2001). Each file is read
+    // on its own so the last impl block of one does not run into the next.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor");
+    let mut files = vec![dir.join("operator.rs")];
+    let mut subs: Vec<_> = std::fs::read_dir(dir.join("operator"))
+        .expect("operator/")
+        .map(|e| e.expect("dir entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    subs.sort();
+    files.extend(subs);
 
-    let mut blocks: Vec<(String, usize)> = Vec::new();
-    for (offset, _) in src.match_indices("impl PhysicalOperator for ") {
-        let rest = &src[offset + "impl PhysicalOperator for ".len()..];
-        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-        blocks.push((name, offset));
-    }
-    assert!(
-        blocks.len() >= 40,
-        "expected to find the operator impls; found {} — has the file moved?",
-        blocks.len()
-    );
-
+    let mut found = 0usize;
     let mut missing = BTreeSet::new();
-    for (i, (name, start)) in blocks.iter().enumerate() {
-        let end = blocks.get(i + 1).map(|(_, o)| *o).unwrap_or(src.len());
-        let body = &src[*start..end];
-        // An operator with children is one that pulls from an input.
-        let has_children = body.contains("fn children_mut");
-        if has_children && !body.contains("fn next_mut") {
-            missing.insert(name.clone());
+    for file in &files {
+        let src = std::fs::read_to_string(file).expect("read operator source");
+        let mut blocks: Vec<(String, usize)> = Vec::new();
+        for (offset, _) in src.match_indices("impl PhysicalOperator for ") {
+            let rest = &src[offset + "impl PhysicalOperator for ".len()..];
+            let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            blocks.push((name, offset));
+        }
+        found += blocks.len();
+        for (i, (name, start)) in blocks.iter().enumerate() {
+            let end = blocks.get(i + 1).map(|(_, o)| *o).unwrap_or(src.len());
+            let body = &src[*start..end];
+            // An operator with children is one that pulls from an input.
+            let has_children = body.contains("fn children_mut");
+            if has_children && !body.contains("fn next_mut") {
+                missing.insert(name.clone());
+            }
         }
     }
+    assert!(
+        found >= 40,
+        "expected to find the operator impls; found {found} — has the file moved?"
+    );
 
     assert!(
         missing.is_empty(),

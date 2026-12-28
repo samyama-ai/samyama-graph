@@ -399,7 +399,6 @@ fn eligible_episodes(
     let newest = now.saturating_sub(params.policy.min_age_ms);
     let mut out: Vec<(i64, NodeId)> = ids
         .iter()
-        .copied()
         .filter(|id| !exclude.contains(id))
         .filter(|&id| node_tenant(store, id) == tenant)
         .filter(|&id| is_hot(store, id) && store.node_property(id, CONSOLIDATED_AT).is_none())
@@ -875,7 +874,7 @@ pub fn undo_in(
     // Nodes it created.
     let mut created: Vec<NodeId> = store
         .nodes_with_label(&Label::new(labels::PROCEDURAL_RULE))
-        .map(|ids| ids.iter().copied().collect())
+        .map(|ids| ids.iter().collect())
         .unwrap_or_default();
     created.retain(|&id| string_property(store, id, RUN_PROPERTY).as_deref() == Some(run_id));
     created.sort_unstable();
@@ -940,7 +939,7 @@ pub async fn undo(
 pub fn runs(store: &GraphStore, tenant: &str) -> Vec<NodeId> {
     let mut out: Vec<NodeId> = store
         .nodes_with_label(&Label::new(labels::CONSOLIDATION_RUN))
-        .map(|ids| ids.iter().copied().collect())
+        .map(|ids| ids.iter().collect())
         .unwrap_or_default();
     out.retain(|&id| node_tenant(store, id) == tenant);
     out.sort_unstable_by_key(|&id| (int_property(store, id, "started_at"), id));
@@ -985,7 +984,6 @@ fn find_rule(store: &GraphStore, tenant: &str, rule_id: &str) -> Option<NodeId> 
     store
         .nodes_with_label(&Label::new(labels::PROCEDURAL_RULE))?
         .iter()
-        .copied()
         .filter(|&id| node_tenant(store, id) == tenant)
         .filter(|&id| string_property(store, id, "rule_id").as_deref() == Some(rule_id))
         .min()
@@ -1177,12 +1175,12 @@ mod tests {
     fn fact_of(s: &GraphStore) -> NodeId {
         let facts = s.nodes_with_label(&Label::new(labels::FACT)).unwrap();
         assert_eq!(facts.len(), 1);
-        *facts.iter().next().unwrap()
+        facts.iter().next().unwrap()
     }
 
     fn rules(s: &GraphStore) -> Vec<NodeId> {
         s.nodes_with_label(&Label::new(labels::PROCEDURAL_RULE))
-            .map(|ids| ids.iter().copied().collect())
+            .map(|ids| ids.iter().collect())
             .unwrap_or_default()
     }
 

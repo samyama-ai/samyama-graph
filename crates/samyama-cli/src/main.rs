@@ -2,7 +2,7 @@
 //!
 //! Uses the samyama-sdk RemoteClient to connect to a running server.
 
-use crate::snapshot_keys::{run_snapshot_keys, run_snapshot_provenance};
+use crate::snapshot_keys::{run_snapshot_audit, run_snapshot_keys, run_snapshot_provenance};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use comfy_table::{Table, ContentArrangement};
@@ -12,6 +12,7 @@ mod doctor;
 mod eval_replay;
 mod load;
 mod snapshot_keys;
+mod export;
 
 #[derive(Parser)]
 #[command(name = "samyama", version, about = "Samyama Graph Database CLI")]
@@ -155,8 +156,12 @@ enum Commands {
         /// The trace file: one recorded episode per line
         #[arg(long)]
         trace: std::path::PathBuf,
+        /// The seed the run was drawn with. When given, each episode must have
+        /// run the task `reset()` draws under this seed, in order (AI-18)
+        #[arg(long)]
+        seed: Option<u64>,
     },
-    /// Inspect snapshots without importing them into a graph store
+    /// Inspect snapshot files, or export the server's graph as one
     Snapshot {
         #[command(subcommand)]
         command: SnapshotCommands,
@@ -165,6 +170,19 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SnapshotCommands {
+    /// Save the server's graph as a .sgsnap file
+    ///
+    /// Agent memory (decisions, agent questions and tools, extraction
+    /// telemetry) is left out unless `--include-agent-memory` is given: it can
+    /// hold personal data. What was left out is reported.
+    Export {
+        /// The file to write; replaced only once the export is complete
+        output: std::path::PathBuf,
+
+        /// Include agent memory, for a full backup that loses nothing
+        #[arg(long)]
+        include_agent_memory: bool,
+    },
     /// Analyze dedup keys across snapshots before a federation load
     Keys {
         /// Snapshot files, processed in this order when predicting merges
@@ -174,6 +192,23 @@ enum SnapshotCommands {
         /// Restrict the report to this node label
         #[arg(long)]
         label: Option<String>,
+
+        /// Emit a machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find properties that are present but say nothing (#1815)
+    ///
+    /// Reads each snapshot and reports, per label and property, the shapes
+    /// that passed every structural check in a published snapshot: a key on
+    /// every node and empty on all of them, a name with a handful of values
+    /// across many nodes, and an `<ns>_id` field holding another namespace.
+    /// Exits 1 when any snapshot has a defect; a constant value is a note and
+    /// does not fail.
+    Audit {
+        /// Snapshot files to audit
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<std::path::PathBuf>,
 
         /// Emit a machine-readable JSON report
         #[arg(long)]
@@ -210,6 +245,7 @@ async fn main() {
             &cli.command,
             Commands::Snapshot {
                 command: SnapshotCommands::Keys { json: true, .. }
+                    | SnapshotCommands::Audit { json: true, .. }
                     | SnapshotCommands::Provenance { json: true, .. }
             }
         );
@@ -274,20 +310,32 @@ async fn main() {
             snapshot,
             tasks,
             trace,
+            seed,
         } => {
             // Like `doctor`, it reports per episode and exits on its own code:
             // a reward that differs is a finding, not a CLI error.
             let json = matches!(&cli.format, OutputFormat::Json);
-            let code = eval_replay::run_eval_replay(&snapshot, &tasks, &trace, json);
+            let code = eval_replay::run_eval_replay(&snapshot, &tasks, &trace, seed, json);
             std::process::exit(code);
         }
         Commands::Snapshot { command } => match command {
+            SnapshotCommands::Export { output, include_agent_memory } => export::run_export(
+                &cli.url,
+                &output,
+                include_agent_memory,
+                matches!(&cli.format, OutputFormat::Json),
+            )
+            .await
+            .map_err(|e| e.into()),
             SnapshotCommands::Keys { files, label, json } => {
                 run_snapshot_keys(
                     &files,
                     label.as_deref(),
                     json || matches!(&cli.format, OutputFormat::Json),
                 )
+            }
+            SnapshotCommands::Audit { files, json } => {
+                run_snapshot_audit(&files, json || matches!(&cli.format, OutputFormat::Json))
             }
             SnapshotCommands::Provenance { files, min_ratio, json } => run_snapshot_provenance(
                 &files,

@@ -18,16 +18,21 @@ argument gets one value and is told another.
 """
 
 import os
-from typing import Any, Final
+from typing import Any, Dict, Final
+
+# A query's `$name` values. An alias rather than `dict[str, Any]` inline, so a
+# signature's arguments still split on commas (see the module docstring).
+Params = Dict[str, Any]
 
 __all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError", "SamyamaEnv"]
 
 class RequestTimeoutError(RuntimeError):
     """The server did not answer in time (#2175).
 
-    If the request was a write, the server may or may not have applied it, so
-    it was not sent again. A refused connection raises `RuntimeError` instead:
-    that request never reached the server.
+    If the request was a write, the server may or may not have applied it. A
+    write without an idempotency key was not sent again; a keyed one was
+    retried and still got no answer (#2176). A refused connection raises
+    `RuntimeError` instead: that request never reached the server.
     """
 
 class QueryResult:
@@ -130,6 +135,7 @@ class SamyamaClient:
         retry_base_delay_ms: int = 100,
         pool_max_idle_per_host: int = 8,
         pool_idle_timeout_seconds: float | None = 90.0,
+        idempotency_keys: bool = True,
     ) -> SamyamaClient:
         """A client for a server already running at `url`.
 
@@ -137,16 +143,34 @@ class SamyamaClient:
         is what this used to do unconditionally (samyama-graph#1326).
         Connections are pooled: `pool_max_idle_per_host` idle ones are kept
         for reuse (0 turns reuse off) for `pool_idle_timeout_seconds` each.
+        `idempotency_keys` sends each write with a key of its own, so a write
+        that timed out is retried and applied once (#2176); turn it off for a
+        server older than #2176, and a timed-out write is then sent once.
         """
         ...
 
     def query(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
-    ) -> QueryResult: ...
-    def query_readonly(
-        self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: Params | None = None,
     ) -> QueryResult:
-        """Refuses a write rather than performing one."""
+        """`params` are bound as `$name`, never written into the query text."""
+        ...
+    def query_with_idempotency_key(
+        self, cypher: str, key: str, graph: str = "default"
+    ) -> QueryResult:
+        """Run a write that is safe to send again under the same key (#2176)."""
+        ...
+    def query_readonly(
+        self,
+        cypher: str,
+        graph: str = "default",
+        cancel: CancelToken | None = None,
+        params: Params | None = None,
+    ) -> QueryResult:
+        """Refuses a write rather than performing one. `params` as for `query`."""
         ...
     def query_stream(
         self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
@@ -273,6 +297,13 @@ class SamyamaClient:
     def triangle_count(
         self, label: str | None = None, edge_type: str | None = None
     ) -> int: ...
+    def simulate_cascade(
+        self,
+        disruptions_cypher: str,
+        config_cypher: str = "{}",
+        graph: str = "default",
+        write_mode: bool = False,
+    ) -> QueryResult: ...
 
     # Vector search.
     def create_vector_index(
@@ -341,6 +372,19 @@ class SamyamaEnv:
         ...
     def verify(self, prediction: list[Any]) -> dict[str, Any]:
         """Score `prediction` without ending the episode."""
+        ...
+    def record_outcome(
+        self,
+        client: SamyamaClient,
+        prediction: list[Any],
+        question_id: str,
+        trace_id: str,
+        used_slots: list[int] | None = None,
+        graph: str = "default",
+    ) -> dict[str, Any]:
+        """Score `prediction` and write the reward onto an agent run's telemetry
+        in `client`'s graph (#2131). Returns `reward`, `score`, `used`,
+        `unused` and `attested`."""
         ...
     @property
     def trajectory(self) -> list[dict[str, Any]]:

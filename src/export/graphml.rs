@@ -64,6 +64,13 @@ pub struct GraphMlReport {
     /// Labels containing a space, which the space-separated `labels`
     /// convention cannot represent unambiguously.
     pub labels_containing_a_space: Vec<String>,
+    /// Agent-memory nodes left out (#2242): memory is not written unless
+    /// asked for, as in a default `.sgsnap` export.
+    #[serde(default)]
+    pub agent_memory_nodes_left_out: usize,
+    /// Relationships left out because agent memory is at either end.
+    #[serde(default)]
+    pub agent_memory_edges_left_out: usize,
 }
 
 impl GraphMlReport {
@@ -201,9 +208,18 @@ fn sorted(m: crate::graph::PropertyMap) -> Vec<(String, PropertyValue)> {
     v
 }
 
-/// Write `store` as a GraphML document.
+/// Write `store` as a GraphML document, agent memory left out (#2242).
 pub fn to_graphml(store: &GraphStore) -> (String, GraphMlReport) {
+    to_graphml_with(store, false)
+}
+
+/// [`to_graphml`], writing agent memory too when `include_agent_memory`.
+///
+/// Left out, no memory node is written and no relationship with one at
+/// either end; the report counts both.
+pub fn to_graphml_with(store: &GraphStore, include_agent_memory: bool) -> (String, GraphMlReport) {
     let mut report = GraphMlReport::default();
+    let memory = crate::snapshot::MemoryFilter::new(store, include_agent_memory);
 
     // Pass 1: decide one type per attribute per scope. GraphML declares keys
     // before any data, so the whole graph has to be seen before a single
@@ -212,7 +228,13 @@ pub fn to_graphml(store: &GraphStore) -> (String, GraphMlReport) {
     let mut edge_types: BTreeMap<String, GmlType> = BTreeMap::new();
     let mut widened: Vec<String> = Vec::new();
 
-    let node_ids: Vec<_> = store.all_nodes().iter().map(|n| n.id).collect();
+    let all_node_ids: Vec<_> = store.all_nodes().iter().map(|n| n.id).collect();
+    let node_ids: Vec<_> = all_node_ids
+        .iter()
+        .copied()
+        .filter(|id| !memory.excludes(*id))
+        .collect();
+    report.agent_memory_nodes_left_out = all_node_ids.len() - node_ids.len();
     for id in &node_ids {
         for (key, value) in store.node_properties_merged(*id) {
             let t = type_of(&value);
@@ -235,7 +257,13 @@ pub fn to_graphml(store: &GraphStore) -> (String, GraphMlReport) {
         }
     }
 
-    let edges: Vec<_> = store.all_edges();
+    let all_edges: Vec<_> = store.all_edges();
+    let total_edges = all_edges.len();
+    let edges: Vec<_> = all_edges
+        .into_iter()
+        .filter(|e| !memory.excludes_edge(e.source, e.target))
+        .collect();
+    report.agent_memory_edges_left_out = total_edges - edges.len();
     for e in &edges {
         for (key, value) in store.edge_properties_merged(e.id) {
             let t = type_of(&value);

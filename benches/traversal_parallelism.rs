@@ -46,11 +46,11 @@
 //! regression wearing a requirement's colours, and no core count on its own can
 //! tell you that happened.
 //!
-//! What this does *not* do is fail on it. Throughput is reported, not gated:
-//! the floor #1461 asks for (parallel throughput >= 1.0x serial on the same
-//! fixture, in the same process) needs a runtime toggle on parallel expansion,
-//! and there is no parallel expansion to toggle until #1460 lands. Until then
-//! a reader has to compare the two numbers by eye.
+//! So the traversal runs twice in one process, once with sources walked one at
+//! a time and once as the engine decides (HW-13, #1690), and
+//! `traversal_speedup` is how much sooner the parallel run answers. `shapes` does the
+//! same for other queries, where the risk is a speedup below 1. Both are
+//! reported, not gated: a shared CI runner cannot hold a floor steady.
 //!
 //! # Which expansion operator this exercises
 //!
@@ -68,7 +68,13 @@
 
 use std::time::Instant;
 
+/// The server's allocator. Rows are built on one thread and freed on another
+/// here, which is where allocators differ most.
+#[global_allocator]
+static GLOBAL: samyama::allocator::Shipped = samyama::allocator::SHIPPED;
+
 use samyama::graph::GraphStore;
+use samyama::query::executor::operator::{with_varlen_sources, VarlenSources};
 use samyama::query::QueryEngine;
 
 fn arg(args: &[String], name: &str) -> Option<String> {
@@ -81,6 +87,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 /// Everything before them is skipped from the closing parenthesis of the comm
 /// field rather than by splitting on whitespace: a process name may contain a
 /// space, and splitting would shift every field after it.
+#[cfg(target_os = "linux")]
 fn cpu_seconds() -> f64 {
     let s = match std::fs::read_to_string("/proc/self/stat") {
         Ok(s) => s,
@@ -108,6 +115,22 @@ fn cpu_seconds() -> f64 {
 /// numerator and makes the quantisation error negligible.
 const MIN_WALL: f64 = 3.0;
 
+/// The same from POSIX `clock()`, whose unit is a microsecond on every Unix.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn cpu_seconds() -> f64 {
+    extern "C" {
+        fn clock() -> std::ffi::c_ulong;
+    }
+    // SAFETY: `clock` takes no arguments and only reads the process's CPU time.
+    unsafe { clock() as f64 / 1e6 }
+}
+
+/// Zero elsewhere, which `instrument_ok` then reports as no instrument.
+#[cfg(not(unix))]
+fn cpu_seconds() -> f64 {
+    0.0
+}
+
 /// Mean cores used by `f` repeated for at least `min_wall` seconds: the wall
 /// time it actually took, and how many iterations that was.
 fn cores_used_for<F: FnMut()>(min_wall: f64, mut f: F) -> (f64, f64, u64) {
@@ -122,6 +145,43 @@ fn cores_used_for<F: FnMut()>(min_wall: f64, mut f: F) -> (f64, f64, u64) {
     let wall = t0.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - c0;
     if wall <= 0.0 { (0.0, 0.0, iters) } else { (cpu / wall, wall, iters) }
+}
+
+/// Serial against parallel, taken in turns so that a machine that slows down
+/// slows both, and compared on the fastest run of each: noise only adds time.
+struct Compared {
+    serial_ms: f64,
+    parallel_ms: f64,
+    parallel_cores: f64,
+    runs: u32,
+}
+
+impl Compared {
+    fn speedup(&self) -> f64 {
+        self.serial_ms / self.parallel_ms
+    }
+}
+
+fn compare(engine: &QueryEngine, store: &GraphStore, q: &str) -> Compared {
+    let timed = |mode| {
+        with_varlen_sources(mode, || {
+            let (c0, t0) = (cpu_seconds(), Instant::now());
+            engine.execute(q, store).expect("the query runs");
+            (t0.elapsed().as_secs_f64(), cpu_seconds() - c0)
+        })
+    };
+    let (mut serial, mut parallel) = (f64::INFINITY, f64::INFINITY);
+    let (mut wall, mut cpu, mut runs) = (0.0, 0.0, 0);
+    let started = Instant::now();
+    while started.elapsed().as_secs_f64() < 2.0 * MIN_WALL {
+        serial = serial.min(timed(VarlenSources::Serial).0);
+        let (w, c) = timed(VarlenSources::Auto);
+        parallel = parallel.min(w);
+        wall += w;
+        cpu += c;
+        runs += 1;
+    }
+    Compared { serial_ms: serial * 1e3, parallel_ms: parallel * 1e3, parallel_cores: cpu / wall, runs }
 }
 
 fn main() {
@@ -183,6 +243,24 @@ fn main() {
     let (trav_cores, trav_wall, trav_iters) = cores_used_for(MIN_WALL, || {
         let _ = engine.execute(&trav_q, &store);
     });
+    let trav = compare(&engine, &store, &trav_q);
+
+    // ── arm 3: shapes that parallelism could make slower ────────────────────
+    let shapes = [
+        ("cheap walks", "MATCH (a:Chain)-[:NEXT*1..1]->(b) RETURN count(b)".to_string()),
+        ("rows returned", format!("MATCH (a:Chain)-[:NEXT*1..{depth}]->(b) RETURN b.id")),
+        ("trails", "MATCH (a:Chain)-[:NEXT*2..4]->(b) RETURN count(b)".to_string()),
+        ("one source", "MATCH (a:Chain {id: 7})-[:NEXT*1..50]->(b) RETURN count(b)".to_string()),
+        ("few sources", "MATCH (a:Chain) WHERE a.id < 40 MATCH (a)-[:NEXT*1..3]->(b) RETURN count(b)".to_string()),
+        ("stops early", format!("MATCH (a:Chain)-[:NEXT*1..{depth}]->(b) RETURN b.id LIMIT 1000")),
+    ]
+    .map(|(name, q)| {
+        let c = compare(&engine, &store, &q);
+        format!(
+            "    {{ \"shape\": {name:?}, \"serial_ms\": {:.2}, \"parallel_ms\": {:.2}, \"speedup\": {:.2}, \"mean_cores\": {:.2}, \"runs\": {} }}",
+            c.serial_ms, c.parallel_ms, c.speedup(), c.parallel_cores, c.runs
+        )
+    });
 
     let efficiency = trav_cores / cores as f64;
     let instrument_ok = control_cores > 1.2;
@@ -203,6 +281,9 @@ fn main() {
     // rise in cores beside a fall here is the #1460 signature.
     println!("  \"traversal_throughput_per_s\": {:.2},",
              trav_iters as f64 / trav_wall.max(f64::MIN_POSITIVE));
+    println!("  \"traversal_serial_ms\": {:.2}, \"traversal_parallel_ms\": {:.2},", trav.serial_ms, trav.parallel_ms);
+    println!("  \"traversal_speedup\": {:.3},", trav.speedup());
+    println!("  \"shapes\": [\n{}\n  ],", shapes.join(",\n"));
     println!("  \"traversal_core_efficiency\": {efficiency:.4}");
     println!("}}");
 }

@@ -520,6 +520,7 @@ pub struct HierarchyDescendantScanOperator {
     index_name: String,
     root: NodeId,
     var: String,
+    labels: Vec<crate::graph::Label>,
     results: Option<std::vec::IntoIter<NodeId>>,
 }
 
@@ -530,8 +531,15 @@ impl HierarchyDescendantScanOperator {
             index_name,
             root,
             var,
+            labels: Vec::new(),
             results: None,
         }
+    }
+
+    /// Require every listed label on each emitted node, matching `NodeScanOperator`.
+    pub fn with_labels(mut self, labels: Vec<crate::graph::Label>) -> Self {
+        self.labels = labels;
+        self
     }
 }
 
@@ -561,11 +569,18 @@ impl PhysicalOperator for HierarchyDescendantScanOperator {
             };
             self.results = Some(ids.into_iter());
         }
-        Ok(self.results.as_mut().unwrap().next().map(|id| {
-            let mut record = Record::new();
-            record.bind(self.var.clone(), Value::NodeRef(id));
-            record
-        }))
+        while let Some(id) = self.results.as_mut().unwrap().next() {
+            let matches = self.labels.is_empty()
+                || store
+                    .get_node(id)
+                    .is_some_and(|node| self.labels.iter().all(|label| node.has_label(label)));
+            if matches {
+                let mut record = Record::new();
+                record.bind(self.var.clone(), Value::NodeRef(id));
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
     }
 
     fn reset(&mut self) {

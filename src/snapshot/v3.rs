@@ -873,15 +873,41 @@ fn write_node_group(
 }
 
 /// Write `store` as a v3 snapshot. See the module documentation for the layout.
+///
+/// Agent memory is left out, as in a default v2 export (#2242); see
+/// [`export_with`].
 pub fn export(
     store: &GraphStore,
     writer: impl Write,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_with(store, writer, false)
+}
+
+/// [`export`], writing agent memory too when `include_agent_memory` (#2242).
+///
+/// Left out, memory is as in v2: no memory node, no relationship with one at
+/// either end, and the header's `dropped` list counts both.
+pub fn export_with(
+    store: &GraphStore,
+    writer: impl Write,
+    include_agent_memory: bool,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
     use rayon::prelude::*;
 
-    let nodes = store.all_nodes();
-    let full_edges = store.all_edges();
-    let full_edge_ids = super::EdgeIdSet::from_ids(full_edges.iter().map(|e| e.id.as_u64()));
+    let memory = super::MemoryFilter::new(store, include_agent_memory);
+    let nodes: Vec<&Node> = store
+        .all_nodes()
+        .into_iter()
+        .filter(|n| !memory.excludes(n.id))
+        .collect();
+    let all_full_edges = store.all_edges();
+    // Every full edge id, kept or not, so a memory edge is never taken for an
+    // adjacency-only one below.
+    let full_edge_ids = super::EdgeIdSet::from_ids(all_full_edges.iter().map(|e| e.id.as_u64()));
+    let (full_edges, memory_full_edges): (Vec<_>, Vec<_>) = all_full_edges
+        .into_iter()
+        .partition(|e| !memory.excludes_edge(e.source, e.target));
+    let mut memory_edges = memory_full_edges.len() as u64;
 
     // Nodes, grouped by their first label in sorted order. `all_nodes` is in id
     // order, and grouping keeps that order within each group, which is what
@@ -964,7 +990,7 @@ pub fn export(
     }
     let full_rows: HashMap<String, u64> =
         writers.iter().map(|(t, w)| (t.clone(), w.rows)).collect();
-    for node in &nodes {
+    for node in store.all_nodes() {
         let src = node.id.as_u64();
         let frozen = store.frozen_outgoing_neighbors(src as usize);
         let buffered = store.get_outgoing_neighbor_slice(node.id);
@@ -976,6 +1002,11 @@ pub fn export(
             let Some(et) = store.get_edge_type(eid) else {
                 continue;
             };
+            // Out of or into agent memory that is not written (#2242).
+            if memory.excludes_edge(node.id, tgt) {
+                memory_edges += 1;
+                continue;
+            }
             writer_for(&mut writers, &edge_kinds, et.as_str())?.append_edge(
                 eid.as_u64(),
                 src,
@@ -1005,7 +1036,8 @@ pub fn export(
     }
 
     let labels: Vec<String> = label_set.into_iter().collect();
-    let (dropped, sources) = super::export_losses(store, edge_count);
+    let (mut dropped, sources) = super::export_losses(store, edge_count);
+    dropped.extend(memory.dropped(memory_edges));
     let header = SnapshotHeader {
         format: "sgsnap".to_string(),
         version: VERSION,

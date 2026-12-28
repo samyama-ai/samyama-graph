@@ -18,7 +18,8 @@
 //!
 //! Usage: cargo bench --bench rocksdb_write_stalls -- [--people N] [--fanout N]
 //!        [--readers N] [--phase-secs N] [--batch N] [--value-bytes N]
-//!        [--write-pause-ms N] [--sample-ms N] [--data-dir PATH]
+//!        [--write-pause-ms N] [--sample-ms N] [--grace-secs N]
+//!        [--data-dir PATH]
 
 #[path = "rocksdb_stall_common/mod.rs"]
 mod rocksdb_stall_common;
@@ -115,6 +116,9 @@ fn main() {
         sample_every: arg(&args, "--sample-ms")
             .map(Duration::from_millis)
             .unwrap_or(d.sample_every),
+        grace: arg(&args, "--grace-secs")
+            .map(Duration::from_secs)
+            .unwrap_or(d.grace),
         data_dir: arg::<String>(&args, "--data-dir").map(Into::into),
     };
     if cfg!(debug_assertions) {

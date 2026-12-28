@@ -84,12 +84,12 @@ jobs:
       # fix landed on main in #1845, and the tag could not reach it. Same input
       # and same reason as publish-pypi.yml and publish-docker.yml (#1524).
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -260,6 +260,14 @@ jobs:
       # serves the attested bytes" below checks it on every release instead of
       # trusting it.
       #
+      # Written to RUNNER_TEMP, not the repo: the checksum file used to land at
+      # the repo root, which is the `samyama` package directory, so `cargo
+      # publish -p samyama` stopped on "1 files in the working directory contain
+      # changes that were not yet committed into git". v1.20.0 published the three
+      # crates under crates/ and then failed on the root crate for exactly this
+      # reason -- cargo checks dirtiness per package directory, so the leaves
+      # never saw it and the one crate that gates the other three did.
+      #
       # An explicit list, not a target/package/*.crate glob: rust-cache restores
       # target/, and a glob would attest whatever an earlier version left there.
       # Before authenticating, so it does not spend the crates.io token's clock.
@@ -270,19 +278,20 @@ jobs:
           set -euo pipefail
           V=$(cargo metadata --no-deps --format-version 1 \
                 | jq -r '.packages[] | select(.name == "samyama") | .version')
-          : > crates.sha256
+          SUMS="$RUNNER_TEMP/crates.sha256"
+          : > "$SUMS"
           for crate in $CRATES; do
             f="$crate-$V.crate"
             test -f "target/package/$f" || { echo "::error::target/package/$f was not packaged"; exit 1; }
-            (cd target/package && sha256sum "$f") >> crates.sha256
+            (cd target/package && sha256sum "$f") >> "$SUMS"
           done
-          cat crates.sha256
+          cat "$SUMS"
 
       - name: Attest every crate
         if: env.DRY_RUN != 'true'
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-checksums: crates.sha256
+          subject-checksums: ${{ runner.temp }}/crates.sha256
 
       # Exchanges this job's GitHub OIDC identity for a 30-minute crates.io
       # token, scoped to the crates whose trusted-publisher settings name this
@@ -377,7 +386,7 @@ jobs:
               echo "::error::$file: attested $want, crates.io serves ${got:-nothing}"
               bad=1
             fi
-          done < crates.sha256
+          done < "$RUNNER_TEMP/crates.sha256"
           exit "$bad"
 
       - name: Dry run summary

@@ -4,7 +4,7 @@
 
 use pyo3::prelude::*;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::{PyImportError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyImportError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::types::{PyBytes, PyDict};
 use samyama_sdk::{
     ConnectionConfig, EmbeddedClient, ExportFormat, NlqSettings, RemoteClient, RowStream, SamyamaClient as SamyamaClientTrait,
@@ -23,8 +23,10 @@ pyo3::create_exception!(
     RequestTimeoutError,
     PyRuntimeError,
     "The server did not answer in time (#2175).\n\n\
-     If the request was a write, the server may or may not have applied it, so \
-     it was not sent again. Retry it only if the statement is safe to run twice \
+     If the request was a write, the server may or may not have applied it. A \
+     write without an idempotency key was not sent again; a keyed one was \
+     retried and still got no answer (#2176). Retry it only under the same key \
+     (query_with_idempotency_key) or if the statement is safe to run twice \
      (MERGE on a key, a write under a unique constraint, SET to a fixed value). \
      A subclass of RuntimeError, so existing `except RuntimeError` handlers \
      still catch it."
@@ -486,6 +488,80 @@ fn convert_query_result(result: SdkQueryResult) -> PyResult<QueryResult> {
     })
 }
 
+/// A query's `params` dict as JSON, for binding as `$name` (#2215).
+///
+/// Keys must be strings. Values may be None, bool, int, float, str, or a list
+/// or dict of those; anything else is a `TypeError` naming the parameter,
+/// rather than its `str()` sent in its place.
+fn params_from_py(params: Option<&Bound<'_, PyDict>>) -> PyResult<HashMap<String, serde_json::Value>> {
+    let mut out = HashMap::new();
+    if let Some(d) = params {
+        for (k, v) in d.iter() {
+            let name: String = k
+                .extract()
+                .map_err(|_| PyTypeError::new_err(format!("parameter names must be str, not {}", k.get_type())))?;
+            let value = py_to_json(&v)
+                .map_err(|e| PyTypeError::new_err(format!("parameter ${name}: {e}")))?;
+            out.insert(name, value);
+        }
+    }
+    Ok(out)
+}
+
+/// How deeply lists and dicts may nest in a parameter. Deeper is refused,
+/// which also stops a list that contains itself before it exhausts the stack.
+const MAX_PARAM_DEPTH: usize = 64;
+
+fn py_to_json(v: &Bound<'_, PyAny>) -> Result<serde_json::Value, String> {
+    py_to_json_at(v, 0)
+}
+
+fn py_to_json_at(v: &Bound<'_, PyAny>, depth: usize) -> Result<serde_json::Value, String> {
+    use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyString, PyTuple};
+    if depth > MAX_PARAM_DEPTH {
+        return Err(format!("a value nested more than {MAX_PARAM_DEPTH} deep cannot be bound"));
+    }
+    if v.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    // bool before int: Python's True is an int.
+    if v.is_instance_of::<PyBool>() {
+        return v.extract::<bool>().map(serde_json::Value::Bool).map_err(|e| e.to_string());
+    }
+    if v.is_instance_of::<PyInt>() {
+        return v
+            .extract::<i64>()
+            .map(serde_json::Value::from)
+            .map_err(|_| "an int outside the 64-bit range".to_string());
+    }
+    if v.is_instance_of::<PyFloat>() {
+        let f = v.extract::<f64>().map_err(|e| e.to_string())?;
+        return serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| format!("{f} cannot be bound"));
+    }
+    if v.is_instance_of::<PyString>() {
+        return v.extract::<String>().map(serde_json::Value::String).map_err(|e| e.to_string());
+    }
+    if v.is_instance_of::<PyList>() || v.is_instance_of::<PyTuple>() {
+        let items = v
+            .try_iter()
+            .map_err(|e| e.to_string())?
+            .map(|item| item.map_err(|e| e.to_string()).and_then(|i| py_to_json_at(&i, depth + 1)))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(serde_json::Value::Array(items));
+    }
+    if let Ok(d) = v.extract::<Bound<'_, PyDict>>() {
+        let mut map = serde_json::Map::new();
+        for (k, item) in d.iter() {
+            let key: String = k.extract().map_err(|_| "map keys must be str".to_string())?;
+            map.insert(key, py_to_json_at(&item, depth + 1)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(format!("a {} cannot be bound", v.get_type()))
+}
+
 /// Convert a serde_json::Value to a Python object
 fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<PyAny>> {
     match value {
@@ -692,9 +768,17 @@ impl SamyamaClient {
     /// is kept before it is closed (`None` keeps them until the server closes
     /// them). `pool_max_idle_per_host=0` turns reuse off: every request opens
     /// a fresh connection.
+    ///
+    /// `idempotency_keys` sends every write with an `Idempotency-Key` of its
+    /// own (#2176), so a write whose reply timed out is retried and still
+    /// applied once. Turn it off for a server older than #2176, which ignores
+    /// the header: writes then carry no key, and a write that times out is
+    /// sent once and raises `RequestTimeoutError` (#2175).
     #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0,
                         max_retries=2, retry_base_delay_ms=100,
-                        pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0))]
+                        pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0,
+                        idempotency_keys=true))]
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         url: &str,
         timeout_seconds: Option<f64>,
@@ -703,6 +787,7 @@ impl SamyamaClient {
         retry_base_delay_ms: u64,
         pool_max_idle_per_host: usize,
         pool_idle_timeout_seconds: Option<f64>,
+        idempotency_keys: bool,
     ) -> PyResult<Self> {
         let secs = |v: Option<f64>| -> PyResult<Option<std::time::Duration>> {
             match v {
@@ -725,28 +810,35 @@ impl SamyamaClient {
             pool_idle_timeout: secs(pool_idle_timeout_seconds)?,
             ..Default::default()
         };
+        let client = RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
         Ok(SamyamaClient {
-            inner: Arc::new(ClientInner::Remote(RemoteClient::with_config(url, config))),
+            inner: Arc::new(ClientInner::Remote(client)),
         })
     }
 
     /// Execute a Cypher query.
     ///
+    /// `params` are bound as `$name` (#2215): `query("MATCH (p {id: $id}) RETURN p",
+    /// params={"id": 42})`. A value is never written into the query text, so a
+    /// quote in it is a character, not syntax, and `42` stays a number.
+    ///
     /// `graph` selects the target graph. This build serves a single graph, `"default"`,
     /// and the server rejects any other name. It previously accepted and ignored the
     /// argument, so datasets written under different graph names silently merged into one
     /// (#366). To keep datasets apart here, run a separate instance per dataset.
-    #[pyo3(signature = (cypher, graph="default", cancel=None))]
+    #[pyo3(signature = (cypher, graph="default", cancel=None, params=None))]
     fn query(
         &self,
         py: Python<'_>,
         cypher: &str,
         graph: &str,
         cancel: Option<CancelToken>,
+        params: Option<Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        let params = params_from_py(params.as_ref())?;
         let result = match &*self.inner {
-            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
-            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query(graph, cypher))?,
+            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_with_params(graph, cypher, &params))?,
+            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_with_params(graph, cypher, &params))?,
         };
         match result {
             Ok(r) => convert_query_result(r),
@@ -754,20 +846,63 @@ impl SamyamaClient {
         }
     }
 
+    /// Execute a Cypher query under an idempotency key the caller chose (#2176).
+    ///
+    /// Every `query` against a server is already sent with a key of its own,
+    /// so the client's own retries cannot apply a write twice. That key is new
+    /// per call, though: if the call raises, calling again is a second write.
+    /// A caller that wants to try again after an error that does not say
+    /// whether the write landed (a timeout, a dropped connection) picks the
+    /// key itself and sends it again: a write that committed under it answers
+    /// with its first result and does not run again, for as long as the server
+    /// keeps the key (`SAMYAMA_IDEMPOTENCY_TTL_SECS`, 24 h by default). The
+    /// same key with a different statement is refused.
+    ///
+    /// Visible ASCII, no spaces, at most 255 bytes. Refused on an embedded
+    /// client, which has no reply to lose and no server to keep the key.
+    #[pyo3(signature = (cypher, key, graph="default"))]
+    fn query_with_idempotency_key(
+        &self,
+        py: Python<'_>,
+        cypher: &str,
+        key: &str,
+        graph: &str,
+    ) -> PyResult<QueryResult> {
+        let result = py.detach(|| {
+            let rt = get_runtime();
+            match &*self.inner {
+                ClientInner::Embedded(_) => Err(samyama_sdk::SamyamaError::QueryError(
+                    "an idempotency key needs a server to keep it; an embedded client \
+                     has no reply to lose, so call query instead"
+                        .to_string(),
+                )),
+                ClientInner::Remote(c) => {
+                    rt.block_on(c.query_with_idempotency_key(graph, cypher, key))
+                }
+            }
+        });
+        match result {
+            Ok(r) => convert_query_result(r),
+            Err(e) => Err(PyRuntimeError::new_err(e.to_string())),
+        }
+    }
+
     /// Execute a read-only Cypher query.
     ///
-    /// See `query` for what `graph` does -- and does not -- select.
-    #[pyo3(signature = (cypher, graph="default", cancel=None))]
+    /// See `query` for `params`, and for what `graph` does -- and does not -- select.
+    #[pyo3(signature = (cypher, graph="default", cancel=None, params=None))]
     fn query_readonly(
         &self,
         py: Python<'_>,
         cypher: &str,
         graph: &str,
         cancel: Option<CancelToken>,
+        params: Option<Bound<'_, PyDict>>,
     ) -> PyResult<QueryResult> {
+        let params = params_from_py(params.as_ref())?;
         let result = match &*self.inner {
-            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?,
-            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_readonly(graph, cypher))?,
+            ClientInner::Embedded(c) => wait(py, cancel.as_ref(), c.query_readonly_with_params(graph, cypher, &params))?,
+            ClientInner::Remote(c) => wait(py, cancel.as_ref(), c.query_readonly_with_params(graph, cypher, &params))?,
         };
         match result {
             Ok(r) => convert_query_result(r),
@@ -1250,6 +1385,33 @@ impl SamyamaClient {
         let client = self.require_embedded()?;
         let rt = get_runtime();
         Ok(py.detach(|| rt.block_on(client.count_triangles(label, edge_type))))
+    }
+
+    /// Run the graph-native cascading disruption & queue-spillback simulator (`#2648`)
+    /// in both embedded and remote HTTP modes.
+    #[pyo3(signature = (disruptions_cypher, config_cypher="{}", graph="default", write_mode=false))]
+    fn simulate_cascade(
+        &self,
+        py: Python<'_>,
+        disruptions_cypher: &str,
+        config_cypher: &str,
+        graph: &str,
+        write_mode: bool,
+    ) -> PyResult<QueryResult> {
+        let res = match &*self.inner {
+            ClientInner::Embedded(c) => wait(
+                py,
+                None,
+                c.simulate_cascade(graph, disruptions_cypher, config_cypher, write_mode),
+            )?,
+            ClientInner::Remote(c) => wait(
+                py,
+                None,
+                c.simulate_cascade(graph, disruptions_cypher, config_cypher, write_mode),
+            )?,
+        }
+        .map_err(sdk_err)?;
+        convert_query_result(res)
     }
 
     // ========================================================================

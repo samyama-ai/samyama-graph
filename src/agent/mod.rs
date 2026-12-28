@@ -8,9 +8,13 @@ pub mod executor;
 pub mod lifetime;
 pub mod memory;
 pub mod memory_dir;
+pub mod memory_labels;
+pub mod optimizer;
 pub mod planner;
+pub mod schema_induction;
 pub mod signature;
 pub mod smriti;
+pub mod context;
 pub mod tools;
 
 use crate::graph::GraphStore;
@@ -25,7 +29,11 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-pub use executor::PlanExecutor;
+pub use executor::{
+    detect_monotonicity_violation, LatticeCompletenessAnnotation, MonotonicLoopConfig,
+    MonotonicLoopOutcome, MonotonicStepProposal, MonotonicityViolation, PlanExecutor,
+    SubgraphCoverage, TerminationReason,
+};
 pub use planner::{PlanRunResult, ToolCall, ToolCallRecord, ToolPlan};
 
 #[derive(Error, Debug)]
@@ -70,7 +78,7 @@ pub struct AgentRuntime {
     /// Optional writer for telemetry from plan execution, and the tenant
     /// the telemetry belongs to. When set, `execute_plan` /
     /// `plan_and_execute` record each tool call as a
-    /// `(:Question)-[:USED_TOOL]->(:Tool)` edge.
+    /// `(:AgentQuestion)-[:USED_TOOL]->(:AgentTool)` edge.
     telemetry: Option<(PersistedWriter, String)>,
 }
 

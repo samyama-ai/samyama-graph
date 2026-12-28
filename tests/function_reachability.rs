@@ -105,10 +105,28 @@ fn implemented_function_names(src: &str) -> Vec<String> {
     names
 }
 
+/// `operator.rs` and every file of its `operator/` submodules (#2001),
+/// concatenated in a fixed order.
+fn operator_source() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor");
+    let mut files = vec![dir.join("operator.rs")];
+    let mut subs: Vec<_> = std::fs::read_dir(dir.join("operator"))
+        .expect("operator/")
+        .map(|e| e.expect("dir entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    subs.sort();
+    files.extend(subs);
+    files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).expect("read operator source"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn every_implemented_function_can_be_named_in_cypher() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor/operator.rs");
-    let src = std::fs::read_to_string(&path).expect("read the dispatcher");
+    let src = operator_source();
     let names = implemented_function_names(&src);
 
     // Guard against the extractor silently finding nothing, which would make
@@ -149,8 +167,7 @@ fn known_functions_is_exactly_the_dispatcher() {
     use samyama::query::executor::operator::KNOWN_FUNCTIONS;
     use std::collections::BTreeSet;
 
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query/executor/operator.rs");
-    let src = std::fs::read_to_string(&path).expect("read the dispatcher");
+    let src = operator_source();
     let dispatched: BTreeSet<String> = implemented_function_names(&src).into_iter().collect();
     assert!(dispatched.len() > 50, "extracted only {} names", dispatched.len());
     let listed: BTreeSet<String> = KNOWN_FUNCTIONS.iter().map(|s| s.to_string()).collect();

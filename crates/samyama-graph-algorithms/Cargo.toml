@@ -1,6 +1,7 @@
 [package]
 name = "samyama-graph-algorithms"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["Samyama Graph Database Team"]
 description = "Graph algorithms (PageRank, WCC, BFS, Dijkstra) for Samyama Graph Database"
@@ -17,7 +18,7 @@ ndarray = "0.15"
 rand = "0.8"
 rayon = "1.10"
 # GPU backend (optional; enabled via this crate's `gpu` feature)
-samyama-gpu = { path = "../samyama-gpu", version = "1.17.0", optional = true }
+samyama-gpu = { path = "../samyama-gpu", version = "1.20.0", optional = true }
 # Says why a GPU-eligible algorithm ran on the CPU (HW-10, #1684). Not optional: the
 # default build has no GPU path, and it is the build that most needs to say so.
 tracing = "0.1"
@@ -32,6 +33,9 @@ default = []
 gpu = ["dep:samyama-gpu"]
 # NVIDIA CUDA fast path + unified-memory (implies gpu). Requires a CUDA toolkit.
 cuda = ["gpu", "samyama-gpu/cuda"]
+# A lost or busy GPU on demand at every kernel's read-back (HW-10, #2260); see
+# `samyama_gpu::fault`. Does nothing without `gpu`. Never in a release build.
+failpoints = ["samyama-gpu?/failpoints"]
 # Wire the previously-dead optional `serde` dep to an explicit feature.
 serde = ["dep:serde"]
 
@@ -44,3 +48,13 @@ required-features = ["gpu"]
 [[example]]
 name = "e3a_um_vs_copy"
 required-features = ["gpu"]
+
+[dev-dependencies]
+# Arms `samyama_gpu::fault::READBACK` in tests/gpu_device_loss.rs.
+fail = "0.5"
+
+# A GPU lost or busy mid-kernel fails no query (HW-10, #2260). Its own binary:
+# it changes the process-wide dispatch threshold and failpoint registry.
+[[test]]
+name = "gpu_device_loss"
+required-features = ["gpu", "failpoints"]

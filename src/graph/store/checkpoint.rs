@@ -792,7 +792,6 @@ impl GraphStore {
         shell.created_at = node.created_at;
         shell.updated_at = node.updated_at;
         self.insert_recovered_node(shell);
-        self.invalidate_label_bits();
         for label in &node.labels {
             self.catalog.on_label_added(label);
         }
