@@ -788,3 +788,103 @@ async fn a_failed_call_counts_and_leaves_the_tokens_unknown() {
     assert_eq!(spent.prompt_tokens, None);
 }
 
+#[tokio::test]
+async fn retried_and_exhausted_schema_failures_count_every_attempt_and_sum_tokens() {
+    // #2690: CH-AI-COST saw 3 model calls (412/17 tokens each) when output
+    // failed schema validation, yet `/api/enrich` reported `llm_calls: 1` and
+    // `usage: null` because `EnrichmentWorker` collapsed the whole
+    // `SignatureRunner` invocation into one post-hoc record.
+    let srv = MockHttp::serve(vec![
+        // Gap 1 (scalar): 2 bad schema replies + 1 valid reply -> 3 calls, summed tokens.
+        ollama_counted("not-json-at-all", 400, 15),
+        ollama_counted(r#"{"wrong_key":"oops"}"#, 410, 16),
+        ollama_counted(r#"{"value":"Centrifugal pump."}"#, 420, 19),
+        // Gap 2 (scalar): 3 bad schema replies -> exhausted budget, still 3 calls & summed tokens!
+        ollama_counted(r#"{"bad":1}"#, 412, 17),
+        ollama_counted(r#"{"bad":2}"#, 412, 17),
+        ollama_counted(r#"{"bad":3}"#, 412, 17),
+    ]);
+    let gap = GapEvent {
+        node_id: 1,
+        label: "Asset".into(),
+        property: "description".into(),
+        materialize: None,
+    };
+
+    let w_retry = worker(&srv.base_url);
+    let out = w_retry
+        .fill(&gap, &[])
+        .await
+        .expect("3rd attempt succeeds");
+    assert_eq!(out.value, "Centrifugal pump.");
+    let spent_retry = w_retry.spent();
+    assert_eq!(spent_retry.calls, 3);
+    assert_eq!(
+        (spent_retry.prompt_tokens, spent_retry.completion_tokens),
+        (Some(1_230), Some(50))
+    );
+    assert_eq!(spent_retry.usage().total_tokens, Some(1_280));
+    let cost_retry = crate::nlq::pricing::cost_at(&spent_retry.usage(), Some((2.50, 10.00)));
+    assert_eq!(cost_retry, Some((1_230.0 * 2.50 + 50.0 * 10.00) / 1_000_000.0));
+
+    let w_exhausted = worker(&srv.base_url);
+    assert!(
+        w_exhausted.fill(&gap, &[]).await.is_none(),
+        "exhausted schema failures yield no enrichment outcome"
+    );
+    let spent_exhausted = w_exhausted.spent();
+    assert_eq!(spent_exhausted.calls, 3);
+    assert_eq!(
+        (
+            spent_exhausted.prompt_tokens,
+            spent_exhausted.completion_tokens
+        ),
+        (Some(1_236), Some(51)),
+        "tokens reported by the provider before parse failures must not be discarded"
+    );
+    assert_eq!(spent_exhausted.usage().total_tokens, Some(1_287));
+    let cost_exhausted =
+        crate::nlq::pricing::cost_at(&spent_exhausted.usage(), Some((2.50, 10.00)));
+    assert_eq!(
+        cost_exhausted,
+        Some((1_236.0 * 2.50 + 51.0 * 10.00) / 1_000_000.0)
+    );
+}
+
+#[tokio::test]
+async fn relationship_fill_counts_retries_and_transport_failure_after_retry_marks_tokens_unknown() {
+    let srv = MockHttp::serve(vec![
+        // Attempt 1: schema violation (counted)
+        ollama_counted(r#"{"targets":"not-an-array"}"#, 300, 12),
+        // Attempt 2: valid relationship list (counted)
+        ollama_counted(r#"{"targets":["Bearing wear"]}"#, 310, 18),
+        // Next worker: attempt 1 reports tokens, attempt 2 hits HTTP 500 transport failure
+        ollama_counted(r#"{"targets":123}"#, 300, 12),
+        (500, "upstream gateway boom".to_string()),
+    ]);
+    let gap = GapEvent {
+        node_id: 2,
+        label: "Pump".into(),
+        property: "modes".into(),
+        materialize: Some(mat("FAILS_BY", "FailureMode")),
+    };
+
+    let w_ok = worker(&srv.base_url);
+    let out = w_ok.fill(&gap, &[]).await.expect("2nd attempt succeeds");
+    assert_eq!(out.targets.as_deref(), Some(&["Bearing wear".to_string()][..]));
+    assert_eq!(w_ok.spent().calls, 2);
+    assert_eq!(
+        (w_ok.spent().prompt_tokens, w_ok.spent().completion_tokens),
+        (Some(610), Some(30))
+    );
+
+    let w_fail = worker(&srv.base_url);
+    assert!(w_fail.fill(&gap, &[]).await.is_none());
+    assert_eq!(w_fail.spent().calls, 2);
+    assert_eq!(
+        (w_fail.spent().prompt_tokens, w_fail.spent().completion_tokens),
+        (None, None),
+        "transport failure on attempt 2 leaves aggregate token count unknown"
+    );
+}
+

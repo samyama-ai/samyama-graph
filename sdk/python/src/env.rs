@@ -192,6 +192,67 @@ impl PyEnv {
         to_py!(py, &score)
     }
 
+    /// Score `prediction` and write the reward onto an agent run's
+    /// telemetry in `client`'s graph, as the teleprompter's outcome (#2131).
+    ///
+    /// `question_id` and `trace_id` name the run (`PlanExecutor`'s
+    /// `question_id` and the trace id `execute_traced` returned);
+    /// `used_slots` are the plan slots whose results the answer used, `None`
+    /// for all. The environment scores on its own pinned snapshot; the
+    /// outcome lands in `client`'s graph, where the run's telemetry is, via
+    /// `CALL agent.optimizer.record_outcome(..., 'verifier')`.
+    ///
+    /// Returns a dict: `reward`, `score` (as `verify` returns it), and the
+    /// procedure's `used`, `unused` and `attested`. A verifier never attests
+    /// a run; only a person does (`source: 'human'`).
+    #[pyo3(signature = (client, prediction, question_id, trace_id, used_slots=None, graph="default"))]
+    #[allow(clippy::too_many_arguments)]
+    fn record_outcome(
+        &self,
+        py: Python<'_>,
+        client: &Bound<'_, PyAny>,
+        prediction: &Bound<'_, PyAny>,
+        question_id: &str,
+        trace_id: &str,
+        used_slots: Option<Vec<usize>>,
+        graph: &str,
+    ) -> PyResult<Py<PyAny>> {
+        // The ids are built into the statement (the client binds no
+        // parameters), so only the hex they always are is accepted.
+        for (what, id) in [("question_id", question_id), ("trace_id", trace_id)] {
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(PyValueError::new_err(format!(
+                    "{what} must be the hex id the executor gave, got {id:?}"
+                )));
+            }
+        }
+        let values: Vec<serde_json::Value> = serde_json::from_value(from_py(py, prediction)?)
+            .map_err(|_| PyTypeError::new_err("a prediction is a list of values"))?;
+        let score = self.inner.verify(&values).map_err(env_err)?;
+        let outcome = score.outcome(question_id, trace_id, used_slots);
+        let slots = match &outcome.used_slots {
+            None => "null".to_string(),
+            Some(s) => format!("[{}]", s.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")),
+        };
+        let cypher = format!(
+            "CALL agent.optimizer.record_outcome('{}', '{}', {:?}, {slots}, '{}') \
+             YIELD used, unused, attested RETURN used, unused, attested",
+            outcome.question_id,
+            outcome.trace_id,
+            outcome.reward,
+            outcome.source.name(),
+        );
+        let result = client.call_method1("query", (cypher, graph))?;
+        let row = result.getattr("records")?.get_item(0)?;
+        let out = PyDict::new(py);
+        out.set_item("reward", outcome.reward)?;
+        out.set_item("score", to_py!(py, &score)?)?;
+        out.set_item("used", row.get_item(0)?)?;
+        out.set_item("unused", row.get_item(1)?)?;
+        out.set_item("attested", row.get_item(2)?)?;
+        out.into_py_any(py)
+    }
+
     /// The actions of the current episode, in the form `step` accepts, so
     /// feeding them back after `reset(task_id)` replays the episode.
     #[getter]
