@@ -11,6 +11,16 @@
 //! when any differs, ran on another snapshot, or cannot be replayed. An episode
 //! recorded without a reward (it had not ended) is replayed and reported, and
 //! does not fail the run.
+//!
+//! # A pinned snapshot plus a seed (AI-18)
+//!
+//! Every traced episode names its task, so the rewards do not depend on the
+//! seed. What the seed decides is *which* tasks a run drew, and in what order.
+//! With `--seed N`, the command draws the task for each episode the way
+//! `reset(None)` would under that seed and checks that the trace ran that task:
+//! a trace that skipped, reordered or cherry-picked episodes is then reported
+//! as `off-seed` and fails the run. Without `--seed` the order is not checked,
+//! which is what a hand-picked trace needs.
 
 use std::path::Path;
 
@@ -33,7 +43,13 @@ struct Row {
 }
 
 /// Returns the process exit code.
-pub fn run_eval_replay(snapshot: &Path, tasks: &Path, trace: &Path, json_out: bool) -> i32 {
+pub fn run_eval_replay(
+    snapshot: &Path,
+    tasks: &Path,
+    trace: &Path,
+    seed: Option<u64>,
+    json_out: bool,
+) -> i32 {
     let fail = |message: String| {
         if json_out {
             eprintln!("{}", json!({ "error": message }));
@@ -50,9 +66,10 @@ pub fn run_eval_replay(snapshot: &Path, tasks: &Path, trace: &Path, json_out: bo
         Ok(e) => e,
         Err(e) => return fail(format!("{}: {e}", trace.display())),
     };
-    // The seed decides only which task `reset()` draws; every traced episode
-    // names its task, so the seed cannot change a replayed reward.
-    let mut env = match SamyamaEnv::open(snapshot, tasks, 0) {
+    // The seed decides only which task `reset(None)` draws; every traced
+    // episode names its task, so the seed cannot change a replayed reward. It
+    // is used, when given, to check that the trace ran the tasks it drew.
+    let mut env = match SamyamaEnv::open(snapshot, tasks, seed.unwrap_or(0)) {
         Ok(env) => env,
         Err(e) => return fail(e.to_string()),
     };
@@ -69,6 +86,25 @@ pub fn run_eval_replay(snapshot: &Path, tasks: &Path, trace: &Path, json_out: bo
                 verdict: "error",
                 detail: None,
             };
+            // Draw before replaying: `replay` resets on the named task, which
+            // does not advance the seed's generator, so the draws stay in step.
+            if seed.is_some() {
+                match env.reset(None) {
+                    Err(e) => {
+                        row.detail = Some(e.to_string());
+                        return row;
+                    }
+                    Ok(drawn) if drawn.task_id != ep.task_id => {
+                        row.verdict = "off-seed";
+                        row.detail = Some(format!(
+                            "the seed draws `{}` for this episode, the trace ran `{}`",
+                            drawn.task_id, ep.task_id
+                        ));
+                        return row;
+                    }
+                    Ok(_) => {}
+                }
+            }
             match env.replay(ep) {
                 Err(e) => row.detail = Some(e.to_string()),
                 Ok(r) => {
@@ -89,7 +125,7 @@ pub fn run_eval_replay(snapshot: &Path, tasks: &Path, trace: &Path, json_out: bo
 
     let failed = rows
         .iter()
-        .filter(|r| matches!(r.verdict, "different" | "error"))
+        .filter(|r| matches!(r.verdict, "different" | "error" | "off-seed"))
         .count();
     let same = rows.iter().filter(|r| r.verdict == "same").count();
 
@@ -108,7 +144,7 @@ pub fn run_eval_replay(snapshot: &Path, tasks: &Path, trace: &Path, json_out: bo
             "{}",
             json!({
                 "done": true, "episodes": rows.len(), "same": same, "failed": failed,
-                "snapshot_sha256": env.snapshot_sha256(),
+                "snapshot_sha256": env.snapshot_sha256(), "seed": seed,
             })
         );
     } else {
@@ -137,6 +173,16 @@ pub fn run_eval_replay(snapshot: &Path, tasks: &Path, trace: &Path, json_out: bo
             rows.len() - same - failed,
             env.snapshot_sha256()
         );
+        let off_seed = rows.iter().filter(|r| r.verdict == "off-seed").count();
+        match seed {
+            Some(s) if off_seed == 0 => {
+                println!("Seed {s}: every episode ran the task the seed draws.")
+            }
+            Some(s) => {
+                println!("Seed {s}: {off_seed} episode(s) ran a task the seed does not draw there.")
+            }
+            None => println!("No --seed: the order of the episodes was not checked."),
+        }
     }
     i32::from(failed > 0)
 }
