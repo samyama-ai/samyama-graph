@@ -185,7 +185,7 @@ jobs:
           SAMYAMA_SIM_SEED_BASE: ${{ github.run_id }}
         run: >-
           cargo test --features failpoints
-          --test failpoint_recovery --test net_fault_simulation
+          --test failpoint_recovery --test net_fault_simulation --test failpoints_env
           -- --test-threads=1
 
       - name: Corrupted WAL and .sgsnap files, five thousand cases a shape

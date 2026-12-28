@@ -56,6 +56,25 @@ crate's action syntax. The argument of `return(...)` picks the error:
 The errors are real OS error codes (`io::Error::from_raw_os_error`), so code
 that inspects `raw_os_error` sees what a full or dying disk would give it.
 
+### Arming a running server (`FAILPOINTS`)
+
+A server built with the feature reads `FAILPOINTS` at startup and arms what it
+names before it opens storage (#1652), so a harness can inject a fault into a
+live server -- REL-02's disk stall is `wal::sync=sleep(2000)` -- rather than
+only from inside a Rust test:
+
+```sh
+cargo build --release --features failpoints --bin samyama
+FAILPOINTS='storage::commit_rows=1*off->return(eio);wal::sync=sleep(2000)' \
+  target/release/samyama --data-path /tmp/fp-data
+```
+
+Entries are `point=actions`, separated by `;`. A point not in the table above,
+an entry with no `=` or an action `fail` cannot parse stops the server with
+exit code 2 and names the entry: a fault run that starts unarmed tests nothing.
+The armed points are logged as a warning. Without the feature there are no
+points and the variable is ignored. Pinned by `tests/failpoints_env.rs`.
+
 ### What the failpoint suite checks
 
 For each point, the suite injects the fault and then checks five things:
@@ -162,7 +181,7 @@ python3 scripts/lazyfs_power_loss.py --lazyfs ~/lazyfs --binary target/debug/sam
 ```sh
 # Failpoints and network simulation (one thread: the fail registry and the
 # persistence health flag are process-wide).
-cargo test --features failpoints --test failpoint_recovery --test net_fault_simulation -- --test-threads=1
+cargo test --features failpoints --test failpoint_recovery --test net_fault_simulation --test failpoints_env -- --test-threads=1
 
 # More simulation seeds, from a base of your choosing.
 SAMYAMA_SIM_SEEDS=1000 SAMYAMA_SIM_SEED_BASE=42 \

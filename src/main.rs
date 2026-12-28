@@ -69,6 +69,24 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
             std::process::exit(2);
         }
     }
+    // `FAILPOINTS` (#1652): a server built with the `failpoints` feature arms
+    // the points it names before it opens any storage, so a fault can be
+    // injected into a running server from outside. A spec it cannot read is
+    // fatal rather than ignored: a fault run that starts unarmed tests nothing.
+    // Without the feature there are no points and the variable means nothing.
+    #[cfg(feature = "failpoints")]
+    if let Ok(spec) = std::env::var("FAILPOINTS") {
+        match samyama::failpoints::arm(&spec) {
+            Ok(armed) if !armed.is_empty() => {
+                tracing::warn!(failpoints = %armed.join(";"), "FAILPOINTS armed: this server injects faults");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("FATAL: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     // Reported through the logger once it exists, so it is JSON in JSON mode.
     if let Some(a) = &sandboxed {
         tracing::info!(

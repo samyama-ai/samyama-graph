@@ -712,7 +712,7 @@ jobs:
           SAMYAMA_SIM_SEEDS: "12"
         run: >-
           cargo test --features failpoints
-          --test failpoint_recovery --test net_fault_simulation
+          --test failpoint_recovery --test net_fault_simulation --test failpoints_env
           -- --test-threads=1
 
   # The conformance gates, lifted out of `test` (#2173).
