@@ -1,0 +1,81 @@
+name: Release Metrics
+
+# Writes one release's quality-metrics ledger entry and attaches it to the
+# GitHub Release as release-metrics-ledger.yaml (#2669, item 6). The metrics,
+# their sources and their statuses are defined in
+# docs/QUALITY-METRICS-TRIFECTA.md; scripts/release_metrics.py is the
+# collection, and this file only decides when it runs.
+#
+#   called by tag-release.yml   after the release is published and its
+#                               binaries attached and verified, so the publish
+#                               workflows it dispatched have had time to reach
+#                               the registries (HY9 is read when this runs)
+#   by hand                     any release tag: to backfill an older release,
+#                               or to re-read HY9 once a slow publish finishes.
+#                               The git-based values (R1, HY7, HY8) are the
+#                               same on every re-run; the GitHub and registry
+#                               values are as of `collected_at`
+#
+# **It never fails a release.** A metric source that is down is written as
+# `status: error` in the ledger, not as a red run; the collect and attach steps
+# are continue-on-error so that even a broken script leaves the release alone.
+#
+# The script runs from this workflow's own checkout, not from the tag: an older
+# tag predates the script. It reads everything about the release from git
+# (the tag's own manifests and test files), so the checkout needs the full
+# history, the tags and the main, dev and release-gate branches.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release to record; a leading v is accepted (v1.21.0 or 1.21.0)"
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release to record; a leading v is accepted (v1.21.0 or 1.21.0)"
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  collect:
+    name: Record the release's quality metrics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write        # gh release upload
+      actions: read          # the latest triage-sla.yml run (HY5)
+      checks: read           # instruction-counts on the release PR (R3)
+      pull-requests: read    # the release PR (R3), branches by PR state (HY1, HY2)
+      issues: read           # open issues (HY3, HY4)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0     # every tag and branch: the tag, main, dev, release-gate
+          persist-credentials: false
+
+      - name: The ledger's rules
+        run: python3 scripts/test_release_metrics.py
+
+      - name: Collect
+        id: collect
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_metrics.py --tag "v${VERSION#v}" --repo "$GITHUB_REPOSITORY" \
+            --out release-metrics-ledger.yaml --summary "$GITHUB_STEP_SUMMARY" --check
+
+      - name: Attach the ledger to the release
+        if: ${{ hashFiles('release-metrics-ledger.yaml') != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: gh release upload "v${VERSION#v}" release-metrics-ledger.yaml --clobber --repo "$GITHUB_REPOSITORY"

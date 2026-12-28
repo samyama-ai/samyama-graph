@@ -952,6 +952,15 @@ jobs:
         # them should fail here, not on the 1st of next month. Offline.
         run: python3 scripts/test_adoption_report.py
 
+      - name: The release-metrics ledger never writes a value it did not read
+        if: matrix.os == 'ubuntu-24.04'
+        # The ledger itself is written by release-metrics.yml after each
+        # release (#2669, item 6). Its rules -- unknown is null, an older
+        # measurement is stale, a doc comment is not a known-defect test --
+        # are a property of the code, so a change that breaks them fails here.
+        # Offline: a throwaway git repository and fake HTTP answers.
+        run: python3 scripts/test_release_metrics.py
+
       - name: LINT-RATCHET — the clippy warning count may not rise
         id: lint_ratchet
         if: matrix.os == 'ubuntu-24.04'
