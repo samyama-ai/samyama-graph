@@ -111,7 +111,7 @@ impl RowMask {
                 (word(at + i) >> shift | high) & present.get(i).copied().unwrap_or(0)
             })
             .collect();
-        if let (Some(last), true) = (out.last_mut(), n % 64 > 0) {
+        if let (Some(last), true) = (out.last_mut(), !n.is_multiple_of(64)) {
             *last &= (1 << (n % 64)) - 1;
         }
         out
