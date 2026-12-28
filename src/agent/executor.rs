@@ -586,9 +586,9 @@ impl PlanExecutor {
         }
 
         let qid = Self::question_id(prompt);
-        // This loop writes telemetry like `execute_traced`, so it needs a trace
-        // of its own; `MonotonicLoopOutcome` does not carry one back, so a
-        // judged reward cannot yet be attached to a loop run.
+        // Its own trace id, as the plan-run path makes one at the top of
+        // `run`: `write_telemetry` stamps it on every row the run writes, and
+        // two runs of the same prompt must not share one.
         let trace_id = uuid::Uuid::new_v4().simple().to_string();
         let t0 = Instant::now();
         let mut coverage = SubgraphCoverage::empty();
