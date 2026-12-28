@@ -2,6 +2,7 @@
 //! `query_readonly_with_params` against a credential-protected `HttpServer`
 //! (#2292).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use samyama::auth::Credential;
@@ -14,6 +15,10 @@ use tokio::sync::RwLock;
 const TOKEN: &str = "foo";
 const TOKEN_SHA256: &str =
     "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae";
+
+fn params(json: serde_json::Value) -> HashMap<String, serde_json::Value> {
+    serde_json::from_value(json).expect("an object")
+}
 
 async fn start_authed_server() -> String {
     let store = Arc::new(RwLock::new(GraphStore::new()));
@@ -66,7 +71,7 @@ async fn remote_client_authenticates_with_bearer_token_and_fails_without_it() {
         .query_readonly_with_params(
             "default",
             "MATCH (p:Patient {id: $value}) RETURN p.name AS name",
-            serde_json::json!({ "value": 42 }),
+            &params(serde_json::json!({ "value": 42 })),
         )
         .await
         .expect("bound integer lookup");
@@ -77,7 +82,7 @@ async fn remote_client_authenticates_with_bearer_token_and_fails_without_it() {
         .query_readonly_with_params(
             "default",
             "MATCH (p:Patient {id: $value}) RETURN p.name AS name",
-            serde_json::json!({ "value": "42" }),
+            &params(serde_json::json!({ "value": "42" })),
         )
         .await
         .expect("bound string lookup");
@@ -102,7 +107,7 @@ async fn embedded_client_binds_typed_parameters() {
         .query_with_params(
             "default",
             "CREATE (:Patient {id: $id, name: $name})",
-            serde_json::json!({ "id": 42, "name": "Ada" }),
+            &params(serde_json::json!({ "id": 42, "name": "Ada" })),
         )
         .await
         .expect("parameterized create");
@@ -111,7 +116,7 @@ async fn embedded_client_binds_typed_parameters() {
         .query_readonly_with_params(
             "default",
             "MATCH (p:Patient {id: $value}) RETURN p.name AS name",
-            serde_json::json!({ "value": 42 }),
+            &params(serde_json::json!({ "value": 42 })),
         )
         .await
         .expect("bound integer lookup");
@@ -121,7 +126,7 @@ async fn embedded_client_binds_typed_parameters() {
         .query_readonly_with_params(
             "default",
             "MATCH (p:Patient {id: $value}) RETURN p.name AS name",
-            serde_json::json!({ "value": "42" }),
+            &params(serde_json::json!({ "value": "42" })),
         )
         .await
         .expect("bound string lookup");

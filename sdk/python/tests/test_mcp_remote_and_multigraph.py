@@ -4,17 +4,19 @@
    still registering Cypher-backed ``retrieve_evidence_*``.
 2. ``samyama-mcp-serve --url ... --token ...`` (and ``SAMYAMA_TOKEN``) passes
    the bearer token into ``SamyamaClient.connect``.
-3. ``get_<label>_by_<prop>`` and ``count_<label>`` coerce values to the
-   discovered property type (e.g. ``Integer``) and bind ``$value`` when
-   supported.
+3. ``get_<label>_by_<prop>`` declares its argument as the discovered property
+   type and ``count_<label>`` reads its text as one, so an ``Integer`` matches.
 4. One ``SamyamaMCPServer`` process can serve two or more graphs simultaneously.
 """
 
 from __future__ import annotations
 
+import asyncio
+import http.server
 import importlib.util
 import json
 import sys
+import threading
 import types
 import warnings
 
@@ -36,7 +38,7 @@ class FakeMCP:
     def __init__(self):
         self.tools: dict[str, callable] = {}
 
-    def tool(self):
+    def tool(self, **_kwargs):
         def decorator(fn):
             self.tools[fn.__name__] = fn
             return fn
@@ -123,7 +125,9 @@ def test_integer_lookup_binds_typed_parameter_and_matches_integer_property():
     mcp = FakeMCP()
     NodeToolGenerator(remote, "default", schema).register(mcp)
 
-    got = json.loads(mcp.tools["get_patient_by_id"]("42"))
+    # Declared as int, so FastMCP turns a client's "42" into 42 and refuses text.
+    assert mcp.tools["get_patient_by_id"].__annotations__["value"] is int
+    got = json.loads(mcp.tools["get_patient_by_id"](42))
     assert got == {"_id": 1, "id": 42, "name": "Ada"}
     cypher, graph, params = remote.calls[-1]
     assert "$value" in cypher
@@ -133,9 +137,6 @@ def test_integer_lookup_binds_typed_parameter_and_matches_integer_property():
     cnt = json.loads(mcp.tools["count_patient"]("id", "42"))
     assert cnt == {"count": 1}
     assert remote.calls[-1][2] == {"value": 42}
-
-    bad = json.loads(mcp.tools["get_patient_by_id"]("not-an-int"))
-    assert "error" in bad
 
 
 def test_cli_passes_bearer_token_from_flag_or_env(monkeypatch):
@@ -190,10 +191,13 @@ def test_cli_passes_bearer_token_from_flag_or_env(monkeypatch):
         assert connect_calls[-1] == (("http://127.0.0.1:8080",), {"token": "env-secret"})
 
 
-@pytest.mark.skipif(
+needs_fastmcp = pytest.mark.skipif(
     importlib.util.find_spec("fastmcp") is None,
     reason="needs fastmcp: pip install 'samyama[mcp-legacy]'",
 )
+
+
+@needs_fastmcp
 def test_one_server_process_serves_multiple_graphs():
     from samyama_mcp.server import SamyamaMCPServer
 
@@ -202,6 +206,8 @@ def test_one_server_process_serves_multiple_graphs():
 
         def query_readonly(self, cypher: str, graph: str = "default", params: dict | None = None):
             if graph == "clinical":
+                if params == {"value": 42}:
+                    return FakeResult(["_id", "id", "name"], [[1, 42, "Ada"]])
                 if "DISTINCT labels(n)" in cypher:
                     return FakeResult(["label", "cnt"], [[["Patient"], 10]])
                 if "keys(n)" in cypher:
@@ -216,9 +222,9 @@ def test_one_server_process_serves_multiple_graphs():
                     return FakeResult(["label", "property"], [["Patient", "id"]])
                 if "SHOW CONSTRAINTS" in cypher:
                     return FakeResult([], [])
-                if params == {"value": 42}:
-                    return FakeResult(["_id", "id", "name"], [[1, 42, "Ada"]])
             if graph == "finance":
+                if params == {"value": "ACME"}:
+                    return FakeResult(["_id", "ticker"], [[9, "ACME"]])
                 if "DISTINCT labels(n)" in cypher:
                     return FakeResult(["label", "cnt"], [[["Company"], 5]])
                 if "keys(n)" in cypher:
@@ -231,8 +237,6 @@ def test_one_server_process_serves_multiple_graphs():
                     return FakeResult(["label", "property"], [["Company", "ticker"]])
                 if "SHOW CONSTRAINTS" in cypher:
                     return FakeResult([], [])
-                if params == {"value": "ACME"}:
-                    return FakeResult(["_id", "ticker"], [[9, "ACME"]])
             return FakeResult([], [])
 
     server = SamyamaMCPServer(MultiGraphClient(), graphs=["clinical", "finance"])
@@ -244,3 +248,194 @@ def test_one_server_process_serves_multiple_graphs():
     assert "clinical_count_patient" in tools
     assert "finance_get_company_by_ticker" in tools
     assert "finance_count_company" in tools
+    infos = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    assert set(infos) == set(tools) and len(tools) == len(set(tools))
+    assert all(t.annotations.readOnlyHint is True for t in infos.values())
+
+    # Each graph's tool asks its own graph; the client's text becomes the type.
+    assert _call(server, "clinical_get_patient_by_id", {"value": "42"})["name"] == "Ada"
+    assert _call(server, "finance_get_company_by_ticker", {"value": "ACME"})["_id"] == 9
+    # The generic tools choose by argument, and bind params as on one graph.
+    row = _call(
+        server,
+        "cypher_query",
+        {"cypher": "MATCH (n {id: $value}) RETURN n", "graph": "clinical", "params": {"value": 42}},
+    )
+    assert row[0]["name"] == "Ada"
+    assert "Unknown graph" in _call(server, "cypher_query", {"cypher": "RETURN 1", "graph": "x"})["error"]
+    assert "not allowed" in _call(server, "cypher_query", {"cypher": "CREATE (n)"})["error"]
+    assert set(_call(server, "schema_info", {})) == {"clinical", "finance"}
+    assert _call(server, "schema_info", {"graph": "finance"})["node_types"][0]["label"] == "Company"
+    assert _call(server, "list_graphs", {}) == {
+        "graphs": ["clinical", "finance"],
+        "default": "clinical",
+        "tool_prefixes": {"clinical": "clinical_", "finance": "finance_"},
+    }
+
+
+def _call(server, tool, args):
+    result = asyncio.run(server.mcp.call_tool(tool, args))
+    content = getattr(result, "content", result)
+    if isinstance(content, tuple):
+        content = content[0]
+    return json.loads(content[0].text)
+
+
+class LabelClient:
+    """Serves one label per graph, and echoes the graph a query was sent to."""
+
+    is_embedded = False
+
+    def __init__(self, labels):
+        self.labels = labels
+
+    def query_readonly(self, cypher, graph="default", params=None):
+        if "DISTINCT labels(n)" in cypher:
+            return FakeResult(["label", "cnt"], [[[self.labels[graph]], 1]])
+        if "count(n) AS count" in cypher:
+            return FakeResult(["graph"], [[graph]])
+        return FakeResult([], [])
+
+
+@needs_fastmcp
+@pytest.mark.parametrize(
+    "labels",
+    [
+        {"sales-eu": "Order", "sales.eu": "Order", "Sales EU": "Order"},  # same prefix
+        {"a-b": "Order", "a.b": "Order", "a_b_2": "Order"},  # a name that is already numbered
+        {"--": "Order", "??": "Order"},  # nothing left of the name
+        {"a": "count_x", "a_count": "X"},  # different prefixes, same tool name
+    ],
+)
+def test_tool_names_are_unique_across_graphs(labels):
+    from samyama_mcp.config import CustomTool, ToolConfig
+    from samyama_mcp.server import SamyamaMCPServer
+
+    config = ToolConfig(
+        custom_tools=[CustomTool("mine", "", "MATCH (n) RETURN count(n) AS count")]
+    )
+    server = SamyamaMCPServer(LabelClient(labels), graphs=list(labels), config=config)
+    names = server.list_tools()
+    assert len(names) == len(set(names)), names
+    assert set(names) == {t.name for t in asyncio.run(server.mcp.list_tools())}
+    # Every graph is still reached by a count tool and a custom tool of its own.
+    reached = [_call(server, n, {})[0]["graph"] for n in names if "mine" in n]
+    assert sorted(reached) == sorted(labels)
+    counted = [_call(server, n, {})["graph"] for n in names if "count_" in n and "mine" not in n]
+    assert sorted(counted) == sorted(labels)
+    prefixes = _call(server, "list_graphs", {})["tool_prefixes"]
+    assert len(set(prefixes.values())) == len(labels)
+
+
+class OneGraphClient(LabelClient):
+    """Refuses every graph but ``default``, as the embedded client does, and an
+    HTTP server with no named subgraphs."""
+
+    def __init__(self):
+        super().__init__({"default": "Order"})
+
+    def query_readonly(self, cypher, graph="default", params=None):
+        if graph != "default":
+            raise RuntimeError(f"This build serves a single graph; '{graph}' does not exist")
+        return super().query_readonly(cypher, graph, params)
+
+
+@needs_fastmcp
+def test_a_graph_the_server_does_not_hold_is_named_not_a_traceback(monkeypatch, capsys):
+    from samyama_mcp import cli
+    from samyama_mcp.server import SamyamaMCPServer
+
+    with pytest.raises(ValueError, match="cannot serve graph 'other'.*single graph"):
+        SamyamaMCPServer(OneGraphClient(), graphs=["default", "other"])
+
+    fake = types.ModuleType("samyama")
+    fake.SamyamaClient = types.SimpleNamespace(
+        connect=lambda *a, **k: OneGraphClient(), embedded=OneGraphClient
+    )
+    monkeypatch.setitem(sys.modules, "samyama", fake)
+    monkeypatch.delenv("SAMYAMA_TOKEN", raising=False)
+
+    def run(*argv):
+        with warnings.catch_warnings(), pytest.raises(SystemExit) as exc:
+            warnings.simplefilter("ignore", DeprecationWarning)
+            cli.main([*argv, "--list-tools"])
+        out = capsys.readouterr()
+        return exc.value.code, out.out + out.err
+
+    code, text = run("--url", "http://127.0.0.1:1", "--token", "s3cret", "--graphs", "default,other")
+    assert code == 2 and "cannot serve graph 'other'" in text and "s3cret" not in text
+    # An in-process store holds one graph; said before any demo data is built.
+    code, text = run("--graphs", "a,b", "--demo", "social")
+    assert code == 2 and "needs --url" in text
+    # One name, or one name twice, is one graph and keeps the plain tool names.
+    code, text = run("--graphs", "default, default")
+    assert code == 0 and "- count_order" in text
+
+
+def test_config_reads_graphs_as_a_list_or_as_the_flag_takes_them(tmp_path):
+    pytest.importorskip("yaml")
+    from samyama_mcp.config import ToolConfig
+
+    path = tmp_path / "c.yaml"
+    for text, want in [
+        ("graphs: [a, ' b ']", ["a", "b"]),
+        ("graphs: a, b", ["a", "b"]),
+        ("graphs:", []),
+        ("exclude_labels: []", []),
+    ]:
+        path.write_text(text)
+        assert ToolConfig.from_yaml(str(path)).graphs == want
+
+
+def _extension():
+    samyama = pytest.importorskip("samyama")
+    if not hasattr(samyama, "SamyamaClient"):
+        pytest.skip("needs the compiled extension")
+    return samyama.SamyamaClient
+
+
+@needs_fastmcp
+def test_the_extension_reports_its_mode_and_the_tools_follow():
+    client = _extension().embedded()
+    assert client.is_embedded is True
+    client.query("CREATE (:Patient {id: 42, name: 'Ada'})")
+    client.query("CREATE INDEX ON :Patient(id)")
+    from samyama_mcp.server import SamyamaMCPServer
+
+    server = SamyamaMCPServer(client)
+    assert "pagerank" in server.list_tools()
+    assert _call(server, "get_patient_by_id", {"value": "42"})["name"] == "Ada"
+    assert _call(server, "count_patient", {"filter_property": "id", "filter_value": "42"}) == {"count": 1}
+
+
+def test_connect_sends_the_token_and_does_not_show_it():
+    connect = _extension().connect
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(401)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"no")
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        for token, header in [("s3cret", "Bearer s3cret"), ("", None), (None, None)]:
+            client = connect(url, token=token)
+            assert client.is_embedded is False
+            with pytest.raises(Exception) as exc:
+                client.query_readonly("RETURN 1")
+            assert seen[-1] == header
+            assert "401" in str(exc.value)
+            assert "s3cret" not in str(exc.value) + repr(client) + str(client)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from samyama_mcp.escape import validate_identifier
 from samyama_mcp.generators.base import (
+    DEFAULT_HOPS,
+    DEFAULT_LIMIT,
+    MAX_HOPS,
+    MAX_LIMIT,
     ToolGenerator,
-    coerce_property_value,
-    lookup_property_type,
-    query_readonly_with_param,
+    as_schema_type,
+    bounded,
+    register_tool,
     to_dicts,
 )
-
-
 class EdgeToolGenerator(ToolGenerator):
     """Generates ``find_{type}_connections`` and ``traverse_{type}``
     for every discovered edge type."""
@@ -28,11 +30,11 @@ class EdgeToolGenerator(ToolGenerator):
         etype_lower = etype.lower()
 
         fn = self._make_find_connections(etype, etype_lower, et)
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         fn = self._make_traverse(etype, etype_lower, et)
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         return names
@@ -42,7 +44,6 @@ class EdgeToolGenerator(ToolGenerator):
     def _make_find_connections(self, etype, etype_lower, et):
         client = self.client
         graph = self.graph
-        schema = self.schema
         sources = ", ".join(et.source_labels) or "any"
         targets = ", ".join(et.target_labels) or "any"
 
@@ -51,7 +52,7 @@ class EdgeToolGenerator(ToolGenerator):
             node_property: str,
             node_value: str,
             direction: str = "both",
-            limit: int = 25,
+            limit: int = DEFAULT_LIMIT,
         ) -> str:
             try:
                 validate_identifier(node_label)
@@ -59,12 +60,7 @@ class EdgeToolGenerator(ToolGenerator):
             except ValueError as exc:
                 return self._json({"error": str(exc)})
 
-            prop_type = lookup_property_type(schema, node_label, node_property)
-            try:
-                coerced = coerce_property_value(node_value, prop_type)
-            except ValueError:
-                coerced = str(node_value)
-            safe_limit = min(int(limit), 100)
+            safe_limit = bounded(limit, DEFAULT_LIMIT, MAX_LIMIT)
             d = direction.lower()
 
             if d == "outgoing":
@@ -91,9 +87,7 @@ class EdgeToolGenerator(ToolGenerator):
                 f"LIMIT {safe_limit}"
             )
             try:
-                result = query_readonly_with_param(
-                    client, graph, cypher, "value", coerced
-                )
+                result = client.query_readonly(cypher, graph, params={"value": as_schema_type(node_value, self._prop_type(node_label, node_property))})
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
@@ -107,21 +101,20 @@ class EdgeToolGenerator(ToolGenerator):
             f"    node_property: Property to match on (e.g. 'name').\n"
             f"    node_value: Value of the property.\n"
             f"    direction: 'outgoing', 'incoming', or 'both' (default).\n"
-            f"    limit: Maximum results (default 25, max 100)."
+            f"    limit: Maximum results (default {DEFAULT_LIMIT}, max {MAX_LIMIT})."
         )
         return find_connections
 
     def _make_traverse(self, etype, etype_lower, et):
         client = self.client
         graph = self.graph
-        schema = self.schema
 
         def traverse(
             start_label: str,
             start_property: str,
             start_value: str,
-            max_hops: int = 3,
-            limit: int = 25,
+            max_hops: int = DEFAULT_HOPS,
+            limit: int = DEFAULT_LIMIT,
         ) -> str:
             try:
                 validate_identifier(start_label)
@@ -129,13 +122,8 @@ class EdgeToolGenerator(ToolGenerator):
             except ValueError as exc:
                 return self._json({"error": str(exc)})
 
-            prop_type = lookup_property_type(schema, start_label, start_property)
-            try:
-                coerced = coerce_property_value(start_value, prop_type)
-            except ValueError:
-                coerced = str(start_value)
-            safe_hops = min(int(max_hops), 5)
-            safe_limit = min(int(limit), 100)
+            safe_hops = bounded(max_hops, DEFAULT_HOPS, MAX_HOPS)
+            safe_limit = bounded(limit, DEFAULT_LIMIT, MAX_LIMIT)
 
             cypher = (
                 f"MATCH (s:{start_label} {{{start_property}: $value}})"
@@ -144,9 +132,7 @@ class EdgeToolGenerator(ToolGenerator):
                 f"LIMIT {safe_limit}"
             )
             try:
-                result = query_readonly_with_param(
-                    client, graph, cypher, "value", coerced
-                )
+                result = client.query_readonly(cypher, graph, params={"value": as_schema_type(start_value, self._prop_type(start_label, start_property))})
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
@@ -158,7 +144,7 @@ class EdgeToolGenerator(ToolGenerator):
             f"    start_label: Label of the starting node.\n"
             f"    start_property: Property to identify the start node.\n"
             f"    start_value: Value of the start property.\n"
-            f"    max_hops: Maximum traversal depth (default 3, max 5).\n"
-            f"    limit: Maximum results (default 25, max 100)."
+            f"    max_hops: Maximum traversal depth (default {DEFAULT_HOPS}, max {MAX_HOPS}).\n"
+            f"    limit: Maximum results (default {DEFAULT_LIMIT}, max {MAX_LIMIT})."
         )
         return traverse

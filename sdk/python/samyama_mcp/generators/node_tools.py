@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from samyama_mcp.escape import escape_string, validate_identifier
+from samyama_mcp.escape import validate_identifier
 from samyama_mcp.generators.base import (
+    DEFAULT_LIMIT,
+    MAX_LIMIT,
+    PY_TYPES,
     ToolGenerator,
-    coerce_property_value,
-    lookup_property_type,
-    query_readonly_with_param,
+    as_schema_type,
+    bounded,
+    register_tool,
     to_dicts,
 )
 
@@ -33,18 +36,18 @@ class NodeToolGenerator(ToolGenerator):
         # --- search_{label} -----------------------------------------------
         if string_props:
             fn = self._make_search(label, label_lower, string_props, return_clause)
-            mcp.tool()(fn)
+            register_tool(mcp, fn)
             names.append(fn.__name__)
 
         # --- get_{label}_by_{prop} ----------------------------------------
         for prop in indexed_props:
             fn = self._make_get_by(label, label_lower, prop, return_clause)
-            mcp.tool()(fn)
+            register_tool(mcp, fn)
             names.append(fn.__name__)
 
         # --- count_{label} ------------------------------------------------
-        fn = self._make_count(label, label_lower)
-        mcp.tool()(fn)
+        fn = self._make_count(label, label_lower, nt)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         return names
@@ -57,17 +60,14 @@ class NodeToolGenerator(ToolGenerator):
         client = self.client
         graph = self.graph
 
-        def search(query: str, limit: int = 25) -> str:
-            safe_q = escape_string(query)
-            where = " OR ".join(
-                f'n.{p} CONTAINS "{safe_q}"' for p in string_props
-            )
+        def search(query: str, limit: int = DEFAULT_LIMIT) -> str:
+            where = " OR ".join(f"n.{p} CONTAINS $query" for p in string_props)
             cypher = (
                 f"MATCH (n:{label}) WHERE {where} "
-                f"RETURN {return_clause} LIMIT {min(int(limit), 100)}"
+                f"RETURN {return_clause} LIMIT {bounded(limit, DEFAULT_LIMIT, MAX_LIMIT)}"
             )
             try:
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params={"query": query})
                 return self._json(to_dicts(result))
             except Exception as exc:
                 return self._json({"error": str(exc)})
@@ -78,7 +78,7 @@ class NodeToolGenerator(ToolGenerator):
             f"{', '.join(string_props)}.\n\n"
             f"Args:\n"
             f"    query: Text to search for (case-sensitive CONTAINS).\n"
-            f"    limit: Maximum results to return (default 25, max 100)."
+            f"    limit: Maximum results to return (default {DEFAULT_LIMIT}, max {MAX_LIMIT})."
         )
         return search
 
@@ -86,21 +86,11 @@ class NodeToolGenerator(ToolGenerator):
         client = self.client
         graph = self.graph
         prop_name = prop.name
-        prop_type = prop.type
 
         def get_by(value: str) -> str:
+            cypher = f"MATCH (n:{label} {{{prop_name}: $value}}) RETURN {return_clause}"
             try:
-                coerced = coerce_property_value(value, prop_type)
-            except ValueError as exc:
-                return self._json({"error": str(exc)})
-            cypher = (
-                f"MATCH (n:{label} {{{prop_name}: $value}}) "
-                f"RETURN {return_clause}"
-            )
-            try:
-                result = query_readonly_with_param(
-                    client, graph, cypher, "value", coerced
-                )
+                result = client.query_readonly(cypher, graph, params={"value": value})
                 rows = to_dicts(result)
                 if not rows:
                     return self._json(
@@ -110,6 +100,9 @@ class NodeToolGenerator(ToolGenerator):
             except Exception as exc:
                 return self._json({"error": str(exc)})
 
+        # Declared as the property's type, so the client sends 42 for an
+        # integer key and the engine compares it as one.
+        get_by.__annotations__ = {**get_by.__annotations__, "value": PY_TYPES.get(prop.type, str)}
         get_by.__name__ = f"get_{label_lower}_by_{prop_name}"
         get_by.__doc__ = (
             f"Look up a {label} node by its indexed ``{prop_name}`` property.\n\n"
@@ -118,42 +111,30 @@ class NodeToolGenerator(ToolGenerator):
         )
         return get_by
 
-    def _make_count(self, label, label_lower):
+    def _make_count(self, label, label_lower, nt):
         client = self.client
         graph = self.graph
-        schema = self.schema
+        types = {p.name: p.type for p in nt.properties}
 
         def count(filter_property: str = "", filter_value: str = "") -> str:
-            if filter_property and filter_value != "":
+            params = {}
+            if filter_property and filter_value:
                 try:
                     validate_identifier(filter_property)
                 except ValueError:
                     return self._json(
                         {"error": f"Invalid property name: {filter_property!r}"}
                     )
-                prop_type = lookup_property_type(schema, label, filter_property)
-                try:
-                    coerced = coerce_property_value(filter_value, prop_type)
-                except ValueError as exc:
-                    return self._json({"error": str(exc)})
                 cypher = (
-                    f"MATCH (n:{label}) "
-                    f"WHERE n.{filter_property} = $value "
+                    f"MATCH (n:{label}) WHERE n.{filter_property} = $value "
                     f"RETURN count(n) AS count"
                 )
-                try:
-                    result = query_readonly_with_param(
-                        client, graph, cypher, "value", coerced
-                    )
-                    rows = to_dicts(result)
-                    return self._json(rows[0] if rows else {"count": 0})
-                except Exception as exc:
-                    return self._json({"error": str(exc)})
+                params["value"] = as_schema_type(filter_value, types.get(filter_property))
             else:
                 cypher = f"MATCH (n:{label}) RETURN count(n) AS count"
 
             try:
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params=params)
                 rows = to_dicts(result)
                 return self._json(rows[0] if rows else {"count": 0})
             except Exception as exc:

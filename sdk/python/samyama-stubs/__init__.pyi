@@ -18,7 +18,11 @@ argument gets one value and is told another.
 """
 
 import os
-from typing import Any, Final
+from typing import Any, Dict, Final
+
+# A query's `$name` values. An alias rather than `dict[str, Any]` inline, so a
+# signature's arguments still split on commas (see the module docstring).
+Params = Dict[str, Any]
 
 __all__ = ["SamyamaClient", "QueryResult", "QueryStream", "ServerStatus", "RequestTimeoutError", "SamyamaEnv"]
 
@@ -155,8 +159,10 @@ class SamyamaClient:
         cypher: str,
         graph: str = "default",
         cancel: CancelToken | None = None,
-        params: dict | None = None,
-    ) -> QueryResult: ...
+        params: Params | None = None,
+    ) -> QueryResult:
+        """`params` are bound as `$name`, never written into the query text."""
+        ...
     def query_with_idempotency_key(
         self, cypher: str, key: str, graph: str = "default"
     ) -> QueryResult:
@@ -167,9 +173,9 @@ class SamyamaClient:
         cypher: str,
         graph: str = "default",
         cancel: CancelToken | None = None,
-        params: dict | None = None,
+        params: Params | None = None,
     ) -> QueryResult:
-        """Refuses a write rather than performing one."""
+        """Refuses a write rather than performing one. `params` as for `query`."""
         ...
     def query_stream(
         self, cypher: str, graph: str = "default", cancel: CancelToken | None = None
@@ -296,6 +302,13 @@ class SamyamaClient:
     def triangle_count(
         self, label: str | None = None, edge_type: str | None = None
     ) -> int: ...
+    def simulate_cascade(
+        self,
+        disruptions_cypher: str,
+        config_cypher: str = "{}",
+        graph: str = "default",
+        write_mode: bool = False,
+    ) -> QueryResult: ...
 
     # Vector search.
     def create_vector_index(
@@ -364,6 +377,19 @@ class SamyamaEnv:
         ...
     def verify(self, prediction: list[Any]) -> dict[str, Any]:
         """Score `prediction` without ending the episode."""
+        ...
+    def record_outcome(
+        self,
+        client: SamyamaClient,
+        prediction: list[Any],
+        question_id: str,
+        trace_id: str,
+        used_slots: list[int] | None = None,
+        graph: str = "default",
+    ) -> dict[str, Any]:
+        """Score `prediction` and write the reward onto an agent run's telemetry
+        in `client`'s graph (#2131). Returns `reward`, `score`, `used`,
+        `unused` and `attested`."""
         ...
     @property
     def trajectory(self) -> list[dict[str, Any]]:

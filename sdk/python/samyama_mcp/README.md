@@ -26,6 +26,13 @@ samyama-mcp-serve --graph legal --url http://localhost:8080 \
 # Inspect what would be generated, without serving:
 samyama-mcp-serve --graph legal --url http://localhost:8080 --list-tools
 
+# A server started with --auth-file: pass its bearer token (or set SAMYAMA_TOKEN, which
+# keeps it out of the process list):
+samyama-mcp-serve --url https://graph.example.com --token "$TOKEN"
+
+# Several graphs from one process, on a server that holds them all:
+samyama-mcp-serve --url http://localhost:8080 --graphs clinical,finance
+
 # Fully self-contained: build a tiny in-memory social graph and serve it:
 samyama-mcp-serve --demo social
 ```
@@ -62,12 +69,25 @@ SamyamaMCPServer(client, graph="legal", server_name="Samyama Legal KG").run()
 | `GenericToolGenerator` | always on | `cypher_query`, `schema_info` | `cypher_query("MATCH (n) RETURN count(n)")` |
 | `NodeToolGenerator` | `include_node_tools` | `search_{label}`, `get_{label}_by_{prop}`, `count_{label}` | `count_case`, `search_judge`, `get_case_by_id` |
 | `EdgeToolGenerator` | `include_edge_tools` | `find_{rel}_connections`, `traverse_{rel}` | `find_decided_connections`, `traverse_cites` |
-| `AlgorithmToolGenerator` | `include_algorithm_tools` | `pagerank`, `communities`, `shortest_path`, … | `pagerank(...)` |
+| `AlgorithmToolGenerator` | `include_algorithm_tools` (embedded only) | `pagerank`, `communities`, `shortest_path`, … | `pagerank(...)` |
 | `VectorToolGenerator` | `include_vector_tools` | `find_similar_{label}` (embedded only), `retrieve_evidence_{label}` (per vector index) | `find_similar_case(...)`, `retrieve_evidence_case(...)` |
 
 So a legal graph with `Case/Judge/Party/Act/Topic` nodes and `DECIDED/CITES/PARTY_IN/ABOUT` edges
 yields `count_case`, `search_judge`, `find_decided_connections`, `traverse_cites`, `cypher_query`, … —
 all without writing a line of tool code.
+
+---
+
+### Several graphs in one process
+
+With two or more names in `--graphs`, `SamyamaMCPServer(..., graphs=[...])` or `graphs:` in the YAML
+config, `cypher_query` and `schema_info` take a `graph` argument, `list_graphs` names the graphs, and
+every other tool is prefixed with its graph: `clinical_count_patient`. Names that reduce to the same
+prefix (`sales-eu`, `sales.eu`) get a number, `sales_eu_2_...`; `list_graphs` reports each graph's prefix.
+
+The server at `--url` must hold every graph named: `default`, and the named subgraphs defined with
+`POST /api/subgraphs`. It refuses any other name, and startup then stops with an error naming the
+graph. An in-process store holds one graph, so more than one name needs `--url`.
 
 ---
 
@@ -82,6 +102,9 @@ include_node_tools: true
 include_edge_tools: true
 include_vector_tools: true
 include_algorithm_tools: true
+
+# Serve several graphs (same as --graphs):
+# graphs: [clinical, finance]
 
 # Skip noisy or internal labels:
 exclude_labels: [InternalAudit]
@@ -102,9 +125,17 @@ custom_tools:
 
 Each `custom_tools` entry becomes a first-class MCP tool:
 
-- `cypher_template` is filled with the tool's `parameters` via `str.format` (`{limit}` above).
-- String parameters are **escaped** before substitution; the final query is checked by the
-  **read-only guard** (below) before it runs.
+- The tool's `parameters` are **bound** as `$name` (#2215); a value is never written into the
+  query text. Write the template with `$limit`, or with the older `{limit}`: a `{name}`,
+  `"{name}"` or `'{name}'` placeholder is rewritten to `$name` once, at registration, and
+  `{{`/`}}` become `{`/`}` (also in a template with no parameters, as `str.format` did).
+  Only a **value** can be a parameter. A placeholder inside a longer string (`'Dr. {name}'`)
+  cannot be bound as one value -- build the string in Cypher instead, `'Dr. ' + $name` -- and
+  one that names a label or property (`` (n:`{label}`) `` or `n:{label}`) cannot be bound at
+  all: a template that used one to pick a label must use a fixed label, or `labels(n)` in a
+  `WHERE`. Either way that tool answers with an error saying so. A `//` or `/* */` comment is
+  left as it is.
+- The query is checked by the **read-only guard** (below) before it runs.
 - `parameters` support `type: str | int | float` and an optional `default`; the generated tool
   exposes them with correct types so the MCP client sees a proper signature.
 
@@ -114,14 +145,20 @@ Curated tools are **layered on top of** the auto-generated ones — you get both
 
 ## Security — read-only by construction
 
-Every generated and custom tool runs through `escape.py`:
+- **Values are bound, never spliced** (#2215). Every value a tool is called with reaches the engine
+  as a `$parameter`, so a quote in it is a character, not syntax. A value keeps its type: a tool
+  that looks up an Integer property declares an `int` argument and sends `42`, not `"42"`.
+- **Read-only, three times over.** Every tool that runs Cypher runs it with `query_readonly`,
+  which the engine refuses to run a write on (the algorithm and vector tools call the client's
+  read methods, `page_rank`, `bfs`, `wcc` and `vector_search`, which do not write); `cypher_query` and custom tools also pass **`is_readonly_cypher`** first, which
+  rejects write keywords (`CREATE`, `DELETE`, `SET`, `MERGE`, `DROP`, …) with
+  `{"error": "Write operations are not allowed."}`; and every tool declares MCP's
+  **`ToolAnnotations`** — `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`,
+  `openWorldHint: false` — so a client can tell before calling it.
+- **`validate_identifier`** checks a label or property name a caller passes before it is used in
+  a query; names cannot be bound as parameters.
 
-- **`is_readonly_cypher`** rejects any query containing write operations (`CREATE`, `DELETE`, `SET`,
-  `MERGE`, `DROP`, …) — write attempts return `{"error": "Write operations are not allowed."}`.
-- **`escape_string`** / **`validate_identifier`** sanitize user-supplied values and identifiers used
-  in generated Cypher.
-
-The server never exposes a write path.
+`escape_string` is still exported for code that imports it; no tool uses it.
 
 ---
 
@@ -146,5 +183,5 @@ The server never exposes a write path.
 | `schema.py` | `CypherSchemaDiscovery`, `GraphSchema`, `NodeType`, `EdgeType`, `VectorIndex` |
 | `config.py` | `ToolConfig`, `CustomTool`, `from_yaml()` |
 | `generators/` | one module per tool family (node / edge / algorithm / vector / generic) |
-| `escape.py` | read-only guard + value/identifier escaping |
+| `escape.py` | read-only guard and identifier check (`escape_string` kept for importers, unused) |
 | `cli.py` | the `samyama-mcp-serve` entry point |

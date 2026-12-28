@@ -9,29 +9,53 @@ from typing import TYPE_CHECKING
 from fastmcp import FastMCP
 
 from samyama_mcp.config import ToolConfig
-from samyama_mcp.escape import escape_string, is_readonly_cypher
+from samyama_mcp.escape import is_readonly_cypher
+from samyama_mcp.generators.base import register_tool, to_dicts
 from samyama_mcp.schema import CypherSchemaDiscovery
 
 if TYPE_CHECKING:
     from samyama_mcp.schema import GraphSchema
 
 
-def _sanitize_graph_prefix(graph: str) -> str:
-    cleaned = re.sub(r"[^0-9A-Za-z_]+", "_", graph.strip().lower()).strip("_")
-    return cleaned or "graph"
+def _graph_prefixes(graphs: list[str]) -> dict[str, str]:
+    """A tool-name prefix for each graph, no two alike (#2292).
+
+    ``sales-eu`` and ``sales.eu`` both reduce to ``sales_eu``; the second one
+    in *graphs* gets ``sales_eu_2``. ``list_graphs`` reports the result.
+    """
+    prefixes: dict[str, str] = {}
+    for graph in graphs:
+        base = re.sub(r"[^0-9a-z_]+", "_", graph.strip().lower()).strip("_") or "graph"
+        prefix, n = base, 2
+        while f"{prefix}_" in prefixes.values():
+            prefix, n = f"{base}_{n}", n + 1
+        prefixes[graph] = f"{prefix}_"
+    return prefixes
 
 
 class _PrefixedMCP:
-    """Adapter that prefixes registered tool names with ``<graph>_`` (#2292)."""
+    """Registers tools on *mcp* as ``<graph>_<name>`` (#2292).
 
-    def __init__(self, mcp, prefix: str):
+    *taken* holds every name registered so far, shared by all the graphs of
+    one server. Different prefixes can still meet -- graph ``a`` counting label
+    ``b_x`` and graph ``a_count`` -- and FastMCP would keep only one of them,
+    so a taken name gets a number.
+    """
+
+    def __init__(self, mcp, prefix: str, taken: set[str]):
         self._mcp = mcp
         self._prefix = prefix
+        self._taken = taken
 
-    def tool(self):
+    def tool(self, **kwargs):
         def decorator(fn):
-            fn.__name__ = f"{self._prefix}{fn.__name__}"
-            self._mcp.tool()(fn)
+            base = name = f"{self._prefix}{fn.__name__}"
+            n = 2
+            while name in self._taken:
+                name, n = f"{base}_{n}", n + 1
+            self._taken.add(name)
+            fn.__name__ = name
+            self._mcp.tool(**kwargs)(fn)
             return fn
 
         return decorator
@@ -61,23 +85,21 @@ class SamyamaMCPServer:
         self.client = client
         self.config = config or ToolConfig.default()
 
-        resolved_graphs = (
-            [g.strip() for g in graphs if g and g.strip()]
-            if graphs
-            else (
-                [g.strip() for g in self.config.graphs if g and g.strip()]
-                if self.config.graphs
-                else [graph]
-            )
-        )
-        # Preserve order while deduplicating
-        self.graphs: list[str] = list(dict.fromkeys(resolved_graphs)) or [graph]
+        names = [g.strip() for g in (graphs or self.config.graphs) if g and g.strip()]
+        # In order, without repeats; the first is the default.
+        self.graphs: list[str] = list(dict.fromkeys(names)) or [graph]
         self.graph: str = self.graphs[0]
 
-        # Discover schema for every served graph (#2292)
-        self.schemas: dict[str, GraphSchema] = {
-            g: CypherSchemaDiscovery(client, g).discover() for g in self.graphs
-        }
+        self.schemas: dict[str, GraphSchema] = {}
+        for g in self.graphs:
+            try:
+                self.schemas[g] = CypherSchemaDiscovery(client, g).discover()
+            except Exception as exc:
+                if len(self.graphs) == 1:
+                    raise
+                # An embedded client refuses any name but "default", a server
+                # any that is not a named subgraph either: say which it was.
+                raise ValueError(f"cannot serve graph {g!r}: {exc}") from exc
         self.schema: GraphSchema = self.schemas[self.graph]
 
         # Build descriptive server name
@@ -133,133 +155,110 @@ class SamyamaMCPServer:
         )
 
         cfg = self.config
+        generators = []
+        if cfg.include_node_tools:
+            generators.append(NodeToolGenerator)
+        if cfg.include_edge_tools:
+            generators.append(EdgeToolGenerator)
+        if cfg.include_algorithm_tools:
+            generators.append(AlgorithmToolGenerator)
+        if cfg.include_vector_tools:
+            generators.append(VectorToolGenerator)
 
+        schemas = {g: self._filtered_schema(s) for g, s in self.schemas.items()}
         if len(self.graphs) == 1:
-            schema = self._filtered_schema(self.schema)
-            gen = GenericToolGenerator(self.client, self.graph, schema)
-            self.tool_names.extend(gen.register(self.mcp))
+            # One graph: the generic tools are bound to it and names are plain.
+            targets = {self.graph: self.mcp}
+            generators.insert(0, GenericToolGenerator)
+        else:
+            prefixes = _graph_prefixes(self.graphs)
+            self._register_multigraph_generic_tools(schemas, prefixes)
+            taken = set(self.tool_names)
+            targets = {g: _PrefixedMCP(self.mcp, prefixes[g], taken) for g in self.graphs}
 
-            if cfg.include_node_tools:
-                gen = NodeToolGenerator(self.client, self.graph, schema)
-                self.tool_names.extend(gen.register(self.mcp))
-
-            if cfg.include_edge_tools:
-                gen = EdgeToolGenerator(self.client, self.graph, schema)
-                self.tool_names.extend(gen.register(self.mcp))
-
-            if cfg.include_algorithm_tools:
-                gen = AlgorithmToolGenerator(self.client, self.graph, schema)
-                self.tool_names.extend(gen.register(self.mcp))
-
-            if cfg.include_vector_tools:
-                gen = VectorToolGenerator(self.client, self.graph, schema)
-                self.tool_names.extend(gen.register(self.mcp))
-
+        for g, target in targets.items():
+            for generator in generators:
+                self.tool_names.extend(generator(self.client, g, schemas[g]).register(target))
             for ct in cfg.custom_tools:
-                self._register_custom_tool(ct, graph_name=self.graph, target_mcp=self.mcp)
-            return
-
-        # Multi-graph mode (#2292): one process serving >= 2 graphs.
-        filtered_schemas = {
-            g: self._filtered_schema(s) for g, s in self.schemas.items()
-        }
-        self._register_multigraph_generic_tools(filtered_schemas)
-
-        for g in self.graphs:
-            prefix = f"{_sanitize_graph_prefix(g)}_"
-            prefixed_mcp = _PrefixedMCP(self.mcp, prefix)
-            schema = filtered_schemas[g]
-
-            if cfg.include_node_tools:
-                names = NodeToolGenerator(self.client, g, schema).register(prefixed_mcp)
-                self.tool_names.extend(names)
-
-            if cfg.include_edge_tools:
-                names = EdgeToolGenerator(self.client, g, schema).register(prefixed_mcp)
-                self.tool_names.extend(names)
-
-            if cfg.include_algorithm_tools:
-                names = AlgorithmToolGenerator(self.client, g, schema).register(prefixed_mcp)
-                self.tool_names.extend(names)
-
-            if cfg.include_vector_tools:
-                names = VectorToolGenerator(self.client, g, schema).register(prefixed_mcp)
-                self.tool_names.extend(names)
-
-            for ct in cfg.custom_tools:
-                self._register_custom_tool(ct, graph_name=g, target_mcp=prefixed_mcp)
+                self._register_custom_tool(ct, g, target)
 
     def _register_multigraph_generic_tools(
-        self, filtered_schemas: dict[str, GraphSchema]
+        self, schemas: dict[str, GraphSchema], prefixes: dict[str, str]
     ) -> None:
+        """``cypher_query`` and ``schema_info`` with a ``graph`` argument, and
+        ``list_graphs``."""
         client = self.client
-        allowed_graphs = list(self.graphs)
         default_graph = self.graph
 
-        @self.mcp.tool()
-        def list_graphs() -> str:
-            """List all graphs served by this MCP server instance."""
-            return json.dumps({"graphs": allowed_graphs, "default": default_graph})
+        def unknown(graph: str) -> str:
+            return json.dumps(
+                {"error": f"Unknown graph {graph!r}; available graphs: {', '.join(schemas)}"}
+            )
 
-        @self.mcp.tool()
-        def cypher_query(cypher: str, graph: str = default_graph) -> str:
-            """Execute a read-only Cypher query against one of the served graphs."""
-            if graph not in filtered_schemas:
-                return json.dumps(
-                    {
-                        "error": f"Unknown graph {graph!r}; available graphs: {', '.join(allowed_graphs)}"
-                    }
-                )
+        def list_graphs() -> str:
+            """List the graphs this server serves, the default one, and the
+            prefix of each graph's own tools."""
+            return json.dumps(
+                {"graphs": list(schemas), "default": default_graph, "tool_prefixes": prefixes}
+            )
+
+        def cypher_query(
+            cypher: str, graph: str = default_graph, params: dict | None = None
+        ) -> str:
+            """Execute a read-only Cypher query against one of the served graphs.
+
+            Pass values in ``params`` and refer to them as ``$name``; never
+            write them into the query text. Write operations (CREATE, DELETE,
+            SET, MERGE, DROP) are rejected, here and by the engine.
+
+            Args:
+                cypher: A valid Cypher query string.
+                graph: The graph to query; ``list_graphs`` names them.
+                params: Values for the query's ``$name`` parameters.
+
+            Returns:
+                JSON array of result rows.
+            """
+            if graph not in schemas:
+                return unknown(graph)
             if not is_readonly_cypher(cypher):
                 return json.dumps({"error": "Write operations are not allowed."})
             try:
-                from samyama_mcp.generators.base import to_dicts
-
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params=params or {})
                 return json.dumps(to_dicts(result), default=str)
             except Exception as exc:
                 return json.dumps({"error": str(exc)})
 
-        @self.mcp.tool()
         def schema_info(graph: str = "") -> str:
-            """Return schema for a specific served graph, or all served graphs if omitted."""
-            if graph:
-                if graph not in filtered_schemas:
-                    return json.dumps(
-                        {
-                            "error": f"Unknown graph {graph!r}; available graphs: {', '.join(allowed_graphs)}"
-                        }
-                    )
-                return json.dumps(filtered_schemas[graph].to_dict(), default=str)
-            return json.dumps(
-                {g: s.to_dict() for g, s in filtered_schemas.items()},
-                default=str,
-            )
+            """Return the schema of one served graph, or of all of them by name
+            when ``graph`` is omitted."""
+            if not graph:
+                return json.dumps({g: s.to_dict() for g, s in schemas.items()}, default=str)
+            if graph not in schemas:
+                return unknown(graph)
+            return json.dumps(schemas[graph].to_dict(), default=str)
 
-        self.tool_names.extend(["list_graphs", "cypher_query", "schema_info"])
+        for fn in (list_graphs, cypher_query, schema_info):
+            register_tool(self.mcp, fn)
+            self.tool_names.append(fn.__name__)
 
-    def _register_custom_tool(
-        self, ct, graph_name: str | None = None, target_mcp=None
-    ) -> None:
+    def _register_custom_tool(self, ct, graph: str, target) -> None:
         client = self.client
-        graph = graph_name or self.graph
-        mcp_target = target_mcp or self.mcp
-        template = ct.cypher_template
         params = {p["name"]: p.get("default") for p in ct.parameters}
-        param_types = {p["name"]: p.get("type", "str") for p in ct.parameters}
+        # Refusals are the call's answer rather than an exception here, so one
+        # bad entry in a config does not stop the server from starting.
+        try:
+            cypher = bind_template(ct.cypher_template, list(params), ct.name)
+            refusal = None if is_readonly_cypher(cypher) else "Write operations are not allowed."
+        except ValueError as exc:
+            cypher, refusal = "", str(exc)
 
         def custom_tool(**kwargs) -> str:
+            if refusal:
+                return json.dumps({"error": refusal})
             merged = {**params, **kwargs}
-            for key, val in merged.items():
-                if isinstance(val, str):
-                    merged[key] = escape_string(val)
-            cypher = template.format(**merged)
-            if not is_readonly_cypher(cypher):
-                return json.dumps({"error": "Write operations are not allowed."})
             try:
-                from samyama_mcp.generators.base import to_dicts
-
-                result = client.query_readonly(cypher, graph)
+                result = client.query_readonly(cypher, graph, params=merged)
                 return json.dumps(to_dicts(result), default=str)
             except Exception as exc:
                 return json.dumps({"error": str(exc)})
@@ -300,7 +299,7 @@ class SamyamaMCPServer:
             )
         custom_tool.__signature__ = inspect.Signature(sig_params)
 
-        mcp_target.tool()(custom_tool)
+        register_tool(target, custom_tool)
         self.tool_names.append(custom_tool.__name__)
 
     # ------------------------------------------------------------------
@@ -314,3 +313,88 @@ class SamyamaMCPServer:
     def run(self) -> None:
         """Start the MCP server (stdio transport)."""
         self.mcp.run()
+
+
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _masked(text: str) -> str:
+    """*text* with ``{{`` and ``}}`` blanked, so an escaped brace is no placeholder."""
+    return text.replace("{{", "\0\0").replace("}}", "\0\0")
+
+
+def _comment_end(text: str, i: int) -> int:
+    """Where the comment starting at *i* ends, or 0 when none starts there."""
+    if text.startswith("//", i):
+        end = text.find("\n", i)
+        return len(text) if end < 0 else end
+    if text.startswith("/*", i):
+        end = text.find("*/", i + 2)
+        return len(text) if end < 0 else end + 2
+    return 0
+
+
+def bind_template(template: str, names: list[str], tool: str = "") -> str:
+    """A custom tool's Cypher template with its parameters as ``$name`` (#2215).
+
+    A template written as ``$name`` is used as it is. One written for
+    ``str.format`` -- ``{name}``, ``"{name}"`` or ``'{name}'`` -- is rewritten
+    once, at registration, so the value is bound rather than spliced in; its
+    doubled braces become single ones, as ``str.format`` made them, and a
+    template with no parameters at all keeps that meaning. Only a value can be
+    a parameter, so a placeholder is refused rather than turned into the
+    literal text ``$name`` when it is inside a longer string, such as
+    ``"Dr. {name}"``, or in backticks, where it would name a label or a
+    property. Comments (``//`` to the end of the line, ``/* */``) are copied as
+    they are, so an apostrophe in one does not start a string.
+    """
+    declared = set(names)
+    uses = any(m.group(1) in declared for m in _PLACEHOLDER.finditer(_masked(template)))
+    if not uses and "$" in template:
+        return template  # written for $params: nothing to rewrite
+    out = []
+    i, n = 0, len(template)
+    while i < n:
+        c = template[i]
+        comment_end = _comment_end(template, i)
+        if comment_end:
+            out.append(template[i:comment_end])
+            i = comment_end
+            continue
+        if c in "\"'`":
+            j = i + 1
+            while j < n and template[j] != c:
+                j += 2 if template[j] == "\\" and c != "`" else 1
+            body = template[i + 1 : j]
+            masked = _masked(body)
+            whole = _PLACEHOLDER.fullmatch(masked)
+            inside = [m.group(1) for m in _PLACEHOLDER.finditer(masked) if m.group(1) in declared]
+            if c != "`" and whole and whole.group(1) in declared:
+                out.append("$" + whole.group(1))
+            elif inside and c == "`":
+                raise ValueError(
+                    f"custom tool {tool!r}: `{body}` puts parameter {inside[0]!r} where a "
+                    f"label or property name goes; only a value can be a parameter"
+                )
+            elif inside:
+                raise ValueError(
+                    f"custom tool {tool!r}: {body!r} puts a parameter inside a longer "
+                    f"string, which cannot be bound; build the string in Cypher "
+                    f"(e.g. 'Dr. ' + $name) instead"
+                )
+            else:
+                out.append(c + body.replace("{{", "{").replace("}}", "}") + c)
+            i = j + 1
+            continue
+        if template.startswith("{{", i) or template.startswith("}}", i):
+            out.append(c)
+            i += 2
+            continue
+        m = _PLACEHOLDER.match(template, i)
+        if m and m.group(1) in declared:
+            out.append("$" + m.group(1))
+            i = m.end()
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)

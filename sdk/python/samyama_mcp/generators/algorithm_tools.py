@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from samyama_mcp.generators.base import ToolGenerator, is_embedded_client, to_dicts
+from samyama_mcp.generators.base import ToolGenerator, is_embedded_client, register_tool, to_dicts
 
 
 class AlgorithmToolGenerator(ToolGenerator):
@@ -13,22 +13,22 @@ class AlgorithmToolGenerator(ToolGenerator):
     """
 
     def register(self, mcp) -> list[str]:
-        # Check if client actually runs in embedded mode (#2292)
+        # A remote client has the methods too, but they raise (#2292)
         if not is_embedded_client(self.client, "page_rank"):
             return []
 
         names: list[str] = []
 
         fn = self._make_pagerank()
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         fn = self._make_shortest_path()
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         fn = self._make_communities()
-        mcp.tool()(fn)
+        register_tool(mcp, fn)
         names.append(fn.__name__)
 
         return names

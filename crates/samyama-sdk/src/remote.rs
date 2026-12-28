@@ -494,48 +494,6 @@ impl RemoteClient {
             .await
     }
 
-    /// Execute a Cypher query with bound JSON parameters (`$name`, #2292).
-    pub async fn query_with_params(
-        &self,
-        graph: &str,
-        cypher: &str,
-        params: serde_json::Value,
-    ) -> SamyamaResult<QueryResult> {
-        if !params.is_null() && !params.is_object() {
-            return Err(SamyamaError::QueryError(
-                "query parameters must be a JSON object mapping parameter names to values"
-                    .to_string(),
-            ));
-        }
-        let obj = if params.is_null() {
-            serde_json::json!({})
-        } else {
-            params
-        };
-        self.post_query_with(graph, cypher, obj, false).await
-    }
-
-    /// Execute a read-only Cypher query with bound JSON parameters (`$name`, #2292).
-    pub async fn query_readonly_with_params(
-        &self,
-        graph: &str,
-        cypher: &str,
-        params: serde_json::Value,
-    ) -> SamyamaResult<QueryResult> {
-        if !params.is_null() && !params.is_object() {
-            return Err(SamyamaError::QueryError(
-                "query parameters must be a JSON object mapping parameter names to values"
-                    .to_string(),
-            ));
-        }
-        let obj = if params.is_null() {
-            serde_json::json!({})
-        } else {
-            params
-        };
-        self.post_query_with(graph, cypher, obj, true).await
-    }
-
     /// Run `cypher` under an idempotency key the caller chose (#2176).
     ///
     /// Every call that may write is already sent with a key of its own, so
@@ -636,6 +594,27 @@ impl SamyamaClient for RemoteClient {
     /// Refused by the server, before it runs, if the statement writes (#1628).
     async fn query_readonly(&self, graph: &str, cypher: &str) -> SamyamaResult<QueryResult> {
         self.post_query_with(graph, cypher, serde_json::json!({}), true)
+            .await
+    }
+
+    async fn query_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> SamyamaResult<QueryResult> {
+        self.post_query_with(graph, cypher, serde_json::json!(params), false)
+            .await
+    }
+
+    /// Refused by the server, before it runs, if the statement writes (#1628).
+    async fn query_readonly_with_params(
+        &self,
+        graph: &str,
+        cypher: &str,
+        params: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> SamyamaResult<QueryResult> {
+        self.post_query_with(graph, cypher, serde_json::json!(params), true)
             .await
     }
 

@@ -157,23 +157,16 @@ class AsyncSamyamaClient:
     # ── queries ─────────────────────────────────────────────────────────────
 
     async def query(
-        self,
-        cypher: str,
-        graph: str = "default",
-        params: Optional[dict[str, Any]] = None,
+        self, cypher: str, graph: str = "default", params: Optional[Dict[str, Any]] = None
     ) -> Any:
-        if params is None:
-            return await _cancellable(self._client.query, cypher, graph)
+        """``params`` are bound as ``$name``; see ``SamyamaClient.query``."""
         return await _cancellable(self._client.query, cypher, graph, params=params)
 
     async def query_readonly(
-        self,
-        cypher: str,
-        graph: str = "default",
-        params: Optional[dict[str, Any]] = None,
+        self, cypher: str, graph: str = "default", params: Optional[Dict[str, Any]] = None
     ) -> Any:
-        if params is None:
-            return await _cancellable(self._client.query_readonly, cypher, graph)
+        """A read-only query; ``params`` are bound as ``$name``. See
+        ``SamyamaClient.query_readonly``."""
         return await _cancellable(self._client.query_readonly, cypher, graph, params=params)
 
     async def query_arrow(self, cypher: str, graph: str = "default") -> Any:
@@ -294,6 +287,21 @@ class AsyncSamyamaClient:
         self, label: Optional[str] = None, edge_type: Optional[str] = None
     ) -> int:
         return await _to_thread(self._client.triangle_count, label, edge_type)
+
+    async def simulate_cascade(
+        self,
+        disruptions_cypher: str,
+        config_cypher: str = "{}",
+        graph: str = "default",
+        write_mode: bool = False,
+    ) -> Any:
+        return await _to_thread(
+            self._client.simulate_cascade,
+            disruptions_cypher,
+            config_cypher,
+            graph,
+            write_mode,
+        )
 
     # ── vectors ─────────────────────────────────────────────────────────────
 
