@@ -32,14 +32,20 @@
 //! problem refuses the whole projection with the file and column named,
 //! after deleting what it had created.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(feature = "arrow")]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "arrow")]
 use std::time::Instant;
 
 use serde::Deserialize;
 
+#[cfg(feature = "arrow")]
 use crate::export::import::{cell, converts};
-use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyMap, PropertyValue};
+use crate::graph::{GraphStore, NodeId};
+#[cfg(feature = "arrow")]
+use crate::graph::{EdgeType, Label, PropertyMap, PropertyValue};
 
 /// One projection: node tables, then relationship tables.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -170,12 +176,14 @@ impl Mapping {
 }
 
 /// A key a node is found by: its type and value, so `1` and `"1"` differ.
+#[cfg(feature = "arrow")]
 fn key(v: &PropertyValue) -> String {
     format!("{v:?}")
 }
 
 /// Every record batch of the Parquet file at `path`, after checking each
 /// column of `wanted` exists and converts.
+#[cfg(feature = "arrow")]
 fn batches(path: &Path, file: &str, wanted: &[String]) -> Result<Vec<arrow::record_batch::RecordBatch>, ProjectError> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let f = std::fs::File::open(path).map_err(|e| ProjectError(format!("{file}: {e}")))?;
@@ -196,6 +204,7 @@ fn batches(path: &Path, file: &str, wanted: &[String]) -> Result<Vec<arrow::reco
         .collect()
 }
 
+#[cfg(feature = "arrow")]
 fn column_names(path: &Path, file: &str) -> Result<Vec<String>, ProjectError> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     let f = std::fs::File::open(path).map_err(|e| ProjectError(format!("{file}: {e}")))?;
@@ -226,6 +235,20 @@ pub fn project(
     out
 }
 
+/// Reading Parquet is not in a build without the `arrow` feature.
+#[cfg(not(feature = "arrow"))]
+fn project_inner(
+    _store: &mut GraphStore,
+    _tenant: &str,
+    mapping: &Mapping,
+    _open: &dyn Fn(&str) -> Result<PathBuf, ProjectError>,
+    _created: &mut Vec<NodeId>,
+) -> Result<Projected, ProjectError> {
+    mapping.check()?;
+    fail("projecting Parquet files is not in this build: it was built without the `arrow` feature, as the Edge build is")
+}
+
+#[cfg(feature = "arrow")]
 fn project_inner(
     store: &mut GraphStore,
     tenant: &str,
