@@ -137,6 +137,31 @@ fn hits(s: &GraphStore, k: usize) -> String {
     format!("[{}]", ids.join(", "))
 }
 
+/// The ids of the `k` `:Doc` nodes nearest the query vector among those
+/// `pass` (a predicate on `node`) accepts, by exact distance, as a Cypher
+/// list literal. What a search that counts only passing nodes returns.
+fn nearest(s: &GraphStore, k: usize, pass: &str) -> String {
+    let ids: Vec<String> = QueryExecutor::new(s)
+        .execute(
+            &parse_query(&format!(
+                "MATCH (node:Doc) WHERE {pass} \
+                 WITH node, vector.distance(node.v, {QUERY_VEC}, 'EUCLIDEAN') AS d \
+                 ORDER BY d LIMIT {k} RETURN node.id AS id"
+            ))
+            .unwrap_or_else(|e| panic!("{pass}: {e:?}")),
+        )
+        .unwrap_or_else(|e| panic!("{pass}: {e}"))
+        .records
+        .iter()
+        .map(|r| match r.get("id") {
+            Some(Value::Property(PropertyValue::Integer(i))) => i.to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ids.len(), k, "fewer than k nodes pass `{pass}`");
+    format!("[{}]", ids.join(", "))
+}
+
 fn assert_seeded(plan: &str) {
     assert!(plan.contains("VectorSearch"), "{plan}");
     assert!(
@@ -201,11 +226,17 @@ fn match_after_with_expands_from_the_hits() {
 /// A label the MATCH puts on the yielded node still filters it. The expand
 /// from a bound start does not read the start's labels; the join it replaces
 /// did, through its scan.
+///
+/// Straight after the CALL, the label also decides which nodes count towards
+/// k (#2256): the rows are those of the 30 nearest `:Hot` nodes. After a
+/// `WITH`, the MATCH filters the 30 hits it was handed, as before.
 #[test]
 fn a_label_on_the_yielded_node_still_filters() {
     let s = store();
-    let hit_ids = hits(&s, 30);
-    for with in ["", "WITH node "] {
+    for (with, hit_ids) in [
+        ("", nearest(&s, 30, "node:Hot")),
+        ("WITH node ", hits(&s, 30)),
+    ] {
         let q = format!(
             "CALL db.index.vector.queryNodes('Doc', 'v', {QUERY_VEC}, 30) YIELD node \
              {with}MATCH (node:Hot)-[:CITES]->(m) \
@@ -221,6 +252,12 @@ fn a_label_on_the_yielded_node_still_filters() {
         assert!(got.iter().all(|r| r[0] % 3 == 0), "{q}: {got:?}");
         assert_eq!(got, rows(&s, &reference, &["a", "b"]), "{q}");
     }
+    // Every one of the k counts: 30 distinct `:Hot` nodes, each citing two.
+    let q = format!(
+        "CALL db.index.vector.queryNodes('Doc', 'v', {QUERY_VEC}, 30) YIELD node \
+         MATCH (node:Hot)-[:CITES]->(m) RETURN count(DISTINCT node) AS a"
+    );
+    assert_eq!(rows(&s, &q, &["a"]), vec![vec![30]]);
 }
 
 /// So does an inline property on it.
@@ -248,6 +285,9 @@ fn an_inline_property_on_the_yielded_node_still_filters() {
 /// A WHERE naming the yielded node and the expanded ones is applied whole,
 /// including the conjunct on the yielded node alone, which the expand from a
 /// bound start leaves to the filter above it.
+///
+/// The MATCH and its WHERE also decide which nodes count towards k (#2256):
+/// the rows are those of the 30 nearest nodes that have such a row at all.
 #[test]
 fn a_where_over_the_yielded_and_expanded_nodes_is_applied() {
     let s = store();
@@ -261,12 +301,23 @@ fn a_where_over_the_yielded_and_expanded_nodes_is_applied() {
         "MATCH (node:Doc) WHERE node.id IN {} \
          MATCH (node)-[:CITES]->(m:Doc) WHERE node.id % 2 = 0 AND m.id > 100 \
          RETURN node.id AS a, m.id AS b",
-        hits(&s, 30)
+        nearest(
+            &s,
+            30,
+            "node.id % 2 = 0 AND EXISTS { MATCH (node)-[:CITES]->(m:Doc) WHERE m.id > 100 }"
+        )
     );
     let got = rows(&s, &q, &["a", "b"]);
     assert!(!got.is_empty());
     assert!(got.iter().all(|r| r[0] % 2 == 0 && r[1] > 100), "{got:?}");
     assert_eq!(got, rows(&s, &reference, &["a", "b"]));
+    let mut nodes: Vec<i64> = got.iter().map(|r| r[0]).collect();
+    nodes.dedup();
+    assert_eq!(
+        nodes.len(),
+        30,
+        "every one of the k must yield a row: {got:?}"
+    );
 }
 
 /// A MATCH that does not start from the yielded node keeps the plan it had.

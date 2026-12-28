@@ -3,7 +3,8 @@
 This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
-`.github/workflows/tag-release.yml`, and `.github/workflows/triage-sla.yml`.
+`.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`,
+`.github/workflows/triage-sla.yml`, and `.github/workflows/adoption-report.yml`.
 
 ## Automated checks
 
@@ -14,12 +15,20 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `ci_breaking_change_ack.sh` | Run by the `semver` and `openapi-breaking` CI jobs after they find a breaking change: passes only if the pull request has the `breaking-change` label, read through the API so a re-run sees a label added later (#2205). | CI only (`PR`, `GH_TOKEN` and `GITHUB_REPOSITORY` set) |
 | `check_lint_ratchet.sh` | Prevents the Clippy warning count from exceeding its configured ceiling. | `scripts/check_lint_ratchet.sh 796` |
 | `check_thread_determinism.sh` | Compares openCypher TCK results across thread counts. CI supplies the TCK feature directory. | `scripts/check_thread_determinism.sh /path/to/tck/features` |
-| `adoption_report.py` | Records stars, forks and open issues from GitHub and downloads from crates.io, PyPI and npm for this repository, so growth shows as movement (DX-14, #1788). Package names come from the repo's manifests; a source that cannot be read is reported as unavailable or not published, never as 0. `--previous` adds the change in running totals since an earlier `--json` report. Needs no engine; `GITHUB_TOKEN` is optional. | `python3 scripts/adoption_report.py --json --out report.json` |
+| `adoption_report.py` | Records stars, forks and open issues from GitHub and downloads from crates.io, PyPI and npm for this repository, so growth shows as movement (DX-14, #1788). Package names come from the repo's manifests; a source that cannot be read is reported as unavailable or not published, never as 0. `--previous` adds the change in running totals since an earlier `--json` report, and `--render` prints a saved `--json` report as the table without fetching. `adoption-report.yml` runs it monthly and keeps each report for the next month's comparison. Needs no engine; `GITHUB_TOKEN` is optional. | `python3 scripts/adoption_report.py --json --out report.json` |
 | `test_adoption_report.py` | Tests the adoption report offline, with fake responses and a throwaway local server. | `python3 scripts/test_adoption_report.py` |
 | `snapshot_property_audit.py` | Reports, for every node label and edge type in a `.sgsnap`, how many records carry each property, how many are empty and how many distinct values there are, and flags columns that are always empty, constant, or hold only a few values (#1815). It reads the file directly, needs no engine, and exits 2 on a snapshot it cannot fully read (truncated, unknown record type, missing fields). | `python3 scripts/snapshot_property_audit.py football.sgsnap --flagged-only` |
 | `test_snapshot_property_audit.py` | Tests the property audit against snapshots built to have the defects it exists to find. | `python3 scripts/test_snapshot_property_audit.py` |
+| `kg_schema_diagram.py` | Writes a KG repository's schema diagram into its README between `<!-- schema:begin -->` and `<!-- schema:end -->` under `## Schema` (KG-02, #1754). The diagram is `samyama schema <snapshot>`'s output, so it carries the measured count of every label and relationship; the script only finds the snapshot (`--snapshot`, the one `.sgsnap` in the repo, or the README's `.sgsnap` URL), runs the engine and places the block. A comment line above the diagram records the command, engine version, snapshot SHA-256 and date. Over 40 relationships the diagram goes to `docs/schema.md` and the README links to it. `--check` exits 1 when the block is missing or differs from a fresh run (the date and engine version are ignored), for a KG repository's CI. The engine version is stated with `--engine-version`, because the server binary has no flag that prints it and exits. | `python3 scripts/kg_schema_diagram.py ../pathways-kg --engine-version 1.20.0 [--check]` |
+| `test_kg_schema_diagram.py` | Tests the schema-diagram writer offline, with the engine replaced by a fake: placement, re-runs, `--check`, the `docs/schema.md` split, and which snapshot it picks. | `python3 scripts/test_kg_schema_diagram.py` |
 | `test_check_release_gate.py` | Tests the release-gate validator. | `python3 scripts/test_check_release_gate.py` |
 | `check_release_gate.py` | Blocks a release tag when its CH-REGRESS verdict is missing, stale, red, or does not cover the commit being tagged. | `python3 scripts/check_release_gate.py RELEASE-GATE.json --commit SHA` |
+| `verify_release.py` | Checks every attested artifact of a release (tarballs, `.deb`, `.rpm`, source SBOM, the GHCR image and its SBOM, the crates on crates.io) against the release policy: signer workflow, the tag's commit, a GitHub-hosted runner (#2198), and for the installable files a release-gate attestation that says the release passed (#2513). A crate crates.io does not have at that version is reported, not failed. `verify-release.yml` runs it after every publish. Needs `gh`. | `python3 scripts/verify_release.py --version 1.19.0 --only image` |
+| `test_verify_release.py` | Tests the release verifier offline, with `gh`, `curl` and crates.io replaced by fakes. | `python3 scripts/test_verify_release.py` |
+| `sbom_diff.py` | Reports the packages added, removed and changed version between two SPDX SBOMs, keyed by ecosystem and name, duplicates collapsed. `verify-release.yml` runs it against the previous release. | `python3 scripts/sbom_diff.py old.spdx.json new.spdx.json` |
+| `test_sbom_diff.py` | Tests the SBOM diff on synthetic documents. | `python3 scripts/test_sbom_diff.py` |
+| `release_gate_predicate.py` | Builds the release-gate in-toto predicate: the CH-REGRESS verdict `check_release_gate.py` accepted, and the release PR's `ci-ok` run. Refuses (exit 1) when either is missing or not passing. `tag-release.yml` runs it before pushing the tag and signs the result over the release files (#2513). Needs `gh`. | `python3 scripts/release_gate_predicate.py --version 1.19.0 --commit SHA --verdict RELEASE-GATE.json --gate-commit SHA -o p.json` |
+| `test_release_gate_predicate.py` | Tests the predicate builder offline, with `gh` replaced by a fake. | `python3 scripts/test_release_gate_predicate.py` |
 | `triage_sla.py` | Reports the first-response time of every issue opened from outside the maintainer team, and fails if one opened since `SUPPORT.md` was published waited more than 2 business days. `triage-sla.yml` runs it on weekdays; it needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/triage_sla.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
 | `verify-sweep.sh` | Runs tests, examples, benchmarks, and case studies, recording a result for each. The nightly workflow runs it. | `scripts/verify-sweep.sh --only tests` |
@@ -71,14 +80,15 @@ scripts/coverage.sh --lcov       # coverage/lcov.info
 |---|---|
 | `download_ldbc_snb.sh` | Downloads and extracts LDBC SNB Interactive SF1 data used by the loader and SNB benchmarks. |
 | `download_finbench.sh` | Generates the synthetic LDBC FinBench files through the FinBench loader. |
-| `download_graphalytics.sh` | Downloads LDBC Graphalytics datasets; defaults to XS, with `--size S` or `--size all` for larger datasets. The S-size archives require `zstd`. |
+| `download_graphalytics.sh` | Downloads LDBC Graphalytics datasets: the two example graphs by default, or every listed graph of an LDBC size class with `--size 2XS`, `XS`, `S`, `M` or `all`. The class archives require `zstd`. |
 | `download_ann_datasets.py` | Downloads ann-benchmarks HDF5 datasets (SIFT-1M, GIST-1M, GloVe-100, DEEP) and converts each to the `base.fvecs`/`query.fvecs`/`groundtruth.ivecs`/`metric.txt` directory `ann_benchmark --dataset` reads; `--convert FILE` converts a local HDF5 file. Needs `numpy` and `h5py`. |
+| `prepare_beir_datasets.py` | Downloads BEIR datasets (NFCorpus, SciFact, FiQA, TREC-COVID, NQ, MS MARCO) for `retrieval_quality_benchmark --dataset` and embeds corpus and queries with one sentence-transformers model into `dense/` (`.fvecs` plus id files); `--no-embed` downloads only. Embedding needs `numpy` and `sentence-transformers`. |
 
 ## Requirements
 
 The shell scripts require Bash. Python tools use the Python 3 standard library;
 checks that build or run Samyama need the repository's Rust toolchain. `download_ann_datasets.py`
-is the exception: it needs `numpy` and `h5py`. Dataset
+is the exception: it needs `numpy` and `h5py`; so is `prepare_beir_datasets.py`, whose embedding step needs `numpy` and `sentence-transformers`. Dataset
 helpers need network access; the Graphalytics S-size download also needs
 `zstd`. Coverage installs `cargo-llvm-cov` if needed.
 

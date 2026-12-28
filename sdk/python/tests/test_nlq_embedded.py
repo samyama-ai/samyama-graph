@@ -106,7 +106,10 @@ def test_the_provider_can_come_from_the_environment(monkeypatch):
 
 
 def test_the_model_sees_the_question_this_graphs_schema_the_model_and_the_key(fake_openai):
-    fake = fake_openai("```cypher\nMATCH (p:Person) RETURN p.name AS name ORDER BY name\n```")
+    # Answer with the `{"cypher": ...}` object the request asks for, so the
+    # first answer is accepted and there is exactly one request to inspect. A
+    # text answer takes the repair-then-text path (next test), which sends more.
+    fake = fake_openai(json.dumps({"cypher": "MATCH (p:Person) RETURN p.name AS name ORDER BY name"}))
     client = people()
     cypher = client.nlq("Who are the people?", provider="openai", model="gpt-test",
                         api_key="sk-test-2092", api_base_url=fake.base_url)
@@ -122,6 +125,23 @@ def test_the_model_sees_the_question_this_graphs_schema_the_model_and_the_key(fa
     assert "Who are the people?" in prompt
     for word in ("Person", "City", "LIVES_IN"):
         assert word in prompt, f"the schema summary lacks {word}"
+
+
+def test_a_text_answer_to_a_json_request_is_still_read_as_cypher(fake_openai):
+    # An OpenAI-compatible endpoint that accepts `response_format` and answers
+    # with text anyway (LocalAI, llama.cpp, a schema-stripping gateway). The
+    # engine spends its repair budget on the JSON request, then asks once more
+    # for bare Cypher and reads that.
+    fake = fake_openai("```cypher\nMATCH (p:Person) RETURN p.name AS name ORDER BY name\n```")
+    client = people()
+    cypher = client.nlq("Who are the people?", provider="openai", model="gpt-test",
+                        api_key="sk-test-2092", api_base_url=fake.base_url)
+    assert cypher == "MATCH (p:Person) RETURN p.name AS name ORDER BY name"
+
+    bodies = [body for _, _, body in fake.requests]
+    assert len(bodies) > 1, "a text answer to a JSON request should fall back to the text path"
+    assert "response_format" in bodies[0], "the first request asks for the JSON object"
+    assert "response_format" not in bodies[-1], "the last request is the plain-text one"
 
 
 def test_arguments_take_the_place_of_the_environment(monkeypatch, fake_openai):

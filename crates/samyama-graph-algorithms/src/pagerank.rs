@@ -32,6 +32,22 @@ impl Default for PageRankConfig {
     }
 }
 
+/// Nodes per chunk of a PageRank sum: each chunk is added up in index order
+/// by one worker, then the chunk totals in chunk order. Fixed, so that the
+/// grouping -- and the last bit of the total -- never depends on threads. A
+/// graph smaller than one chunk is summed exactly as a plain loop would.
+const SUM_CHUNK: usize = 4096;
+
+/// `sum(range)` over `0..n` in [`SUM_CHUNK`]-sized ranges, chunks in parallel,
+/// totals added in chunk order.
+fn chunked_sum(n: usize, sum: impl Fn(std::ops::Range<usize>) -> f64 + Sync) -> f64 {
+    let totals: Vec<f64> = (0..n.div_ceil(SUM_CHUNK))
+        .into_par_iter()
+        .map(|c| sum(c * SUM_CHUNK..((c + 1) * SUM_CHUNK).min(n)))
+        .collect();
+    totals.iter().sum()
+}
+
 /// Calculate PageRank for the graph view
 pub fn page_rank(
     view: &GraphView,
@@ -119,64 +135,80 @@ pub fn page_rank_with(
     let initial_score = 1.0 / n as f64;
     let mut scores = vec![initial_score; n];
     let mut next_scores = vec![0.0; n];
+    // What each node sends along each of its out-edges this iteration:
+    // `scores[u] / out_degree(u)`, or nothing from a dangling node. Computed
+    // once per node instead of once per *edge*, so the gather below reads one
+    // value per in-edge rather than a score plus two offsets and a divide
+    // (ALGO-09, #1689). Same division, same order of additions: the scores are
+    // bit-for-bit what the per-edge form gave.
+    let mut contrib = vec![0.0; n];
 
     // 3. Iteration
     // LDBC Graphalytics spec: PR(v) = (1-d)/N + d * sum(PR(u)/out_degree(u))
     let d = config.damping_factor;
     let base_score = (1.0 - d) / n as f64;
 
-    // Use parallel iteration for graphs with 1000+ nodes
-    let use_parallel = n >= 1000;
-
     for iter in 0..config.iterations {
-        // Compute dangling node mass if enabled
+        // Compute dangling node mass if enabled. Summed in fixed chunks, in
+        // order, so the total -- and every score after it -- is the same at
+        // any thread count. Before #1689 this was rayon's `sum()`, whose
+        // grouping follows work-stealing: the last bits of the scores moved
+        // with the thread count and from run to run.
         let dangling_contrib = if config.dangling_redistribution {
-            let dangling_sum: f64 = if use_parallel {
-                (0..n).into_par_iter()
+            let dangling_sum = chunked_sum(n, |range| {
+                range
                     .filter(|&i| view.out_degree(i) == 0)
                     .map(|i| scores[i])
                     .sum()
-            } else {
-                (0..n).filter(|&i| view.out_degree(i) == 0)
-                    .map(|i| scores[i])
-                    .sum()
-            };
+            });
             dangling_sum / n as f64
         } else {
             0.0
         };
 
-        // Compute new scores and convergence diff in parallel
-        let total_diff = if use_parallel {
-            next_scores.par_iter_mut().enumerate().map(|(i, next_score)| {
-                let mut sum_incoming = 0.0;
-                for &source_idx in view.predecessors(i) {
-                    let out_degree = view.out_degree(source_idx);
-                    if out_degree > 0 {
-                        sum_incoming += scores[source_idx] / out_degree as f64;
-                    }
-                }
-                *next_score = base_score + d * (sum_incoming + dangling_contrib);
-                (*next_score - scores[i]).abs()
-            }).sum::<f64>()
-        } else {
-            let mut diff = 0.0;
-            for i in 0..n {
-                let mut sum_incoming = 0.0;
-                for &source_idx in view.predecessors(i) {
-                    let out_degree = view.out_degree(source_idx);
-                    if out_degree > 0 {
-                        sum_incoming += scores[source_idx] / out_degree as f64;
-                    }
-                }
-                next_scores[i] = base_score + d * (sum_incoming + dangling_contrib);
-                diff += (next_scores[i] - scores[i]).abs();
+        contrib
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(SUM_CHUNK)
+            .for_each(|(u, c)| {
+                let out_degree = view.out_degree(u);
+                *c = if out_degree > 0 {
+                    scores[u] / out_degree as f64
+                } else {
+                    0.0
+                };
+            });
+        // A dangling source adds 0.0 where the per-edge form skipped it, and
+        // adding +0.0 to a non-negative sum leaves every bit alone.
+        let gather = |i: usize| -> f64 {
+            let mut sum_incoming = 0.0;
+            for &source_idx in view.predecessors(i) {
+                sum_incoming += contrib[source_idx];
             }
-            diff
+            base_score + d * (sum_incoming + dangling_contrib)
         };
 
-        // Swap buffers
-        scores.copy_from_slice(&next_scores);
+        // New scores, and the convergence diff summed the same fixed-chunk
+        // way, so when a run stops does not depend on the thread count either.
+        let chunk_diffs: Vec<f64> = next_scores
+            .par_chunks_mut(SUM_CHUNK)
+            .enumerate()
+            .map(|(c, chunk)| {
+                let offset = c * SUM_CHUNK;
+                let mut diff = 0.0;
+                for (j, next_score) in chunk.iter_mut().enumerate() {
+                    let i = offset + j;
+                    *next_score = gather(i);
+                    diff += (*next_score - scores[i]).abs();
+                }
+                diff
+            })
+            .collect();
+        let total_diff: f64 = chunk_diffs.iter().sum();
+
+        // Swap buffers: the old scores are overwritten next iteration anyway,
+        // so exchanging the two is the copy without the n writes.
+        std::mem::swap(&mut scores, &mut next_scores);
 
         // Check convergence
         if total_diff < config.tolerance {
@@ -466,5 +498,181 @@ mod tests {
         let watched = page_rank_with(&view, PageRankConfig::default(), &rec).unwrap();
         assert_eq!(plain, watched);
         assert!(!rec.steps().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod contribution_tests {
+    //! ALGO-09 (#1689): PageRank precomputes each node's per-edge contribution
+    //! and swaps its buffers instead of copying. The reference below is the
+    //! per-edge loop as it was before; the answers must match to the bit.
+    use super::*;
+
+    fn view(n: usize, edges: &[(usize, usize)]) -> GraphView {
+        let index_to_node: Vec<NodeId> = (0..n as NodeId).map(|i| i * 10 + 7).collect();
+        let node_to_index: HashMap<NodeId, usize> = index_to_node
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        let (mut out, mut inc) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+        for &(a, b) in edges {
+            out[a].push(b);
+            inc[b].push(a);
+        }
+        GraphView::from_adjacency_list(n, index_to_node, node_to_index, out, inc, None)
+    }
+
+    /// Pseudo-random edges with repeats and self-loops, no RNG dependency.
+    fn random_edges(n: usize, m: usize, seed: u64) -> Vec<(usize, usize)> {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as usize
+        };
+        (0..m).map(|_| (next() % n, next() % n)).collect()
+    }
+
+    fn pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }
+
+    /// The CPU iteration as it was before #1689, sequential, except for the
+    /// dangling sum, which is grouped in fixed chunks (see `SUM_CHUNK`).
+    fn reference(view: &GraphView, config: &PageRankConfig) -> Vec<f64> {
+        let n = view.node_count;
+        let mut scores = vec![1.0 / n as f64; n];
+        let mut next = vec![0.0; n];
+        let d = config.damping_factor;
+        let base = (1.0 - d) / n as f64;
+        for _ in 0..config.iterations {
+            // Chunked as the engine now sums (#1689); one chunk below 4096
+            // nodes, which is the plain sequential sum.
+            let dangling = if config.dangling_redistribution {
+                let mut totals = Vec::new();
+                for (c, chunk) in scores.chunks(4096).enumerate() {
+                    let mut t = 0.0;
+                    for (j, &score) in chunk.iter().enumerate() {
+                        if view.out_degree(c * 4096 + j) == 0 {
+                            t += score;
+                        }
+                    }
+                    totals.push(t);
+                }
+                totals.iter().sum::<f64>() / n as f64
+            } else {
+                0.0
+            };
+            for (i, slot) in next.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for &s in view.predecessors(i) {
+                    let deg = view.out_degree(s);
+                    if deg > 0 {
+                        sum += scores[s] / deg as f64;
+                    }
+                }
+                *slot = base + d * (sum + dangling);
+            }
+            scores.copy_from_slice(&next);
+        }
+        scores
+    }
+
+    fn bits_by_index(view: &GraphView, scores: &HashMap<NodeId, f64>) -> Vec<u64> {
+        view.index_to_node
+            .iter()
+            .map(|id| scores[id].to_bits())
+            .collect()
+    }
+
+    #[test]
+    fn scores_are_bit_identical_to_the_per_edge_loop() {
+        // 500 nodes is one sum chunk, 5000 and 20000 are several; the sparse
+        // graphs have dangling nodes and self-loops.
+        for (n, m) in [
+            (500, 1500),
+            (500, 400),
+            (5000, 20_000),
+            (5000, 3000),
+            (20_000, 30_000),
+        ] {
+            let g = view(n, &random_edges(n, m, n as u64 + m as u64));
+            for dangling in [true, false] {
+                // Tolerance 0: every iteration runs, so the comparison does not
+                // hinge on where the (parallel, order-free) convergence sum stops.
+                let config = || PageRankConfig {
+                    damping_factor: 0.85,
+                    iterations: 25,
+                    tolerance: 0.0,
+                    dangling_redistribution: dangling,
+                };
+                let want: Vec<u64> = reference(&g, &config())
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                for t in [1, 2, 3, 8, 16] {
+                    let got = pool(t).install(|| page_rank(&g, config()));
+                    assert_eq!(
+                        bits_by_index(&g, &got),
+                        want,
+                        "n={n} m={m} dangling={dangling} threads={t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_odd_and_an_even_number_of_iterations_both_return_the_latest_scores() {
+        // The buffers swap every iteration; after an odd count the answer sits
+        // in what began as the second buffer. Both must give the reference.
+        let g = view(300, &random_edges(300, 900, 5));
+        for iterations in [1, 2, 3, 4] {
+            let config = || PageRankConfig {
+                damping_factor: 0.85,
+                iterations,
+                tolerance: 0.0,
+                dangling_redistribution: true,
+            };
+            let want: Vec<u64> = reference(&g, &config())
+                .iter()
+                .map(|x| x.to_bits())
+                .collect();
+            assert_eq!(
+                bits_by_index(&g, &page_rank(&g, config())),
+                want,
+                "iterations={iterations}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_converging_run_stops_at_the_same_iteration_at_any_thread_count() {
+        // The default tolerance stops early, on a diff summed over all nodes:
+        // that sum is now fixed-order, so where it stops is too.
+        let g = view(20_000, &random_edges(20_000, 30_000, 21));
+        let want = bits_by_index(
+            &g,
+            &pool(1).install(|| page_rank(&g, PageRankConfig::default())),
+        );
+        for t in [2, 3, 8, 16] {
+            for _ in 0..3 {
+                let got = pool(t).install(|| page_rank(&g, PageRankConfig::default()));
+                assert_eq!(bits_by_index(&g, &got), want, "threads={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_sum_covers_every_index_once() {
+        for n in [0, 1, 4095, 4096, 4097, 10_000] {
+            let got = chunked_sum(n, |r| r.map(|i| i as f64).sum());
+            assert_eq!(got, (0..n).map(|i| i as f64).sum::<f64>(), "n={n}");
+        }
     }
 }

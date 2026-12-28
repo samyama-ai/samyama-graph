@@ -142,6 +142,11 @@ pub async fn delete_tenant(
             Json(json!({ "error": msg })),
         )
             .into_response(),
+        Err(e @ TenantError::Storage { .. }) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),

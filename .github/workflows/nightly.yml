@@ -56,7 +56,7 @@ jobs:
       matrix:
         stage: [tests, examples, benches, casestudies]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free runner disk
         # ~200 statically linked test binaries do not fit in the ~14 GB a hosted
@@ -65,9 +65,11 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h / | tail -1
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nightly-sweep-${{ matrix.stage }}
 
@@ -79,7 +81,7 @@ jobs:
       - name: Upload results
         # Always: the results are most useful precisely when the step above failed.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sweep-results-${{ matrix.stage }}
           path: ${{ runner.temp }}/sweep/results/
@@ -87,7 +89,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sweep-logs-${{ matrix.stage }}
           path: ${{ runner.temp }}/sweep/logs/
@@ -108,7 +110,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Free runner disk
         run: |
@@ -120,13 +122,15 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nightly-stress
 
-      - uses: taiki-e/install-action@v2.90.6
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.151
 
@@ -141,7 +145,7 @@ jobs:
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stress-junit
           path: target/nextest/stress/junit.xml
@@ -159,7 +163,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         run: |
@@ -167,9 +171,11 @@ jobs:
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev \
             g++ libfuse3-dev libfuse3-3 fuse3
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nightly-fault-injection
 
@@ -208,10 +214,12 @@ jobs:
 
       - name: Upload the power-loss report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lazyfs-power-loss
-          path: ${{ runner.temp }}/lazyfs-power-loss.json
+          # The report, LazyFS's own output and log (lazyfs-power-loss.lazyfs.*),
+          # and every server start's output (lazyfs-power-loss.server.log).
+          path: ${{ runner.temp }}/lazyfs-power-loss.*
           if-no-files-found: ignore
           retention-days: 30
 
@@ -231,12 +239,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nightly-python-extension
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -248,7 +258,9 @@ jobs:
           # are installed rather than left to `importorskip`, because a test
           # that skips in CI is a check that cannot fail: INT-09's magic could
           # stop registering and this job would stay green.
-          .venv/bin/pip install --quiet maturin pytest ipython pandas
+          # langchain-core and llama-index-core: the LangChain and LlamaIndex
+          # adapters' engine suite (#1285), installed for the same reason.
+          .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
       - name: Tests that need the compiled binding
@@ -261,6 +273,8 @@ jobs:
             tests/test_async_client.py tests/test_notebook_magic.py \
             tests/test_connection.py tests/test_stream.py \
             tests/test_nlq_embedded.py \
+            tests/test_env.py \
+            tests/test_integrations_embedded.py \
             | tee /tmp/pytest.out
           if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
             echo "::error::a suite skipped. These tests exist because the thing \
@@ -303,3 +317,55 @@ jobs:
             done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # API-04 (#2268): every value type round-trips through every SDK, against a
+  # running server.
+  #
+  # The three suites share `sdk/fixtures/value_types.json` (#1728), but the
+  # halves that talk to an engine run only when `SAMYAMA_URL` names one, and no
+  # job ever set it: ci.yml runs the TypeScript decoding tests with the engine
+  # half skipped, and `python-extension` above does not select
+  # `test_value_types.py`. `scripts/sdk_round_trip.py` starts a throwaway
+  # server, points all three at it, and fails on a skip as well as a failure.
+  sdk-round-trip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: nightly-sdk-round-trip
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "20"
+
+      - name: Build the server
+        run: cargo build --release --bin samyama
+
+      - name: Build and install the Python extension
+        working-directory: sdk/python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet maturin pytest
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+      - name: Every SDK against the server
+        run: |
+          python3 scripts/sdk_round_trip.py \
+            --bin target/release/samyama \
+            --python sdk/python/.venv/bin/python \
+            --json "${{ runner.temp }}/sdk_round_trip.json"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-round-trip
+          path: ${{ runner.temp }}/sdk_round_trip.json
+          retention-days: 30

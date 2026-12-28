@@ -62,6 +62,12 @@ fn main() {
 }
 
 async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Applied>) {
+    // Before the logger: over stdio, stdout *is* the MCP channel, and text
+    // logs go to stdout. One log line there would be a malformed message to
+    // the client. With no subscriber installed, tracing writes nothing.
+    if argv.get(1).map(String::as_str) == Some("mcp") {
+        std::process::exit(cmd_mcp(&argv));
+    }
     match samyama::logging::LogFormat::from_args_and_env(&argv) {
         Ok(format) => samyama::logging::init(format),
         Err(e) => {
@@ -87,32 +93,161 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("catalog-gate") => std::process::exit(cmd_catalog_gate(&argv)),
         Some("auth-token") => std::process::exit(cmd_auth_token(&argv)),
         Some("snapshot-key") => std::process::exit(cmd_snapshot_key()),
+        Some("snapshot-keygen") => std::process::exit(cmd_snapshot_keygen(&argv)),
+        Some("snapshot-encrypt") => std::process::exit(cmd_snapshot_encrypt(&argv)),
+        Some("snapshot-decrypt") => std::process::exit(cmd_snapshot_decrypt(&argv)),
+        Some("grant-key") => std::process::exit(cmd_grant_key()),
+        Some("grant-attenuate") => std::process::exit(cmd_grant_attenuate(&argv)),
         Some("schema") => std::process::exit(cmd_schema(&argv)),
         Some("auth-user") => std::process::exit(cmd_auth_user(&argv)),
         Some("pii-scan") => std::process::exit(cmd_pii_scan(&argv)),
         Some("queries") => std::process::exit(cmd_queries(&argv)),
         Some("snapshot-read-only") => std::process::exit(cmd_snapshot_read_only(&argv)),
+        Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
         _ => {}
     }
 
+    // The runtime profile and RocksDB budget (#2374), resolved before anything
+    // else runs so a bad value stops the process at once, with status 2 like
+    // the other usage errors, rather than after the demos have printed.
+    let budget = match samyama::persistence::budget::resolve(&argv, |k| std::env::var(k).ok()) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(2);
+        }
+    };
+
     println!("Samyama Graph Database v{}", samyama::version());
     println!("==========================================");
     println!();
 
-    demo_property_graph();
-    demo_cypher_queries();
+    // Not when serving a snapshot (#1679): each demo builds a graph of its
+    // own, and on a 512 MB device the memory a run measures should be what
+    // serving costs.
+    if !argv.iter().any(|a| a == "--serve-snapshot") {
+        demo_property_graph();
+        demo_cypher_queries();
+    }
 
     println!("\n=== Starting RESP Server ===");
     println!("Connect with: redis-cli");
     println!("Try: GRAPH.QUERY default \"MATCH (n) RETURN labels(n), count(n)\"");
     println!();
 
-    start_server().await;
+    start_server(budget).await;
     // Spans still waiting in the export batch (#2077).
     samyama::logging::shutdown();
+}
+
+/// `samyama mcp --snapshot <g.sgsnap> [--catalog <queries.json>]
+/// [--tool-mode lazy|progressive|eager|auto] [--max-rows N]
+/// [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N]`
+///
+/// Serves the snapshot read-only over MCP's stdio transport (#2215): one
+/// JSON-RPC message per line on stdin, one reply per line on stdout,
+/// diagnostics on stderr. Exits when stdin closes.
+fn cmd_mcp(argv: &[String]) -> i32 {
+    // The BSD sysexits codes, as docs/MCP.md documents them.
+    /// The command line is wrong.
+    const EX_USAGE: i32 = 64;
+    /// The snapshot or catalogue could not be read.
+    const EX_DATAERR: i32 = 65;
+    /// stdin or stdout failed while serving.
+    const EX_IOERR: i32 = 74;
+    const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
+        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N] \
+        [--injection-guard off|flag|wrap|wrap-all]";
+    // The process is the caller's own, so its slow-query log is too.
+    let mut config = samyama::mcp::McpConfig { diagnostics: true, ..samyama::mcp::McpConfig::default() };
+    let mut snapshot: Option<String> = None;
+    let mut it = argv.iter().skip(2);
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| -> Result<String, i32> {
+            it.next().cloned().ok_or_else(|| {
+                eprintln!("{name} needs a value\n{USAGE}");
+                EX_USAGE
+            })
+        };
+        let number = |name: &str, v: String| -> Result<usize, i32> {
+            v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                eprintln!("{name} takes a positive integer, not {v:?}");
+                EX_USAGE
+            })
+        };
+        let step = match a.as_str() {
+            "--snapshot" => value(a).map(|v| snapshot = Some(v)),
+            "--catalog" => value(a).and_then(|path| {
+                std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+                    .map(|c| config.catalog = Some(c))
+                    .map_err(|e| {
+                        eprintln!("could not read catalogue {path}: {e}");
+                        EX_DATAERR
+                    })
+            }),
+            "--tool-mode" => value(a).and_then(|v| {
+                samyama::mcp::ToolMode::parse(&v).map(|m| config.tool_mode = m).map_err(|e| {
+                    eprintln!("{e}\n{USAGE}");
+                    64
+                })
+            }),
+            "--max-rows" => value(a).and_then(|v| number(a, v)).map(|n| config.max_rows = n),
+            "--inline-budget-bytes" => {
+                value(a).and_then(|v| number(a, v)).map(|n| config.inline_budget_bytes = n)
+            }
+            "--max-row-bytes" => value(a).and_then(|v| number(a, v)).map(|n| config.max_row_bytes = n),
+            "--injection-guard" => value(a).and_then(|v| {
+                samyama::mcp::guard::GuardMode::parse(&v).map(|m| config.injection_guard = m).map_err(|e| {
+                    eprintln!("{e}\n{USAGE}");
+                    EX_USAGE
+                })
+            }),
+            "--timeout-ms" => value(a)
+                .and_then(|v| number(a, v))
+                .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),
+            other => {
+                eprintln!("unknown argument {other}\n{USAGE}");
+                Err(EX_USAGE)
+            }
+        };
+        if let Err(code) = step {
+            return code;
+        }
+    }
+    let Some(path) = snapshot else {
+        eprintln!("{USAGE}");
+        return EX_USAGE;
+    };
+    let mut store = samyama::GraphStore::new();
+    let loaded = std::fs::File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| samyama::snapshot::import_tenant(&mut store, f).map_err(|e| e.to_string()));
+    if let Err(e) = loaded {
+        eprintln!("could not load {path}: {e}");
+        return EX_DATAERR;
+    }
+    let mode = config.tool_mode.unwrap_or_else(|| samyama::mcp::auto_mode(&store));
+    eprintln!(
+        "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges, {} tools)",
+        store.node_count(),
+        store.edge_count(),
+        mode.as_str()
+    );
+    let server = samyama::mcp::McpServer::new(config);
+    let engine = samyama::query::QueryEngine::new();
+    let stdin = std::io::stdin();
+    match samyama::mcp::serve_stdio(&server, &store, &engine, stdin.lock(), std::io::stdout().lock()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("samyama mcp: {e}");
+            EX_IOERR
+        }
+    }
 }
 
 /// `samyama queries list <catalog>`
@@ -390,6 +525,151 @@ fn cmd_snapshot_read_only(argv: &[String]) -> i32 {
     }
 }
 
+/// `samyama snapshot-icons <snapshot.sgsnap> --init | --from <style.json> | --clear`
+///
+/// Writes the graph's node style into the header (#2029), the same way
+/// `snapshot-read-only` does: only the header is rewritten. `--init` gives
+/// every label in the header's schema today's default colour and icon, keeping
+/// any label the style already has, so running it again after labels are added
+/// never moves the others. `--from` writes the given `samyama.icons/1` style,
+/// refusing it if anything in it is invalid. `--clear` removes the style.
+fn cmd_snapshot_icons(argv: &[String]) -> i32 {
+    use samyama::snapshot::icons::{IconStyle, MAX_STYLE_BYTES};
+    const USAGE: &str =
+        "usage: samyama snapshot-icons <snapshot.sgsnap> --init | --from <style.json> | --clear";
+    let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let init = argv.iter().any(|a| a == "--init");
+    let clear = argv.iter().any(|a| a == "--clear");
+    let from = argv
+        .iter()
+        .position(|a| a == "--from")
+        .map(|i| argv.get(i + 1));
+    if usize::from(init) + usize::from(clear) + usize::from(from.is_some()) != 1 {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let given = match from {
+        None => None,
+        Some(None) => {
+            eprintln!("{USAGE}");
+            return 64;
+        }
+        Some(Some(path)) => {
+            let read = std::fs::metadata(path)
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    if m.len() > MAX_STYLE_BYTES as u64 {
+                        Err(format!(
+                            "{} bytes; a style may be at most {MAX_STYLE_BYTES}",
+                            m.len()
+                        ))
+                    } else {
+                        std::fs::read(path).map_err(|e| e.to_string())
+                    }
+                })
+                .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()));
+            let raw: serde_json::Value = match read {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 66;
+                }
+            };
+            match IconStyle::strict(&raw) {
+                Ok(s) => Some(s),
+                Err(problems) => {
+                    eprintln!("{path} is not a valid style; nothing was written:");
+                    for p in problems {
+                        eprintln!("  {p}");
+                    }
+                    return 65;
+                }
+            }
+        }
+    };
+
+    let mut report = None;
+    let rewritten = rewrite_header(snapshot, |h| {
+        let names = |key: &str| -> Vec<String> {
+            let mut v: Vec<String> = h
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort_unstable();
+            v
+        };
+        let (labels, edge_types) = (names("labels"), names("edge_types"));
+        let style = if clear {
+            None
+        } else if init {
+            let existing = h.get("icons").map(IconStyle::read);
+            Some(IconStyle::initial(&labels, existing.as_ref()))
+        } else {
+            given
+        };
+        match style {
+            None => {
+                h.remove("icons");
+            }
+            Some(s) => {
+                let json = serde_json::to_value(&s)?;
+                let size = serde_json::to_vec(&json)?.len();
+                if size > MAX_STYLE_BYTES {
+                    return Err(format!(
+                        "the style would be {size} bytes; at most {MAX_STYLE_BYTES} are allowed"
+                    )
+                    .into());
+                }
+                report = Some(s.report("header", &labels, &edge_types));
+                h.insert("icons".into(), json);
+            }
+        }
+        Ok(())
+    });
+    match rewritten {
+        Ok(_) => {
+            match report {
+                None => println!("{snapshot}: style removed"),
+                Some(r) => {
+                    println!(
+                        "{snapshot}: style written; {} of {} labels styled",
+                        r.styled,
+                        r.styled + r.unstyled.len()
+                    );
+                    if !r.unstyled.is_empty() {
+                        println!("  unstyled: {}", r.unstyled.join(", "));
+                    }
+                    if !r.unknown_labels.is_empty() {
+                        println!(
+                            "  not in this snapshot's schema (ignored on import): {}",
+                            r.unknown_labels.join(", ")
+                        );
+                    }
+                    if !r.unknown_edge_types.is_empty() {
+                        println!(
+                            "  relationship types not in the schema (ignored on import): {}",
+                            r.unknown_edge_types.join(", ")
+                        );
+                    }
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("could not rewrite {snapshot}: {e}");
+            74
+        }
+    }
+}
+
 /// `samyama results-build <snapshot.sgsnap> --queries <catalog> --out <file.sgresults>
 ///  [--max-result-bytes N] [--max-total-bytes N] [--max-total-pct P] [--link]`
 ///
@@ -645,8 +925,20 @@ fn cmd_pii_scan(argv: &[String]) -> i32 {
                         f.samples.join(", ")
                     );
                 }
+                // Agent memory refuses publication whatever the waivers say
+                // (#2242): the label is what it is, so there is nothing to
+                // accept as a false positive.
+                for (label, n) in &report.agent_memory {
+                    println!(
+                        "  REFUSED   agent memory  {label:<34} {n} node(s) -- export without \
+                         include_agent_memory before publishing"
+                    );
+                }
+                if report.agent_memory_nodes() > 0 {
+                    worst = worst.max(1);
+                }
                 if report.is_clean() {
-                    println!("  clean -- no identifier patterns found");
+                    println!("  clean -- no identifier patterns and no agent memory found");
                 }
                 if !t.unwaived.is_empty() {
                     worst = worst.max(1);
@@ -724,6 +1016,257 @@ fn cmd_snapshot_key() -> i32 {
         Ok(k) => {
             println!("# write this to a file and pass it to --snapshot-key");
             println!("{k}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `samyama snapshot-keygen [--hybrid-pqc] [--out-public <pub.key> --out-private <priv.key>]`
+///
+/// Generates a hybrid `X25519 + ML-KEM-768` (FIPS 203) public/private keypair
+/// via `aws-lc-rs` (#2458) so CI/export pipelines can seal archival snapshots
+/// using only `--encrypt-pubkey` without holding decryption authority.
+fn cmd_snapshot_keygen(argv: &[String]) -> i32 {
+    const USAGE: &str = "usage: samyama snapshot-keygen --hybrid-pqc \
+        [--out-public <pub.key> --out-private <priv.key>]";
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
+    let hybrid = argv.iter().any(|a| a == "--hybrid-pqc");
+    if !hybrid {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let out_pub = flag("--out-public");
+    let out_priv = flag("--out-private");
+    if out_pub.is_some() != out_priv.is_some() {
+        eprintln!("snapshot-keygen: pass both --out-public and --out-private (or neither)\n{USAGE}");
+        return 64;
+    }
+    let (pub_key, priv_key) = match samyama::snapshot::encryption::generate_hybrid_keypair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("snapshot-keygen: {e}");
+            return 1;
+        }
+    };
+    if let (Some(pub_path), Some(priv_path)) = (out_pub, out_priv) {
+        if let Err(e) = std::fs::write(pub_path, pub_key.to_hex_file()) {
+            eprintln!("snapshot-keygen: could not write {pub_path}: {e}");
+            return 73;
+        }
+        if let Err(e) = std::fs::write(priv_path, priv_key.to_hex_file()) {
+            eprintln!("snapshot-keygen: could not write {priv_path}: {e}");
+            return 73;
+        }
+        println!("wrote hybrid X25519+ML-KEM-768 public key to {pub_path} and private key to {priv_path}");
+    } else {
+        print!("{}", pub_key.to_hex_file());
+        print!("{}", priv_key.to_hex_file());
+    }
+    0
+}
+
+/// `samyama snapshot-encrypt <in.sgsnap> <out.sgsnap.enc> (--encrypt-pubkey <pub.key> | --key <sym.key>) [--aead chacha20-poly1305|aes-256-gcm]`
+fn cmd_snapshot_encrypt(argv: &[String]) -> i32 {
+    use samyama::snapshot::encryption::{
+        encrypt_stream_v2, read_hybrid_public_key, read_key, AeadAlgorithm,
+        SnapshotEncryptionRecipient,
+    };
+    use std::str::FromStr;
+
+    const USAGE: &str = "usage: samyama snapshot-encrypt <in.sgsnap> <out.sgsnap.enc> \
+        (--encrypt-pubkey <pub.key> | --key <sym.key>) [--aead chacha20-poly1305|aes-256-gcm]";
+    let (Some(input), Some(output)) = (
+        argv.get(2).filter(|s| !s.starts_with("--")),
+        argv.get(3).filter(|s| !s.starts_with("--")),
+    ) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
+    let pubkey_path = flag("--encrypt-pubkey");
+    let symkey_path = flag("--key");
+    if pubkey_path.is_some() == symkey_path.is_some() {
+        eprintln!("snapshot-encrypt: specify exactly one of --encrypt-pubkey or --key\n{USAGE}");
+        return 64;
+    }
+    let aead = match flag("--aead") {
+        None => AeadAlgorithm::ChaCha20Poly1305,
+        Some(raw) => match AeadAlgorithm::from_str(raw) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 64;
+            }
+        },
+    };
+    let recipient = if let Some(p) = pubkey_path {
+        match read_hybrid_public_key(std::path::Path::new(p)) {
+            Ok(pk) => SnapshotEncryptionRecipient::HybridPublic(pk),
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 66;
+            }
+        }
+    } else if let Some(p) = symkey_path {
+        match read_key(std::path::Path::new(p)) {
+            Ok(k) => SnapshotEncryptionRecipient::Symmetric(k),
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 66;
+            }
+        }
+    } else {
+        unreachable!()
+    };
+
+    let src = match std::fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-encrypt: could not open {input}: {e}");
+            return 66;
+        }
+    };
+    let dst = match std::fs::File::create(output) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-encrypt: could not create {output}: {e}");
+            return 73;
+        }
+    };
+    match encrypt_stream_v2(
+        std::io::BufReader::new(src),
+        std::io::BufWriter::new(dst),
+        aead,
+        &recipient,
+    ) {
+        Ok(bytes) => {
+            println!("encrypted {input} -> {output} (SGSNAPENC v2, {}, {bytes} plaintext bytes)", aead.as_str());
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(output);
+            eprintln!("snapshot-encrypt: {e}");
+            1
+        }
+    }
+}
+
+/// `samyama snapshot-decrypt <in.sgsnap.enc> <out.sgsnap> --decrypt-key <priv_or_sym.key>`
+fn cmd_snapshot_decrypt(argv: &[String]) -> i32 {
+    use samyama::snapshot::encryption::{decrypt_stream, read_decryption_key};
+
+    const USAGE: &str =
+        "usage: samyama snapshot-decrypt <in.sgsnap.enc> <out.sgsnap> --decrypt-key <key>";
+    let (Some(input), Some(output)) = (
+        argv.get(2).filter(|s| !s.starts_with("--")),
+        argv.get(3).filter(|s| !s.starts_with("--")),
+    ) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let Some(key_path) = argv
+        .iter()
+        .position(|a| a == "--decrypt-key" || a == "--snapshot-key")
+        .and_then(|i| argv.get(i + 1))
+    else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let cred = match read_decryption_key(std::path::Path::new(key_path)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: {e}");
+            return 66;
+        }
+    };
+    let src = match std::fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: could not open {input}: {e}");
+            return 66;
+        }
+    };
+    let dst = match std::fs::File::create(output) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: could not create {output}: {e}");
+            return 73;
+        }
+    };
+    match decrypt_stream(
+        std::io::BufReader::new(src),
+        std::io::BufWriter::new(dst),
+        &cred,
+    ) {
+        Ok(bytes) => {
+            println!("decrypted {input} -> {output} ({bytes} plaintext bytes)");
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(output);
+            eprintln!("snapshot-decrypt: {e}");
+            1
+        }
+    }
+}
+
+/// `samyama grant-key`
+///
+/// Prints a fresh Ed25519 seed for `--grant-key`, and the public key the
+/// server will report, from the OS random source (#2216).
+fn cmd_grant_key() -> i32 {
+    let made = samyama::snapshot::encryption::generate_key().and_then(|seed_hex| {
+        let mut seed = [0u8; 32];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&seed_hex[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+        }
+        Ok((seed_hex, samyama::auth::grant::public_key(&seed)?))
+    });
+    match made {
+        Ok((seed_hex, public)) => {
+            println!("# write this to a file and pass it to --grant-key");
+            println!("# public key: {}", samyama::auth::grant::hex(&public));
+            println!("{seed_hex}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `samyama grant-attenuate '<caveats JSON>'` — reads a grant token on stdin,
+/// prints a narrower one (#2216).
+///
+/// Needs no server and no key: the token carries what extending it takes.
+/// The token is read from stdin for the reason a password is: on the command
+/// line it is visible in `ps`.
+fn cmd_grant_attenuate(argv: &[String]) -> i32 {
+    let Some(json) = argv.get(2) else {
+        eprintln!("usage: samyama grant-attenuate '<caveats JSON>'   (the token is read from stdin)");
+        return 2;
+    };
+    let caveats: samyama::auth::grant::Caveats = match serde_json::from_str(json) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("caveats: {e}");
+            return 2;
+        }
+    };
+    let mut token = String::new();
+    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut token) {
+        eprintln!("cannot read the token from stdin: {e}");
+        return 1;
+    }
+    match samyama::auth::grant::attenuate(token.trim(), &caveats) {
+        Ok((token, id)) => {
+            println!("# id (revokes this attenuation alone): {id}");
+            println!("{token}");
             0
         }
         Err(e) => {
@@ -852,10 +1395,14 @@ fn cmd_convert(argv: &[String]) -> i32 {
              \x20                      [--missing-endpoints fail|placeholder|drop]\n\
              \x20                      [--report report.json] [--require-lossless]\n\
              \x20                      [--mapping mapping.yaml | --preset generic|skos|owl|samyama]\n\
+             \x20                      [--sgsnap-version 2|3] [--include-agent-memory]\n\
              \x20      samyama convert --formats\n\n\
              The format comes from each file's extension; --from / --to override it.\n\
              A path with no extension is a CSV directory.\n\
-             RDF input is mapped by --mapping or --preset (default: generic).\n\n{}",
+             RDF input is mapped by --mapping or --preset (default: generic).\n\
+             A .sgsnap output is written as v2 (gzip JSON lines) unless --sgsnap-version 3\n\
+             asks for the Parquet layout; any version is read.\n\
+             Agent memory is left out of every output unless --include-agent-memory.\n\n{}",
             convert::format_matrix()
         );
     };
@@ -870,10 +1417,19 @@ fn cmd_convert(argv: &[String]) -> i32 {
     }
 
     // Flags that take a value, and the positional arguments around them.
-    const VALUED: [&str; 6] = ["--from", "--to", "--missing-endpoints", "--report", "--mapping", "--preset"];
+    const VALUED: [&str; 7] = [
+        "--from",
+        "--to",
+        "--missing-endpoints",
+        "--report",
+        "--mapping",
+        "--preset",
+        "--sgsnap-version",
+    ];
     let mut positional = Vec::new();
     let mut values = std::collections::HashMap::new();
     let mut require_lossless = false;
+    let mut include_agent_memory = false;
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].as_str();
@@ -890,6 +1446,9 @@ fn cmd_convert(argv: &[String]) -> i32 {
             }
         } else if a == "--require-lossless" {
             require_lossless = true;
+            i += 1;
+        } else if a == "--include-agent-memory" {
+            include_agent_memory = true;
             i += 1;
         } else if a.starts_with("--") {
             eprintln!("convert: unknown option {a}");
@@ -989,7 +1548,27 @@ fn cmd_convert(argv: &[String]) -> i32 {
 
     // Losses are judged here, after writing, so exit 1 means "converted, and
     // something was dropped" -- the report is still written.
-    let opts = Options { on_missing_endpoint, require_lossless: false, mapping };
+    let sgsnap_version = match values.get("--sgsnap-version").copied() {
+        None => None,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if samyama::snapshot::WRITABLE_VERSIONS.contains(&n) => Some(n),
+            _ => {
+                eprintln!("convert: --sgsnap-version is 2 or 3, not {v:?}");
+                return 2;
+            }
+        },
+    };
+    if sgsnap_version.is_some() && to != Format::Sgsnap {
+        eprintln!("convert: --sgsnap-version applies to .sgsnap output, not {to}");
+        return 2;
+    }
+    let opts = Options {
+        on_missing_endpoint,
+        require_lossless: false,
+        mapping,
+        sgsnap_version,
+        include_agent_memory,
+    };
     let file = match std::fs::File::open(input) {
         Ok(f) => f,
         Err(e) => {
@@ -1772,6 +2351,24 @@ fn cmd_catalog_gate(argv: &[String]) -> i32 {
                 return 66;
             }
         };
+        // A snapshot carrying agent memory is never published, however it was
+        // exported (#2242): the header lists every label in the file.
+        if let Ok(h) = &header {
+            let memory: Vec<&str> = h
+                .labels
+                .iter()
+                .map(String::as_str)
+                .filter(|l| samyama::agent::memory_labels::is_memory_label(l))
+                .collect();
+            if !memory.is_empty() {
+                v.reasons.push(format!(
+                    "{snap} holds agent memory ({}), which is never published; \
+                     export it without --include-agent-memory",
+                    memory.join(", ")
+                ));
+                v.publishable = false;
+            }
+        }
         let linked = match header {
             Err(e) => Err(format!("cannot read the header of {snap}: {e}")),
             Ok(h) => match h.queries {
@@ -2199,7 +2796,7 @@ fn load_graphalytics_dataset(
     true
 }
 
-async fn start_server() {
+async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     let (mut graph, rx) = GraphStore::with_async_indexing();
 
     let mut config = ServerConfig::default();
@@ -2387,6 +2984,48 @@ async fn start_server() {
         }
     };
 
+    // Capability grants for agents (#2216). The key signs grants; the
+    // revocation file keeps revocations across a restart. Paths, not values,
+    // for the reason --auth-file is one.
+    {
+        let args: Vec<String> = std::env::args().collect();
+        let flag = |name: &str, env: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1).cloned())
+                .or_else(|| std::env::var(env).ok())
+        };
+        if let Some(p) = flag("--grant-key", "SAMYAMA_GRANT_KEY") {
+            // Grants narrow what an authenticated caller may do. Without
+            // credentials nothing is authenticated, so a grant would narrow
+            // nothing and a deployment that thought it had confined its agents
+            // would not have.
+            if credentials.is_empty() {
+                eprintln!("FATAL: --grant-key needs --auth-file: grants are checked only where credentials are");
+                std::process::exit(1);
+            }
+            let registry = match flag("--grant-revocations", "SAMYAMA_GRANT_REVOCATIONS") {
+                Some(r) => samyama::auth::grant::GrantRegistry::with_revocation_log(std::path::Path::new(&r)),
+                None => Ok(samyama::auth::grant::GrantRegistry::new()),
+            };
+            let authority = samyama::snapshot::encryption::read_key(std::path::Path::new(&p))
+                .and_then(|seed| samyama::auth::grant::GrantAuthority::new(seed, registry?));
+            match authority.and_then(|a| {
+                let public = a.public_key();
+                samyama::auth::grant::install(std::sync::Arc::new(a)).map(|()| public)
+            }) {
+                Ok(public) => println!(
+                    "Capability grants: enabled, public key {}",
+                    samyama::auth::grant::hex(&public)
+                ),
+                Err(e) => {
+                    eprintln!("FATAL: --grant-key {p}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     // Parse --data-path <dir> (snapshot/RocksDB persistence dir) and --ephemeral
     // (no persistence — guarantees an empty store, no CWD-relative ./samyama_data
     // recovery). --ephemeral wins if both are given.
@@ -2398,6 +3037,35 @@ async fn start_server() {
     {
         config.data_path = Some(path);
     }
+
+    // `--serve-snapshot <file.sgsnap>` (HW-04, #1679): load the snapshot into
+    // memory and serve it read-only. Nothing is written anywhere -- no data
+    // directory, no WAL, no RocksDB -- and every request that would change the
+    // graph is refused, over HTTP and RESP. What a Micro-tier device (one core,
+    // 512 MB) runs: docs/HARDWARE-TIERS.md.
+    let serve_snapshot: Option<String> = if std::env::args().any(|a| a == "--serve-snapshot") {
+        let path = std::env::args()
+            .position(|a| a == "--serve-snapshot")
+            .and_then(|pos| std::env::args().nth(pos + 1))
+            .filter(|p| !p.starts_with("--"));
+        let Some(path) = path else {
+            eprintln!("FATAL: --serve-snapshot needs a .sgsnap file");
+            std::process::exit(2);
+        };
+        for clash in ["--data-path", "--demo"] {
+            if std::env::args().any(|a| a == clash) {
+                eprintln!(
+                    "FATAL: --serve-snapshot serves {path} read-only from memory, so {clash} \
+                     has nothing to do; leave one of them out"
+                );
+                std::process::exit(2);
+            }
+        }
+        config.data_path = None;
+        Some(path)
+    } else {
+        None
+    };
 
     // Parse --import-dir <dir>: the directory `LOAD CSV` and `LOAD PARQUET` may read
     // under (LANG-09).
@@ -2424,6 +3092,16 @@ async fn start_server() {
         .position(|a| a == "--demo")
         .and_then(|pos| std::env::args().nth(pos + 1));
 
+    // Logged once, here, where it is known whether RocksDB is opened at all.
+    if config.data_path.is_some() {
+        println!("{}", budget.describe());
+    } else {
+        println!(
+            "runtime profile {}: --ephemeral, so no RocksDB is opened and its budget does not apply",
+            budget.profile
+        );
+    }
+
     // Initialize persistence FIRST (before loading data)
     // A data directory that cannot be opened stops the server. It used to
     // print the error and carry on with persistence off: the process answered
@@ -2432,9 +3110,37 @@ async fn start_server() {
     // format mismatch looked exactly like an empty database (#1657). Starting
     // without the data is a choice an operator makes with `--ephemeral`, not
     // one the server makes for them.
+    // The change feed (#2025): `--cdc-retention <events>` or
+    // `SAMYAMA_CDC_RETENTION`, the events kept per tenant. Off (0) unless
+    // set: it costs a decode of each touched row and a second write per
+    // changed entity, which a deployment that never reads it should not pay.
+    let cdc_retention: u64 = {
+        let args: Vec<String> = std::env::args().collect();
+        let raw = args
+            .iter()
+            .position(|a| a == "--cdc-retention")
+            .map(|i| args.get(i + 1).cloned().unwrap_or_default())
+            .or_else(|| std::env::var("SAMYAMA_CDC_RETENTION").ok());
+        match raw {
+            None => 0,
+            Some(v) => match v.replace('_', "").parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!("FATAL: --cdc-retention expects a number of events, got {v:?}");
+                    std::process::exit(1);
+                }
+            },
+        }
+    };
     let persistence = if let Some(path) = &config.data_path {
-        match samyama::PersistenceManager::new(path) {
-            Ok(pm) => Some(Arc::new(pm)),
+        match samyama::PersistenceManager::with_budget(path, &budget.storage) {
+            Ok(pm) => {
+                if cdc_retention > 0 {
+                    pm.set_cdc_retention(cdc_retention);
+                    println!("Change data capture on, keeping {cdc_retention} events per tenant");
+                }
+                Some(Arc::new(pm))
+            }
             Err(e) => refuse_to_start(&format!(
                 "cannot open the data directory {}: {e}",
                 path
@@ -2504,6 +3210,12 @@ async fn start_server() {
                         }
                         Err(e) => eprintln!("  Error restoring indexes for '{}': {}", tenant, e),
                     }
+                    // Idempotency keys (#2176). Without them a client retrying
+                    // a write whose reply was lost in the restart would run it
+                    // a second time -- the duplicate the key exists to stop.
+                    if let Err(e) = pm.restore_idempotency(tenant, &mut graph) {
+                        eprintln!("  Error restoring idempotency keys for '{}': {}", tenant, e);
+                    }
                 }
                 println!(
                     "Recovery complete. Total: {} nodes, {} edges, {} indexes in-memory",
@@ -2558,6 +3270,52 @@ async fn start_server() {
             }
         }
     }
+
+    if let Some(path) = &serve_snapshot {
+        let loaded = std::fs::File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                samyama::snapshot::import_tenant_maybe_encrypted(
+                    &mut graph,
+                    std::io::BufReader::new(f),
+                    snapshot_key.as_deref(),
+                )
+                .map_err(|e| e.to_string())
+            });
+        match loaded {
+            Ok(stats) => println!(
+                "Serving {path} read-only: {} nodes, {} edges",
+                stats.node_count, stats.edge_count
+            ),
+            Err(e) => {
+                eprintln!("FATAL: cannot load {path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // The agent_memory/ folder (#2244): a file a crash left without its
+    // `.committed` marker is removed before anything reads the folder. It is
+    // not created here -- only by the first file written to it -- and
+    // `--ephemeral` has no data path, so no folder at all.
+    let agent_memory_dir = samyama::agent::memory_dir::AgentMemoryDir::for_data_path(
+        config.data_path.as_deref().map(std::path::Path::new),
+    );
+    if let Some(dir) = &agent_memory_dir {
+        match dir.remove_uncommitted() {
+            Ok(c) if !c.uncommitted.is_empty() || !c.orphan_markers.is_empty() => println!(
+                "[agent-memory] Removed {} uncommitted file(s) and {} orphan marker(s) from {}",
+                c.uncommitted.len(),
+                c.orphan_markers.len(),
+                dir.root().display()
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "[agent-memory] Start-up cleanup of {} failed: {e}",
+                dir.root().display()
+            ),
+        }
+    }
+    samyama::agent::memory_dir::set_server_dir(agent_memory_dir.clone());
 
     println!("\nGraph Statistics:");
     println!("  Total nodes: {}", graph.node_count());
@@ -2728,6 +3486,65 @@ async fn start_server() {
         );
     }
 
+    // Agent memory lifetime (#2244): every `--agent-memory-interval-mins`
+    // (or `SAMYAMA_AGENT_MEMORY_INTERVAL_MINS`) minutes, each tenant's memory
+    // is snapshotted to agent_memory/snapshots/ and its retention applied.
+    // Off unless set, because retention deletes idle episodes; it needs a
+    // data path, so `--ephemeral` never runs it.
+    let agent_memory_every: u64 = {
+        let args: Vec<String> = std::env::args().collect();
+        let raw = args
+            .iter()
+            .position(|a| a == "--agent-memory-interval-mins")
+            .map(|i| args.get(i + 1).cloned().unwrap_or_default())
+            .or_else(|| std::env::var("SAMYAMA_AGENT_MEMORY_INTERVAL_MINS").ok());
+        match raw {
+            None => 0,
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!("FATAL: --agent-memory-interval-mins expects a whole number of minutes, got {v:?}");
+                    std::process::exit(1);
+                }
+            },
+        }
+    };
+    if let (true, Some(dir)) = (agent_memory_every > 0, agent_memory_dir.clone()) {
+        let writer =
+            samyama::persistence::PersistedWriter::new(Arc::clone(&store), persistence.clone());
+        let tenants = Arc::clone(&shared_tenants);
+        tokio::spawn(async move {
+            let mut every =
+                tokio::time::interval(std::time::Duration::from_secs(agent_memory_every * 60));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                for (tenant, result) in
+                    samyama::agent::lifetime::run_scheduled_pass(&writer, &dir, &tenants).await
+                {
+                    match result {
+                        Ok(r)
+                            if !r.retained.deleted.is_empty()
+                                || r.retained.archived.file.is_some() =>
+                        {
+                            tracing::info!(
+                                tenant = %tenant,
+                                archived = r.retained.archived.episodes.len(),
+                                deleted = r.retained.deleted.len(),
+                                pruned_files = r.pruned_files.len(),
+                                "agent memory lifetime pass"
+                            )
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(tenant = %tenant, "agent memory lifetime pass failed: {e}")
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Start HTTP server for Visualizer API (port from --http-port, default 8080)
     let http_store = Arc::clone(&store);
     let http_tenants = Arc::clone(&shared_tenants);
@@ -2738,6 +3555,7 @@ async fn start_server() {
     let http_tls = tls_pem.clone();
     let http_audit = audit_log.clone();
     let http_snapshot_key = snapshot_key.clone();
+    let http_read_only = serve_snapshot.clone();
     tokio::spawn(async move {
         let mut http_server = HttpServer::new(http_store, http_port)
             .with_data_path(http_data_path)
@@ -2754,6 +3572,9 @@ async fn start_server() {
         }
         if let Some(log) = http_audit {
             http_server = http_server.with_audit_log(log);
+        }
+        if let Some(what) = http_read_only {
+            http_server = http_server.with_read_only(what);
         }
         if let Some(k) = http_snapshot_key {
             http_server = http_server.with_snapshot_key(k);
@@ -2779,6 +3600,9 @@ async fn start_server() {
     }
     if let Some(log) = audit_log {
         server = server.with_audit_log(log);
+    }
+    if let Some(what) = serve_snapshot {
+        server = server.with_read_only(what);
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");

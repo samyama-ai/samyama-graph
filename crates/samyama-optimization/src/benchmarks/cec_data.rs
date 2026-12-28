@@ -5,10 +5,11 @@
 //! we expect at `data/cec/{cec2017,cec2022}/M_<id>_D<dim>.txt` (rotation)
 //! and `data/cec/{cec2017,cec2022}/shift_data_<id>.txt` (shift).
 //!
-//! Wiring: download once into the repo's `data/cec/`, then
-//! `load_shift_and_rotation(suite, fn_id, dim)` returns the pair.
-//! Until populated, the shifted/rotated CEC composition functions are
-//! not exposed.
+//! CEC2017 is read by [`super::cec2017`], which also reads the shuffle files
+//! and the per-line shift vectors of the composition functions; the two
+//! loaders below take the first `dim` values of a file and do neither.
+//! `scripts/fetch_cec2017_data.py` downloads the CEC2017 files. CEC2022 has no
+//! data or functions yet.
 
 use ndarray::{Array1, Array2};
 use std::path::PathBuf;

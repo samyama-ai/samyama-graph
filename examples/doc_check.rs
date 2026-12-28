@@ -29,12 +29,22 @@
 //! empty graph as a fresh server has, and its `columns` and `records` must equal
 //! the JSON block the README shows right after it.
 //!
+//! The getting-started paths in `docs/getting-started/` (DX-07) are
+//! **tutorials**, and run the way a reader follows one: every block of a page,
+//! in order, on one fresh graph that the page builds itself. Every statement
+//! must succeed, and the last statement of each block must return a row. A
+//! tutorial's statements must split the same way on blank lines as on `;`, so
+//! this check and a harness that splits on `;` run the same statements.
+//! `--expect-tutorials a.md,b.md` names the pages that must exist, so a deleted
+//! or renamed role fails the build rather than quietly leaving the count.
+//!
 //! Blocks can opt out with `cypher,ignore` — for deliberately invalid examples
 //! showing what *not* to write. That marker is counted and reported, so opting
 //! out stays visible rather than becoming a quiet way to pass.
 //!
 //!   cargo run --release --example doc_check
 //!   cargo run --release --example doc_check -- --json out.json --root .
+//!   cargo run --release --example doc_check -- --expect-tutorials dba.md,data-scientist.md
 
 use samyama::graph::GraphStore;
 use samyama::query::executor::record::Value;
@@ -46,6 +56,10 @@ use std::path::{Path, PathBuf};
 /// The documents whose every Cypher block must execute (DX-04's H1 scope).
 /// Paths are relative to `--root`.
 const MUST_EXECUTE: &[&str] = &["README.md"];
+
+/// The getting-started paths (DX-07), relative to `--root`. Every page here
+/// except `README.md` is a tutorial, executed top to bottom on one graph.
+const TUTORIALS: &str = "docs/getting-started";
 
 /// Where a block's `graph=<name>` is looked up, relative to `--root`.
 const DOC_GRAPHS: &str = "tests/fixtures/doc-graphs";
@@ -207,6 +221,67 @@ fn execute_block(root: &Path, b: &Block, graph: &str) -> Result<usize, (String, 
     Ok(last)
 }
 
+/// A tutorial page's file name, if `rel` is one.
+fn tutorial_name(rel: &str) -> Option<&str> {
+    let name = rel.strip_prefix(TUTORIALS)?.strip_prefix('/')?;
+    (!name.contains('/') && name != "README.md").then_some(name)
+}
+
+/// The statements of a block as a tool that splits on `;` sees them.
+fn statements_by_semicolon(block: &str) -> Vec<String> {
+    block.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// Run a tutorial the way a reader follows it: every block, in order, on one
+/// fresh graph. Returns the statements run and the failures, each as
+/// `(line, query, error)`.
+fn run_tutorial(blocks: &[Block]) -> (usize, Vec<(usize, String, String)>) {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    let mut ran = 0;
+    let mut failed = Vec::new();
+    for b in blocks.iter().filter(|b| !b.ignored) {
+        if b.graph.is_some() {
+            failed.push((b.line, String::new(), "a tutorial builds its own graph; remove `graph=`".to_string()));
+            continue;
+        }
+        let stmts = statements(&b.query);
+        if stmts != statements_by_semicolon(&b.query) {
+            failed.push((
+                b.line,
+                first_line(stmts.first().map(String::as_str).unwrap_or("")),
+                "end each statement with `;` and separate statements with a blank line, with no `;` \
+                 inside one and no comment lines, so splitting on `;` finds the same statements"
+                    .to_string(),
+            ));
+            continue;
+        }
+        let mut last = 0;
+        for stmt in &stmts {
+            match engine.execute_mut(stmt, &mut store, "default") {
+                Ok(rows) => {
+                    ran += 1;
+                    last = rows.len();
+                }
+                Err(e) => {
+                    // A later statement builds on this one, so stop the page here:
+                    // what follows would fail for this reason, not its own.
+                    failed.push((b.line, first_line(stmt), first_line(&e.to_string())));
+                    return (ran, failed);
+                }
+            }
+        }
+        if last == 0 {
+            failed.push((
+                b.line,
+                first_line(stmts.last().map(String::as_str).unwrap_or("")),
+                "the block's last statement returns no rows, so this step shows the reader nothing".to_string(),
+            ));
+        }
+    }
+    (ran, failed)
+}
+
 /// A cell as the HTTP API writes it. Only what a quickstart shows is needed;
 /// anything else is reported rather than guessed at.
 fn cell_json(v: &Value) -> Result<serde_json::Value, String> {
@@ -297,6 +372,11 @@ fn main() {
     };
     let root = arg("--root").unwrap_or_else(|| ".".into());
     let root = Path::new(&root);
+    let expected_tutorials: Option<Vec<String>> = arg("--expect-tutorials").map(|list| {
+        let mut v: Vec<String> = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        v.sort();
+        v
+    });
 
     let mut files = Vec::new();
     walk(root, &mut files);
@@ -313,6 +393,9 @@ fn main() {
     let mut in_scope = 0usize;
     let mut in_scope_executed = 0usize;
     let mut quickstart_requests = 0usize;
+    // DX-07: the getting-started pages found, and those that ran clean.
+    let mut tutorials: Vec<String> = Vec::new();
+    let mut tutorials_passed = 0usize;
 
     for file in &files {
         let Ok(text) = std::fs::read_to_string(file) else { continue };
@@ -361,6 +444,16 @@ fn main() {
                 None => {}
             }
         }
+        if let Some(name) = tutorial_name(&rel) {
+            tutorials.push(name.to_string());
+            let (ran, f) = run_tutorial(&blocks_in(file, &text));
+            executed += ran;
+            if f.is_empty() {
+                tutorials_passed += 1;
+            }
+            let shown = file.display().to_string();
+            exec_failed.extend(f.into_iter().map(|(l, q, e)| (shown.clone(), l, q, e)));
+        }
         if must_execute {
             let (found, passed, f) = check_quickstart(&file.display().to_string(), &text);
             quickstart_requests += found;
@@ -368,6 +461,18 @@ fn main() {
             in_scope_executed += passed;
             executed += passed;
             exec_failed.extend(f);
+        }
+    }
+
+    tutorials.sort();
+    if let Some(expected) = &expected_tutorials {
+        if &tutorials != expected {
+            exec_failed.push((
+                TUTORIALS.to_string(),
+                0,
+                String::new(),
+                format!("--expect-tutorials names {expected:?}, but {TUTORIALS} holds {tutorials:?}"),
+            ));
         }
     }
 
@@ -382,6 +487,11 @@ fn main() {
     println!(
         "{:<23}: {in_scope_executed} of {in_scope} executed, including {quickstart_requests} quickstart request(s)",
         MUST_EXECUTE.join(" + ")
+    );
+    println!(
+        "{:<23}: {tutorials_passed} of {} ran top to bottom on a fresh graph",
+        "getting-started paths",
+        tutorials.len()
     );
     println!("execution failures     : {}", exec_failed.len());
     for (title, list) in [("Parse failures", &failed), ("Execution failures", &exec_failed)] {
@@ -422,7 +532,7 @@ fn main() {
         let envelope = format!(
             "{{
   \"suite\": \"doc-exec\",
-  \"requirement_ids\": [\"DX-04\"],
+  \"requirement_ids\": [\"DX-04\", \"DX-07\"],
   \"run_id\": \"docexec-{commit}\",
   \"engine\": {{\"name\": \"samyama\", \"version\": \"{}\", \"commit\": \"{commit}\"}},
   \"dataset\": {{\"name\": \"repo-markdown\", \"files\": {}, \"files_with_cypher\": {docs_with_cypher}, \"graphs\": \"{DOC_GRAPHS}\"}},
@@ -430,6 +540,7 @@ fn main() {
     \"executed\": {executed}, \"execution_failed\": {},
     \"statements_executed\": {{\"scope\": \"{}\", \"value\": {in_scope_executed}, \"target\": {in_scope}}},
     \"quickstart_requests\": {quickstart_requests},
+    \"tutorials\": {{\"dir\": \"{TUTORIALS}\", \"found\": {}, \"passed\": {tutorials_passed}}},
     \"cases\": [
       {cases}
   ]}},
@@ -442,6 +553,7 @@ fn main() {
             failed.len(),
             exec_failed.len(),
             MUST_EXECUTE.join(" + "),
+            tutorials.len(),
             if ok { "pass" } else { "fail" }
         );
         std::fs::write(&path, envelope).expect("could not write JSON");

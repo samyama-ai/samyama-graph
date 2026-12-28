@@ -228,6 +228,46 @@ pub fn json_to_property(val: &serde_json::Value) -> PropertyValue {
     }
 }
 
+/// [`json_to_property`], taking the value by value.
+///
+/// Import parses every property into a `serde_json::Value` and drops it right
+/// after decoding (#329). Borrowing it made the decoder copy each string, and
+/// each element of every array and map, only for the original to be freed a
+/// moment later. Owning it lets strings, arrays and untagged maps move their
+/// allocations into the `PropertyValue` instead. The result is exactly what
+/// [`json_to_property`] returns for the same value: the tagged objects, which
+/// hold no strings worth saving, go through it unchanged.
+pub fn json_into_property(val: serde_json::Value) -> PropertyValue {
+    match val {
+        serde_json::Value::String(s) => PropertyValue::String(trim_in_place(s)),
+        serde_json::Value::Array(arr) => {
+            PropertyValue::Array(arr.into_iter().map(json_into_property).collect())
+        }
+        serde_json::Value::Object(obj)
+            if obj.get("__type").and_then(|v| v.as_str()).is_none() =>
+        {
+            PropertyValue::Map(
+                obj.into_iter()
+                    .map(|(k, v)| (k, json_into_property(v)))
+                    .collect(),
+            )
+        }
+        other => json_to_property(&other),
+    }
+}
+
+/// `s.trim().to_string()` without the copy when there is nothing to trim,
+/// which for real data is nearly always.
+fn trim_in_place(mut s: String) -> String {
+    let end = s.trim_end().len();
+    s.truncate(end);
+    let start = s.len() - s.trim_start().len();
+    if start > 0 {
+        s.drain(..start);
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +366,32 @@ mod tests {
             }
         }
         assert_eq!(property_to_json(&PropertyValue::Float(2.5)), serde_json::json!(2.5));
+    }
+
+    /// The owning decoder import uses (#329) must read every value exactly
+    /// as the borrowing one does, including the trimming, the fall-back of a
+    /// damaged tag to a plain map, and maps and arrays nested in each other.
+    #[test]
+    fn the_owning_decoder_agrees_with_the_borrowing_one() {
+        let mut inputs: Vec<serde_json::Value> =
+            one_of_each().iter().map(property_to_json).collect();
+        inputs.extend([
+            serde_json::json!("  padded  "),
+            serde_json::json!("\tleading"),
+            serde_json::json!("trailing\n"),
+            serde_json::json!("   "),
+            serde_json::json!(""),
+            serde_json::json!(" ünï "),
+            serde_json::json!([" a ", [" b "], {"k": " c "}]),
+            serde_json::json!({"__type": "Date"}),
+            serde_json::json!({"__type": "Date", "days": "x", "note": " kept "}),
+            serde_json::json!({"__type": 7, "inner": {"x": [1, 2.5, null]}}),
+            serde_json::json!({"nested": {"deeper": [" s ", true]}}),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(null),
+        ]);
+        for v in inputs {
+            assert_eq!(json_into_property(v.clone()), json_to_property(&v), "{v}");
+        }
     }
 }

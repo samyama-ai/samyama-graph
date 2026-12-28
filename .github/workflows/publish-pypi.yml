@@ -92,7 +92,7 @@ jobs:
             sccache: "false"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
@@ -119,12 +119,12 @@ jobs:
             fi
           fi
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Build wheel
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         # maturin's default floor for x86_64 macOS is 10.12. RocksDB's
         # clock_cache.cc uses aligned new/delete, "only available on macOS
         # 10.13 or newer" (80 clang errors for v1.8.0). arm64 starts at 11.0
@@ -183,7 +183,7 @@ jobs:
           # nothing. The nightly sweep runs them on ubuntu instead.
           python -m pytest tests/ -v -m "not hostperf"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.platform }}
           path: ${{ env.PYTHON_SDK_DIR }}/dist/*.whl
@@ -195,7 +195,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
 
@@ -205,13 +205,13 @@ jobs:
       # Verified locally: ~4 MB, carrying 59 vendored crate sources plus the
       # samyama_mcp Python package.
       - name: Build sdist
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: ${{ env.PYTHON_SDK_DIR }}
           command: sdist
           args: --out dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist
           path: ${{ env.PYTHON_SDK_DIR }}/dist/*.tar.gz
@@ -251,7 +251,7 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -299,7 +299,7 @@ jobs:
       # registry rejecting a re-upload of an identical file is not an error here.
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
           repository-url: https://test.pypi.org/legacy/
@@ -307,7 +307,7 @@ jobs:
 
       - name: Publish to PyPI
         if: github.event_name == 'release' || inputs.target == 'pypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
           skip-existing: true

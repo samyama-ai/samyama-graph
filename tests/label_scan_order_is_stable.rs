@@ -15,8 +15,8 @@
 //! Neo4j has the same freedom and a far more stable scan in practice, so a
 //! query ported from it starts dropping rows here with nothing looking wrong.
 //!
-//! The limited path now walks the label bitset, whose bits are already in
-//! ascending id order, and stops at the nth set bit — so it is a prefix of the
+//! The limited path now walks the label's bitmap, whose members are already
+//! in ascending id order, and stops at the nth member — so it is a prefix of the
 //! unlimited order without sorting the label and without giving up the early
 //! termination the pushdown exists for.
 
@@ -123,7 +123,7 @@ fn a_limit_larger_than_the_label_returns_everything() {
 
 #[test]
 fn a_label_nobody_carries_still_matches_nothing() {
-    // `label_bitset` returns None for an absent label, which must stay
+    // `nodes_with_label` returns None for an absent label, which must stay
     // "matches nothing" and not become "matches everything".
     let s = store();
     assert_eq!(

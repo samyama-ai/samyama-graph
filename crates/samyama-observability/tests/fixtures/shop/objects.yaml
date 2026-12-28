@@ -1,0 +1,44 @@
+# A two-service namespace, as `kubectl get deploy,rs,pod,svc,node -o yaml` would
+# describe it, trimmed to the fields the loader reads. Written for this test.
+apiVersion: v1
+kind: Node
+metadata: {name: node-a, uid: node-a-uid}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: cart, namespace: shop, uid: dep-cart}
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: cart-7d
+  namespace: shop
+  uid: rs-cart
+  ownerReferences: [{apiVersion: apps/v1, kind: Deployment, name: cart, uid: dep-cart, controller: true}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cart-7d-x1
+  namespace: shop
+  uid: pod-cart
+  labels: {app: cart}
+  ownerReferences: [{apiVersion: apps/v1, kind: ReplicaSet, name: cart-7d, uid: rs-cart, controller: true}]
+spec: {nodeName: node-a}
+status: {phase: Running}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: frontend-5c-a2
+  namespace: shop
+  uid: pod-frontend
+  labels: {app: frontend}
+  ownerReferences: [{apiVersion: apps/v1, kind: ReplicaSet, name: frontend-5c, uid: rs-frontend-absent, controller: true}]
+spec: {nodeName: node-a}
+status: {phase: Running}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: cart, namespace: shop, uid: svc-cart}
+spec: {selector: {app: cart}}

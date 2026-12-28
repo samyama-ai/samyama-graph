@@ -1,0 +1,4 @@
+{"version":"4","status":"firing","alerts":[
+ {"status":"firing","labels":{"alertname":"CartLatencyHigh","severity":"critical","namespace":"shop","pod":"cart-7d-x1"},
+  "annotations":{"summary":"p99 above 500ms"},"startsAt":"2025-11-30T10:00:00Z","endsAt":"0001-01-01T00:00:00Z","fingerprint":"a1"},
+ {"status":"resolved","labels":{"alertname":"Watchdog","severity":"none"},"startsAt":"2025-11-30T09:00:00Z","endsAt":"2025-11-30T09:30:00Z"}]}

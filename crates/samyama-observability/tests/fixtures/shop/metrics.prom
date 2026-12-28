@@ -1,0 +1,7 @@
+# TYPE container_cpu_usage_seconds_total counter
+container_cpu_usage_seconds_total{namespace="shop",pod="cart-7d-x1",container="cart"} 12.5 1764496800000
+container_cpu_usage_seconds_total{namespace="shop",pod="frontend-5c-a2",container="web"} 3.25 1764496800000
+# TYPE node_load1 gauge
+node_load1{node="node-a"} 0.82
+# TYPE up gauge
+up{job="kubelet",instance="10.0.0.1:10250"} 1

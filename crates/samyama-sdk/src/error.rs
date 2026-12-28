@@ -22,10 +22,11 @@ pub enum SamyamaError {
     /// Kept apart from [`HttpError`](Self::HttpError) because it means
     /// something a refused connection does not: the server may have received
     /// the request and applied it. After a timed-out write the outcome is
-    /// unknown, so repeat it only if the statement is safe to run twice
-    /// (`MERGE` on a key, a write under a unique constraint, `SET` to a fixed
-    /// value). A refused connection never reached the server and is safe to
-    /// retry.
+    /// unknown, so repeat it only under the same idempotency key
+    /// (`RemoteClient::query_with_idempotency_key`, #2176) or if the statement
+    /// is safe to run twice (`MERGE` on a key, a write under a unique
+    /// constraint, `SET` to a fixed value). A refused connection never reached
+    /// the server and is safe to retry.
     #[error("Timeout: {0}")]
     Timeout(String),
 
@@ -52,6 +53,24 @@ pub enum SamyamaError {
     /// Persistence error
     #[error("Persistence error: {0}")]
     PersistenceError(String),
+}
+
+/// Why [`EmbeddedClient::rollback_to`](crate::EmbeddedClient::rollback_to)
+/// failed (#2093).
+///
+/// A type of its own rather than a variant of [`SamyamaError`]: that enum is
+/// exhaustive, so a new variant would break every caller that matches on it.
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum RollbackError {
+    /// Refused, changing nothing, because another writer committed changes
+    /// since the checkpoint; carries the entities and the diff.
+    #[error("{0}")]
+    Conflict(Box<samyama::graph::RollbackConflict>),
+
+    /// Any other failure, such as an unknown checkpoint.
+    #[error(transparent)]
+    Other(#[from] SamyamaError),
 }
 
 impl From<reqwest::Error> for SamyamaError {

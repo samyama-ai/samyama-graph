@@ -154,12 +154,66 @@ pub fn stamp(base: &Path, found: Found) -> Result<(), FormatError> {
         "format = {FORMAT_VERSION}\nwritten_by = {}\n",
         env!("CARGO_PKG_VERSION")
     );
-    std::fs::write(&tmp, text).map_err(|e| io(&tmp, e))?;
-    std::fs::rename(&tmp, &file).map_err(|e| io(&file, e))
+    // Synced before the rename and the directory after it: without both, a
+    // power cut can keep the rename and lose the contents, leaving an empty
+    // file that `check` then refuses, and the server does not start (#2566).
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        synced(&f, "sync file")
+    })();
+    written.map_err(|e| io(&tmp, e))?;
+    std::fs::rename(&tmp, &file).map_err(|e| io(&file, e))?;
+    step("rename");
+    // Unix only, as in `snapshot::persist`: Windows cannot open a directory
+    // as a file (#1696), and NTFS journals the rename itself.
+    #[cfg(unix)]
+    {
+        std::fs::File::open(base)
+            .and_then(|d| synced(&d, "sync dir"))
+            .map_err(|e| io(base, e))?;
+    }
+    Ok(())
+}
+
+// What `stamp` did, in order, for the test that keeps both syncs in place: a
+// lost page cache cannot be simulated in-process (the nightly LazyFS run does
+// that), but dropping either sync can be caught here. Nothing outside tests.
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `sync_all`, recorded once it has returned, so the record cannot outlive the sync.
+fn synced(f: &std::fs::File, what: &'static str) -> std::io::Result<()> {
+    f.sync_all()?;
+    step(what);
+    Ok(())
+}
+
+fn step(_what: &'static str) {
+    #[cfg(test)]
+    STEPS.with(|s| s.borrow_mut().push(_what));
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stamp_syncs_the_file_before_the_rename_and_the_directory_after_it() {
+        // #2566: without the first sync a power cut keeps the rename and loses
+        // the contents; without the second it can lose the rename.
+        let dir = tempfile::tempdir().unwrap();
+        super::STEPS.with(|s| s.borrow_mut().clear());
+        super::stamp(dir.path(), super::Found::Fresh).unwrap();
+        let steps = super::STEPS.with(|s| s.borrow().clone());
+        let expected: &[&str] = if cfg!(unix) {
+            &["sync file", "rename", "sync dir"]
+        } else {
+            &["sync file", "rename"]
+        };
+        assert_eq!(steps, expected);
+    }
+
     use super::*;
 
     #[test]
