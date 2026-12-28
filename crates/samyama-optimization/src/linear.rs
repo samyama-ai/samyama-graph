@@ -27,7 +27,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
 
 /// Most variables a model may have. A model is built from a request, so a
 /// limit keeps one call from exhausting memory; it is far above what a call
@@ -291,11 +293,19 @@ pub struct SolveOptions {
     pub time_limit: Option<Duration>,
 }
 
+/// HiGHS is not in a browser build, so a valid model is refused there.
+#[cfg(target_family = "wasm")]
+pub fn solve(model: &LinearModel, _options: SolveOptions) -> Result<LinearSolution, LinearModelError> {
+    model.validate()?;
+    refuse("linear and integer programs are not in the browser build: their solver, HiGHS, is C++")
+}
+
 /// Solve `model` with HiGHS.
 ///
 /// The model is validated first and a bad one is refused with the reason.
 /// HiGHS runs single-threaded and silent: a query does not take every core
 /// or write to the server's stdout.
+#[cfg(not(target_family = "wasm"))]
 pub fn solve(
     model: &LinearModel,
     options: SolveOptions,
