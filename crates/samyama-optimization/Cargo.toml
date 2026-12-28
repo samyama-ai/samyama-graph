@@ -18,6 +18,10 @@ ndarray = { version = "0.15", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1"
 rand_distr = "0.4"
+
+# HiGHS is C++, which the browser build (wasm32-unknown-unknown) has no
+# compiler or library for; `linear::solve` says so there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 highs = "2.4"
 
 [dev-dependencies]
