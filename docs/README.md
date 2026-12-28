@@ -39,6 +39,7 @@ eight of eighteen documents (#1450).
 - **[MOVING-DATA.md](./MOVING-DATA.md)** — `samyama convert`: which formats convert to and from `.sgsnap`, the RDF mapping file and presets, loss reports and exit codes.
 - **[MCP.md](./MCP.md)** — `samyama mcp` and `POST /mcp`: the engine's own Model Context Protocol server, its read-only tools and the lazy, progressive and eager tool modes, sessions, how values are bound and answers bounded, and connecting a client.
 - **[CRATES.md](./CRATES.md)** — the eight workspace crates, what each is, the dependency graph between them (no cycles, dev-dependencies included), where SDK-driven examples live, and the measured minimum Rust version.
+- **[MICRO-TIER.md](./MICRO-TIER.md)** — `samyama --serve-snapshot`: a snapshot served read-only from memory, what it refuses, and the measured 512 MB / one-core floor at 100K and 1M edges (HW-04).
 - **[OBSERVABILITY-INGEST.md](./OBSERVABILITY-INGEST.md)** — OpenTelemetry traces, Prometheus/OpenMetrics samples, Kubernetes objects and alerts loaded as one graph, how entities are named across them, and what is counted when something cannot be placed (INT-13).
 
 ### The query language
