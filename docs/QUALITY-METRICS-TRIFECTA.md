@@ -21,6 +21,12 @@ Tracked in #2669 (item 6).
 - A value measured on an older release says which one. Most runtime figures
   are from **v1.18.0** (`fb00fac1`), the last full measurement. v1.19.0,
   v1.20.0 and v1.21.0 have had only the release-gate run, not a full one.
+- Runtime results are recorded first in the benchmarks repository,
+  `samyama-graph-competitor-benchmarks` (Gitea), in `SCORECARD.json`
+  (one entry per spec requirement, each pointing at a run envelope in
+  `harness/runs/`) and `CHANGEPOINTS.md`. The pillar 1 baseline below was
+  checked against `SCORECARD.json` generated 2026-12-28T08:40:58Z; the run
+  envelope is named in each row.
 
 ## Pillar 1: Runtime
 
@@ -51,24 +57,25 @@ Read on 2026-12-28.
 
 | ID | Baseline value | Release / commit | Measured | Source |
 |---|---|---|---|---|
+| R1 | **pass**; 62 of 62 tracked queries within 1.1x and +5 ms, none regressed, confirmed over 2 runs on a host checked idle | `main` @ `c1b82b5`, after v1.21.0 | 2026-12-27, `aws-r6a.4xlarge-spot` | benchmarks repo, PERF-18, run `2026-12-27T22:09:50Z-c1b82b5` |
 | R1 | **pass**, envelope status `partial` (scope PERF-18 only) | v1.21.0, `f8388f6a` | 2026-12-22, `aws-r6a.4xlarge-spot` | `release-gate` @ `10bb7b7e` |
 | R1 | pass, `partial` | v1.20.0, `d9160eff` | 2026-12-14 | `release-gate` @ `b7b88d7b` |
 | R1 | pass, `partial`; 62 tracked queries, none regressed | v1.19.0, `1498eb3c` | 2026-12-07 | `release-gate` @ `08434780`; QUALITY.md |
-| R2 | RW-1 +18.0%, RW-2 +24.3%, RW-3 +23.9% since `68599b0` (sub-4 ms queries, about 0.7 ms shift). **Stale:** series covers 16 runs ending 2026-11-16 | series up to 2026-11-16 | 2026-11-16 | v1.21.0 release notes; #2563 (open) |
+| R2 | 5 current regressions: RW-1 +18.0%, RW-2 +24.3%, RW-3 +23.9% since `68599b0` (sub-4 ms queries, about 0.7 ms shift); BI-14 +3.9%, IC12 +5.0% since `7b3b833`. **Stale:** series covers 16 runs ending 2026-11-16 | series up to 2026-11-16 | 2026-11-16 | benchmarks repo `CHANGEPOINTS.md` (regenerated 2026-11-20); v1.21.0 release notes; #2563 (open) |
 | R3 | `instruction-counts` passed on the v1.21.0 release PR | v1.21.0 | 2026-12-22 | v1.21.0 release notes |
-| R4 | **30.9x** at 16 clients (target 3x) | v1.18.0, `fb00fac1` | 2026-12-04 to 12-06 | QUALITY.md "Known gaps" |
-| R5 | **1.0 core of 32** (target >= 4) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
-| R6 | **200.5 B/edge** on LDBC SNB SF10 (176.6M edges); **224.7 B/edge** in the CI-shaped synthetic test | v1.18.0 (SF10); v1.21.0 (test) | 2026-12-04 to 12-06; 2026-12-21 | QUALITY.md; v1.21.0 release notes (#2542) |
-| R7 | **199,942 edges/s** (target 500,000) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
-| R8 | **210,912 node writes/s** | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
-| R9 | **8.1 s** (target 2 s) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R4 | **30.9x** at 16 clients (target 3x); **135.75x** at 64 clients (64 client threads on 32 cores, so client queueing is not separated from server latency) | v1.18.0, `fb00fac1` | 2026-12-04 | QUALITY.md "Known gaps"; benchmarks repo, PERF-17, run `2026-12-04T09:46:18Z-fb00fac` |
+| R5 | **1.0 core of 32** (target >= 4) | v1.18.0 | 2026-12-04 | QUALITY.md; benchmarks repo, PERF-06, run `2026-12-04T09:48:11Z-fb00fac` |
+| R6 | **200.5 B/edge** on LDBC SNB SF10 (176.6M edges); **224.7 B/edge** in the CI-shaped synthetic test | v1.18.0 (SF10); v1.21.0 (test) | 2026-12-04 to 12-06; 2026-12-21 | QUALITY.md; v1.21.0 release notes (#2542); benchmarks repo, PERF-10, run `2026-12-04T08:39:40Z-fb00fac` |
+| R7 | **199,942 edges/s** (target 500,000) | v1.18.0 | 2026-12-04 | QUALITY.md; benchmarks repo, PERF-14, run `2026-12-04T09:29:41Z-fb00fac` |
+| R8 | **210,912 node writes/s** with fsync off; **71,403** with fsync on (same 8 clients, 30 s) | v1.18.0 | 2026-12-04 | QUALITY.md; benchmarks repo, PERF-16, run `2026-12-04T09:49:59Z-fb00fac` |
+| R9 | **8.1 s** (target 2 s) | v1.18.0 | 2026-12-04 | QUALITY.md; benchmarks repo, HW-06, run `2026-12-04T09:15:49Z-fb00fac` |
 | R10 | SNB Interactive 21/21, SNB BI 20/20 (0 timeouts), FinBench 21/21, Graphalytics 12/12 (XS) | v1.18.0, SF1 | 2026-12-04 to 12-06 | QUALITY.md |
 | R11 | **not measured at a recent release.** The SF1 medians in BENCHMARKS.md are from commits `4f0253e` / `b20ab99`, before v1.18.0; the SF10 column is marked unverified there | — | — | BENCHMARKS.md |
-| R12 | **0 of 1,000** kill points lost an acknowledged write (494,812 writes) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
-| R13 | **none** observed | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R12 | **0 of 1,000** kill points lost an acknowledged write (494,812 writes) | v1.18.0 | 2026-12-04 | QUALITY.md; benchmarks repo, REL-04, run `2026-12-04T09:04:24Z-fb00fac` |
+| R13 | **none** observed; 5 of 5 anomalies have a documented, tested row | v1.18.0 | 2026-12-04 | QUALITY.md; benchmarks repo, REL-01, run `2026-12-04T08:47:30Z-fb00fac` |
 | R14 | identical at 1, 8 and 32 threads | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
-| R15 | **8 / 8** | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
-| R16 | **3,845 / 3,847** evaluated (99.95 %), coverage 98.7 % of 3,897 | v1.18.0; coverage from 2026-09-15 | 2026-12-04 to 12-06 | QUALITY.md |
+| R15 | **8 / 8**, loaded on one machine; no CI job loads an older release's snapshot yet | v1.18.0 | 2026-12-06 | QUALITY.md; benchmarks repo, KG-11, run `2026-12-06T06:41:12Z-fb00fac` |
+| R16 | **3,845 / 3,847** evaluated (99.95 %), coverage 98.7 % of 3,897; 0 wrong results | v1.18.0; coverage from 2026-09-15 | 2026-12-04 | QUALITY.md; benchmarks repo, LANG-01, run `2026-12-04T10:07:00Z-fb00fac` |
 
 Not measured yet for pillar 1:
 
@@ -76,12 +83,12 @@ Not measured yet for pillar 1:
   has been run since v1.18.0. The v1.21.0 run (#2669 item 5) will replace the
   v1.18.0 rows when it lands; until then the v1.18.0 values stay labelled as
   v1.18.0.
-- **R4 at 64 clients** (the PERF-17 definition). The v1.18.0 figure is at 16
-  clients. `CH-PERF-CONC` has not published a result (BENCHMARKS.md,
-  "Concurrent performance").
+- **R4 at 64 clients on a separate load host.** The 135.75x figure ran the 64
+  clients on the server's own 32 cores, so it is an upper bound, not the
+  PERF-17 measurement.
 - **R2 after 2026-11-16.** The changepoint series has not been updated since.
 - **The R1 per-query count** for v1.20.0 and v1.21.0: the verdict files do not
-  record one.
+  record one. The 2026-12-27 run after v1.21.0 does (62 of 62).
 
 ## Pillar 2: Build-time / CI-CD + SAST
 
