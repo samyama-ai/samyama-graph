@@ -244,6 +244,32 @@ impl QueryPlanner {
             return Ok(Box::new(crate::query::executor::shacl_call::ShaclValidateOperator::new(shapes, base, &yields)?));
         }
 
+        if call_clause.procedure_name.eq_ignore_ascii_case("sgi.rollup4d")
+            || call_clause
+                .procedure_name
+                .eq_ignore_ascii_case("db.index.structure.rollup4d")
+        {
+            return Ok(Box::new(
+                crate::query::executor::structure_ops::SgiRollup4dCallOperator::from_call(
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
+        if call_clause.procedure_name.eq_ignore_ascii_case("sgi.encounters")
+            || call_clause
+                .procedure_name
+                .eq_ignore_ascii_case("db.index.structure.encounters")
+        {
+            return Ok(Box::new(
+                crate::query::executor::structure_ops::SgiEncountersCallOperator::from_call(
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
         if call_clause.procedure_name.eq_ignore_ascii_case("db.index.point.nearest") {
             // (label, property, point, k) YIELD node, distance (#1618).
             let args = &call_clause.arguments;
@@ -292,6 +318,18 @@ impl QueryPlanner {
             )));
         }
 
+        // Graph-native cascading disruption & queue-spillback simulator (ALGO-14 / ALGO-15, #2648).
+        if crate::query::executor::cascade_call::SimulateCascadeOperator::is_procedure(
+            &call_clause.procedure_name,
+        ) {
+            return Ok(Box::new(
+                crate::query::executor::cascade_call::SimulateCascadeOperator::from_call(
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
+
         // Declarative feature definitions and their values (ML-07, #1742).
         if let Some(procedure) = crate::query::executor::feature_ops::FeatureProcedure::from_name(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -328,6 +366,20 @@ impl QueryPlanner {
                 .map(|item| (item.name.clone(), item.alias.clone()))
                 .collect();
             return Ok(Box::new(crate::query::executor::memory_ops::MemoryOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
+        // The teleprompter's outcomes and tool statistics (#2131).
+        if let Some(procedure) = crate::query::executor::optimizer_ops::OptimizerProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(crate::query::executor::optimizer_ops::OptimizerOperator::new(
                 procedure,
                 call_clause.arguments.clone(),
                 &yields,
@@ -481,6 +533,17 @@ impl QueryPlanner {
                 return Ok(Box::new(crate::query::executor::rag_ops::RagRetrieveOperator::withheld(search, hops, &yields)?));
             }
             return Ok(Box::new(crate::query::executor::rag_ops::RagRetrieveOperator::new(search, hops, &yields)?));
+        }
+
+        // Zero-Leakage Continuous-Time Dynamic Graph (CTDG) sampler & split auditor (#2656).
+        if let Some(ctdg_proc) =
+            crate::query::executor::ctdg_call::CtdgProcedure::from_name(&call_clause.procedure_name)
+        {
+            return crate::query::executor::ctdg_call::plan_ctdg_call(
+                ctdg_proc,
+                &call_clause.arguments,
+                &call_clause.yield_items,
+            );
         }
 
         if call_clause.procedure_name == "db.index.vector.queryNodes" {

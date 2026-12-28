@@ -178,6 +178,9 @@ tokio-rustls = "0.26"
 # negotiated classical X25519. The feature only reorders groups that are
 # already compiled in: no new crate. `tests/tls_pqc.rs` fails if it is lost.
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+# Direct link to aws-lc-rs (already compiled in Cargo.lock via rustls above)
+# for SGSNAPENC v2 AES-256-GCM and hybrid X25519 + ML-KEM-768 KEK wrapping (#2458).
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 hyper-util = { version = "0.1", features = ["server", "tokio", "http1", "http2"] }
 hyper = "1"
 tower = { version = "0.5", features = ["util"] }  # Middleware
@@ -253,7 +256,12 @@ cuda = ["gpu", "samyama-gpu/cuda"]
 # Named fault-injection points at WAL append and sync, the RocksDB batch write,
 # and `.sgsnap` export and import (#2208). For the fault suites only; see
 # docs/FAULT-INJECTION.md. Never in a release build.
-failpoints = ["dep:fail", "fail/failpoints"]
+failpoints = [
+    "dep:fail",
+    "fail/failpoints",
+    "samyama-graph-algorithms/failpoints",
+    "samyama-gpu?/failpoints",
+]
 
 [dependencies.mimalloc]
 version = "0.1"
@@ -368,6 +376,10 @@ name = "label_index_benchmark"
 harness = false
 
 [[bench]]
+name = "simd_column_kernels"
+harness = false
+
+[[bench]]
 name = "graph_benchmarks"
 harness = false
 
@@ -428,6 +440,10 @@ harness = false
 
 [[bench]]
 name = "smriti_memory_benchmark"
+harness = false
+
+[[bench]]
+name = "restore_phases"
 harness = false
 
 [[bench]]
