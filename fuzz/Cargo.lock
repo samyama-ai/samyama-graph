@@ -2850,6 +2850,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "bincode",
  "bytes",
