@@ -2197,6 +2197,20 @@ jobs:
           # build) is not a verdict on the API, and the label must not be able
           # to wave it through.
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then
+            # Not a verdict -- but before failing, find out which side failed to
+            # build. A base commit that does not compile must not be able to
+            # take this gate down for every pull request opened against it,
+            # including the one that repairs it (#2762). The script re-runs the
+            # comparison against the nearest ancestor that builds, or says
+            # plainly that no verdict was available; it keeps the hard failure
+            # when this branch is the broken side.
+            set +e
+            scripts/ci_semver_baseline.sh "$BASE" \
+              samyama-sdk samyama-graph-algorithms samyama-optimization samyama-gpu
+            status=$?
+            set -e
+          fi
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then
             echo "::error::cargo-semver-checks exited $status without comparing the APIs"
             echo "verdict=error" >> "$GITHUB_OUTPUT"
             exit "$status"
