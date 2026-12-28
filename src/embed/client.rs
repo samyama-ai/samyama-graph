@@ -4,7 +4,10 @@ use crate::persistence::tenant::{AutoEmbedConfig, LLMProvider};
 use crate::embed::{EmbedError, EmbedResult};
 use serde::{Deserialize, Serialize};
 use crate::outbound::Client;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::breaker::{self, Breaker, Permit, Unavailable};
 
 /// Client for interacting with LLM APIs to generate embeddings
 pub struct EmbeddingClient {
@@ -14,6 +17,9 @@ pub struct EmbeddingClient {
     api_key: Option<String>,
     api_base_url: String,
     dimensions: Option<usize>,
+    breaker: Arc<Breaker>,
+    /// Nobody waits for the answer, so calls are not refused (see [`crate::breaker`]).
+    background: bool,
 }
 
 impl EmbeddingClient {
@@ -21,6 +27,7 @@ impl EmbeddingClient {
     pub fn new(config: &AutoEmbedConfig) -> EmbedResult<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
+            .connect_timeout(breaker::CONNECT_TIMEOUT)
             .build()
             .map_err(|e| EmbedError::ConfigError(e.to_string()))?;
 
@@ -44,8 +51,11 @@ impl EmbeddingClient {
         // OpenAI ignores the field for models that don't support it (e.g. ada-002).
         let dimensions = if config.vector_dimension > 0 { Some(config.vector_dimension) } else { None };
 
+        let breaker = breaker::for_backend(&format!("embedding ({:?})", config.provider), &api_base_url);
         Ok(Self {
             client,
+            breaker,
+            background: false,
             provider: config.provider.clone(),
             model: config.embedding_model.clone(),
             api_key: config.api_key.clone(),
@@ -54,12 +64,31 @@ impl EmbeddingClient {
         })
     }
 
+    /// For work nobody waits on: calls go out even while the provider is
+    /// known to be failing.
+    pub fn for_background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+
+    /// Why calls are being refused without being sent, if they are.
+    pub fn unavailable(&self) -> Option<Unavailable> {
+        self.breaker.unavailable()
+    }
+
+    fn admit(&self) -> EmbedResult<Permit> {
+        if self.background {
+            return Ok(self.breaker.admit_background());
+        }
+        self.breaker.admit().map_err(|u| EmbedError::NetworkError(u.to_string()))
+    }
+
     /// Generate embeddings for a batch of texts
     pub async fn generate_embeddings(&self, texts: &[String]) -> EmbedResult<Vec<Vec<f32>>> {
         match self.provider {
-            LLMProvider::OpenAI => self.openai_embeddings(texts).await,
-            LLMProvider::Ollama => self.ollama_embeddings(texts).await,
-            LLMProvider::Gemini => self.gemini_embeddings(texts).await,
+            LLMProvider::OpenAI => self.openai_embeddings(texts, &self.admit()?).await,
+            LLMProvider::Ollama => self.ollama_embeddings(texts, &self.admit()?).await,
+            LLMProvider::Gemini => self.gemini_embeddings(texts, &self.admit()?).await,
             LLMProvider::Mock => {
                 // Return deterministic dummy embeddings based on text length and first chars
                 Ok(texts.iter().map(|t| {
@@ -79,7 +108,7 @@ impl EmbeddingClient {
         }
     }
 
-    async fn openai_embeddings(&self, texts: &[String]) -> EmbedResult<Vec<Vec<f32>>> {
+    async fn openai_embeddings(&self, texts: &[String], permit: &Permit) -> EmbedResult<Vec<Vec<f32>>> {
         #[derive(Serialize)]
         struct OpenAIRequest<'a> {
             input: &'a [String],
@@ -101,27 +130,25 @@ impl EmbeddingClient {
         let api_key = self.api_key.as_ref().ok_or_else(|| EmbedError::ConfigError("OpenAI requires API key".to_string()))?;
         
         let url = format!("{}/embeddings", self.api_base_url);
-        let resp = self.client.post(&url)
+        let request = self.client.post(&url)
             .header("Authorization", format!("Bearer {}", api_key))
             .json(&OpenAIRequest {
                 input: texts,
                 model: &self.model,
                 dimensions: self.dimensions,
-            })
-            .send()
-            .await
-            .map_err(|e| EmbedError::NetworkError(e.to_string()))?;
+            });
+        let resp = permit.send(request).await.map_err(EmbedError::NetworkError)?;
 
-        if !resp.status().is_success() {
-            let error_text = resp.text().await.unwrap_or_default();
+        if !resp.status.is_success() {
+            let error_text = resp.text();
             return Err(EmbedError::ApiError(format!("OpenAI returned error: {}", error_text)));
         }
 
-        let result: OpenAIResponse = resp.json().await.map_err(|e| EmbedError::SerializationError(e.to_string()))?;
+        let result: OpenAIResponse = resp.json().map_err(|e| EmbedError::SerializationError(e.to_string()))?;
         Ok(result.data.into_iter().map(|d| d.embedding).collect())
     }
 
-    async fn ollama_embeddings(&self, texts: &[String]) -> EmbedResult<Vec<Vec<f32>>> {
+    async fn ollama_embeddings(&self, texts: &[String], permit: &Permit) -> EmbedResult<Vec<Vec<f32>>> {
         #[derive(Serialize)]
         struct OllamaRequest<'a> {
             model: &'a str,
@@ -136,28 +163,26 @@ impl EmbeddingClient {
         let mut results = Vec::new();
         for text in texts {
             let url = format!("{}/api/embeddings", self.api_base_url);
-            let resp = self.client.post(&url)
+            let request = self.client.post(&url)
                 .json(&OllamaRequest {
                     model: &self.model,
                     prompt: text,
-                })
-                .send()
-                .await
-                .map_err(|e| EmbedError::NetworkError(e.to_string()))?;
+                });
+            let resp = permit.send(request).await.map_err(EmbedError::NetworkError)?;
 
-            if !resp.status().is_success() {
-                let error_text = resp.text().await.unwrap_or_default();
+            if !resp.status.is_success() {
+                let error_text = resp.text();
                 return Err(EmbedError::ApiError(format!("Ollama returned error: {}", error_text)));
             }
 
-            let result: OllamaResponse = resp.json().await.map_err(|e| EmbedError::SerializationError(e.to_string()))?;
+            let result: OllamaResponse = resp.json().map_err(|e| EmbedError::SerializationError(e.to_string()))?;
             results.push(result.embedding);
         }
         
         Ok(results)
     }
 
-    async fn gemini_embeddings(&self, texts: &[String]) -> EmbedResult<Vec<Vec<f32>>> {
+    async fn gemini_embeddings(&self, texts: &[String], permit: &Permit) -> EmbedResult<Vec<Vec<f32>>> {
         #[derive(Serialize)]
         struct GeminiBatchRequest<'a> {
             requests: Vec<GeminiRequest<'a>>,
@@ -200,18 +225,16 @@ impl EmbeddingClient {
             },
         }).collect();
 
-        let resp = self.client.post(&url)
-            .json(&GeminiBatchRequest { requests })
-            .send()
-            .await
-            .map_err(|e| EmbedError::NetworkError(e.to_string()))?;
+        let request = self.client.post(&url)
+            .json(&GeminiBatchRequest { requests });
+        let resp = permit.send(request).await.map_err(EmbedError::NetworkError)?;
 
-        if !resp.status().is_success() {
-            let error_text = resp.text().await.unwrap_or_default();
+        if !resp.status.is_success() {
+            let error_text = resp.text();
             return Err(EmbedError::ApiError(format!("Gemini returned error: {}", error_text)));
         }
 
-        let result: GeminiBatchResponse = resp.json().await.map_err(|e| EmbedError::SerializationError(e.to_string()))?;
+        let result: GeminiBatchResponse = resp.json().map_err(|e| EmbedError::SerializationError(e.to_string()))?;
         Ok(result.embeddings.into_iter().map(|e| e.values).collect())
     }
 }
