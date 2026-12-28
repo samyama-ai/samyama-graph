@@ -33,6 +33,9 @@ default = []
 gpu = ["dep:samyama-gpu"]
 # NVIDIA CUDA fast path + unified-memory (implies gpu). Requires a CUDA toolkit.
 cuda = ["gpu", "samyama-gpu/cuda"]
+# A lost or busy GPU on demand at every kernel's read-back (HW-10, #2260); see
+# `samyama_gpu::fault`. Does nothing without `gpu`. Never in a release build.
+failpoints = ["samyama-gpu?/failpoints"]
 # Wire the previously-dead optional `serde` dep to an explicit feature.
 serde = ["dep:serde"]
 
@@ -45,3 +48,13 @@ required-features = ["gpu"]
 [[example]]
 name = "e3a_um_vs_copy"
 required-features = ["gpu"]
+
+[dev-dependencies]
+# Arms `samyama_gpu::fault::READBACK` in tests/gpu_device_loss.rs.
+fail = "0.5"
+
+# A GPU lost or busy mid-kernel fails no query (HW-10, #2260). Its own binary:
+# it changes the process-wide dispatch threshold and failpoint registry.
+[[test]]
+name = "gpu_device_loss"
+required-features = ["gpu", "failpoints"]

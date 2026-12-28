@@ -1457,6 +1457,91 @@ impl Query {
         None
     }
 
+    /// Name the first write clause or mutating operation in this statement, if
+    /// [`Self::is_write`] is true (#2362).
+    pub fn first_write_operation(&self) -> Option<&'static str> {
+        if let Some(c) = self.write_clause() {
+            return Some(c);
+        }
+        if self.merge_clause.is_some() {
+            return Some("MERGE");
+        }
+        if self.foreach_clause.is_some() {
+            return Some("FOREACH");
+        }
+        if self.create_index_clause.is_some() {
+            return Some("CREATE INDEX");
+        }
+        if self.drop_index_clause.is_some() {
+            return Some("DROP INDEX");
+        }
+        if self.create_vector_index_clause.is_some() {
+            return Some("CREATE VECTOR INDEX");
+        }
+        if self.create_fulltext_index_clause.is_some() {
+            return Some("CREATE FULLTEXT INDEX");
+        }
+        if self.drop_fulltext_index_clause.is_some() {
+            return Some("DROP FULLTEXT INDEX");
+        }
+        if self.point_index_ddl.is_some() {
+            return Some("POINT INDEX");
+        }
+        if self.create_constraint_clause.is_some() {
+            return Some("CREATE CONSTRAINT");
+        }
+        if self.create_hierarchy_index_clause.is_some() {
+            return Some("CREATE HIERARCHY INDEX");
+        }
+        if self.drop_hierarchy_index.is_some() {
+            return Some("DROP HIERARCHY INDEX");
+        }
+        if self.rebuild_hierarchy_index.is_some() {
+            return Some("REBUILD HIERARCHY INDEX");
+        }
+        if self.create_structure_index_clause.is_some() {
+            return Some("CREATE STRUCTURE INDEX");
+        }
+        if self.drop_structure_index.is_some() {
+            return Some("DROP STRUCTURE INDEX");
+        }
+        if self.rebuild_structure_index.is_some() {
+            return Some("REBUILD STRUCTURE INDEX");
+        }
+        if self
+            .graph_projection_ddl
+            .as_ref()
+            .is_some_and(GraphProjectionDdl::is_write)
+        {
+            return Some("GRAPH PROJECTION");
+        }
+        if self.calls_a_mutating_procedure() {
+            return Some("CALL");
+        }
+        if let Some(op) = self
+            .union_queries
+            .iter()
+            .find_map(|(q, _)| q.first_write_operation())
+        {
+            return Some(op);
+        }
+        if let Some(op) = self
+            .correlated_call
+            .as_ref()
+            .and_then(|c| c.body.first_write_operation())
+        {
+            return Some(op);
+        }
+        if let Some(op) = self
+            .call_subquery
+            .as_deref()
+            .and_then(Query::first_write_operation)
+        {
+            return Some(op);
+        }
+        self.is_write().then_some("WRITE")
+    }
+
     pub fn is_write(&self) -> bool {
         if self.clauses.iter().any(Clause::is_write) {
             return true;
@@ -1535,6 +1620,7 @@ impl Query {
             || self.calls_a_writing_retention_procedure()
             || self.calls_a_writing_memory_procedure()
             || self.calls_lakehouse_project()
+            || self.calls_a_writing_optimizer_procedure()
     }
 
     /// `db.retention.set` / `db.retention.drop` (#2217), which change what
@@ -1553,6 +1639,15 @@ impl Query {
     /// `db.lakehouse.project` (#2101), which creates nodes and relationships.
     fn calls_lakehouse_project(&self) -> bool {
         use crate::query::executor::lakehouse_ops::call_writes;
+        self.call_clause
+            .as_ref()
+            .is_some_and(|c| call_writes(&c.procedure_name))
+    }
+
+    /// `agent.optimizer.record_outcome` (#2131), which writes a verified
+    /// reward onto a run's telemetry.
+    fn calls_a_writing_optimizer_procedure(&self) -> bool {
+        use crate::query::executor::optimizer_ops::call_writes;
         self.call_clause
             .as_ref()
             .is_some_and(|c| call_writes(&c.procedure_name))
