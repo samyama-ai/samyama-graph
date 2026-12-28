@@ -19,6 +19,10 @@ name: CI
 
 on:
   pull_request:
+    # Include `edited` so changing a PR's base branch dropdown (e.g. retargeting
+    # between `main` and `dev`) triggers `base-branch` and recomputes `ci-ok`
+    # against the new base (#2659).
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   # The merge queue builds the prospective merge of a pull request with dev
@@ -94,11 +98,26 @@ jobs:
       # A fourth: does this run need the macOS ARM64 and Windows legs? HW-16
       # asks for every release to be tested on four platforms (#1696). Releases
       # are cut from main, so every pull request into main and every push to it
-      # runs them, and the `ci-ok` that main requires waits for them. A pull
-      # request into dev does not: a Windows leg roughly doubles the wall clock,
-      # and dev reaches main only through a pull request that runs it anyway.
+      # runs them, and the `ci-ok` that main requires waits for them.
+      #
+      # A pull request into dev runs them only when it touches a surface where
+      # the platforms can actually differ (`PLATFORM_PATHS` below) -- file I/O,
+      # persistence, the storage layer, the build. A Windows leg roughly
+      # doubles the wall clock, so running it on every dev pull request would
+      # cost that on all of them to learn something about a quarter of them.
       # Editing this file runs them too, so a change to the job is tested by
       # the pull request that makes it.
+      #
+      # The merge queue does NOT run them, and that is deliberate (#2698). The
+      # queue inherited them from the "not a pull request" branch below, which
+      # exists for pushes to main; it meant the queue was the first and only
+      # place macOS ran for a dev pull request. GitHub-hosted macOS arm64
+      # capacity is short enough that the job is often never assigned a runner
+      # at all -- 14 of 20 merge-group runs over three days ended with
+      # `platforms (macos-15)` abandoned having run no steps, each one throwing
+      # a passing pull request out of the queue for a reason that had nothing
+      # to do with it. Measuring the platforms on the pull request, where a
+      # failure reaches whoever can fix it, is both earlier and cheaper.
       platforms: ${{ steps.filter.outputs.platforms }}
       # Two more, for the workflows folded in here. Both were separate
       # PR-triggered workflows, so a pull request started three workflows where
@@ -116,7 +135,7 @@ jobs:
       # #2454).
       sonar: ${{ steps.sonar.outputs.enabled }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -150,9 +169,20 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "conformance=true" >> "$GITHUB_OUTPUT"
             echo "docs=true" >> "$GITHUB_OUTPUT"
-            echo "platforms=true" >> "$GITHUB_OUTPUT"
             echo "catalogs=true" >> "$GITHUB_OUTPUT"
             echo "sortcost=true" >> "$GITHUB_OUTPUT"
+            # The one exception to "the full suite": the merge queue does not
+            # run the platform legs. The pull request already ran them if it
+            # touched anything they can tell apart, and an unassignable macOS
+            # runner must not be able to evict a pull request that passed
+            # (#2698). A push to main still runs them -- that is the release
+            # path, and HW-16 asks for it.
+            if [ "$EVENT" = "merge_group" ]; then
+              echo "the merge queue does not run the macOS and Windows legs"
+              echo "platforms=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "platforms=true" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
 
@@ -237,13 +267,46 @@ jobs:
           fi
           echo "docs=$DOCS" >> "$GITHUB_OUTPUT"
 
-          # macOS ARM64 and Windows: on the way to a release, or when this file
-          # changes. Skipped with the rest when no code is touched.
+          # macOS ARM64 and Windows: on the way to a release, when this file
+          # changes, or when the diff touches a surface the platforms can tell
+          # apart. Skipped with the rest when no code is touched.
+          #
+          # What belongs here is what actually differs between the three
+          # operating systems: how files are opened, flushed and renamed, how
+          # a mapping behaves, path handling, and what the build links. A
+          # Cypher planner change cannot fail on macOS alone; a change to
+          # `sync_all` can, and did -- `File::open().sync_all()` is error 5 on
+          # Windows, which reached dev untested because the legs ran nowhere a
+          # dev pull request could see them (#2698).
+          #
+          # Deliberately broader than it needs to be. A path that is here and
+          # did not need to be costs a slow run; a path that is missing costs a
+          # regression found at the release boundary, which is the failure this
+          # is meant to stop.
+          # Derived from where the platform-sensitive calls actually are:
+          # `grep -rl 'sync_all\|sync_data\|Mmap' src crates`, plus the
+          # storage engine and the manifests, because a dependency bump can
+          # break one platform's build on its own.
+          PLATFORM_PATHS='(^src/persistence/|^src/snapshot/|^src/graph/storage/|^src/vector/|^src/export/|^src/convert/|^src/failpoints\.rs$|^src/sandbox\.rs$|^src/query/csv_source\.rs$|^src/auth/grant\.rs$|^src/agent/memory_dir\.rs$|^src/agent/lifetime\.rs$|^src/main\.rs$|^Cargo\.toml$|^Cargo\.lock$|^crates/samyama-cli/src/export\.rs$)'
+
           PLATFORMS=false
           if [ "$CODE" = "true" ] && [ "${BASE_REF:-}" = "main" ]; then
             echo "a pull request into main: the macOS and Windows legs run"
             PLATFORMS=true
-          else
+          elif [ "$CODE" = "true" ]; then
+            # One path per `grep`, as the conformance filter above does, and
+            # for the same reason the loop below spells out: a single `grep -q`
+            # over the whole list fails open once the list outgrows the pipe
+            # buffer.
+            for f in $CHANGED; do
+              if printf '%s' "$f" | grep -qE "$PLATFORM_PATHS"; then
+                echo "touches a platform-sensitive surface: $f"
+                PLATFORMS=true
+                break
+              fi
+            done
+          fi
+          if [ "$PLATFORMS" = "false" ]; then
             # Deliberately a loop and a string comparison, not
             # `printf '%s\n' $CHANGED | grep -qx`. `grep -q` exits on its first
             # match, and under `pipefail` the printf it orphans exits 141, which
@@ -262,7 +325,7 @@ jobs:
             done
           fi
           if [ "$PLATFORMS" = "false" ]; then
-            echo "not a pull request into main; the macOS and Windows legs will be skipped"
+            echo "no platform-sensitive surface touched; the macOS and Windows legs will be skipped"
           fi
           echo "platforms=$PLATFORMS" >> "$GITHUB_OUTPUT"
           # The KG catalogs, folded in from `kg-catalogs.yml`. These are the
@@ -334,12 +397,12 @@ jobs:
     # release build, hence the headroom.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -379,7 +442,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
@@ -412,7 +475,7 @@ jobs:
       # step is found on a pull request instead of during a release, which is the
       # failure mode of anything that only runs on a tag.
       - name: SBOM generates
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
@@ -445,7 +508,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -518,7 +581,7 @@ jobs:
         # `gates`.
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         # libclang is required by zstd-sys and is the single most common
@@ -527,7 +590,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -555,7 +618,7 @@ jobs:
 
       # cargo-nextest, pinned: a runner upgrade changes how tests are scheduled
       # and reported, so it should arrive in a diff, not overnight (#2205).
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.151
 
@@ -582,7 +645,7 @@ jobs:
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-${{ matrix.os }}
           path: target/nextest/ci/junit.xml
@@ -630,14 +693,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -696,7 +759,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         # libclang is required by zstd-sys and is the single most common
@@ -705,7 +768,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -861,10 +924,19 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
           python3 scripts/test_release_gate_predicate.py
+          # install.sh installs only a checked download that runs (#2200)
+          python3 scripts/test_install_sh.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
         run: python3 -m unittest discover -s scripts -p test_falkordb_corpus_run.py
+
+      - name: A KG README's schema diagram is the engine's, and --check catches a stale one
+        if: matrix.os == 'ubuntu-24.04'
+        # KG repositories run kg_schema_diagram.py --check against their own
+        # README (KG-02, #1754). A check that wrongly passed would let a
+        # hand-edited diagram stand as a measured one, in every KG at once.
+        run: python3 scripts/test_kg_schema_diagram.py
 
       - name: The triage-SLA measurement counts neither weekends nor labels
         if: matrix.os == 'ubuntu-24.04'
@@ -872,6 +944,13 @@ jobs:
         # an issue got a reply is not a property of a PR. Its rules are, and a
         # change that breaks them should fail here, not on some later weekday.
         run: python3 scripts/test_triage_sla.py
+
+      - name: The adoption report never prints an unknown number as one
+        if: matrix.os == 'ubuntu-24.04'
+        # The monthly report itself lives in adoption-report.yml (DX-14,
+        # #1788). Its rules are a property of the code: a change that breaks
+        # them should fail here, not on the 1st of next month. Offline.
+        run: python3 scripts/test_adoption_report.py
 
       - name: LINT-RATCHET — the clippy warning count may not rise
         id: lint_ratchet
@@ -940,6 +1019,24 @@ jobs:
           cargo build --release --bin samyama
           python3 scripts/usdt_abi_check.py --bin target/release/samyama
 
+      - name: CH-HW-SIZE — the release server binary has not grown more than 10%
+        id: ch_hw_size
+        continue-on-error: true
+        # HW-05 (#1623), spec 05 §5: "CI records binary size per feature-flag
+        # profile and fails on >10% growth without a written justification".
+        # The server profile is the binary the steps above already built, so
+        # weighing it costs nothing; the growth is against
+        # scripts/binary_size_baseline.json for this target triple, re-recorded
+        # with `--record --reason` when a growth is meant. The edge profile needs
+        # a second full build with other features, so it is weighed by
+        # binary-size.yml (weekly and on demand), not on every PR.
+        run: |
+          set -euo pipefail
+          cargo build --release --bin samyama
+          python3 scripts/binary_size.py --binary server=target/release/samyama --json-out "$RUNNER_TEMP/hw-size.json"
+          # The exact bytes, for re-recording a baseline with --record --reason.
+          cat "$RUNNER_TEMP/hw-size.json"
+
       - name: GATES — every gate this architecture runs ran, and every one passed
         # Each gate is `continue-on-error` so that one red does not skip the
         # rest. This step is what makes the job fail, and it is the only place
@@ -974,6 +1071,7 @@ jobs:
           CH_ALGO_PARITY_OUTCOME: ${{ steps.ch_algo_parity.outcome }}
           CH_API_STABILITY_OUTCOME: ${{ steps.ch_api_stability.outcome }}
           CH_USDT_ABI_OUTCOME: ${{ steps.ch_usdt_abi.outcome }}
+          CH_HW_SIZE_OUTCOME: ${{ steps.ch_hw_size.outcome }}
           IS_X86: ${{ matrix.os == 'ubuntu-24.04' }}
         run: |
           failed=""
@@ -990,7 +1088,8 @@ jobs:
           # Gates whose verdict can differ by architecture. Both legs run these:
           # CH-DETERM-THREADS reads atomics ordering, CH-ALGO-PARITY reads FMA
           # contraction, CH-API-STABILITY and CH-IMPORT compare recorded bytes
-          # and numbers, and CH-META-PATH and CH-TCK are the engine answering.
+          # and numbers, CH-META-PATH and CH-TCK are the engine answering, and
+          # CH-HW-SIZE weighs a binary whose size is per architecture.
           check ch_meta_path "CH-META-PATH"
           check ch_import "CH-IMPORT"
           check ch_tck "CH-TCK"
@@ -998,6 +1097,7 @@ jobs:
           check ch_algo_parity "CH-ALGO-PARITY"
           check ch_api_stability "CH-API-STABILITY"
           check ch_usdt_abi "CH-USDT-ABI"
+          check ch_hw_size "CH-HW-SIZE"
           # Architecture-independent, so x86 only -- and asserted to be absent
           # on ARM rather than merely left out.
           if [ "$IS_X86" = "true" ]; then
@@ -1043,7 +1143,7 @@ jobs:
       - name: Keep the release binary for the conformance job
         if: always() && matrix.os == 'ubuntu-24.04'
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: samyama-release
           path: target/release/samyama
@@ -1064,8 +1164,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1141,9 +1241,9 @@ jobs:
           done
           df -h /
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -1152,7 +1252,7 @@ jobs:
           # Separate from ci-test: nothing compiled for Linux is reusable here.
           shared-key: ci-platforms
 
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.151
 
@@ -1169,7 +1269,7 @@ jobs:
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-${{ matrix.os }}
           path: target/nextest/ci/junit.xml
@@ -1190,8 +1290,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1202,7 +1302,7 @@ jobs:
       - name: Take the release binary from the test job
         id: bt_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -1254,7 +1354,7 @@ jobs:
     # cache on the `cargo check`.
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # ---- TypeScript: 22 tests, none of which ran on a pull request before
       # #1326. `sdk/typescript` is not a cargo crate, so `cargo test --workspace`
@@ -1262,7 +1362,7 @@ jobs:
       # tag. Six of the tests are about request deadlines and retry, which is
       # precisely the behaviour that stays invisible until a server goes quiet in
       # production.
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         continue-on-error: true
         with:
           node-version: "20"
@@ -1291,11 +1391,11 @@ jobs:
       #
       # The MCP tools are generated from a discovered schema, so a defect here is
       # a wrong tool handed to a model rather than a test failure anyone notices.
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         continue-on-error: true
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
         continue-on-error: true
@@ -1410,8 +1510,8 @@ jobs:
             reader: ubuntu-24.04
     runs-on: ${{ matrix.writer }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1422,7 +1522,7 @@ jobs:
           set -euo pipefail
           cargo run --release --example snapshot_portability -- \
             --write snap.sgsnap --json wrote.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sgsnap-from-${{ matrix.writer }}
           path: |
@@ -1445,14 +1545,14 @@ jobs:
             reader: ubuntu-24.04
     runs-on: ${{ matrix.reader }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ci-gates
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sgsnap-from-${{ matrix.writer }}
       - name: Load it and compare what a query sees
@@ -1460,6 +1560,26 @@ jobs:
           set -euo pipefail
           cargo run --release --example snapshot_portability -- \
             --verify snap.sgsnap --against wrote.json
+      # KG-11 / AI-18 (#1621): the step above writes and reads with one build,
+      # which says nothing about versions. This loads the snapshot each earlier
+      # release wrote (v1.10.0 onward, one per tag, in
+      # tests/fixtures/snapshots-by-release/) and compares it with what that
+      # release recorded. `cargo test` runs the same files; this step names
+      # them, so a release whose file stops loading is its own red line.
+      - name: Load the snapshot every earlier release wrote
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fixtures=(tests/fixtures/snapshots-by-release/v*.sgsnap)
+          if [ ${#fixtures[@]} -eq 0 ]; then
+            echo "no earlier-release snapshots found" >&2
+            exit 1
+          fi
+          for snap in "${fixtures[@]}"; do
+            echo "== ${snap}"
+            cargo run --release --example snapshot_portability -- \
+              --verify "$snap" --against "${snap%.sgsnap}.json"
+          done
 
   # What this job asserts, and what it does not.
   #
@@ -1503,7 +1623,7 @@ jobs:
     # only slow part -- and it is now usually downloaded rather than built.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # `git describe` below needs the tags, and needs enough history to reach
           # them. checkout fetches neither by default: `fetch-tags` is false, and a
@@ -1534,11 +1654,11 @@ jobs:
           echo "SAMYAMA_BUILD=$label" >> "$GITHUB_ENV"
           echo "build label for this run: $label"
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
 
       # The binary `test` already built. `continue-on-error` because a missing
@@ -1548,7 +1668,7 @@ jobs:
       - name: Take the release binary from the test job
         id: fetch_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -1578,7 +1698,7 @@ jobs:
 
       - name: Keep the map, whatever the verdict
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conformance-map
           path: |
@@ -1607,10 +1727,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1623,7 +1743,7 @@ jobs:
       - name: Take the release binary from the test job
         id: orchestration_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -1673,8 +1793,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1685,7 +1805,7 @@ jobs:
       - name: Take the release binary from the test job
         id: mac_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -1727,7 +1847,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Select the published SDK window
         id: sdk_window
         env:
@@ -1745,11 +1865,11 @@ jobs:
             fi
           fi
           echo "ceiling=$ceiling" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: {node-version: "20"}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1762,7 +1882,7 @@ jobs:
       - name: Take the release binary from the test job
         id: sdk_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -1823,10 +1943,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1837,7 +1957,7 @@ jobs:
       - name: Take the release binary from the test job
         id: fuzz_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -1862,6 +1982,31 @@ jobs:
           python3 -m pip install --quiet schemathesis==4.33.4
           python3 scripts/api_fuzz.py --bin target/release/samyama
 
+  base-branch:
+    # Reject feature/fix/docs PRs opened against `main` instead of `dev`, and
+    # warn when a PR into `dev` carries `main`-only commits from a stale fork
+    # (#2659).
+    name: PR base branch guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Offline base-branch guard rules
+        run: python3 scripts/test_check_pr_base_branch.py
+      - name: Verify pull request base branch
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check_pr_base_branch.py
+
   triage-sla-contract:
     name: triage SLA role lookup (workflow token)
     runs-on: ubuntu-24.04
@@ -1872,7 +2017,7 @@ jobs:
       contents: read
       issues: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Offline SLA rules
         run: python3 scripts/test_triage_sla.py
       - name: Check actual workflow-token role classification
@@ -1902,8 +2047,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -1941,8 +2086,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1953,7 +2098,7 @@ jobs:
       - name: Take the release binary from the test job
         id: tls_release_binary
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: samyama-release
           path: target/release
@@ -2001,7 +2146,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -2013,7 +2158,7 @@ jobs:
       # Pinned, unlike the other jobs: cargo-semver-checks reads rustdoc's JSON,
       # whose format changes between Rust releases, and each release of the
       # tool supports a known range. 0.51.0 supports 1.99.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.0
 
@@ -2021,7 +2166,7 @@ jobs:
         with:
           shared-key: ci-semver
 
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-semver-checks@0.51.0
 
@@ -2046,10 +2191,12 @@ jobs:
             -p samyama-sdk -p samyama-graph-algorithms -p samyama-optimization -p samyama-gpu
           status=$?
           set -e
-          # 1 is "a semver violation was found". Anything else non-zero (101:
-          # a crate's rustdoc did not build) is not a verdict on the API, and
-          # the label must not be able to wave it through.
-          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+          # 100 is "a semver violation was found" (LINT_FAILURE_EXIT_CODE in
+          # cargo-semver-checks' src/main.rs, at the pinned 0.51.0). Anything
+          # else non-zero (101, ERROR_EXIT_CODE: a crate's rustdoc did not
+          # build) is not a verdict on the API, and the label must not be able
+          # to wave it through.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then
             echo "::error::cargo-semver-checks exited $status without comparing the APIs"
             echo "verdict=error" >> "$GITHUB_OUTPUT"
             exit "$status"
@@ -2083,7 +2230,7 @@ jobs:
       OASDIFF_VERSION: "1.37.0"
       OASDIFF_SHA256: eac87307d31d08c36800c58a409c247f1c5db37fbb72e2544402f22a87cbca3c
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -2157,7 +2304,7 @@ jobs:
     # first run measures it; lower this once there is a number.
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # diff-cover needs the base commit to diff against.
           fetch-depth: 0
@@ -2174,7 +2321,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: llvm-tools-preview
@@ -2185,7 +2332,7 @@ jobs:
           # `test`'s are useless here.
           shared-key: ci-coverage
 
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.151,cargo-llvm-cov@0.9.1
 
@@ -2238,7 +2385,7 @@ jobs:
 
       - name: Keep the coverage reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: |
@@ -2277,7 +2424,7 @@ jobs:
     env:
       MAX_MUTANTS: "30"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -2291,7 +2438,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -2302,7 +2449,7 @@ jobs:
           # anyone should restore.
           save-if: false
 
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest@0.9.151
 
@@ -2367,7 +2514,7 @@ jobs:
 
       - name: Keep mutants.out
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-out
           path: mutants.out/
@@ -2402,7 +2549,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # SonarQube attributes code by blame; a shallow clone has none.
           fetch-depth: 0
@@ -2412,7 +2559,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: clippy
@@ -2423,7 +2570,7 @@ jobs:
           save-if: false
 
       - name: Take the coverage reports
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage
 
@@ -2434,7 +2581,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --message-format=json > clippy-report.json || true
 
       - name: SonarQube scan
-        uses: SonarSource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           # Without this the action targets SonarQube Cloud regardless of the
@@ -2473,7 +2620,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: SEC-GITLEAKS
@@ -2502,6 +2649,7 @@ jobs:
       - changes
       - instruction-counts
       - bpftrace
+      - base-branch
       - triage-sla-contract
       - supply-chain
       - workflow-audit

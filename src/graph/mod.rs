@@ -54,12 +54,14 @@
 
 pub mod catalog;
 pub mod civil;
+pub mod dual_csr;
 pub mod edge;
 pub mod feature;
 pub mod node;
 pub mod node_id_set;
 pub mod projection;
 pub mod retention;
+pub mod dp_catalog;
 pub mod subgraph;
 pub mod property;
 pub mod store;

@@ -95,16 +95,35 @@ curl -X POST http://localhost:8080/api/query \
 ```
 
 **4 — Explore it visually (optional).** Open <https://graph.samyama.cloud/>,
-click **Home**, enter `http://localhost:8080` and **Connect**. Without the
-`SAMYAMA_CORS_ORIGINS` line above the browser refuses the call — deliberately,
-because `/api/query` runs arbitrary Cypher including `DELETE`
-([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)).
+click **Home**, enter `http://localhost:8080` and **Connect**. Chrome asks to
+allow local network access for the site; allow it. The Docker image allows
+graph.samyama.cloud by default, and the `SAMYAMA_CORS_ORIGINS` line above makes
+that explicit. No other site is allowed, because `/api/query` runs arbitrary
+Cypher including `DELETE`
+([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)). To turn it
+off, set `SAMYAMA_CORS_ORIGINS` to an empty value; `--cors-origin` adds to the
+list and does not remove graph.samyama.cloud from it.
 
 **5 — Stop or reset.** `docker compose down` stops it; `docker compose down -v`
 also deletes the graph data in the volume.
 
 The server needs no credential by default. For a bearer token, TLS or
 auto-embedding, see [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md).
+
+### Install the prebuilt server (no sudo)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/scripts/install.sh | sh
+samyama    # RESP on :6379, HTTP on :8080
+```
+
+[`scripts/install.sh`](scripts/install.sh) downloads the release tarball for
+this machine, checks it against the release's `.sha256` before unpacking, checks
+it runs, and puts `samyama` in `~/.local/bin`. Linux x86_64 and arm64; macOS
+x86_64 and Apple Silicon from the first release after #2200. Set
+`SAMYAMA_VERSION=1.21.0` for a particular release, or `SAMYAMA_INSTALL_DIR` for
+another directory. The checksum proves the download is intact; who built it is
+checked with the release's [signed provenance](docs/SUPPLY-CHAIN.md).
 
 ### Build from source
 
