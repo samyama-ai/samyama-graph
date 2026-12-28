@@ -29,6 +29,13 @@ pub enum StorageError {
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+/// Persisted `.sgqueries` bytes and their uploaded SHA-256 (#2679).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredQueryCatalog {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Row writes staged for one commit. Never filled: staging needs a
 /// [`PersistentStorage`].
 #[derive(Default)]
@@ -126,6 +133,10 @@ impl PersistentStorage {
         fn db_stats_text() -> Option<String>;
         fn put_index_catalog(tenant: &str, catalog: &crate::index::catalog::IndexCatalog) -> StorageResult<()>;
         fn get_index_catalog(tenant: &str) -> StorageResult<crate::index::catalog::IndexCatalog>;
+        fn put_query_catalog(tenant: &str, sha256: &str, bytes: &[u8]) -> StorageResult<()>;
+        fn get_query_catalog(tenant: &str) -> StorageResult<Option<StoredQueryCatalog>>;
+        fn delete_query_catalog(tenant: &str) -> StorageResult<()>;
+        fn scan_query_catalogs() -> StorageResult<Vec<(String, StoredQueryCatalog)>>;
         fn scan_nodes(tenant: &str) -> StorageResult<Vec<Node>>;
         fn scan_edges(tenant: &str) -> StorageResult<Vec<Edge>>;
         fn list_persisted_tenants() -> StorageResult<Vec<String>>;
