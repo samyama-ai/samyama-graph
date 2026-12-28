@@ -12,7 +12,9 @@ name: Verify Release
 #
 #   called by tag-release.yml      `release`: tarballs, .deb, .rpm, source SBOM,
 #                                  then what changed in the dependencies since
-#                                  the previous release (scripts/sbom_diff.py)
+#                                  the previous release (scripts/sbom_diff.py),
+#                                  and that each tarball the Release serves
+#                                  runs with no configuration (#1778)
 #   called by publish-docker.yml   `image`: the GHCR image and its SBOM
 #   called by publish-crate.yml    `crates`: every crate crates.io has at this
 #                                  version, also after a failed run, which may
@@ -64,6 +66,9 @@ jobs:
       contents: read      # the Release's assets and the tags
       attestations: read  # the attestations API that gh attestation verify reads
       packages: read      # the GHCR image's manifest
+    outputs:
+      version: ${{ steps.what.outputs.version }}
+      only: ${{ steps.what.outputs.only }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -134,3 +139,68 @@ jobs:
           fi
           python3 scripts/sbom_diff.py old/sbom-source.spdx.json new/sbom-source.spdx.json \
             --old-label "$prev" --new-label "v$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The tarball a user downloads from the Release runs, with no configuration,
+  # on the architecture it is named for (DX-03, #1778). tag-release.yml starts
+  # the binary it built before packaging it; this starts the file the Release
+  # actually serves, after checking it against its published .sha256, the way
+  # a first-time user would: no arguments, no environment, an empty directory.
+  #
+  # Twice per architecture: on the runner, and in AlmaLinux 9, whose glibc
+  # (2.34) is the oldest build-portable.sh promises (#2203). The .rpm is
+  # already started there by tag-release.yml; the tarball never was.
+  #
+  # After `verify`, but not only if it passed: a tarball whose attestation is
+  # missing can still run, and the two are different questions.
+  tarball-runs:
+    name: tarball runs (${{ matrix.target }})
+    needs: verify
+    if: ${{ !cancelled() && needs.verify.outputs.version != '' && (needs.verify.outputs.only == 'all' || needs.verify.outputs.only == 'release') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read      # the Release's assets
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: ops/packaging
+
+      - name: Download the tarball and check it against its .sha256
+        id: get
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          name="samyama-v${VERSION}-${TARGET}"
+          mkdir dl
+          gh release download "v$VERSION" -R "$REPO" -D dl -p "$name.tar.gz" -p "$name.tar.gz.sha256"
+          (cd dl && sha256sum -c "$name.tar.gz.sha256")
+          tar -xzf "dl/$name.tar.gz" -C dl
+          echo "dir=$PWD/dl/$name" >> "$GITHUB_OUTPUT"
+
+      - name: It starts with no configuration, and answers
+        env:
+          DIR: ${{ steps.get.outputs.dir }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: sh ops/packaging/smoke-binary.sh "$DIR/samyama" "$VERSION"
+
+      - name: The same, on AlmaLinux 9 (glibc 2.34)
+        env:
+          DIR: ${{ steps.get.outputs.dir }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          docker run --rm \
+            -v "$DIR":/rel:ro -v "$PWD/ops/packaging":/smoke:ro \
+            almalinux:9 sh /smoke/smoke-binary.sh /rel/samyama "$VERSION"
