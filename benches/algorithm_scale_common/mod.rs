@@ -120,7 +120,7 @@ pub fn edge(i: usize, scale: u32, seed: u64) -> (usize, usize) {
             // 16 bits a level, so one draw covers four.
             bits = mix(seed ^ mix((i as u64) << 6 | u64::from(level / 4)));
         }
-        let r = (bits & 0xFFFF) * 100 >> 16;
+        let r = ((bits & 0xFFFF) * 100) >> 16;
         bits >>= 16;
         let (down, right) = match r {
             r if r < A => (0, 0),

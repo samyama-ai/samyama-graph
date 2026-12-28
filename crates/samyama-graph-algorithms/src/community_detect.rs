@@ -639,9 +639,9 @@ mod per_node_map_parity {
 
             // Renumber and contract.
             let mut remap: HashMap<usize, usize> = HashMap::new();
-            for u in 0..cur_n {
+            for &c in comm.iter().take(cur_n) {
                 let next = remap.len();
-                remap.entry(comm[u]).or_insert(next);
+                remap.entry(c).or_insert(next);
             }
             for l in level.iter_mut() {
                 *l = remap[&comm[*l]];
