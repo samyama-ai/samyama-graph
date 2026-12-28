@@ -106,14 +106,7 @@ where
     let summary = out.summarise();
     drop(out);
     let retained_bytes = live() - before;
-    (
-        Cost {
-            peak_bytes,
-            retained_bytes,
-            calls: calls() - calls0,
-        },
-        summary,
-    )
+    (Cost { peak_bytes, retained_bytes, calls: calls() - calls0 }, summary)
 }
 
 /// What to keep from a result after it is dropped (a row count, an error
