@@ -47,12 +47,13 @@ fn a_snapshot_loads_into_memory_and_answers_queries() {
 }
 
 /// std's clocks compile for a browser and panic when read there, so engine code
-/// takes them from `src/clock.rs`. The server modules never reach a browser.
+/// takes them from `src/clock.rs`. The server modules, and reading Parquet
+/// (`lakehouse.rs`, #2101), never reach a browser.
 #[test]
 fn the_engine_reads_no_clock_a_browser_lacks() {
-    const NATIVE_ONLY: [&str; 9] = [
+    const NATIVE_ONLY: [&str; 10] = [
         "clock.rs", "main.rs", "main_cov_tests.rs", "healthcheck.rs", "otel.rs",
-        "http/", "protocol/", "raft/", "sharding/",
+        "http/", "protocol/", "raft/", "sharding/", "lakehouse.rs",
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let (mut dirs, mut found, mut read) = (vec![src.clone()], Vec::new(), 0);
