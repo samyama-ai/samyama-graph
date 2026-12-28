@@ -330,10 +330,13 @@ fn validate_invariant(
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("field `{field}` must be a Cypher string"))?;
             let parsed = crate::query::parse_query(query)
-                .map_err(|e| format!("field `{field}` is not parseable Cypher: {e}"))?;
+                .map_err(|e| format!("field `{field}` does not parse: {e} [cypher: {query}]"))?;
             if matches!(invariant, OutputInvariant::ValidCypherReadOnly { .. }) && parsed.is_write()
             {
-                return Err(format!("field `{field}` contains write operations"));
+                let clause = parsed.first_write_operation().unwrap_or("WRITE");
+                return Err(format!(
+                    "field `{field}` contains write operations ({clause}) [cypher: {query}]"
+                ));
             }
         }
         OutputInvariant::RegisteredToolNamesOnly { field, allowed } => {
