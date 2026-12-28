@@ -47,6 +47,14 @@ const READ_POSTS: &[&str] = &[
     "POST /api/queries/{id}/run",
     // MCP's tools are read-only (#2215); listed ahead of that route landing.
     "POST /mcp",
+    // Ends the caller's own MCP session. `mcp_delete_handler` takes
+    // `lock_sessions()` and removes one entry from the in-process session map;
+    // it never reaches the graph or the snapshot. A read-only server's promise
+    // is about the data it serves, not about process-local bookkeeping, and the
+    // handler already refuses a session the caller did not open. Refusing it
+    // instead would break a well-behaved MCP client against
+    // `--serve-snapshot`, which is the traffic #2485 exists to serve.
+    "DELETE /mcp",
 ];
 
 fn people() -> GraphStore {
