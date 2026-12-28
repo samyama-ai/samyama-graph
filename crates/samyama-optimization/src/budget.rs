@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 // std's clock compiles for a browser and panics when read there (#1692).
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(target_family = "wasm")]
 use web_time::Instant;
 
 /// The limits a run may not pass. `None` in a field means no limit of that
