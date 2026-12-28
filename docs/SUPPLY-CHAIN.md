@@ -10,7 +10,7 @@ A signature proves *who* built a file. Whether you accept it is a policy: the fo
 
 | Artifact | Where | Signer workflow | Attestations |
 |---|---|---|---|
-| Server tarballs (`samyama-vX.Y.Z-<target>.tar.gz`) | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
+| Server tarballs (`samyama-vX.Y.Z-<target>.tar.gz`): `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and from the release after #2200 `aarch64-apple-darwin` and `x86_64-apple-darwin` (macOS 13 and newer) | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
 | `.deb` and `.rpm` packages | GitHub Release | `tag-release.yml` | build provenance, [release gate](#what-the-release-passed) |
 | Source SBOM (`sbom-source.spdx.json`) | GitHub Release | `tag-release.yml` | SPDX SBOM |
 | Docker image `ghcr.io/samyama-ai/samyama-graph` | GHCR | `publish-docker.yml` | build provenance, SPDX SBOM |
