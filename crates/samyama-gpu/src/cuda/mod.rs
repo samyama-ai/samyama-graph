@@ -189,6 +189,7 @@ pub(crate) fn download_f32(
     dev: &Arc<CudaDevice>,
     src: &CudaSlice<f32>,
 ) -> Result<Vec<f32>, GpuError> {
+    crate::fault::check_readback()?;
     dev.dtoh_sync_copy(src)
         .map_err(|e| GpuError::BufferMapFailed(format!("download f32: {}", e)))
 }
@@ -198,6 +199,7 @@ pub(crate) fn download_u32(
     dev: &Arc<CudaDevice>,
     src: &CudaSlice<u32>,
 ) -> Result<Vec<u32>, GpuError> {
+    crate::fault::check_readback()?;
     dev.dtoh_sync_copy(src)
         .map_err(|e| GpuError::BufferMapFailed(format!("download u32: {}", e)))
 }
