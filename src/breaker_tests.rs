@@ -100,8 +100,17 @@ fn callers_of_one_address_share_a_breaker_and_others_do_not() {
     assert!(!Arc::ptr_eq(&a, &for_backend("language model (T)", "http://a.test")));
 }
 
-async fn send(b: &Arc<Breaker>, url: &str) -> Result<Answer, String> {
-    let client = reqwest::Client::builder().timeout(Duration::from_millis(300)).build().unwrap();
+/// Built once per test: building one reads the system's certificates, which
+/// can take longer than the calls being timed.
+fn client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder().timeout(timeout).build().unwrap()
+}
+
+/// Long enough for a loopback connection to be refused, which takes Windows
+/// about two seconds.
+const PATIENT: Duration = Duration::from_secs(20);
+
+async fn send(client: &reqwest::Client, b: &Arc<Breaker>, url: &str) -> Result<Answer, String> {
     b.admit().map_err(|u| u.to_string())?.send(client.get(url)).await
 }
 
@@ -109,9 +118,9 @@ async fn send(b: &Arc<Breaker>, url: &str) -> Result<Answer, String> {
 async fn a_4xx_is_an_answer_and_a_5xx_is_not() {
     let status = |s: u16| (s, "{}".to_string());
     let srv = MockHttp::serve(vec![status(500), status(503), status(429), status(500), status(502), status(500)]);
-    let b = breaker();
+    let (b, client) = (breaker(), client(PATIENT));
     for expect_down in [false, false, false, false, false, true] {
-        let answer = send(&b, &srv.base_url).await.unwrap();
+        let answer = send(&client, &b, &srv.base_url).await.unwrap();
         assert!(answer.status.as_u16() >= 429);
         assert_eq!(b.unavailable().is_some(), expect_down, "after {}", answer.status);
     }
@@ -123,13 +132,13 @@ async fn a_4xx_is_an_answer_and_a_5xx_is_not() {
 async fn a_service_that_stalls_costs_three_timeouts_and_then_nothing() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/?key=s3cret", listener.local_addr().unwrap());
-    let b = breaker();
+    let (b, client) = (breaker(), client(Duration::from_millis(300)));
     for _ in 0..FAILURES_TO_OPEN {
-        assert_eq!(send(&b, &url).await.unwrap_err(), "no answer in time");
+        assert_eq!(send(&client, &b, &url).await.unwrap_err(), "no answer in time");
     }
     let at = Instant::now();
     for _ in 0..100 {
-        let e = send(&b, &url).await.unwrap_err();
+        let e = send(&client, &b, &url).await.unwrap_err();
         assert!(e.starts_with("svc is not answering (no answer in time)"), "{e}");
     }
     assert!(at.elapsed() < Duration::from_millis(300), "100 refusals took {:?}", at.elapsed());
@@ -138,7 +147,7 @@ async fn a_service_that_stalls_costs_three_timeouts_and_then_nothing() {
 #[tokio::test]
 async fn an_error_says_why_and_leaves_the_address_out() {
     let base = dead_base_url();
-    let e = send(&breaker(), &format!("{base}/x?key=s3cret")).await.unwrap_err();
+    let e = send(&client(PATIENT), &breaker(), &format!("{base}/x?key=s3cret")).await.unwrap_err();
     assert!(!e.contains("s3cret") && !e.contains(&base), "{e}");
     assert!(e.to_lowercase().contains("refused"), "the cause is kept: {e}");
 }
