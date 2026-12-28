@@ -595,6 +595,10 @@ impl PlanExecutor {
         }
 
         let qid = Self::question_id(prompt);
+        // Its own trace id, as the plan-run path makes one at the top of
+        // `run`: `write_telemetry` stamps it on every row the run writes, and
+        // two runs of the same prompt must not share one.
+        let trace_id = uuid::Uuid::new_v4().simple().to_string();
         let t0 = Instant::now();
         let mut coverage = SubgraphCoverage::empty();
         let mut all_records: Vec<ToolCallRecord> = Vec::new();
@@ -683,7 +687,7 @@ impl PlanExecutor {
             let tenant = self.tenant.as_str();
             self.writer
                 .write(tenant, |store| {
-                    write_telemetry(store, tenant, &qid, prompt, &all_records, now_ms)
+                    write_telemetry(store, tenant, &qid, &trace_id, prompt, &all_records, now_ms)
                 })
                 .await
                 .map_err(|e| {
