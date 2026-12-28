@@ -3,7 +3,7 @@
 //!
 //! Enables PII-free extraction of structural & statistical specifications ([`BenchmarkSpec`])
 //! from any [`GraphStore`] or `.sgsnap`, deterministic seeded regeneration at arbitrary scale
-//! factors, planted-cardinality OpenCypher workload synthesis across six query-shape choke-point
+//! factors, parameterized OpenCypher workload synthesis across six query-shape choke-point
 //! families (`chain`, `star`, `tree`, `cycle`, `varlen`, `hybrid-vector`), and quantitative
 //! three-level structural fidelity certification:
 //! - **L1 (Degree & Assortativity)**: Per-triple out/in-degree Kolmogorov–Smirnov (`KS`) and
@@ -113,14 +113,18 @@ pub struct BenchmarkSpec {
     pub queries_per_family: usize,
 }
 
-/// One synthesized OpenCypher benchmark query with planted & verified ground-truth row count.
+/// One synthesized OpenCypher benchmark query with its recorded row count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlantedWorkloadQuery {
     pub id: String,
     pub family: QueryShapeFamily,
     pub cypher: String,
     pub params: HashMap<String, PropertyValue>,
-    pub planted_row_count: usize,
+    /// Rows this query returned against the graph the synthesizer had just built, recorded
+    /// so that [`verify_workload_on_snapshot`] can re-check it after an export/import round
+    /// trip. It is a reload-parity reference produced by the engine itself, not a ground
+    /// truth derived independently of it: an engine bug is reproduced, not caught.
+    pub recorded_row_count: usize,
 }
 
 /// Synthesized benchmark bundle: populated [`GraphStore`], gzipped `.sgsnap` bytes, and planted workload.
@@ -271,8 +275,15 @@ fn estimate_label_triad_closure(store: &GraphStore, nodes: &[NodeId]) -> f64 {
 }
 
 impl BenchmarkSpec {
-    /// Extract a PII-free [`BenchmarkSpec`] from `store` using only structural degree/motif
-    /// descriptors and typed property range/cardinality summaries (never raw string values).
+    /// Extract a [`BenchmarkSpec`] from `store` that carries no source value.
+    ///
+    /// Structural degree/motif descriptors and typed property summaries only: string values
+    /// are hashed to a distinct-count, integer ranges are bucketed by
+    /// [`bucketed_int_range`] to an order of magnitude rather than copied. Property values are
+    /// read from at most the first 128 nodes per label, so the ranges and distinct counts
+    /// describe that sample. Schema names
+    /// (labels, edge types, property names) are kept, and are the one thing a reader of the
+    /// spec can learn about the source.
     pub fn extract_from_store(
         store: &GraphStore,
         name: impl Into<String>,
@@ -358,12 +369,10 @@ impl BenchmarkSpec {
 
             for (k, (lo, hi, _)) in int_bounds {
                 let safe_name = format!("num_{}", sanitize_ident(&k));
+                let (min, max) = bucketed_int_range(lo, hi);
                 props.push(PropertyProfile {
                     name: safe_name,
-                    kind: SynthPropKind::UniformInt {
-                        min: lo,
-                        max: hi.max(lo + 1),
-                    },
+                    kind: SynthPropKind::UniformInt { min, max },
                     indexed: false,
                 });
             }
@@ -446,6 +455,53 @@ impl BenchmarkSpec {
     }
 }
 
+/// Smallest power of ten that keeps at most two significant decimal digits of `magnitude`.
+fn magnitude_granule(magnitude: u64) -> u64 {
+    let mut g = 1u64;
+    let mut m = magnitude;
+    while m >= 100 {
+        m /= 10;
+        g = g.saturating_mul(10);
+    }
+    g
+}
+
+/// Bucket an observed integer range into a range that reproduces **no source value**.
+///
+/// The exact minimum and maximum of a column are themselves data: a single-row label with
+/// `ssn: 123456789` would otherwise put that number in the spec, and from there into every
+/// synthesized node. Only the order of magnitude of the range survives:
+/// - bounds are rounded outward to a power-of-ten granule that keeps at most two significant
+///   digits, and a bound that lands exactly on an observed value is pushed out one more granule;
+/// - a small domain (everything below 100, where a granule of 1 would copy the values) becomes
+///   a fixed bucket, `0..=9` or `0..=99`, mirrored below zero when the column goes negative.
+///
+/// Synthesis quality is unaffected: the generator needs a plausible range, not the real one.
+fn bucketed_int_range(lo: i64, hi: i64) -> (i64, i64) {
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let magnitude = lo.unsigned_abs().max(hi.unsigned_abs());
+    let g = magnitude_granule(magnitude) as i128;
+    if g <= 1 {
+        // Small domain: a fixed bucket. The width is not kept either, because for a column
+        // that starts at zero the width is the maximum.
+        let cap = if magnitude < 10 { 9 } else { 99 };
+        return (if lo < 0 { -cap } else { 0 }, cap);
+    }
+    let floor_to = |v: i128| -> i128 { v - v.rem_euclid(g) };
+    let mut qlo = floor_to(lo as i128);
+    let mut qhi = floor_to(hi as i128) + g;
+    if qlo == lo as i128 {
+        qlo -= g;
+    }
+    if qhi == hi as i128 {
+        qhi += g;
+    }
+    let clamp = |v: i128| v.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let qlo = clamp(qlo);
+    let qhi = clamp(qhi);
+    (qlo, qhi.max(qlo.saturating_add(1)))
+}
+
 fn sanitize_ident(raw: &str) -> String {
     let s: String = raw
         .chars()
@@ -462,8 +518,12 @@ fn sanitize_ident(raw: &str) -> String {
 // Deterministic `.sgsnap` + Planted OpenCypher Workload Synthesizer
 // ---------------------------------------------------------------------------
 
-/// Synthesize a deterministic [`GraphStore`], gzipped `.sgsnap` payload, and planted
+/// Synthesize a deterministic [`GraphStore`], gzipped `.sgsnap` payload, and parameterized
 /// OpenCypher query workload from `spec`.
+///
+/// Deterministic in content, not in bytes: the `.sgsnap` header carries a wall-clock
+/// timestamp and nodes carry `created_at`/`updated_at`, so two runs of the same spec give
+/// the same graph and the same workload, not the same file hash.
 pub fn synthesize_benchmark(spec: &BenchmarkSpec) -> Result<SynthesizedBenchmark, String> {
     let mut rng = SynthRng::new(spec.seed);
     let mut store = GraphStore::new();
@@ -534,9 +594,14 @@ pub fn synthesize_benchmark(spec: &BenchmarkSpec) -> Result<SynthesizedBenchmark
                         PropertyValue::String(format!("cat_{bucket}"))
                     }
                     SynthPropKind::UniformInt { min, max } => {
-                        let span = (max - min).max(1) as u64;
-                        let v = min + ((rng.next_u64() % span) as i64);
-                        PropertyValue::Integer(v)
+                        // i128 throughout: `max - min` overflows i64 on a wide range, which
+                        // panicked in debug and wrapped to a one-value span in release.
+                        // `max` is inclusive, as the field documents.
+                        let lo = (*min).min(*max) as i128;
+                        let hi = (*min).max(*max) as i128;
+                        let span = (hi - lo + 1).max(1) as u128;
+                        let v = lo + ((u128::from(rng.next_u64()) % span) as i128);
+                        PropertyValue::Integer(v.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
                     }
                     SynthPropKind::TemporalLifecycleEpoch {
                         start_ms,
@@ -672,6 +737,18 @@ pub fn synthesize_benchmark(spec: &BenchmarkSpec) -> Result<SynthesizedBenchmark
     })
 }
 
+/// `name` as Cypher accepts it: bare when it is an identifier, in backticks otherwise. An
+/// extracted label such as `Adverse Event` is legal in a store and not in a bare pattern.
+fn cypher_name(name: &str) -> String {
+    let bare = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if bare {
+        name.to_string()
+    } else {
+        format!("`{}`", name.replace('`', "``"))
+    }
+}
+
 fn synthesize_workload(
     spec: &BenchmarkSpec,
     store: &GraphStore,
@@ -693,7 +770,7 @@ fn synthesize_workload(
             family,
             cypher,
             params,
-            planted_row_count: batch.records.len(),
+            recorded_row_count: batch.records.len(),
         });
         Ok(())
     };
@@ -709,12 +786,12 @@ fn synthesize_workload(
         {
             format!(
                 "MATCH (a:{})-[:{}]->(b:{})-[:{}]->(c:{}) WHERE a.community_bucket = $bucket RETURN a, c LIMIT 50",
-                t0.source_label, t0.edge_type, t0.target_label, t1.edge_type, t1.target_label
+                cypher_name(&t0.source_label), cypher_name(&t0.edge_type), cypher_name(&t0.target_label), cypher_name(&t1.edge_type), cypher_name(&t1.target_label)
             )
         } else {
             format!(
                 "MATCH (a:{})-[:{}]->(b:{}) WHERE a.community_bucket = $bucket RETURN a, b LIMIT 50",
-                t0.source_label, t0.edge_type, t0.target_label
+                cypher_name(&t0.source_label), cypher_name(&t0.edge_type), cypher_name(&t0.target_label)
             )
         };
         eval_and_push(
@@ -733,11 +810,11 @@ fn synthesize_workload(
             .unwrap_or(t0);
         let star_cypher = format!(
             "MATCH (hub:{})-[:{}]->(b1:{}), (hub)-[:{}]->(b2:{}) WHERE hub.community_bucket = $bucket RETURN hub, count(b1) AS fanout LIMIT 25",
-            t0.source_label,
-            t0.edge_type,
-            t0.target_label,
-            second_branch.edge_type,
-            second_branch.target_label
+            cypher_name(&t0.source_label),
+            cypher_name(&t0.edge_type),
+            cypher_name(&t0.target_label),
+            cypher_name(&second_branch.edge_type),
+            cypher_name(&second_branch.target_label)
         );
         let mut p_star = HashMap::new();
         p_star.insert("bucket".to_string(), PropertyValue::Integer(0));
@@ -757,12 +834,12 @@ fn synthesize_workload(
             .unwrap_or(t0);
         let tree_cypher = format!(
             "MATCH (root:{})-[:{}]->(mid:{}), (m2:{})-[:{}]->(leaf:{}) WHERE m2 = mid AND root.community_bucket = $bucket RETURN root, count(leaf) AS leaves LIMIT 25",
-            t0.source_label,
-            t0.edge_type,
-            t0.target_label,
-            child_triple.source_label,
-            child_triple.edge_type,
-            child_triple.target_label
+            cypher_name(&t0.source_label),
+            cypher_name(&t0.edge_type),
+            cypher_name(&t0.target_label),
+            cypher_name(&child_triple.source_label),
+            cypher_name(&child_triple.edge_type),
+            cypher_name(&child_triple.target_label)
         );
         let mut p_tree = HashMap::new();
         p_tree.insert("bucket".to_string(), PropertyValue::Integer(1));
@@ -782,12 +859,12 @@ fn synthesize_workload(
         {
             format!(
                 "MATCH (a:{0})-[:{1}]->(b:{0})-[:{1}]->(c:{0}), (a)-[:{1}]->(c) RETURN a, b, c LIMIT 40",
-                st.source_label, st.edge_type
+                cypher_name(&st.source_label), cypher_name(&st.edge_type)
             )
         } else {
             format!(
                 "MATCH (a:{0})-[:{1}]->(b:{2}), (a2:{0})-[:{1}]->(b) WHERE a <> a2 RETURN a, a2, b LIMIT 40",
-                t0.source_label, t0.edge_type, t0.target_label
+                cypher_name(&t0.source_label), cypher_name(&t0.edge_type), cypher_name(&t0.target_label)
             )
         };
         eval_and_push(
@@ -801,7 +878,7 @@ fn synthesize_workload(
         // Family 5: Variable-Length Path (`*1..3`)
         let varlen_cypher = format!(
             "MATCH (a:{})-[:{}*1..2]->(b) WHERE a.syn_id = $seed_id RETURN DISTINCT b LIMIT 50",
-            t0.source_label, t0.edge_type
+            cypher_name(&t0.source_label), cypher_name(&t0.edge_type)
         );
         let mut p_vl = HashMap::new();
         p_vl.insert(
@@ -832,7 +909,7 @@ fn synthesize_workload(
         {
             format!(
                 "CALL db.index.vector.queryNodes('{idx_name}', 5, [{qvec_lit}]) YIELD node, score MATCH (node)-[:{}]->(m:{}) RETURN node, m, score LIMIT 20",
-                tr.edge_type, tr.target_label
+                cypher_name(&tr.edge_type), cypher_name(&tr.target_label)
             )
         } else {
             format!(
@@ -851,7 +928,10 @@ fn synthesize_workload(
     Ok(queries)
 }
 
-/// Verify that a restored `.sgsnap` reproduces every planted OpenCypher workload query row count.
+/// Verify that a restored `.sgsnap` reproduces every recorded workload row count.
+///
+/// `HybridVector` queries are skipped: the HNSW index is runtime state that an import does
+/// not rebuild, so five of the six families are covered here, not all six.
 pub fn verify_workload_on_snapshot(
     sgsnap_bytes: &[u8],
     workload: &[PlantedWorkloadQuery],
@@ -868,11 +948,11 @@ pub fn verify_workload_on_snapshot(
         let batch = engine
             .execute_with_params(&q.cypher, &restored, &q.params)
             .map_err(|e| format!("restored query `{}` failed: {e}", q.id))?;
-        if batch.records.len() != q.planted_row_count {
+        if batch.records.len() != q.recorded_row_count {
             return Err(format!(
                 "query `{}` expected {} rows on restored .sgsnap, got {}",
                 q.id,
-                q.planted_row_count,
+                q.recorded_row_count,
                 batch.records.len()
             ));
         }
@@ -907,9 +987,17 @@ pub struct StructuralSignature {
 /// Quantitative 3-level fidelity comparison between a reference graph and a candidate/synthesized graph.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct FidelityAuditReport {
-    /// L1 Kolmogorov–Smirnov distance `sup_x |F_A(x) - F_B(x)| ∈ [0, 1]`.
+    /// L1 Kolmogorov–Smirnov distance `sup_x |F_A(x) - F_B(x)| ∈ [0, 1]`, taken as the
+    /// supremum over the global out/in-degree CDFs **and** every per-triple CDF. A triple
+    /// present in only one of the two graphs scores the maximum distance `1.0`: a lost or
+    /// invented edge type is a total mismatch, not an absence of evidence.
     pub l1_degree_ks: f64,
-    /// L1 normalized 1-Wasserstein Earth-Mover's Distance across log-degree grid `∈ [0, 1]`.
+    /// Average of the same distances: half the mean of the global out/in distances, half the
+    /// mean over triples. An average over many triples hides the one that is wrong, so read it
+    /// beside [`Self::l1_degree_ks`], not in place of it.
+    pub l1_degree_ks_mean: f64,
+    /// L1 normalized 1-Wasserstein Earth-Mover's Distance across the log-degree grid,
+    /// worst case over the same set of CDFs as [`Self::l1_degree_ks`] `∈ [0, 1]`.
     pub l1_degree_emd: f64,
     /// L1 Joint-Degree assortativity absolute difference.
     pub l1_assortativity_gap: f64,
@@ -920,8 +1008,17 @@ pub struct FidelityAuditReport {
 }
 
 impl FidelityAuditReport {
+    /// All three distances within tolerance. `max_l1_ks` bounds [`Self::l1_degree_ks_mean`];
+    /// the worst single CDF, [`Self::l1_degree_ks`], is reported and not gated, because on
+    /// graphs of a few hundred nodes it varies by seed as much as between good and random.
+    ///
+    /// Choose the tolerances against a null model, not by eye: on a graph of a few hundred
+    /// nodes a uniform random graph with the same label and edge counts reaches `l1_degree_ks_mean`
+    /// and `l3_structural_mmd` as good as a faithful synthesis, so those two terms admit noise
+    /// unless the motif term is tight. `tests/parameterized_benchmark_synthesizer.rs` pins its
+    /// values that way.
     pub fn passes_tolerance(&self, max_l1_ks: f64, max_l2_jsd: f64, max_l3_mmd: f64) -> bool {
-        self.l1_degree_ks <= max_l1_ks
+        self.l1_degree_ks_mean <= max_l1_ks
             && self.l2_motif_jsd <= max_l2_jsd
             && self.l3_structural_mmd <= max_l3_mmd
     }
@@ -1300,32 +1397,44 @@ pub fn compare_structural_fidelity(
         cdf_ks_and_emd(&reference.l1_out_degree_cdf, &candidate.l1_out_degree_cdf);
     let (ks_in, emd_in) = cdf_ks_and_emd(&reference.l1_in_degree_cdf, &candidate.l1_in_degree_cdf);
 
-    // Also include shared per-triple out-degree KS/EMD when matching triples exist
-    let mut shared_ks = Vec::new();
-    let mut shared_emd = Vec::new();
+    // Per-triple out-degree KS/EMD. A triple in one graph and not the other is scored as a
+    // total mismatch rather than skipped, so dropping an edge type cannot improve the score.
+    let mut per_ks = vec![ks_out, ks_in];
+    let mut per_emd = vec![emd_out, emd_in];
     for (tkey, ref_cdf) in &reference.l1_per_triple_out_cdf {
-        if let Some(cand_cdf) = candidate.l1_per_triple_out_cdf.get(tkey) {
-            let (k, e) = cdf_ks_and_emd(ref_cdf, cand_cdf);
-            shared_ks.push(k);
-            shared_emd.push(e);
+        match candidate.l1_per_triple_out_cdf.get(tkey) {
+            Some(cand_cdf) => {
+                let (k, e) = cdf_ks_and_emd(ref_cdf, cand_cdf);
+                per_ks.push(k);
+                per_emd.push(e);
+            }
+            None => {
+                per_ks.push(1.0);
+                per_emd.push(1.0);
+            }
+        }
+    }
+    for tkey in candidate.l1_per_triple_out_cdf.keys() {
+        if !reference.l1_per_triple_out_cdf.contains_key(tkey) {
+            per_ks.push(1.0);
+            per_emd.push(1.0);
         }
     }
 
-    let l1_degree_ks = if shared_ks.is_empty() {
-        0.5 * (ks_out + ks_in)
+    let l1_degree_ks = per_ks.iter().copied().fold(0.0_f64, f64::max);
+    // `per_ks` starts with the two global distances; the rest are per triple.
+    let global_ks = 0.5 * (ks_out + ks_in);
+    let triple_ks = &per_ks[2..];
+    let l1_degree_ks_mean = if triple_ks.is_empty() {
+        global_ks
     } else {
-        let mean_tri_ks = shared_ks.iter().sum::<f64>() / (shared_ks.len() as f64);
-        0.5 * (0.5 * (ks_out + ks_in) + mean_tri_ks)
+        0.5 * (global_ks + triple_ks.iter().sum::<f64>() / (triple_ks.len() as f64))
     };
-    let l1_degree_emd = if shared_emd.is_empty() {
-        0.5 * (emd_out + emd_in)
-    } else {
-        let mean_tri_emd = shared_emd.iter().sum::<f64>() / (shared_emd.len() as f64);
-        0.5 * (0.5 * (emd_out + emd_in) + mean_tri_emd)
-    };
+    let l1_degree_emd = per_emd.iter().copied().fold(0.0_f64, f64::max);
 
     FidelityAuditReport {
         l1_degree_ks,
+        l1_degree_ks_mean,
         l1_degree_emd,
         l1_assortativity_gap: (reference.l1_assortativity - candidate.l1_assortativity).abs(),
         l2_motif_jsd: jensen_shannon_divergence(

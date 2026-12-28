@@ -85,3 +85,12 @@ def test_ctdg_minibatch_rejects_future_timestamp_or_causal_inversion() -> None:
     )
     with pytest.raises(AssertionError, match="future-timestamp leak"):
         leaky.assert_zero_leakage()
+
+
+def test_ctdg_dataloader_names_the_features_that_never_change() -> None:
+    client = _FakeClient({"src": []})
+    loader = CtdgArrowDataLoader(
+        client, [(1, 1000)], edge_features=("amount",), static_features=("amount",)
+    )
+    list(loader)
+    assert "staticFeatures: ['amount']" in client.queries[0][0]
