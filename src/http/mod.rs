@@ -14,6 +14,7 @@ pub mod structure;
 pub mod subgraphs;
 pub mod sparql;
 pub mod sql;
+pub mod mcp;
 pub mod icons;
 
 pub use server::HttpServer;
