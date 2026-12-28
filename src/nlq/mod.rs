@@ -526,7 +526,7 @@ pub fn api_key_var(provider: &LLMProvider) -> Option<&'static str> {
 }
 
 /// The NLQ configuration the process environment describes: `NLQ_PROVIDER`
-/// (no default), `NLQ_MODEL` (default `gpt-4o`), the provider's own key
+/// (no default), `NLQ_MODEL` (default `gpt-4o`, or `claude-opus-5-6` for Anthropic), the provider's own key
 /// variable (see [`api_key_var`]) and optional `NLQ_API_BASE_URL`.
 ///
 /// One reader for `POST /api/nlq`, `GRAPH.NLQ` and the enrichment worker, so
@@ -557,10 +557,15 @@ pub fn config_from(get: impl Fn(&str) -> Option<String>) -> Result<NLQConfig, St
             }
         },
     };
+    // A default must be a model the provider serves.
+    let default_model = match provider {
+        LLMProvider::Anthropic => "claude-opus-5-6",
+        _ => "gpt-4o",
+    };
     Ok(NLQConfig {
         enabled: true,
         provider,
-        model: get("NLQ_MODEL").unwrap_or_else(|| "gpt-4o".to_string()),
+        model: get("NLQ_MODEL").unwrap_or_else(|| default_model.to_string()),
         api_key,
         api_base_url: get("NLQ_API_BASE_URL"),
         system_prompt: None,
@@ -765,11 +770,15 @@ mod tests {
 
     #[test]
     fn config_for_refuses_a_saved_provider_that_is_not_implemented() {
-        // A tenant row can hold Anthropic or AzureOpenAI -- the enum has them --
-        // and the request path must refuse it rather than build a client for it.
-        let err = config_for(Some(saved(LLMProvider::Anthropic, Some("k"))), no_env)
-            .expect_err("anthropic is not implemented");
+        // A tenant row can hold AzureOpenAI -- the enum has it -- and the request
+        // path must refuse it rather than build a client for it, whereas Anthropic
+        // is now implemented (#2693).
+        let err = config_for(Some(saved(LLMProvider::AzureOpenAI, Some("k"))), no_env)
+            .expect_err("azure is not implemented");
         assert!(err.contains("not implemented"), "unexpected error: {err}");
+        let ok = config_for(Some(saved(LLMProvider::Anthropic, Some("k"))), no_env)
+            .expect("anthropic is implemented");
+        assert_eq!(ok.provider, LLMProvider::Anthropic);
     }
 
     #[test]
@@ -1208,11 +1217,20 @@ mod tests {
 
     #[test]
     fn an_unimplemented_provider_is_refused_before_its_key_is_asked_for() {
-        for name in ["anthropic", "azure"] {
+        for name in ["azure"] {
             let err = config_from(env(&[("NLQ_PROVIDER", name)])).unwrap_err();
             assert!(err.contains("not implemented"), "{name}: {err}");
             assert!(!err.contains("API_KEY"), "{name}: {err}");
         }
+        // Anthropic is now implemented (#2693) and requires ANTHROPIC_API_KEY.
+        let err = config_from(env(&[("NLQ_PROVIDER", "anthropic")])).unwrap_err();
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        let ok = config_from(env(&[
+            ("NLQ_PROVIDER", "anthropic"),
+            ("ANTHROPIC_API_KEY", "test-placeholder"),
+        ]))
+        .expect("anthropic config resolves with ANTHROPIC_API_KEY");
+        assert_eq!(ok.provider, LLMProvider::Anthropic);
     }
 }
 
