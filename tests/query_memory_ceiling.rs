@@ -23,6 +23,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const NODES: usize = 25_000;
 const RETAINED_TOLERANCE: isize = 16 * 1024;
+/// How many times the uncapped control may run before it counts as a failure.
+const MAX_ROUNDS: usize = 50;
 
 fn build_graph(nodes: usize) -> GraphStore {
     let mut g = GraphStore::new();
@@ -52,6 +54,26 @@ fn build_graph(nodes: usize) -> GraphStore {
 
 fn run(e: &QueryEngine, g: &GraphStore, q: &str) -> (Cost, Result<usize, ()>) {
     measure(|| e.execute_with_params(q, g, &BoundParams::new()))
+}
+
+/// Run `q` on eight threads at once; every one must return all the rows.
+/// Returns the combined peak and what was still held afterwards, in bytes.
+fn eight_sorts(e: &QueryEngine, g: &GraphStore, q: &str) -> (isize, isize) {
+    let before = peak_alloc::live();
+    peak_alloc::reset_peak();
+    let barrier = Barrier::new(8);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                barrier.wait();
+                let batch = e
+                    .execute_with_params(q, g, &BoundParams::new())
+                    .expect("a concurrent sort should wait for room and succeed");
+                assert_eq!(batch.len(), NODES);
+            });
+        }
+    });
+    (peak_alloc::peak() - before, peak_alloc::live() - before)
 }
 
 #[test]
@@ -114,59 +136,42 @@ fn server_wide_in_flight_cap_bounds_combined_peak_of_eight_concurrent_sorts() {
     assert_eq!(rows, Ok(NODES));
     assert!(single.peak_bytes > 2 * 1024 * 1024, "{single:?}");
 
-    // Verify 8 uncapped concurrent sorts exceed 4x a single sort's peak
-    let before_uncapped = peak_alloc::live();
-    peak_alloc::reset_peak();
-    let barrier_uncapped = Barrier::new(8);
-    std::thread::scope(|s| {
-        for _ in 0..8 {
-            s.spawn(|| {
-                barrier_uncapped.wait();
-                let res = baseline.execute_with_params(q, &g, &BoundParams::new()).unwrap();
-                assert_eq!(res.len(), NODES);
-            });
-        }
-    });
-    let uncapped_peak = peak_alloc::peak() - before_uncapped;
-    assert!(
-        uncapped_peak > single.peak_bytes * 4,
-        "uncapped k=8 peak ({uncapped_peak}) should be > 4x single ({})",
-        single.peak_bytes
-    );
-
-    // Now enforce a server-wide cap of 3x one query's peak (~37% of the 8-thread uncapped peak).
     let cap = (single.peak_bytes as usize) * 3;
+
+    // The control: without a cap, eight sorts together do pass it. How far they
+    // overlap is up to the scheduler, and on a small or busy machine one round
+    // can fall short, so repeat until a round passes the cap.
+    let mut uncapped_peaks = Vec::new();
+    while uncapped_peaks.iter().all(|&p| p <= cap as isize) {
+        assert!(
+            uncapped_peaks.len() < MAX_ROUNDS,
+            "no uncapped round passed the cap ({cap} bytes): {uncapped_peaks:?}"
+        );
+        uncapped_peaks.push(eight_sorts(&baseline, &g, q).0);
+    }
+
     let capped = QueryEngine::new().with_in_flight_memory_cap(cap);
     // Warm AST cache on `capped` before measuring peak execution bytes
-    let warm = capped.execute_with_params("RETURN 1", &g, &BoundParams::new()).unwrap();
+    let warm = capped
+        .execute_with_params("RETURN 1", &g, &BoundParams::new())
+        .unwrap();
     drop(warm);
 
-    let before_capped = peak_alloc::live();
-    peak_alloc::reset_peak();
-    let barrier_capped = Barrier::new(8);
-    std::thread::scope(|s| {
-        for _ in 0..8 {
-            s.spawn(|| {
-                barrier_capped.wait();
-                let batch = capped
-                    .execute_with_params(q, &g, &BoundParams::new())
-                    .expect("concurrent sort under server-wide cap should queue and succeed");
-                assert_eq!(batch.len(), NODES);
-            });
-        }
-    });
-    let capped_peak = peak_alloc::peak() - before_capped;
-    let retained = peak_alloc::live() - before_capped;
-
-    assert!(
-        (capped_peak as usize) <= cap,
-        "combined k=8 peak ({capped_peak} bytes) exceeded server-wide cap ({cap} bytes); single={}",
-        single.peak_bytes
-    );
-    assert!(
-        retained <= RETAINED_TOLERANCE,
-        "8 concurrent sorts retained {retained} bytes"
-    );
+    // At least as many rounds as the control needed, so that a round in which
+    // the sorts barely overlapped is not the only evidence that the cap holds.
+    for round in 0..uncapped_peaks.len().max(3) {
+        let (capped_peak, retained) = eight_sorts(&capped, &g, q);
+        assert!(
+            capped_peak <= cap as isize,
+            "round {round}: combined k=8 peak ({capped_peak} bytes) exceeded server-wide cap \
+             ({cap} bytes); single={}, uncapped={uncapped_peaks:?}",
+            single.peak_bytes
+        );
+        assert!(
+            retained <= RETAINED_TOLERANCE,
+            "round {round}: 8 concurrent sorts retained {retained} bytes"
+        );
+    }
 
     // A single query whose own footprint exceeds the server-wide cap must be
     // refused immediately with MEMORY_BUDGET_EXCEEDED rather than deadlocking.
