@@ -101,6 +101,49 @@ impl EnrichConfig {
             .and_then(|p| p.get(property))
             .map(|s| s.trust_floor)
     }
+
+    /// Bootstrap a governed [`EnrichConfig`] directly from a bounded neuro-symbolic
+    /// [`crate::agent::schema_induction::InducedSchemaReport`] (AI-19, #2594).
+    pub fn from_induced_schema(
+        induced: &crate::agent::schema_induction::InducedSchemaReport,
+        trust_floor: f64,
+    ) -> Self {
+        let mut policies: HashMap<String, HashMap<String, EnrichSpec>> = HashMap::new();
+        let floor = trust_floor.clamp(0.0, 1.0);
+        for (label, props) in &induced.schema_doc.properties {
+            let entry = policies.entry(label.clone()).or_default();
+            for prop in props {
+                if !crate::provenance::KEYS.contains(&prop.as_str()) && prop != "name" {
+                    entry.insert(
+                        prop.clone(),
+                        EnrichSpec {
+                            sources: vec![EnrichSource::Llm],
+                            trust_floor: floor,
+                            materialize: None,
+                        },
+                    );
+                }
+            }
+        }
+        for (src, edge_type, tgt) in induced.schema_doc.triples.keys() {
+            let entry = policies.entry(src.clone()).or_default();
+            let synthetic_gap_key = format!("_rel_{}_{}", edge_type.to_lowercase(), tgt.to_lowercase());
+            entry.insert(
+                synthetic_gap_key,
+                EnrichSpec {
+                    sources: vec![EnrichSource::Llm],
+                    trust_floor: floor,
+                    materialize: Some(Materialize {
+                        edge_type: edge_type.clone(),
+                        target_label: tgt.clone(),
+                        target_key: "name".to_string(),
+                        vocabulary: None,
+                    }),
+                },
+            );
+        }
+        Self { policies }
+    }
 }
 
 // ─────────────────────────────────────────────────────────── gap detection (#699)

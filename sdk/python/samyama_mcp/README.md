@@ -102,9 +102,17 @@ custom_tools:
 
 Each `custom_tools` entry becomes a first-class MCP tool:
 
-- `cypher_template` is filled with the tool's `parameters` via `str.format` (`{limit}` above).
-- String parameters are **escaped** before substitution; the final query is checked by the
-  **read-only guard** (below) before it runs.
+- The tool's `parameters` are **bound** as `$name` (#2215); a value is never written into the
+  query text. Write the template with `$limit`, or with the older `{limit}`: a `{name}`,
+  `"{name}"` or `'{name}'` placeholder is rewritten to `$name` once, at registration, and
+  `{{`/`}}` become `{`/`}` (also in a template with no parameters, as `str.format` did).
+  Only a **value** can be a parameter. A placeholder inside a longer string (`'Dr. {name}'`)
+  cannot be bound as one value -- build the string in Cypher instead, `'Dr. ' + $name` -- and
+  one that names a label or property (`` (n:`{label}`) `` or `n:{label}`) cannot be bound at
+  all: a template that used one to pick a label must use a fixed label, or `labels(n)` in a
+  `WHERE`. Either way that tool answers with an error saying so. A `//` or `/* */` comment is
+  left as it is.
+- The query is checked by the **read-only guard** (below) before it runs.
 - `parameters` support `type: str | int | float` and an optional `default`; the generated tool
   exposes them with correct types so the MCP client sees a proper signature.
 
@@ -114,14 +122,20 @@ Curated tools are **layered on top of** the auto-generated ones — you get both
 
 ## Security — read-only by construction
 
-Every generated and custom tool runs through `escape.py`:
+- **Values are bound, never spliced** (#2215). Every value a tool is called with reaches the engine
+  as a `$parameter`, so a quote in it is a character, not syntax. A value keeps its type: a tool
+  that looks up an Integer property declares an `int` argument and sends `42`, not `"42"`.
+- **Read-only, three times over.** Every tool that runs Cypher runs it with `query_readonly`,
+  which the engine refuses to run a write on (the algorithm and vector tools call the client's
+  read methods, `page_rank`, `bfs`, `wcc` and `vector_search`, which do not write); `cypher_query` and custom tools also pass **`is_readonly_cypher`** first, which
+  rejects write keywords (`CREATE`, `DELETE`, `SET`, `MERGE`, `DROP`, …) with
+  `{"error": "Write operations are not allowed."}`; and every tool declares MCP's
+  **`ToolAnnotations`** — `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`,
+  `openWorldHint: false` — so a client can tell before calling it.
+- **`validate_identifier`** checks a label or property name a caller passes before it is used in
+  a query; names cannot be bound as parameters.
 
-- **`is_readonly_cypher`** rejects any query containing write operations (`CREATE`, `DELETE`, `SET`,
-  `MERGE`, `DROP`, …) — write attempts return `{"error": "Write operations are not allowed."}`.
-- **`escape_string`** / **`validate_identifier`** sanitize user-supplied values and identifiers used
-  in generated Cypher.
-
-The server never exposes a write path.
+`escape_string` is still exported for code that imports it; no tool uses it.
 
 ---
 
@@ -146,5 +160,5 @@ The server never exposes a write path.
 | `schema.py` | `CypherSchemaDiscovery`, `GraphSchema`, `NodeType`, `EdgeType`, `VectorIndex` |
 | `config.py` | `ToolConfig`, `CustomTool`, `from_yaml()` |
 | `generators/` | one module per tool family (node / edge / algorithm / vector / generic) |
-| `escape.py` | read-only guard + value/identifier escaping |
+| `escape.py` | read-only guard and identifier check (`escape_string` kept for importers, unused) |
 | `cli.py` | the `samyama-mcp-serve` entry point |

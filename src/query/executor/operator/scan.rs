@@ -302,20 +302,25 @@ impl PhysicalOperator for NodeScanOperator {
         let slice = &self.node_ids[self.current..end];
         self.current = end;
 
-        // Parallel record construction for large batches
-        let records: Vec<Record> = if slice.len() >= 1024 {
-            let var = &self.variable;
+        // Share one `Arc<str>` across the batch instead of allocating a fresh
+        // `String` + `Arc<str>` per row, and only fan out to Rayon on large
+        // scans (>= 65,536 rows) so 4,096-row bounded-sort pulls do not
+        // contend on the global thread pool and allocator locks (#2519).
+        let var: std::sync::Arc<str> = self.variable.as_str().into();
+        let records: Vec<Record> = if slice.len() >= 65_536 {
             slice.par_iter().map(|&node_id| {
                 let mut record = Record::new();
-                record.bind(var.clone(), Value::NodeRef(node_id));
+                record.bind(std::sync::Arc::clone(&var), Value::NodeRef(node_id));
                 record
             }).collect()
         } else {
-            slice.iter().map(|&node_id| {
+            let mut out = Vec::with_capacity(slice.len());
+            for &node_id in slice {
                 let mut record = Record::new();
-                record.bind(self.variable.clone(), Value::NodeRef(node_id));
-                record
-            }).collect()
+                record.bind(std::sync::Arc::clone(&var), Value::NodeRef(node_id));
+                out.push(record);
+            }
+            out
         };
         self.produced += records.len();
 
