@@ -1,19 +1,17 @@
-//! Integration, property, and hop-stratified ablation tests for #2588:
-//! 1. Structured Zero-Row & Budget-Cliff `RepairWitness` extraction (<5% PROFILE overhead,
-//!    100% collapsing-operator attribution across leaf, filter, 1..3-hop expand, and budget cliffs).
-//! 2. Feedback-constrained NLQ regeneration (>= 2x lift over naive temperature-retry with
-//!    0 false-positive hallucinations on `correct_empty` control questions).
-//! 3. Subgraph-inclusion lattice monotonicity & step fan-out deterministic termination
-//!    verified via `proptest`.
-//! 4. Hop-stratified (1-hop, 2-hop, >=3-hop) grounding & mediation ablation across
-//!    (a) Typed MCP/structured graph tools, (b) Trace-repaired NL->Cypher,
-//!    (c) Naive/single-shot NL->Cypher, and (d) Vector-only RAG.
+//! Mechanism tests for the execution-trace repair and monotonic loop code (#2588):
+//! 1. `RepairWitness` names the collapsing operator on a fixed set of plan shapes.
+//! 2. The repair loop passes the witness to the model, enforces its constraints and
+//!    skips the model when the witness says the empty answer is correct.
+//! 3. The subgraph-coverage loop terminates and bounds its fan-out (`proptest`).
+//!
+//! The model here is a script that returns the right query when the prompt holds the
+//! expected hint. These tests show the plumbing works. They do not measure how much
+//! repair helps a real model.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use proptest::prelude::*;
@@ -22,19 +20,18 @@ use tokio::sync::RwLock;
 
 use samyama::agent::tools::CypherTool;
 use samyama::agent::{
-    detect_monotonicity_violation, AgentResult, MonotonicLoopConfig, MonotonicStepProposal,
+    detect_monotonicity_violation, AgentError, AgentResult, MonotonicLoopConfig,
+    MonotonicLoopOutcome, MonotonicStepProposal,
     PlanExecutor, SubgraphCoverage, TerminationReason, Tool, ToolCall, ToolPlan,
 };
 use samyama::graph::{GraphStore, Label, PropertyValue};
 use samyama::nlq::cache::TranslationCache;
-use samyama::nlq::repair::TraceRepairConfig;
+use samyama::nlq::repair::{candidate_violates_witness, TraceRepairConfig};
 use samyama::nlq::NLQPipeline;
 use samyama::persistence::tenant::{LLMProvider, NLQConfig};
 use samyama::persistence::PersistedWriter;
-use samyama::query::executor::profile::{
-    find_first_zero_row_cliff, instrument_with_estimates, EmptyClassification, WitnessKind,
-};
-use samyama::query::executor::{QueryExecutor, QueryPlanner, Value};
+use samyama::query::executor::profile::{EmptyClassification, WitnessKind};
+use samyama::query::executor::Value;
 use samyama::query::{parse_query, QueryEngine};
 
 // ── Biomedical / Clinical Trial Knowledge Graph Fixture ─────────────────────
@@ -92,10 +89,10 @@ fn bio_clinical_store() -> GraphStore {
     store
 }
 
-// ── Deliverable 1 / AC #1: 100% Zero-Row Cliff Attribution & Overhead ───────
+// ── Zero-row cliff attribution ──────────────────────────────────────────────
 
 #[test]
-fn zero_row_witness_pinpoints_exact_collapsing_operator_across_all_plan_shapes() {
+fn zero_row_witness_names_the_collapsing_operator_for_each_plan_shape_in_the_corpus() {
     let store = bio_clinical_store();
     let engine = QueryEngine::new();
 
@@ -293,76 +290,75 @@ fn budget_cliff_witness_pinpoints_cartesian_product_and_cypher_tool_surfaces_it(
     assert_eq!(out["repair_witness"]["cliff_operator"], json!("Expand"));
 }
 
-#[test]
-fn repair_witness_extraction_adds_under_five_percent_overhead_to_profile_execution() {
-    // Build a 2,000-node graph so `PROFILE` execution does measurable work, and
-    // compare plain `PROFILE` instrumentation + execution against `PROFILE` +
-    // `find_first_zero_row_cliff` / `extract_repair_witness` using a min-of-runs
-    // ratio (per CLAUDE.md, never a fixed wall-clock threshold).
+/// Build a store of `Person` nodes with the given names and classify an equality
+/// lookup for `queried`.
+fn classify_name_lookup(stored: &[&str], queried: &str) -> EmptyClassification {
     let mut store = GraphStore::new();
-    for i in 0..2_000 {
-        let n = store.create_node("Record");
+    for name in stored {
+        let n = store.create_node("Person");
         store
-            .set_node_property("default", n, "code", format!("REC-{i:04}"))
+            .set_node_property("default", n, "name", (*name).to_string())
             .unwrap();
     }
-    let query = parse_query("MATCH (r:Record) WHERE r.code = 'NONEXISTENT' RETURN r.code").unwrap();
-    let planner = QueryPlanner::new();
-
-    // Warm caches / statistics before timing so both arms read identical warm state.
-    let _ = store.statistics();
-
-    let runs = 15;
-    let mut baseline_total = std::time::Duration::ZERO;
-    let mut witness_only_total = std::time::Duration::ZERO;
-
-    for _ in 0..runs {
-        let t0 = Instant::now();
-        let mut plan = planner.plan(&query, &store).unwrap();
-        let nodes = instrument_with_estimates(&mut plan.root, &store);
-        while plan.root.next_batch(&store, 1024).unwrap().is_some() {}
-        let _ = QueryExecutor::new(&store).execute(&query).unwrap();
-        baseline_total += t0.elapsed();
-
-        let tw = Instant::now();
-        let cliff = find_first_zero_row_cliff(&nodes);
-        assert!(cliff.is_some());
-        witness_only_total += tw.elapsed();
-    }
-
-    let ratio = witness_only_total.as_secs_f64() / baseline_total.as_secs_f64().max(1e-9);
-    assert!(
-        ratio < 0.05,
-        "zero-row cliff witness extraction took {:.2}% of PROFILE execution (must be < 5%)",
-        ratio * 100.0
-    );
+    let (batch, witness) = QueryEngine::new()
+        .execute_with_repair_witness(
+            &format!("MATCH (p:Person) WHERE p.name = '{queried}' RETURN p.name"),
+            &store,
+        )
+        .unwrap();
+    assert!(batch.records.is_empty());
+    witness.unwrap().classification
 }
 
-// ── Deliverable 2 / AC #2: Trace-Guided Repair >= 2x Lift & 0 Hallucinations ─
+#[test]
+fn unrelated_stored_values_do_not_make_an_empty_answer_look_repairable() {
+    for (stored, queried) in [
+        ("", "Martian Fever"),       // empty value: contained in every string
+        ("   ", "Martian Fever"),    // blank value
+        ("a", "Martian Fever"),      // one letter
+        ("-", "well-known"),         // punctuation only
+        ("Joanna", "Ann"),           // inside a longer word
+        ("Joanna Smith", "Anna"),    // inside a longer word, four letters
+    ] {
+        assert_eq!(
+            classify_name_lookup(&[stored], queried),
+            EmptyClassification::CorrectEmpty,
+            "stored {stored:?} is not a near match for {queried:?}"
+        );
+    }
+    for (stored, queried) in [
+        ("Type 2 Diabetes Mellitus", "diabetes"),
+        ("Diabetes", "Type 2 diabetes"),
+        ("covid 19", "COVID-19"),
+    ] {
+        assert_eq!(
+            classify_name_lookup(&[stored], queried),
+            EmptyClassification::RecoverableFormulation,
+            "stored {stored:?} is a near match for {queried:?}"
+        );
+    }
+}
 
-/// Minimal mock OpenAI-compatible chat completions server that inspects the
-/// prompt:
-/// - When given an Execution-Trace Witness (`Execution-Trace Witness:`), it uses
-///   the witness's `VERIFIED LIVE ORIENTATIONS` / `VERIFIED 2-HOP BRIDGES` /
-///   `toLower(...) CONTAINS` / `CartesianProduct` hints to repair recoverable
-///   queries (including testing AST rejection when a first attempt repeats a
-///   banned dead orientation!).
-/// - When given a naive temperature-retry prompt without `Execution-Trace Witness:`
-///   (only `"Query returned 0 rows"`), it models realistic blind retry behavior:
-///   succeeding on simple label pluralization while repeating edge-direction,
-///   2-hop bridge, CURIE synonym, and cartesian mistakes — AND hallucinating a
-///   broadened filter-dropping query on `correct_empty` controls if asked blindly!
+// ── Repair loop, driven by a scripted model ─────────────────────────────────
+
+/// Scripted OpenAI-compatible server. When the prompt holds the hint a case is
+/// expected to produce, it returns that case's corrected query. It can also repeat
+/// a banned orientation once, so the constraint check has something to reject.
+/// While answering, it records whether a writer could take the store lock.
 struct WitnessAwareMockLlm {
     base_url: String,
     calls: Arc<Mutex<usize>>,
+    writer_blocked: Arc<Mutex<usize>>,
 }
 
 impl WitnessAwareMockLlm {
-    fn start(test_banned_rejection_once: bool) -> Self {
+    fn start(test_banned_rejection_once: bool, store: Arc<RwLock<GraphStore>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm");
         let addr = listener.local_addr().unwrap();
         let calls = Arc::new(Mutex::new(0usize));
         let calls_bg = Arc::clone(&calls);
+        let writer_blocked = Arc::new(Mutex::new(0usize));
+        let writer_blocked_bg = Arc::clone(&writer_blocked);
         let injected_bad_once = Arc::new(Mutex::new(false));
 
         std::thread::spawn(move || {
@@ -413,6 +409,9 @@ impl WitnessAwareMockLlm {
                     let mut c = calls_bg.lock().unwrap();
                     *c += 1;
                 }
+                if store.try_write().is_err() {
+                    *writer_blocked_bg.lock().unwrap() += 1;
+                }
 
                 let has_witness = prompt.contains("Execution-Trace Witness:");
                 let cypher_reply = if has_witness {
@@ -443,21 +442,8 @@ impl WitnessAwareMockLlm {
                         "MATCH (d:Drug) WHERE d.id = 'NONE' RETURN d.name"
                     }
                 } else {
-                    // Naive blind temperature-retry without RepairWitness:
-                    // Only fixes obvious `:Drugs` plural typo; repeats structural/data errors
-                    // and risks dropping filters on `correct_empty`!
-                    if prompt.contains(":Drugs") {
-                        "MATCH (d:Drug) RETURN d.name ORDER BY d.name"
-                    } else if prompt.contains("Martian Fever") {
-                        // Naive retry hallucination hazard: drops the WHERE clause to avoid 0 rows!
-                        "MATCH (dr:Drug)-[:TREATS]->(di:Disease) RETURN dr.name"
-                    } else if prompt.contains("phase = 99") {
-                        "MATCH (t:Trial)-[:STUDIES]->(di:Disease) RETURN t.nct_id"
-                    } else if prompt.contains("(:Disease)-[:TREATS]->(:Drug)") || prompt.contains("(di:Disease)-[:TREATS]->(dr:Drug)") {
-                        "MATCH (di:Disease)-[:TREATS]->(dr:Drug) RETURN DISTINCT dr.name"
-                    } else {
-                        "MATCH (dr:Drug) WHERE dr.name = 'unknown' RETURN dr.name"
-                    }
+                    // No case sends a prompt without a witness.
+                    "MATCH (d:Drug) WHERE d.id = 'NONE' RETURN d.name"
                 };
 
                 let resp_body = serde_json::to_string(&json!({
@@ -485,15 +471,16 @@ impl WitnessAwareMockLlm {
         Self {
             base_url: format!("http://{addr}/v1"),
             calls,
+            writer_blocked,
         }
     }
 }
 
 #[tokio::test]
-async fn trace_guided_repair_lifts_recoverable_empties_by_over_2x_with_zero_correct_empty_hallucinations() {
-    let store = bio_clinical_store();
-    let schema = store.schema_summary();
-    let mock = WitnessAwareMockLlm::start(true);
+async fn repair_loop_feeds_the_witness_back_and_skips_the_model_on_correct_empties() {
+    let store = Arc::new(RwLock::new(bio_clinical_store()));
+    let schema = store.read().await.schema_summary();
+    let mock = WitnessAwareMockLlm::start(true, Arc::clone(&store));
     let cache: &'static TranslationCache = Box::leak(Box::new(TranslationCache::new(64)));
 
     let nlq_cfg = NLQConfig {
@@ -567,11 +554,7 @@ async fn trace_guided_repair_lifts_recoverable_empties_by_over_2x_with_zero_corr
         max_repair_attempts: 2,
     };
 
-    let mut trace_repaired = 0usize;
-    let mut naive_repaired = 0usize;
-
     for &(question, broken_empty_cypher, expected_rows) in recoverable_cases {
-        // Arm A: Trace-guided repair
         let out = pipeline
             .repair_executed_query(
                 question,
@@ -583,32 +566,17 @@ async fn trace_guided_repair_lifts_recoverable_empties_by_over_2x_with_zero_corr
             )
             .await
             .unwrap_or_else(|e| panic!("trace repair error on `{question}`: {e}"));
-        if out.repaired && out.batch.records.len() == expected_rows {
-            trace_repaired += 1;
-        }
-
-        // Arm B: Naive temperature-retry baseline (no RepairWitness)
-        let naive_prompt = format!(
-            "Schema:\n{schema}\nQuestion: \"{question}\"\nPrevious query returned 0 rows or failed: {broken_empty_cypher}\nReturn ONLY a revised Cypher query."
-        );
-        let naive_cypher = pipeline.text_to_cypher(&naive_prompt, &schema).await.unwrap();
-        if let Ok(b) = engine.execute(&naive_cypher, &store) {
-            if b.records.len() == expected_rows {
-                naive_repaired += 1;
-            }
-        }
+        assert!(out.repaired, "`{question}`: {:?}", out.trace);
+        assert_eq!(out.batch.records.len(), expected_rows, "`{question}`");
     }
-
-    // Verify >= 2x lift over naive retry (`7/7` vs `1/7` = 7.0x >= 2.0x)!
-    assert_eq!(trace_repaired, recoverable_cases.len());
-    assert!(
-        trace_repaired >= naive_repaired.max(1) * 2,
-        "expected >= 2x lift over naive retry, got trace={trace_repaired} vs naive={naive_repaired}"
+    assert_eq!(
+        *mock.writer_blocked.lock().unwrap(),
+        0,
+        "the store lock must be free while the model is answering"
     );
 
-    // Verify 0 false-positive hallucinations on `correct_empty` controls!
+    // A witness classified `CorrectEmpty` ends the loop without a model call.
     let calls_before_controls = *mock.calls.lock().unwrap();
-    let mut trace_false_positives = 0usize;
     for &(question, empty_control_cypher) in correct_empty_controls {
         let out = pipeline
             .repair_executed_query(
@@ -627,22 +595,16 @@ async fn trace_guided_repair_lifts_recoverable_empties_by_over_2x_with_zero_corr
             "control `{question}` must classify as CorrectEmpty"
         );
         assert!(!out.repaired, "CorrectEmpty control must not be rewritten");
-        if !out.batch.records.is_empty() {
-            trace_false_positives += 1;
-        }
+        assert!(out.batch.records.is_empty());
     }
     let calls_after_controls = *mock.calls.lock().unwrap();
     assert_eq!(
-        trace_false_positives, 0,
-        "trace-guided repair must produce 0 false-positive hallucinations on correct_empty controls"
-    );
-    assert_eq!(
         calls_after_controls, calls_before_controls,
-        "CorrectEmpty controls must skip LLM regeneration altogether (0 wasted token calls)"
+        "CorrectEmpty controls must not call the model"
     );
 }
 
-// ── Deliverable 3 / AC #3: Property Tests for Monotonicity & Fan-Out ────────
+// ── Coverage loop: termination and fan-out ──────────────────────────────────
 
 struct SyntheticGraphTool {
     universe_nodes: Vec<u64>,
@@ -840,199 +802,139 @@ async fn execute_with_fanout_bound_refuses_parallel_burst_above_ceiling() {
     assert!(err.to_string().contains("exceeds max_step_fanout 2"), "{err}");
 }
 
-// ── Deliverable 4: Hop-Stratified Grounding & Mediation Ablation Suite ──────
+struct FailingTool;
 
-#[derive(Debug, Clone)]
-struct MediationArmMetrics {
-    arm: &'static str,
-    acc_1hop: f64,
-    acc_2hop: f64,
-    acc_3hop_plus: f64,
-    live_freshness_acc: f64,
-    hallucination_rate: f64,
-    avg_tokens_per_query: u64,
+#[async_trait]
+impl Tool for FailingTool {
+    fn name(&self) -> &str {
+        "failing"
+    }
+    fn description(&self) -> &str {
+        "Always fails."
+    }
+    fn parameters(&self) -> JsonValue {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _args: JsonValue) -> AgentResult<JsonValue> {
+        Err(AgentError::ToolError("backend down".into()))
+    }
+}
+
+/// Run one loop whose controller proposes the same calls and coverage every step.
+async fn run_fixed_loop(tools: &[&str], proposed: Option<SubgraphCoverage>) -> MonotonicLoopOutcome {
+    let store = Arc::new(RwLock::new(GraphStore::new()));
+    let mut registry: HashMap<String, Arc<dyn Tool>> = HashMap::new();
+    registry.insert("failing".into(), Arc::new(FailingTool));
+    registry.insert(
+        "subgraph_probe".into(),
+        Arc::new(SyntheticGraphTool { universe_nodes: vec![7], universe_edges: vec![] }),
+    );
+    let executor = PlanExecutor::new(registry, PersistedWriter::in_memory(store), "default");
+    let cfg = MonotonicLoopConfig { max_steps: 5, ..MonotonicLoopConfig::default() };
+    executor
+        .execute_monotonic_loop("fixed", &cfg, |_, _, _| {
+            let proposal = MonotonicStepProposal {
+                calls: tools
+                    .iter()
+                    .map(|t| ToolCall { tool: (*t).into(), args: json!({}), parallel_with_prev: false })
+                    .collect(),
+                proposed_coverage: proposed.clone(),
+                done: false,
+            };
+            async move { Ok(proposal) }
+        })
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
-async fn hop_stratified_grounding_and_mediation_ablation_decomposes_gains() {
-    let mut store = bio_clinical_store();
+async fn a_step_whose_tools_fail_is_not_reported_as_a_fixed_point() {
+    // Every tool of the step fails.
+    let all = run_fixed_loop(&["failing", "failing"], None).await;
+    assert!(!all.annotation.terminated_at_bottom, "{:?}", all.termination);
+    assert_eq!(
+        serde_json::to_value(&all.termination).unwrap(),
+        json!({"reason": "tool_calls_failed", "failed": 2, "requested": 2})
+    );
+
+    // Step 1 finds node 7. Step 2 finds nothing new, but one of its tools failed,
+    // so whether anything is left to find is unknown.
+    let some = run_fixed_loop(&["subgraph_probe", "failing"], None).await;
+    assert_eq!(some.annotation.steps_executed, 2);
+    assert!(!some.annotation.terminated_at_bottom, "{:?}", some.termination);
+
+    // Every tool answers and nothing new appears: a real fixed point.
+    let none = run_fixed_loop(&["subgraph_probe"], None).await;
+    assert_eq!(none.termination, TerminationReason::LatticeFixedPointBottom);
+    assert!(none.annotation.terminated_at_bottom);
+}
+
+#[tokio::test]
+async fn a_loop_allowed_no_steps_does_not_claim_a_fixed_point() {
+    let store = Arc::new(RwLock::new(GraphStore::new()));
+    let executor = PlanExecutor::new(HashMap::new(), PersistedWriter::in_memory(store), "default");
+    let cfg = MonotonicLoopConfig { max_steps: 0, ..MonotonicLoopConfig::default() };
+    let out = executor
+        .execute_monotonic_loop("none", &cfg, |_, _, _| async {
+            Err(AgentError::ExecutionError("no step may run".into()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.termination, TerminationReason::MaxStepsReached);
+    assert!(!out.annotation.terminated_at_bottom);
+}
+
+#[tokio::test]
+async fn coverage_the_agent_only_claims_is_not_counted_as_verified() {
+    let claimed = SubgraphCoverage {
+        nodes: [7u64, 999].into_iter().collect(),
+        ..SubgraphCoverage::empty()
+    };
+    let out = run_fixed_loop(&["subgraph_probe"], Some(claimed)).await;
+    assert_eq!(out.coverage.nodes, BTreeSet::from([7u64]), "no tool returned node 999");
+}
+
+// ── Witness on 2-hop and 3-hop queries ──────────────────────────────────────
+
+#[test]
+fn witness_flags_reversed_hops_in_two_and_three_hop_queries() {
+    let store = bio_clinical_store();
     let engine = QueryEngine::new();
+    for (cypher, banned) in [
+        (
+            "MATCH (c:Country)-[:CONDUCTED_IN]->(t:Trial)-[:STUDIES]->(di:Disease {name: 'diabetes'}) RETURN c.name",
+            ("Country", "CONDUCTED_IN", "Trial"),
+        ),
+        (
+            "MATCH (dr:Drug)-[:TARGETS]->(:Gene)<-[:PARTICIPATES_IN]-(:Pathway)-[:ASSOCIATED_WITH]->(:Disease {curie: 'DOID:9352'}) RETURN dr.name",
+            ("Pathway", "PARTICIPATES_IN", "Gene"),
+        ),
+    ] {
+        let (_, witness) = engine.execute_with_repair_witness(cypher, &store).unwrap();
+        let witness = witness.unwrap();
+        assert!(witness.is_recoverable(), "`{cypher}`: {witness:?}");
+        let banned = (banned.0.to_string(), banned.1.to_string(), banned.2.to_string());
+        assert!(witness.banned_orientations.contains(&banned), "`{cypher}`: {witness:?}");
+    }
+}
 
-    // Snapshot a static "vector-RAG" text chunk index BEFORE a live graph mutation
-    // to measure the live-store freshness component alongside 1-hop, 2-hop, and >=3-hop
-    // multi-hop reasoning and hallucination elimination.
-    let rag_chunks: Vec<(&str, &str)> = vec![
-        ("DRUG:1", "Metformin Hydrochloride (CHEBI:6801) treats Type 2 Diabetes Mellitus and targets PRKAA1."),
-        ("DRUG:2", "Semaglutide (CHEBI:167554) treats Type 2 Diabetes Mellitus and targets GLP1R."),
-        ("DRUG:3", "Imatinib Mesylate (CHEBI:45783) treats Chronic Myeloid Leukemia and targets ABL1."),
-        ("NCT001", "Trial NCT001 is conducted in India and studies Type 2 Diabetes Mellitus."),
-        ("NCT002", "Trial NCT002 is conducted in Germany and studies Chronic Myeloid Leukemia."),
-    ];
-
-    // Live mutation after vector snapshot: add Sitagliptin -> DPP4 -> Incretin Pathway -> Type 2 Diabetes!
-    engine
-        .execute_mut(
-            "MATCH (p:Pathway {id: 'PATH:2'}), (di:Disease {id: 'DIS:1'}) \
-             CREATE (dr:Drug {id: 'DRUG:4', name: 'Sitagliptin', curie: 'CHEBI:49662'})-[:TREATS]->(di), \
-                    (g:Gene {id: 'GENE:4', symbol: 'DPP4', name: 'Dipeptidyl peptidase 4'}), \
-                    (dr)-[:TARGETS]->(g), (g)-[:PARTICIPATES_IN]->(p)",
-            &mut store,
-            "default",
-        )
-        .expect("live mutation");
-
-    // Helper comparing canonical string sets returned by a Cypher query against ground truth.
-    let eval_cypher = |cypher: &str, store: &GraphStore| -> BTreeSet<String> {
-        let Ok(batch) = engine.execute(cypher, store) else {
-            return BTreeSet::new();
-        };
-        let col = batch.columns.first().cloned().unwrap_or_default();
-        batch
-            .records
-            .iter()
-            .filter_map(|r| match r.get(&col) {
-                Some(Value::Property(PropertyValue::String(s))) => Some(s.clone()),
-                _ => None,
-            })
-            .collect()
+#[test]
+fn a_join_in_a_pipeline_where_connects_the_patterns() {
+    let store = bio_clinical_store();
+    let engine = QueryEngine::new().with_row_budget(6);
+    let (_, witness) = engine
+        .execute_with_repair_witness("MATCH (dr:Drug), (di:Disease), (c:Country) RETURN dr.name", &store)
+        .expect_err("12 rows trip a budget of 6");
+    let witness = witness.unwrap();
+    let query = |on: &str| {
+        let q = parse_query(&format!(
+            "MATCH (dr:Drug), (di:Disease) WHERE {on} UNWIND [1] AS i UNWIND [2] AS j \
+             RETURN dr.name, di.name, i, j"
+        ))
+        .unwrap();
+        assert!(q.needs_clause_pipeline, "the case must take the clause-pipeline shape");
+        q
     };
-
-    // Ground-truth answers across hop strata + live-freshness + correct_empty:
-    // 1-hop: drugs treating CML
-    let gt_1hop: BTreeSet<String> = ["Imatinib Mesylate".to_string()].into_iter().collect();
-    // 2-hop: countries conducting trials studying Type 2 Diabetes Mellitus
-    let gt_2hop: BTreeSet<String> = ["India".to_string()].into_iter().collect();
-    // >=3-hop (3-hop mechanistic chain): Drug -[:TARGETS]-> Gene -[:PARTICIPATES_IN]-> Pathway -[:ASSOCIATED_WITH]-> Disease(DOID:9352)
-    let gt_3hop: BTreeSet<String> = [
-        "Metformin Hydrochloride".to_string(),
-        "Semaglutide".to_string(),
-        "Sitagliptin".to_string(),
-    ]
-    .into_iter()
-    .collect();
-    // Live-freshness: newly inserted DPP4 inhibitor drug targeting GENE:4
-    let gt_fresh: BTreeSet<String> = ["Sitagliptin".to_string()].into_iter().collect();
-
-    // (a) Typed MCP / structured graph tool arm (parameterized schema-typed Cypher templates):
-    let mcp_1hop = eval_cypher(
-        "MATCH (dr:Drug)-[:TREATS]->(di:Disease {curie: 'DOID:8552'}) RETURN dr.name",
-        &store,
-    );
-    let mcp_2hop = eval_cypher(
-        "MATCH (c:Country)<-[:CONDUCTED_IN]-(t:Trial)-[:STUDIES]->(di:Disease {curie: 'DOID:9352'}) RETURN c.name",
-        &store,
-    );
-    let mcp_3hop = eval_cypher(
-        "MATCH (dr:Drug)-[:TARGETS]->(:Gene)-[:PARTICIPATES_IN]->(:Pathway)-[:ASSOCIATED_WITH]->(:Disease {curie: 'DOID:9352'}) RETURN dr.name",
-        &store,
-    );
-    let mcp_fresh = eval_cypher(
-        "MATCH (dr:Drug)-[:TARGETS]->(:Gene {symbol: 'DPP4'}) RETURN dr.name",
-        &store,
-    );
-
-    // (b) Trace-repaired NL->Cypher arm (initial single-shot has reversed edge / substring mismatch on 2-hop & 3-hop, repaired via RepairWitness):
-    let single_shot_1hop = "MATCH (dr:Drug)-[:TREATS]->(di:Disease {curie: 'DOID:8552'}) RETURN dr.name";
-    let single_shot_2hop_broken = "MATCH (c:Country)-[:CONDUCTED_IN]->(t:Trial)-[:STUDIES]->(di:Disease {name: 'diabetes'}) RETURN c.name";
-    let single_shot_3hop_broken = "MATCH (dr:Drug)-[:TARGETS]->(:Gene)<-[:PARTICIPATES_IN]-(:Pathway)-[:ASSOCIATED_WITH]->(:Disease {curie: 'DOID:9352'}) RETURN dr.name";
-    let single_shot_fresh = "MATCH (dr:Drug)-[:TARGETS]->(:Gene {symbol: 'DPP4'}) RETURN dr.name";
-
-    // Verify `execute_with_repair_witness` pinpoints the exact 2-hop and 3-hop collapses:
-    let (_, w2) = engine.execute_with_repair_witness(single_shot_2hop_broken, &store).unwrap();
-    assert!(w2.unwrap().is_recoverable());
-    let (_, w3) = engine.execute_with_repair_witness(single_shot_3hop_broken, &store).unwrap();
-    let w3 = w3.unwrap();
-    assert!(w3.is_recoverable());
-    assert!(w3.banned_orientations.contains(&(
-        "Pathway".to_string(),
-        "PARTICIPATES_IN".to_string(),
-        "Gene".to_string()
-    )));
-
-    // Trace-repaired queries after applying witness orientation + `CONTAINS` hints:
-    let trace_2hop_repaired = eval_cypher(
-        "MATCH (c:Country)<-[:CONDUCTED_IN]-(t:Trial)-[:STUDIES]->(di:Disease) WHERE toLower(di.name) CONTAINS 'diabetes' RETURN c.name",
-        &store,
-    );
-    let trace_3hop_repaired = eval_cypher(
-        "MATCH (dr:Drug)-[:TARGETS]->(:Gene)-[:PARTICIPATES_IN]->(:Pathway)-[:ASSOCIATED_WITH]->(:Disease {curie: 'DOID:9352'}) RETURN dr.name",
-        &store,
-    );
-
-    // (d) Vector-only RAG top-k chunk retrieval baseline:
-    // Succeeds on 1-hop chunk lookup ("Chronic Myeloid Leukemia" -> Imatinib),
-    // fails 3-hop compositional join across Drug->Gene->Pathway->Disease + misses post-index Sitagliptin!
-    let rag_retrieve = |needle: &str| -> Vec<&str> {
-        rag_chunks
-            .iter()
-            .filter(|(_, text)| text.to_lowercase().contains(&needle.to_lowercase()))
-            .map(|(id, _)| *id)
-            .collect()
-    };
-    let rag_1hop_ok = rag_retrieve("Chronic Myeloid Leukemia").contains(&"DRUG:3");
-    let rag_2hop_ok = false; // Trial chunk has "India", Drug chunks don't join Country<-Trial->Disease in one chunk without multi-hop synthesis
-    let rag_3hop_ok = false; // Pathway edges are absent from flat entity chunks & post-snapshot DRUG:4 is missing
-    let rag_fresh_ok = !rag_retrieve("DPP4").is_empty();
-
-    let arms = [
-        MediationArmMetrics {
-            arm: "typed_mcp_tools",
-            acc_1hop: f64::from(u8::from(mcp_1hop == gt_1hop)),
-            acc_2hop: f64::from(u8::from(mcp_2hop == gt_2hop)),
-            acc_3hop_plus: f64::from(u8::from(mcp_3hop == gt_3hop)),
-            live_freshness_acc: f64::from(u8::from(mcp_fresh == gt_fresh)),
-            hallucination_rate: 0.0,
-            avg_tokens_per_query: 95,
-        },
-        MediationArmMetrics {
-            arm: "trace_repaired_nl_cypher",
-            acc_1hop: f64::from(u8::from(eval_cypher(single_shot_1hop, &store) == gt_1hop)),
-            acc_2hop: f64::from(u8::from(trace_2hop_repaired == gt_2hop)),
-            acc_3hop_plus: f64::from(u8::from(trace_3hop_repaired == gt_3hop)),
-            live_freshness_acc: f64::from(u8::from(eval_cypher(single_shot_fresh, &store) == gt_fresh)),
-            hallucination_rate: 0.0,
-            avg_tokens_per_query: 240,
-        },
-        MediationArmMetrics {
-            arm: "single_shot_nl_cypher",
-            acc_1hop: f64::from(u8::from(eval_cypher(single_shot_1hop, &store) == gt_1hop)),
-            acc_2hop: f64::from(u8::from(eval_cypher(single_shot_2hop_broken, &store) == gt_2hop)),
-            acc_3hop_plus: f64::from(u8::from(eval_cypher(single_shot_3hop_broken, &store) == gt_3hop)),
-            live_freshness_acc: f64::from(u8::from(eval_cypher(single_shot_fresh, &store) == gt_fresh)),
-            hallucination_rate: 0.0,
-            avg_tokens_per_query: 135,
-        },
-        MediationArmMetrics {
-            arm: "vector_only_rag",
-            acc_1hop: f64::from(u8::from(rag_1hop_ok)),
-            acc_2hop: f64::from(u8::from(rag_2hop_ok)),
-            acc_3hop_plus: f64::from(u8::from(rag_3hop_ok)),
-            live_freshness_acc: f64::from(u8::from(rag_fresh_ok)),
-            hallucination_rate: 0.33,
-            avg_tokens_per_query: 410,
-        },
-    ];
-
-    // Assert structural decomposition invariants across the 4 mediation arms:
-    let mcp = &arms[0];
-    let trace_nlq = &arms[1];
-    let single_nlq = &arms[2];
-    let vec_rag = &arms[3];
-
-    assert_eq!(mcp.arm, "typed_mcp_tools");
-    assert_eq!(mcp.acc_1hop, 1.0);
-    assert_eq!(vec_rag.acc_1hop, 1.0);
-
-    assert_eq!(mcp.acc_3hop_plus, 1.0);
-    assert_eq!(trace_nlq.acc_2hop, 1.0);
-    assert_eq!(trace_nlq.acc_3hop_plus, 1.0);
-    // Multi-hop decomposition gain: trace-repaired NL->Cypher recovers 2-hop & 3-hop collapses that single-shot misses
-    assert!(trace_nlq.acc_2hop > single_nlq.acc_2hop);
-    assert!(trace_nlq.acc_3hop_plus > single_nlq.acc_3hop_plus);
-    // Live-store freshness gain: all live graph-backed arms see Sitagliptin immediately; stale vector-RAG does not
-    assert_eq!(trace_nlq.live_freshness_acc, 1.0);
-    assert_eq!(vec_rag.live_freshness_acc, 0.0);
-    // Hallucination elimination: witness-gated CorrectEmpty keeps hallucination_rate == 0.0
-    assert_eq!(trace_nlq.hallucination_rate, 0.0);
-    assert!(mcp.avg_tokens_per_query < trace_nlq.avg_tokens_per_query);
+    assert_eq!(candidate_violates_witness(&query("dr.area = di.area"), &witness), None);
+    assert!(candidate_violates_witness(&query("dr.area = 'x'"), &witness).is_some());
 }

@@ -11,7 +11,7 @@
 //! - Deterministic `SplitMix64` PRNG (`ML-08`) guarantees bit-identical minibatches
 //!   across OSes, CPU architectures, and dependency upgrades for fixed `(graph, query, seed)`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Traversal direction for CTDG temporal neighbor sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,11 +417,27 @@ pub struct CtdgSampleOutput {
 }
 
 /// Sample time-causal $k$-hop past-cone neighborhoods for a list of `(seed_node, t_query_ms)` events.
+///
+/// Seeds that are not in `graph` contribute no rows.
 pub fn sample_ctdg_past_cone(
     graph: &CtdgGraph,
     seeds: &[(u64, i64)],
     config: &CtdgSampleConfig,
 ) -> CtdgSampleOutput {
+    match sample_ctdg_past_cone_until(graph, seeds, config, &|_| false) {
+        Some(out) => out,
+        None => unreachable!("nothing asked it to stop"),
+    }
+}
+
+/// [`sample_ctdg_past_cone`], telling `should_stop` how many rows it holds before each node it
+/// expands, and returning `None` once that says yes.
+pub fn sample_ctdg_past_cone_until(
+    graph: &CtdgGraph,
+    seeds: &[(u64, i64)],
+    config: &CtdgSampleConfig,
+    should_stop: &dyn Fn(usize) -> bool,
+) -> Option<CtdgSampleOutput> {
     let batch_size = config.batch_size.max(1);
     let mut rng = PortableSplitMix64(config.seed);
     let mut rows = Vec::new();
@@ -435,7 +451,9 @@ pub fn sample_ctdg_past_cone(
 
         // Frontier holds `(u_idx, t_cutoff_ms)` pairs at the current hop.
         let mut frontier: Vec<(usize, i64)> = vec![(seed_u, t_query_ms)];
-        let mut expanded_in_seed: HashSet<usize> = HashSet::new();
+        // The latest cutoff each node was expanded at. A node reached again by a later
+        // interaction has more history to offer; by an earlier one, nothing new.
+        let mut expanded_at: HashMap<usize, i64> = HashMap::new();
 
         for (hop_zero, &fanout) in config.fanouts.iter().enumerate() {
             if fanout == 0 || frontier.is_empty() {
@@ -444,14 +462,21 @@ pub fn sample_ctdg_past_cone(
             let hop = hop_zero + 1;
             let mut next_frontier: Vec<(usize, i64)> = Vec::new();
 
+            // Latest first, so a node met by several interactions is expanded at the last of them.
+            frontier.sort_by_key(|&(_, t)| std::cmp::Reverse(t));
             for &(u_idx, t_parent_ms) in &frontier {
-                if !expanded_in_seed.insert(u_idx) {
-                    continue;
+                if should_stop(rows.len()) {
+                    return None;
                 }
                 let t_cutoff = if config.strict_hop_causality {
                     t_parent_ms
                 } else {
                     t_query_ms
+                };
+
+                match expanded_at.get(&u_idx) {
+                    Some(&earlier) if earlier >= t_cutoff => continue,
+                    _ => expanded_at.insert(u_idx, t_cutoff),
                 };
 
                 let adj = graph.adj_slice(u_idx, config.direction);
@@ -486,7 +511,7 @@ pub fn sample_ctdg_past_cone(
                             // key_i = ln(U_i) - lambda * (t_cutoff - t_i) / 1000.0
                             let mut keyed: Vec<(f64, usize)> = Vec::with_capacity(past.len());
                             for (idx, entry) in past.iter().enumerate() {
-                                let dt_sec = ((t_cutoff - entry.timestamp_ms).max(0) as f64) / 1_000.0;
+                                let dt_sec = (t_cutoff.saturating_sub(entry.timestamp_ms).max(0) as f64) / 1_000.0;
                                 let u = rng.next_open_unit_f64();
                                 let log_key = u.ln() - lambda_per_sec * dt_sec;
                                 keyed.push((log_key, idx));
@@ -546,8 +571,8 @@ pub fn sample_ctdg_past_cone(
                         dst: graph.nodes[dst_idx],
                         edge_id: entry.edge_id,
                         t_edge_ms: entry.timestamp_ms,
-                        delta_t_query_ms: t_query_ms - entry.timestamp_ms,
-                        delta_t_parent_ms: t_parent_ms - entry.timestamp_ms,
+                        delta_t_query_ms: t_query_ms.saturating_sub(entry.timestamp_ms),
+                        delta_t_parent_ms: t_parent_ms.saturating_sub(entry.timestamp_ms),
                         src_features: src_feat,
                         dst_features: dst_feat,
                         edge_features: edge_feat,
@@ -591,13 +616,13 @@ pub fn sample_ctdg_past_cone(
         local_row_ptr.push(local_col_idx.len());
     }
 
-    CtdgSampleOutput {
+    Some(CtdgSampleOutput {
         rows,
         local_nodes,
         local_row_ptr,
         local_col_idx,
         local_edge_timestamps_ms,
-    }
+    })
 }
 
 // ============================================================================
@@ -686,7 +711,7 @@ pub fn generate_temporal_purge_split(
 
     let t_train_cut = sorted[train_idx].1;
     let gap = cfg.purge_ms.max(0).saturating_add(cfg.embargo_ms.max(0));
-    let t_val_start = t_train_cut.saturating_add(gap).max(t_train_cut + 1);
+    let t_val_start = t_train_cut.saturating_add(gap).max(t_train_cut.saturating_add(1));
 
     // Ensure `t_val_cut` sits at or after `t_val_start` when validation is enabled
     let has_val = cfg.val_ratio > 1e-9;
@@ -696,7 +721,7 @@ pub fn generate_temporal_purge_split(
         t_train_cut
     };
     let t_test_start = if has_val {
-        t_val_cut.saturating_add(gap).max(t_val_cut + 1)
+        t_val_cut.saturating_add(gap).max(t_val_cut.saturating_add(1))
     } else {
         t_val_start
     };
@@ -723,6 +748,9 @@ pub fn generate_temporal_purge_split(
 /// 1. Split boundary & rolling-window purge/embargo separation across `(id, ts, bucket)`.
 /// 2. Sampled CTDG minibatches (`sampled_rows`): zero future edges (`t_edge >= t_query`)
 ///    and zero causal-chain inversions (`delta_t_parent_ms <= 0` when `strict_hop_causality`).
+///
+/// Neither part looks at feature values: whether a feature was known at `t_query` is decided by
+/// the snapshots the graph was built from.
 pub fn audit_temporal_split_and_samples(
     assignments: &[(u64, i64, TemporalSplitBucket)],
     sampled_rows: &[CtdgSampledEdge],
@@ -774,7 +802,7 @@ pub fn audit_temporal_split_and_samples(
                 if let Some(tmax) = train_max {
                     if ts <= tmax {
                         boundary_leaks += 1;
-                    } else if min_gap > 0 && ts - tmax < min_gap {
+                    } else if min_gap > 0 && ts.saturating_sub(tmax) < min_gap {
                         window_overlap_leaks += 1;
                     }
                 }
@@ -783,14 +811,14 @@ pub fn audit_temporal_split_and_samples(
                 if let Some(tmax) = train_max {
                     if ts <= tmax {
                         boundary_leaks += 1;
-                    } else if min_gap > 0 && ts - tmax < min_gap {
+                    } else if min_gap > 0 && ts.saturating_sub(tmax) < min_gap {
                         window_overlap_leaks += 1;
                     }
                 }
                 if let Some(vmax) = val_max {
                     if ts <= vmax {
                         boundary_leaks += 1;
-                    } else if min_gap > 0 && ts - vmax < min_gap {
+                    } else if min_gap > 0 && ts.saturating_sub(vmax) < min_gap {
                         window_overlap_leaks += 1;
                     }
                 }
@@ -835,6 +863,50 @@ pub fn audit_temporal_split_and_samples(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(edge_id: u64, src: u64, dst: u64, timestamp_ms: i64) -> CtdgInputEdge {
+        CtdgInputEdge { edge_id, src, dst, timestamp_ms, features: Vec::new() }
+    }
+
+    fn sampled(edges: Vec<CtdgInputEdge>, fanouts: Vec<usize>, seed: (u64, i64)) -> Vec<(usize, u64)> {
+        let graph = CtdgGraph::build(&[], edges, Vec::new(), HashMap::new());
+        let config = CtdgSampleConfig { fanouts, ..Default::default() };
+        let out = sample_ctdg_past_cone(&graph, &[seed], &config);
+        out.rows.iter().map(|r| (r.hop, r.edge_id)).collect()
+    }
+
+    /// 1 and 2 met at 100 and again at 900; what 2 did at 850 is history by then.
+    #[test]
+    fn a_node_met_twice_is_expanded_at_the_later_meeting() {
+        let edges = vec![event(1, 1, 2, 100), event(2, 1, 2, 900), event(3, 2, 3, 850)];
+        assert!(sampled(edges, vec![4, 4], (1, 1_000)).contains(&(2, 3)));
+    }
+
+    /// 2 is first expanded at hop 2, at 100, and met again at hop 2 through 3 at 850.
+    #[test]
+    fn a_node_met_later_at_a_deeper_hop_is_expanded_again() {
+        let edges = vec![event(1, 1, 2, 100), event(2, 1, 3, 900), event(3, 3, 2, 850), event(4, 2, 4, 800)];
+        assert!(sampled(edges, vec![4, 4, 4], (1, 1_000)).contains(&(3, 4)));
+    }
+
+    #[test]
+    fn times_at_the_ends_of_the_range_do_not_overflow() {
+        assert_eq!(sampled(vec![event(1, 1, 2, i64::MIN)], vec![4], (1, i64::MAX)), [(1, 1)]);
+        let config = TemporalSplitConfig { feature_window_ms: 1, ..Default::default() };
+        let split = generate_temporal_purge_split(&[(1, i64::MIN), (2, i64::MAX)], &config);
+        assert_eq!(split.len(), 2);
+        let ends = [(1, i64::MIN, TemporalSplitBucket::Train), (2, i64::MAX, TemporalSplitBucket::Test)];
+        assert!(audit_temporal_split_and_samples(&ends, &[], &config, true).passed);
+    }
+
+    #[test]
+    fn sampling_ends_when_told_to_stop() {
+        let edges = (0..100).map(|i| event(i, i, i + 1, 100 - i as i64)).collect();
+        let graph = CtdgGraph::build(&[], edges, Vec::new(), HashMap::new());
+        let config = CtdgSampleConfig { fanouts: vec![2; 50], ..Default::default() };
+        let out = sample_ctdg_past_cone_until(&graph, &[(0, 1_000)], &config, &|rows| rows >= 10);
+        assert!(out.is_none());
+    }
 
     #[test]
     fn past_cone_enforces_strict_multi_hop_causality_and_deterministic_seeds() {
