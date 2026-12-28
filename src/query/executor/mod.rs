@@ -78,17 +78,22 @@
 
 pub mod adjacency_agg_detector;
 pub mod algorithm_catalog;
+pub mod algo_cost;
 pub mod analyze_ops;
+pub mod cascade_call;
 pub mod cost_model;
 pub mod hierarchy_detector;
 pub mod hierarchy_ops;
 pub mod feature_ops;
+pub mod cross_paradigm;
 pub mod retention_ops;
 pub mod memory_ops;
 pub mod optimizer_ops;
 pub mod projection_ops;
 pub mod structure_ops;
+pub mod network_cost;
 pub mod point_ops;
+pub mod ctdg_call;
 pub mod shacl_call;
 pub mod rag_ops;
 pub mod claim_ops;
@@ -103,6 +108,7 @@ pub mod semi_join_detector;
 pub mod leapfrog;
 pub mod logical_optimizer;
 pub mod logical_plan;
+pub mod mvcc_pipeline;
 pub mod temporal;
 pub mod operator;
 pub mod budget;
@@ -770,6 +776,13 @@ impl<'a> QueryExecutor<'a> {
                  more is refused with {}\n",
                 crate::query::error_code::ROW_BUDGET_EXCEEDED
             ));
+        }
+
+        if let Some(dist_section) =
+            crate::query::executor::network_cost::DISTRIBUTED_EXPLAIN_SECTION
+                .with(|s| s.borrow_mut().take())
+        {
+            plan_text.push_str(&dist_section);
         }
 
         // Append statistics summary if store is available
@@ -1543,7 +1556,8 @@ fn estimate_node(op: &mut OperatorBox, store: &GraphStore) -> EstimatedNode {
     let child_rows: Vec<Option<f64>> = children.iter().map(|c| c.rows).collect();
     let rows = op.estimate_rows(store, &child_rows);
     let cost = rows.and_then(|r| {
-        children.iter().try_fold(r, |acc, c| c.cost.map(|cc| acc + cc))
+        let self_work = op.estimate_self_work(store, &child_rows, r);
+        children.iter().try_fold(self_work, |acc, c| c.cost.map(|cc| acc + cc))
     });
     EstimatedNode { name: description.name, details: description.details, rows, cost, children }
 }

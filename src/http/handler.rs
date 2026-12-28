@@ -4618,19 +4618,10 @@ pub async fn restore_snapshot_handler(
             };
 
             // The graph's data was replaced, so its catalog's questions are
-            // about a graph that is gone (#2026). The sidecar, checked above,
-            // takes its place.
+            // about a graph that is gone (#2026). Persist the replacement (or
+            // drop) alongside the rows so a restart sees the same catalog
+            // state (#2679).
             let graph = default_graph();
-            super::queries::drop_catalog(&state.query_catalogs, &graph);
-            let loaded = sidecar
-                .map(|(bytes, c)| super::queries::install(&state.query_catalogs, &graph, bytes, c));
-            let queries = json!({
-                "linked": queries_link.is_some(),
-                "expected_file": queries_link.as_ref().map(|l| &l.file),
-                "sha256": queries_link.as_ref().map(|l| &l.sha256),
-                "loaded": loaded.is_some(),
-            });
-
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
                     // The rows are in memory but not on disk. Said so here
@@ -4650,6 +4641,43 @@ pub async fn restore_snapshot_handler(
                         .into_response();
                 }
             }
+
+            let catalog_persist_err = match &sidecar {
+                Some((bytes, c)) => super::queries::install_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                    bytes,
+                    c.clone(),
+                )
+                .err(),
+                None => super::queries::drop_catalog_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                )
+                .err(),
+            };
+            if let Some(e) = catalog_persist_err {
+                crate::persistence::health::mark_degraded(e.clone());
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!(
+                            "the snapshot was imported but its query catalog could not be saved: {e}"
+                        ),
+                        "nodes_imported": stats.node_count,
+                        "edges_imported": stats.edge_count,
+                    })),
+                )
+                    .into_response();
+            }
+            let queries = json!({
+                "linked": queries_link.is_some(),
+                "expected_file": queries_link.as_ref().map(|l| &l.file),
+                "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                "loaded": sidecar.is_some(),
+            });
 
             Json(json!({
                 "status": "ok",
@@ -5895,7 +5923,14 @@ pub async fn nlq_handler(
     let config = match resolved {
         Ok(c) => c,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": e,
+                    "error_kind": "config_error",
+                })),
+            )
+                .into_response();
         }
     };
 
@@ -5903,11 +5938,7 @@ pub async fn nlq_handler(
     let pipeline = match NLQPipeline::new(config) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return nlq_error_response(&e, None);
         }
     };
 
@@ -5917,7 +5948,7 @@ pub async fn nlq_handler(
         store_guard.schema_summary()
     };
 
-    match pipeline.translate(&payload.question, &schema).await {
+    match pipeline.translate_detailed(&payload.question, &schema).await {
         // What the call cost, so a caller can account for it per access
         // method (COST-07 #1790, AI-15 #1732): tokens, latency and dollars.
         // `cost_usd` is priced from `NLQ_PRICES` for the model that ran, and is
@@ -5946,12 +5977,31 @@ pub async fn nlq_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(failure) => nlq_error_response(&failure.error, failure.cypher.as_deref()),
     }
+}
+
+/// Map [`crate::nlq::NLQError`] variants to proper HTTP status codes (#2692)
+/// and attach the rejected generated query text when present (#2362).
+fn nlq_error_response(
+    err: &crate::nlq::NLQError,
+    rejected_cypher: Option<&str>,
+) -> axum::response::Response {
+    use crate::nlq::NLQError;
+    let status = match err {
+        NLQError::ValidationError(_) => StatusCode::BAD_REQUEST,
+        NLQError::ConfigError(_) => StatusCode::SERVICE_UNAVAILABLE,
+        NLQError::NetworkError(_) | NLQError::ApiError(_) | NLQError::SerializationError(_) => {
+            StatusCode::BAD_GATEWAY
+        }
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), json!(err.to_string()));
+    body.insert("error_kind".into(), json!(err.error_kind()));
+    if let Some(cypher) = rejected_cypher {
+        body.insert("cypher".into(), json!(cypher));
+    }
+    (status, Json(serde_json::Value::Object(body))).into_response()
 }
 
 #[cfg(test)]
