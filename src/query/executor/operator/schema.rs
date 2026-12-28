@@ -336,6 +336,12 @@ impl PhysicalOperator for FullTextSearchOperator {
 
     fn reset(&mut self) { self.results = None; }
 
+    fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
+        let (docs, _, _, sel) = store.fulltext.estimate_query_postings(&self.index_name, &self.query)?;
+        let matched = (docs as f64 * sel).ceil() as usize;
+        Some(matched.min(self.limit) as f64)
+    }
+
     fn describe(&self) -> OperatorDescription {
         OperatorDescription {
             name: "FullTextSearch".to_string(),
