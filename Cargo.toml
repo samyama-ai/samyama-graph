@@ -276,7 +276,13 @@ cuda = ["gpu", "samyama-gpu/cuda"]
 # Named fault-injection points at WAL append and sync, the RocksDB batch write,
 # and `.sgsnap` export and import (#2208). For the fault suites only; see
 # docs/FAULT-INJECTION.md. Never in a release build.
-failpoints = ["rocksdb", "dep:fail", "fail/failpoints"]
+failpoints = [
+    "rocksdb",
+    "dep:fail",
+    "fail/failpoints",
+    "samyama-graph-algorithms/failpoints",
+    "samyama-gpu?/failpoints",
+]
 
 [dependencies.mimalloc]
 version = "0.1"
@@ -291,6 +297,13 @@ default-features = false
 getrandom = { version = "0.2", features = ["js"] }
 uuid = { version = "1.8", features = ["v4", "js"] }
 web-time = { version = "1.1", features = ["serde"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Direct link to aws-lc-rs (already compiled in Cargo.lock via rustls above)
+# for SGSNAPENC v2 AES-256-GCM and hybrid X25519 + ML-KEM-768 KEK wrapping (#2458).
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# A browser build has no C library to link: it reads plain and v1 snapshots, and
+# refuses v2 ones by name.
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.7"
@@ -404,6 +417,10 @@ name = "label_index_benchmark"
 harness = false
 
 [[bench]]
+name = "simd_column_kernels"
+harness = false
+
+[[bench]]
 name = "graph_benchmarks"
 harness = false
 
@@ -454,12 +471,30 @@ harness = false
 name = "vector_distance"
 harness = false
 
+# Dollars per million queries for three workloads against a real server
+# (COST-02, #1714). Its logic is in benches/cost_common, tested by
+# tests/cost_per_million.rs.
+[[bench]]
+name = "cost_per_million"
+harness = false
+
+# The cheapest machine that serves 10M relationships at p95 < 50 ms (COST-05,
+# #1789). Its logic is in benches/minimum_deployment_common, tested by
+# tests/minimum_deployment.rs.
+[[bench]]
+name = "minimum_deployment"
+harness = false
+
 [[bench]]
 name = "graphalytics_benchmark"
 harness = false
 
 [[bench]]
 name = "restore_curve"
+harness = false
+
+[[bench]]
+name = "restore_phases"
 harness = false
 
 [[bench]]

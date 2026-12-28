@@ -12,6 +12,12 @@ use std::time::Duration;
 #[error("this build cannot call out to the network: it was compiled without the `server` feature")]
 pub struct Error;
 
+impl Error {
+    pub fn without_url(self) -> Self {
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Client;
 
@@ -37,7 +43,7 @@ impl Client {
 pub struct Request;
 
 impl Request {
-    pub fn header(self, _name: &str, _value: String) -> Self {
+    pub fn header(self, _name: &str, _value: impl AsRef<str>) -> Self {
         self
     }
     pub fn json<T: serde::Serialize + ?Sized>(self, _body: &T) -> Self {
