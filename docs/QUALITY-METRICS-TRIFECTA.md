@@ -1,0 +1,178 @@
+# Quality Metrics Trifecta
+
+Three groups of metrics that say how healthy a release is. This page defines
+each metric and records a first baseline. Per-release automated collection is
+planned for 29 Dec 2026 (see the last section); it is not in place yet.
+
+| Pillar | What it covers | Owner |
+|---|---|---|
+| 1. Runtime | how the engine behaves when it runs: speed, memory, durability, correctness under load | Naresh |
+| 2. Build-time / CI-CD + SAST | what every change and release has to pass before it ships | Kalyan |
+| 3. Code, test and release hygiene | the state of the repository, issue tracker, known defects and published packages | Naresh |
+
+Tracked in #2669 (item 6).
+
+## Rules for a number on this page
+
+- Every value names its source, the date it was read and the commit or release
+  it describes.
+- A value that has not been measured says **not measured** and why. Nothing is
+  estimated.
+- A value measured on an older release says which one. Most runtime figures
+  are from **v1.18.0** (`fb00fac1`), the last full measurement. v1.19.0,
+  v1.20.0 and v1.21.0 have had only the release-gate run, not a full one.
+
+## Pillar 1: Runtime
+
+### Definitions
+
+| ID | Metric | Unit | Source of truth | Target / gate | Gate status |
+|---|---|---|---|---|---|
+| R1 | Performance regression gate verdict (CH-REGRESS, scope PERF-18) | pass / fail | `RELEASE-GATE.json` on the `release-gate` branch; read by `tag-release.yml` via `scripts/check_release_gate.py` | pass; no tracked query slower than 1.1x and +5 ms of the stored same-host baseline | **blocks** a release tag |
+| R2 | Benches drifting under the gate | % change per bench since changepoint | `CHANGEPOINTS.md` (CH-REGRESS series), release notes "Known at release" | none set; #2563 open | reports |
+| R3 | Hot-loop instruction counts | instructions | CI job `instruction-counts` (Valgrind) in `ci.yml` | no regression vs base | **blocks** a merge (in `ci-ok`) |
+| R4 | Concurrent read tail latency | read p99 at N clients / single-client p50 | full measurement (QUALITY.md "Known gaps"); suite `CH-PERF-CONC` (PERF-17) | <= 3x | reports |
+| R5 | Intra-query parallelism | cores used by one deep traversal | full measurement (QUALITY.md) | >= 4 cores | reports |
+| R6 | Memory per edge | resident bytes / edge | `cargo bench --bench memory_footprint`; CI-shaped test from #2542 | <= 256 B/edge | the #2542 test blocks; SF10 figure reports |
+| R7 | Bulk ingest rate | edges / s (CSV) | full measurement (QUALITY.md) | 500,000 edges/s | reports |
+| R8 | Sustained write throughput | node writes / s (8 clients, fsync off) | full measurement (QUALITY.md, BENCHMARKS.md) | none set | reports |
+| R9 | Cold start | seconds to serve with 10M edges | full measurement (QUALITY.md) | 2 s | reports |
+| R10 | LDBC suite completion | queries complete / total | `ldbc_benchmark`, `ldbc_bi_benchmark`, `finbench_benchmark`, `graphalytics_benchmark` | all complete, 0 empty | reports |
+| R11 | LDBC per-query latency | median ms per query, SF1 | `cargo bench --bench ldbc_benchmark -- --derive-params 50` | none set | reports |
+| R12 | Crash safety | acknowledged writes lost / kill points | `scripts/crash_consistency.py` | 0 | reports (release measurement) |
+| R13 | Isolation anomalies | anomalies observed (dirty read, non-repeatable read, phantom, write skew) | ACID-GUARANTEES.md harness | 0 | reports |
+| R14 | Determinism across thread counts | identical answers at 1 / 8 / 32 threads | TCK corpus run | identical | reports |
+| R15 | Snapshot backward compatibility | older-release snapshots that load / total | snapshot compatibility run | all | reports |
+| R16 | openCypher TCK pass rate (with coverage) | passed / evaluated, evaluated / corpus | `tck_runner` example; CYPHER-COMPATIBILITY.md | none set | reports |
+
+### Baseline
+
+Read on 2026-12-28.
+
+| ID | Baseline value | Release / commit | Measured | Source |
+|---|---|---|---|---|
+| R1 | **pass**, envelope status `partial` (scope PERF-18 only) | v1.21.0, `f8388f6a` | 2026-12-22, `aws-r6a.4xlarge-spot` | `release-gate` @ `10bb7b7e` |
+| R1 | pass, `partial` | v1.20.0, `d9160eff` | 2026-12-14 | `release-gate` @ `b7b88d7b` |
+| R1 | pass, `partial`; 62 tracked queries, none regressed | v1.19.0, `1498eb3c` | 2026-12-07 | `release-gate` @ `08434780`; QUALITY.md |
+| R2 | RW-1 +18.0%, RW-2 +24.3%, RW-3 +23.9% since `68599b0` (sub-4 ms queries, about 0.7 ms shift). **Stale:** series covers 16 runs ending 2026-11-16 | series up to 2026-11-16 | 2026-11-16 | v1.21.0 release notes; #2563 (open) |
+| R3 | `instruction-counts` passed on the v1.21.0 release PR | v1.21.0 | 2026-12-22 | v1.21.0 release notes |
+| R4 | **30.9x** at 16 clients (target 3x) | v1.18.0, `fb00fac1` | 2026-12-04 to 12-06 | QUALITY.md "Known gaps" |
+| R5 | **1.0 core of 32** (target >= 4) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R6 | **200.5 B/edge** on LDBC SNB SF10 (176.6M edges); **224.7 B/edge** in the CI-shaped synthetic test | v1.18.0 (SF10); v1.21.0 (test) | 2026-12-04 to 12-06; 2026-12-21 | QUALITY.md; v1.21.0 release notes (#2542) |
+| R7 | **199,942 edges/s** (target 500,000) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R8 | **210,912 node writes/s** | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R9 | **8.1 s** (target 2 s) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R10 | SNB Interactive 21/21, SNB BI 20/20 (0 timeouts), FinBench 21/21, Graphalytics 12/12 (XS) | v1.18.0, SF1 | 2026-12-04 to 12-06 | QUALITY.md |
+| R11 | **not measured at a recent release.** The SF1 medians in BENCHMARKS.md are from commits `4f0253e` / `b20ab99`, before v1.18.0; the SF10 column is marked unverified there | — | — | BENCHMARKS.md |
+| R12 | **0 of 1,000** kill points lost an acknowledged write (494,812 writes) | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R13 | **none** observed | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R14 | identical at 1, 8 and 32 threads | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R15 | **8 / 8** | v1.18.0 | 2026-12-04 to 12-06 | QUALITY.md |
+| R16 | **3,845 / 3,847** evaluated (99.95 %), coverage 98.7 % of 3,897 | v1.18.0; coverage from 2026-09-15 | 2026-12-04 to 12-06 | QUALITY.md |
+
+Not measured yet for pillar 1:
+
+- **Any R4-R16 value at v1.19.0, v1.20.0 or v1.21.0.** No full measurement
+  has been run since v1.18.0. The v1.21.0 run (#2669 item 5) will replace the
+  v1.18.0 rows when it lands; until then the v1.18.0 values stay labelled as
+  v1.18.0.
+- **R4 at 64 clients** (the PERF-17 definition). The v1.18.0 figure is at 16
+  clients. `CH-PERF-CONC` has not published a result (BENCHMARKS.md,
+  "Concurrent performance").
+- **R2 after 2026-11-16.** The changepoint series has not been updated since.
+- **The R1 per-query count** for v1.20.0 and v1.21.0: the verdict files do not
+  record one.
+
+## Pillar 2: Build-time / CI-CD + SAST
+
+Owner: Kalyan. Definitions are listed here so all three pillars sit in one
+place; [CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md) is the source for what
+each job does and whether it blocks.
+
+| ID | Metric | Unit | Source of truth | Gate status (today) |
+|---|---|---|---|---|
+| B1 | CI wall-clock | minutes per `ci.yml` run | Actions run history | reports |
+| B2 | Flake rate | failed runs with no code change / runs; nightly `stress` failures | `nightly.yml` `stress` job (2 h, no retries) | nightly only |
+| B3 | Workspace line coverage | % lines | `scripts/coverage.sh`; `coverage` job | reports |
+| B4 | Diff coverage | % changed lines executed | `coverage` job summary | reports |
+| B5 | Mutation kill score | caught / tested mutants (max 30, `--lib`) | `mutants` job summary | reports |
+| B6 | Clippy | warning count | LINT-RATCHET step of the `gates` job in `ci.yml` | blocks a rise in the count (`-D warnings` is not a gate) |
+| B7 | Semgrep | findings per rule | SEC-SEMGREP step of the `gates` job; `.semgrep.yml`, `scripts/semgrep_ceilings.json` | blocks a rise above the ceilings |
+| B8 | CodeQL | open alerts | `codeql.yml`; code-scanning API | Kalyan to confirm |
+| B9 | SonarQube | quality gate, issues, duplication | `sonarqube` job (push only, Community Build) | reports |
+| B10 | cargo-deny | advisories, licences, sources failing | `ci.yml`, `tag-release.yml` | blocks |
+| B11 | Gitleaks | secrets found in history | `secrets` job in `ci.yml` (#2426) | blocks (in `ci-ok`) |
+| B12 | SLSA provenance | release has a signed provenance and release-gate predicate | `tag-release.yml`, `verify-release.yml` (#2513) | blocks a release |
+
+Baseline: **Kalyan to fill.** Two values were directly readable on 2026-12-28
+and are given here only as a starting point, flagged as not checked by the
+owner:
+
+- B3: 94.51 % workspace line coverage at v1.18.0 (QUALITY.md).
+- B2: the last 14 `nightly.yml` runs (2026-12-16 to 2026-12-27) ended
+  4 success, 10 failure (`gh run list --workflow nightly.yml`). This counts
+  whole-workflow failures, not flakes; separating the two is part of B2.
+
+## Pillar 3: Code, test and release hygiene
+
+### Definitions
+
+| ID | Metric | Unit | Source of truth | Target |
+|---|---|---|---|---|
+| H1 | Branches on GitHub, by state | count: long-lived / open PR / merged PR / closed PR / no PR | `gh api repos/samyama-ai/samyama-graph/branches` joined with `gh pr list --state all` | no branch whose PR is merged or closed; no-PR branches tagged `archive/<name>` before deletion |
+| H2 | Open pull requests | count | `gh pr list --state open` | none set |
+| H3 | Open issues and age | count; median age; count older than 30 / 90 days; idle > 30 days | `gh issue list --state open` | none set |
+| H4 | Untriaged issues | unassigned count; unlabelled count | same | 0 |
+| H5 | First-response SLA | outside issues with no maintainer reply in 2 business days | `scripts/triage_sla.py` (daily `triage-sla.yml`) | 0 missed since 2026-10-26 |
+| H6 | Open issues whose PR has merged | count | manual sweep today; workflow in #2672 | 0 not explained by a remaining-scope checklist |
+| H7 | Known-defect ignored tests (burn-down) | `#[ignore = "known bug ..."]` + `#[ignore = "known failure ..."]` | `git grep` over `*.rs` at each tag | falling release on release; each one tracked by an open issue |
+| H8 | Fuzz / fault-injection / DAST escapes | defects found by those suites and not fixed | the H7 entries from #2206 (fuzz, Miri, TLP/NoREC) and #2208 (failpoints, network simulation) | 0 |
+| H9 | Registry release parity | published version per package vs latest GitHub release | crates.io, PyPI, npm, GHCR APIs | every package at the release version |
+| H10 | main / dev version drift | `Cargo.toml` version on `dev` vs `main` | `git show origin/<branch>:Cargo.toml` | equal after each back-merge |
+
+### Baseline
+
+Read on 2026-12-28, `dev` at `f7b17c45`.
+
+| ID | Baseline value | Source |
+|---|---|---|
+| H1 | **109** branches: 3 long-lived (`main`, `dev`, `release-gate`), 54 with an open PR, 49 whose PR is merged, 1 whose PR is closed, 2 with no PR. (After the 23 Dec cleanup the count was 40; #2669 item 1) | GitHub branches API + PR list |
+| H2 | **78** open PRs | `gh pr list --state open` |
+| H3 | **187** open issues; median age **43 days**, oldest 157 days; **123** older than 30 days, **20** older than 90; **69** idle (no update) for over 30 days | `gh issue list --state open` |
+| H4 | **48** unassigned, **29** unlabelled | same |
+| H5 | **0** missed since the policy took effect (2026-10-26). Two outside issues from before it are recorded as missed and do not count: #275, #542. Last run 2026-12-25: success | `triage-sla.yml` run 51774222936 |
+| H6 | **42** at the 2026-12-23 sweep, of which 5 were closed as done; the rest have a comment with the merged PR or remaining scope. **Not measured automatically**: no script counts it yet | #2669 item 3 |
+| H7 | **13** at `dev` (6 "known bug", 7 "known failure"). By tag: v1.18.0 **0**, v1.19.0 **6**, v1.20.0 **6**, v1.21.0 **13**. The count rises because the new fuzz and fault suites keep finding defects, not because fixes are missing; none has been burned down yet | `git grep '#[ignore = "known ...'` at each tag |
+| H8 | **13**, the same entries: 6 from fault injection (5 in `tests/failpoint_recovery.rs` and `tests/corrupt_files_give_typed_errors.rs`, 1 in `tests/net_fault_simulation.rs`) and 7 from fuzzing (5 in `tests/fuzz_properties.rs`, 1 in `tests/cypher_tlp_norec.rs`, 1 Miri in `soundness/miri/tests/encryption.rs`). Both tracking issues, #2206 and #2208, are **closed**, so no open issue tracks these defects. O1 (`cypher_tlp_norec.rs`) may be fixed by #2595; not checked | test sources; `gh issue view 2206 2208` |
+| H9 | GitHub release **v1.21.0** (2026-12-22). At v1.21.0: `samyama-gpu`, `samyama-graph-algorithms`, `samyama-optimization` (crates.io), `samyama` (PyPI), `samyama-sdk` (npm), `ghcr.io/samyama-ai/samyama-graph:1.21.0`. **At 1.14.0 on crates.io (2026-11-03): `samyama`, `samyama-sdk`, `samyama-cli`, `samyama-convert`**, seven releases behind. Cause: `publish-crate` returns 403 for `samyama`, and the three after it are never tried (v1.21.0 release notes) | crates.io, PyPI, npm APIs; GHCR tag list |
+| H10 | `main` **1.21.0**, `dev` **1.20.0** (main to dev back-merge after v1.21.0 not yet done) | `Cargo.toml` on both branches |
+
+Not measured yet for pillar 3:
+
+- **H6 automatically.** Today's value is the 23 Dec manual sweep.
+- **DAST escapes other than the H8 entries.** The `api-fuzz` job (Schemathesis
+  over the HTTP routes) and `tls-scan` block a merge, so their failures do not
+  reach `dev`. Defects they found and that were filed as issues are not
+  labelled in a way that can be counted.
+- **Issue resolution time (closed issues).** Only open-issue age is recorded
+  here.
+
+## Automated collection (planned for 29 Dec)
+
+This is the plan; none of it is in place yet.
+
+- One script, `scripts/release_metrics.py`, writes `release-metrics-ledger.yaml`
+  with three sections (runtime, build, hygiene). Each entry has the metric ID,
+  value, unit, source command, target, gate status, release and commit.
+- It runs on every release from `tag-release.yml` after the tag is made, and
+  attaches the ledger to the GitHub release. Re-running it for an older tag
+  must give the same hygiene values for that tag where the source is in git.
+- Pillar 1: reads `RELEASE-GATE.json` from the `release-gate` commit the tag
+  used (R1), the `instruction-counts` result of the release PR (R3), and the
+  envelope files of the latest full measurement for R4-R16, with their
+  release. If the full measurement is older than the release, the ledger says
+  so instead of carrying the old value as new.
+- Pillar 3: H1-H5 from the GitHub API, H7-H8 from `git grep` at the tag,
+  H9 from crates.io, PyPI, npm and GHCR, H10 from both branches' `Cargo.toml`.
+  H6 from the #2672 workflow's output once that merges.
+- Pillar 2: Kalyan adds the build section to the same ledger.
