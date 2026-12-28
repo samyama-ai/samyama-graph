@@ -173,7 +173,6 @@ pub mod sparql;
 pub mod vector;
 pub mod algo;
 pub mod index;
-#[cfg(feature = "server")]
 pub mod sharding;
 #[cfg(feature = "server")]
 pub mod http;
