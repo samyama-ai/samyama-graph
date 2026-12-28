@@ -56,6 +56,10 @@ impl EagerOperator {
 }
 
 impl PhysicalOperator for EagerOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Drained)
+    }
+
     row_operator_in_subgraph!();
 
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
@@ -1540,6 +1544,10 @@ impl UnwindOperator {
 }
 
 impl PhysicalOperator for UnwindOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Rows)
+    }
+
     row_operator_in_subgraph!();
 
     // A write beneath this operator refused with "requires mutable store
@@ -2040,6 +2048,10 @@ impl WithBarrierOperator {
 }
 
 impl PhysicalOperator for WithBarrierOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Drained)
+    }
+
     row_operator_in_subgraph!();
 
     fn estimate_rows(&self, _store: &GraphStore, children: &[Option<f64>]) -> Option<f64> {
