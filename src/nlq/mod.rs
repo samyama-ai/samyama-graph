@@ -2,6 +2,8 @@
 //!
 //! Implements Text-to-Cypher translation using LLMs.
 
+pub mod constraints;
+pub mod heterogeneity_bench;
 pub mod cache;
 pub mod client;
 pub mod pricing;
