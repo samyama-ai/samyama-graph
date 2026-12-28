@@ -102,6 +102,31 @@ pub enum ManifoldSpec {
         x_prop: String,
         y_prop: String,
     },
+    /// 64-bit 4D Spatiotemporal manifold `(lat_prop, lon_prop, z_prop, time_prop)` (`#2654`).
+    ///
+    /// Supports configurable bit budgets summing to `<= 64` bits — default `(18, 18, 10, 18)`
+    /// (`~150 m` WGS-84 horizontal precision, `1,024` altitude/depth/corridor levels, `262,144`
+    /// time quanta per epoch window) or symmetric `(16, 16, 16, 16)`.
+    Spatiotemporal4d {
+        lat_prop: String,
+        lon_prop: String,
+        z_prop: String,
+        time_prop: String,
+        #[serde(default = "default_4d_bit_budget")]
+        bit_budget: [u8; 4],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_by_prop: Option<String>,
+        #[serde(default = "default_crs_wgs84")]
+        crs: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contact_radius_m: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_window_ms: Option<f64>,
+    },
+}
+
+pub fn default_4d_bit_budget() -> [u8; 4] {
+    [18, 18, 10, 18]
 }
 
 fn default_unit_angstrom() -> String {
@@ -120,6 +145,7 @@ fn default_hier_layout() -> String {
 #[derive(Debug, Default)]
 pub struct StructureRegistry {
     conventions: RwLock<Vec<StructuralConvention>>,
+    cached_indexes: RwLock<HashMap<String, (u64, std::sync::Arc<SgiIndex>)>>,
 }
 
 impl StructureRegistry {
@@ -127,6 +153,7 @@ impl StructureRegistry {
     pub fn new() -> Self {
         Self {
             conventions: RwLock::new(Vec::new()),
+            cached_indexes: RwLock::new(HashMap::new()),
         }
     }
 
@@ -138,10 +165,12 @@ impl StructureRegistry {
     /// Replace all explicit conventions.
     pub fn replace(&self, items: Vec<StructuralConvention>) {
         *self.conventions.write().unwrap() = items;
+        self.cached_indexes.write().unwrap().clear();
     }
 
     /// Add or update a convention by `name`.
     pub fn upsert(&self, item: StructuralConvention) {
+        self.cached_indexes.write().unwrap().remove(&item.name);
         let mut guard = self.conventions.write().unwrap();
         if let Some(existing) = guard.iter_mut().find(|c| c.name == item.name) {
             *existing = item;
@@ -157,6 +186,7 @@ impl StructureRegistry {
     /// because silently succeeding on a name nobody declared is how a typo
     /// reads as a successful drop.
     pub fn remove(&self, name: &str) -> bool {
+        self.cached_indexes.write().unwrap().remove(name);
         let mut items = self.conventions.write().unwrap();
         let before = items.len();
         items.retain(|c| c.name != name);
@@ -175,6 +205,29 @@ impl StructureRegistry {
 
     pub fn clear(&self) {
         self.conventions.write().unwrap().clear();
+        self.cached_indexes.write().unwrap().clear();
+    }
+
+    /// Return a cached [`SgiIndex`] for `convention` when `store.data_changes()` matches,
+    /// building and caching it otherwise.
+    pub fn get_or_build_index(
+        &self,
+        store: &GraphStore,
+        convention: &StructuralConvention,
+    ) -> std::sync::Arc<SgiIndex> {
+        let epoch = store.data_changes();
+        if let Some((cached_epoch, idx)) = self.cached_indexes.read().unwrap().get(&convention.name)
+        {
+            if *cached_epoch == epoch {
+                return std::sync::Arc::clone(idx);
+            }
+        }
+        let built = std::sync::Arc::new(SgiIndex::build(store, convention.clone()));
+        self.cached_indexes
+            .write()
+            .unwrap()
+            .insert(convention.name.clone(), (epoch, std::sync::Arc::clone(&built)));
+        built
     }
 
     /// Return all explicit conventions plus any auto-detected conventions from node properties
@@ -199,10 +252,22 @@ impl StructureRegistry {
 /// Read a numeric property (`f64`) for `node_id` from either the columnar store (`node_columns`)
 /// or the in-memory property map.
 pub fn node_f64(store: &GraphStore, node_id: NodeId, prop: &str) -> Option<f64> {
-    // Through `node_property`, the store's one reader of a property (#2000).
     match store.node_property(node_id, prop)? {
         PropertyValue::Float(f) if f.is_finite() => Some(f),
         PropertyValue::Integer(i) => Some(i as f64),
+        PropertyValue::DateTime(ms) => Some(ms as f64),
+        PropertyValue::ZonedDateTime { secs, nanos, .. }
+        | PropertyValue::LocalDateTime { secs, nanos } => {
+            Some((secs as f64) * 1_000.0 + (nanos as f64) * 1e-6)
+        }
+        _ => None,
+    }
+}
+
+fn node_rollup_measure(store: &GraphStore, node_id: NodeId, prop: &str) -> Option<RollupValue> {
+    match store.node_property(node_id, prop)? {
+        PropertyValue::Integer(i) => Some(RollupValue::Int(i as i128)),
+        PropertyValue::Float(f) if f.is_finite() => Some(RollupValue::Float(f)),
         _ => None,
     }
 }
@@ -435,37 +500,421 @@ impl BoundingBox3d {
     }
 }
 
-/// One indexed point in [`SgiIndex`], ordered by 63-bit 3D Morton code.
+/// 4D axis-aligned hyper-rectangle `[lat_min..lat_max, lon_min..lon_max, z_min..z_max, t1..t2]` (`#2654`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct BoundingBox4d {
+    pub min: [f64; 4],
+    pub max: [f64; 4],
+}
+
+impl BoundingBox4d {
+    #[inline]
+    pub fn contains(&self, c: &[f64; 4]) -> bool {
+        self.min[0] <= c[0]
+            && c[0] <= self.max[0]
+            && self.min[1] <= c[1]
+            && c[1] <= self.max[1]
+            && self.min[2] <= c[2]
+            && c[2] <= self.max[2]
+            && self.min[3] <= c[3]
+            && c[3] <= self.max[3]
+    }
+}
+
+/// Configurable 64-bit 4D Morton Z-Order bit layout & Tropf–Herzog `BigMin` / `LitMax`
+/// hyper-rectangle range decomposition (`#2654`).
+#[derive(Clone)]
+pub struct Morton4dLayout {
+    pub bit_budget: [u8; 4],
+    pub total_bits: u8,
+    /// For each Morton bit position `pos in 0..total_bits`, `(axis 0..4, coord_bit 0..32)`.
+    pos_to_axis_bit: [(u8, u8); 64],
+    /// Bitmask of all Morton bit positions belonging to axis `d`.
+    axis_mask: [u64; 4],
+    /// L1-resident nibble LUT (`axis 0..4`, `nibble 0..8`, `value 0..16`) for O(1) 4D encoding.
+    nibble_lut: [[[u64; 16]; 8]; 4],
+}
+
+impl std::fmt::Debug for Morton4dLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Morton4dLayout")
+            .field("bit_budget", &self.bit_budget)
+            .field("total_bits", &self.total_bits)
+            .finish()
+    }
+}
+
+impl Morton4dLayout {
+    /// Default global 4D spatiotemporal layout `(18, 18, 10, 18)` = 64 bits.
+    pub fn default_18_18_10_18() -> Self {
+        Self::new([18, 18, 10, 18])
+    }
+
+    /// Symmetric 4D layout `(16, 16, 16, 16)` = 64 bits.
+    pub fn symmetric_16() -> Self {
+        Self::new([16, 16, 16, 16])
+    }
+
+    /// Build a 4D Morton schedule for `raw_budget` (`sum <= 64`, each `1..=32`).
+    pub fn new(raw_budget: [u8; 4]) -> Self {
+        let sum: u16 = raw_budget.iter().map(|&b| b as u16).sum();
+        let bit_budget = if raw_budget.iter().all(|&b| (1..=32).contains(&b)) && sum <= 64 {
+            raw_budget
+        } else {
+            [18, 18, 10, 18]
+        };
+        let total_bits: u8 = bit_budget.iter().sum();
+        let max_b = bit_budget.into_iter().max().unwrap_or(18);
+
+        let mut pos_to_axis_bit = [(0u8, 0u8); 64];
+        let mut axis_mask = [0u64; 4];
+        let mut coord_to_morton = [[0u8; 32]; 4];
+
+        let mut pos = total_bits as i32 - 1;
+        for depth in 0..max_b {
+            for axis in 0..4usize {
+                if depth < bit_budget[axis] {
+                    let cbit = bit_budget[axis] - 1 - depth;
+                    let p = pos as usize;
+                    pos_to_axis_bit[p] = (axis as u8, cbit);
+                    axis_mask[axis] |= 1u64 << p;
+                    coord_to_morton[axis][cbit as usize] = p as u8;
+                    pos -= 1;
+                }
+            }
+        }
+
+        let mut nibble_lut = [[[0u64; 16]; 8]; 4];
+        for axis in 0..4usize {
+            let nb = bit_budget[axis] as usize;
+            for nib in 0..8usize {
+                let base_bit = nib * 4;
+                if base_bit >= nb {
+                    break;
+                }
+                for val in 0..16usize {
+                    let mut mask = 0u64;
+                    for offset in 0..4usize {
+                        let cbit = base_bit + offset;
+                        if cbit < nb && ((val >> offset) & 1) != 0 {
+                            mask |= 1u64 << (coord_to_morton[axis][cbit] as usize);
+                        }
+                    }
+                    nibble_lut[axis][nib][val] = mask;
+                }
+            }
+        }
+
+        Self {
+            bit_budget,
+            total_bits,
+            pos_to_axis_bit,
+            axis_mask,
+            nibble_lut,
+        }
+    }
+
+    #[inline]
+    pub fn max_quant(&self, axis: usize) -> u32 {
+        let b = self.bit_budget[axis] as u32;
+        if b >= 32 { u32::MAX } else { (1u32 << b) - 1 }
+    }
+
+    /// Encode 4 quantized coordinates `[q0, q1, q2, q3]` into a 64-bit Morton code in O(1).
+    #[inline]
+    pub fn encode(&self, q: [u32; 4]) -> u64 {
+        let mut out = 0u64;
+        for axis in 0..4usize {
+            let v = q[axis] & self.max_quant(axis);
+            let luts = &self.nibble_lut[axis];
+            out |= luts[0][(v & 0xF) as usize]
+                | luts[1][((v >> 4) & 0xF) as usize]
+                | luts[2][((v >> 8) & 0xF) as usize]
+                | luts[3][((v >> 12) & 0xF) as usize]
+                | luts[4][((v >> 16) & 0xF) as usize]
+                | luts[5][((v >> 20) & 0xF) as usize]
+                | luts[6][((v >> 24) & 0xF) as usize]
+                | luts[7][((v >> 28) & 0xF) as usize];
+        }
+        out
+    }
+
+    /// Decode a 64-bit 4D Morton code back into `[q0, q1, q2, q3]`.
+    pub fn decode(&self, code: u64) -> [u32; 4] {
+        let mut q = [0u32; 4];
+        for p in 0..(self.total_bits as usize) {
+            if ((code >> p) & 1) != 0 {
+                let (axis, cbit) = self.pos_to_axis_bit[p];
+                q[axis as usize] |= 1u32 << (cbit as u32);
+            }
+        }
+        q
+    }
+
+    #[inline]
+    fn lower_mask_below(pos: usize) -> u64 {
+        if pos == 0 {
+            0
+        } else {
+            (1u64 << pos) - 1
+        }
+    }
+
+    /// Tropf–Herzog (`hBcorder`, 1981) 4D `BigMin` & `LitMax` decision step for a Z-order code `z`
+    /// against the quantized 4D hyper-rectangle `[m_min, m_max]`.
+    ///
+    /// Returns `(is_inside, bigmin, litmax)`:
+    /// - When `is_inside == true`, `z` belongs to the 4D hyper-rectangle.
+    /// - When `is_inside == false`, `bigmin` is the **exact smallest** 64-bit 4D Morton code inside
+    ///   the hyper-rectangle strictly greater than `z` (or `None` if `z > m_max`), and `litmax` is
+    ///   the **exact largest** 64-bit 4D Morton code inside the hyper-rectangle strictly less than `z`.
+    #[inline]
+    pub fn classify_bigmin_litmax(
+        &self,
+        z: u64,
+        mut min_cur: u64,
+        mut max_cur: u64,
+    ) -> (bool, Option<u64>, Option<u64>) {
+        let mut bigmin: Option<u64> = None;
+        let mut litmax: Option<u64> = None;
+
+        let mut p = self.total_bits as usize;
+        while p > 0 {
+            p -= 1;
+            let m_bit = 1u64 << p;
+            let (axis, _) = self.pos_to_axis_bit[p];
+            let amask_low = self.axis_mask[axis as usize] & Self::lower_mask_below(p);
+
+            let zb = (z & m_bit) != 0;
+            let minb = (min_cur & m_bit) != 0;
+            let maxb = (max_cur & m_bit) != 0;
+
+            match (zb, minb, maxb) {
+                (false, false, false) | (true, true, true) => {}
+                (false, false, true) => {
+                    // `z` took 0 while `max_cur` allows 1: record `1000...` on `axis` as BigMin,
+                    // and clamp `max_cur` on `axis` to `0111...` for the 0 branch.
+                    bigmin = Some((min_cur & !amask_low) | m_bit);
+                    max_cur = (max_cur & !m_bit) | amask_low;
+                }
+                (true, false, true) => {
+                    // `z` took 1 while `min_cur` allows 0: record `0111...` on `axis` as LitMax,
+                    // and raise `min_cur` on `axis` to `1000...` for the 1 branch.
+                    litmax = Some((max_cur & !m_bit) | amask_low);
+                    min_cur = (min_cur & !amask_low) | m_bit;
+                }
+                (false, true, true) => {
+                    // `z` fell strictly below `min_cur` on `axis` -> BigMin is `min_cur`!
+                    return (false, Some(min_cur), litmax);
+                }
+                (true, false, false) => {
+                    // `z` exceeded `max_cur` on `axis` -> LitMax is `max_cur`, BigMin is saved `bigmin`!
+                    return (false, bigmin, Some(max_cur));
+                }
+                // `min_cur <= max_cur` per axis makes `(minb=true, maxb=false)` unreachable.
+                (_, true, false) => return (false, None, None),
+            }
+        }
+        (true, None, None)
+    }
+
+    /// Exact Tropf–Herzog 4D `BigMin`: smallest Morton code in `[q_min..=q_max]` strictly `> z`.
+    #[inline]
+    pub fn bigmin(&self, z: u64, q_min: [u32; 4], q_max: [u32; 4]) -> Option<u64> {
+        let m_min = self.encode(q_min);
+        let m_max = self.encode(q_max);
+        if z < m_min {
+            return Some(m_min);
+        }
+        if z >= m_max {
+            return None;
+        }
+        let (inside, bm, _) = self.classify_bigmin_litmax(z, m_min, m_max);
+        if inside {
+            if z == u64::MAX {
+                None
+            } else {
+                let (in_next, bm_next, _) = self.classify_bigmin_litmax(z + 1, m_min, m_max);
+                if in_next { Some(z + 1) } else { bm_next }
+            }
+        } else {
+            bm
+        }
+    }
+
+    /// Exact Tropf–Herzog 4D `LitMax`: largest Morton code in `[q_min..=q_max]` strictly `< z`.
+    #[inline]
+    pub fn litmax(&self, z: u64, q_min: [u32; 4], q_max: [u32; 4]) -> Option<u64> {
+        let m_min = self.encode(q_min);
+        let m_max = self.encode(q_max);
+        if z > m_max {
+            return Some(m_max);
+        }
+        if z <= m_min {
+            return None;
+        }
+        let (inside, _, lm) = self.classify_bigmin_litmax(z, m_min, m_max);
+        if inside {
+            let (in_prev, _, lm_prev) = self.classify_bigmin_litmax(z - 1, m_min, m_max);
+            if in_prev { Some(z - 1) } else { lm_prev }
+        } else {
+            lm
+        }
+    }
+
+    /// Decompose a quantized 4D hyper-rectangle `[q_min..=q_max]` into exact maximal contiguous
+    /// 64-bit Morton intervals `[(lo, hi), ...]` via recursive dyadic prefix splitting + `BigMin`
+    /// pruning. Every Morton code in `[q_min..=q_max]` lies in exactly one returned interval, and
+    /// no code outside `[q_min..=q_max]` lies in any returned interval.
+    pub fn decompose_exact_intervals(
+        &self,
+        q_min: [u32; 4],
+        q_max: [u32; 4],
+    ) -> Vec<(u64, u64)> {
+        for d in 0..4 {
+            if q_min[d] > q_max[d] {
+                return Vec::new();
+            }
+        }
+        let mut raw = Vec::new();
+        let c_hi = [
+            self.max_quant(0),
+            self.max_quant(1),
+            self.max_quant(2),
+            self.max_quant(3),
+        ];
+        self.collect_dyadic_intervals(
+            self.total_bits as usize,
+            0,
+            [0, 0, 0, 0],
+            c_hi,
+            q_min,
+            q_max,
+            &mut raw,
+        );
+        // Coalesce adjacent contiguous Morton intervals `[a, b]` + `[b + 1, c]` -> `[a, c]`.
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+        for (lo, hi) in raw {
+            if let Some(last) = merged.last_mut() {
+                if last.1.saturating_add(1) >= lo {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        merged
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_dyadic_intervals(
+        &self,
+        rem_bits: usize,
+        prefix: u64,
+        c_lo: [u32; 4],
+        c_hi: [u32; 4],
+        q_min: [u32; 4],
+        q_max: [u32; 4],
+        out: &mut Vec<(u64, u64)>,
+    ) {
+        for d in 0..4 {
+            if c_hi[d] < q_min[d] || c_lo[d] > q_max[d] {
+                return;
+            }
+        }
+        let fully_inside = (0..4).all(|d| c_lo[d] >= q_min[d] && c_hi[d] <= q_max[d]);
+        if fully_inside || rem_bits == 0 {
+            let low_fill = if rem_bits == 64 {
+                u64::MAX
+            } else if rem_bits == 0 {
+                0
+            } else {
+                (1u64 << rem_bits) - 1
+            };
+            out.push((prefix, prefix | low_fill));
+            return;
+        }
+        let pos = rem_bits - 1;
+        let (axis, cbit) = self.pos_to_axis_bit[pos];
+        let a = axis as usize;
+        let mid = c_lo[a] | (1u32 << (cbit as u32));
+
+        if q_min[a] < mid {
+            let mut left_hi = c_hi;
+            left_hi[a] = mid - 1;
+            self.collect_dyadic_intervals(pos, prefix, c_lo, left_hi, q_min, q_max, out);
+        }
+        if q_max[a] >= mid {
+            let mut right_lo = c_lo;
+            right_lo[a] = mid;
+            self.collect_dyadic_intervals(
+                pos,
+                prefix | (1u64 << pos),
+                right_lo,
+                c_hi,
+                q_min,
+                q_max,
+                out,
+            );
+        }
+    }
+}
+
+/// Diagnostic stats returned alongside [`SgiIndex::rollup_4d_with_stats`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rollup4dStats {
+    pub value: RollupValue,
+    /// Number of interior dyadic Z-order rank intervals folded in $O(\log N)$ via `Fenwick` / `SegmentTree`.
+    pub monoid_intervals: usize,
+    /// Number of boundary leaf points tested with exact `f64` coordinate comparisons.
+    pub boundary_points_checked: usize,
+}
+
+/// One 4D spatiotemporal co-location / encounter event detected in $O(N)$ expected time (`#2654`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpatiotemporalEncounter {
+    pub node_a: u64,
+    pub node_b: u64,
+    pub horizontal_distance_m: f64,
+    pub delta_z: f64,
+    pub delta_time_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_a: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_b: Option<String>,
+}
+
+/// One indexed point in [`SgiIndex`], ordered by 63-bit 3D or 64-bit 4D Morton code.
 #[derive(Debug, Clone)]
 pub struct SgiPoint {
     pub node_id: NodeId,
     pub morton: u64,
-    /// Metric coordinates `(x, y, z)` (for `GeoSpherical`, `(lon, lat, alt_m)`).
+    /// Metric coordinates `(x, y, z)` (for `GeoSpherical` and `Spatiotemporal4d`, `(lon, lat, alt_m)`).
     pub coords: [f64; 3],
+    /// Full 4D coordinates `(lat, lon, z, t)` for `Spatiotemporal4d` (or `[x, y, z, 0.0]` for 3D).
+    pub coords4d: [f64; 4],
     /// Cartesian 3D rendering coordinates in metric space.
     pub cartesian: [f64; 3],
     pub measure: Option<RollupValue>,
 }
 
-/// An [`SgiPoint`] before its Morton code is known: `(node_id, coords, cartesian, measure)`.
-///
-/// The code quantizes against the bounding box, and the box is not known until
-/// every point has been read -- so [`SgiIndex::build`] collects these on a first
-/// pass and attaches the code on a second.
-type UnrankedPoint = (NodeId, [f64; 3], [f64; 3], Option<RollupValue>);
+type UnrankedPoint = (NodeId, [f64; 3], [f64; 4], [f64; 3], Option<RollupValue>);
 
-/// Structural-Geometric Index (`SGI`, `#2036`): a 3D Morton Z-order index with index-resident
-/// [`Fenwick`] (`SUM`/`COUNT`) and [`SegmentTree`] (`MIN`/`MAX`) monoid roll-ups.
+/// Structural-Geometric Index (`SGI`, `#2036`, `#2654`): a 3D / 4D Morton Z-order index with
+/// index-resident [`Fenwick`] (`SUM`/`COUNT`) and [`SegmentTree`] (`MIN`/`MAX`) monoid roll-ups.
 #[derive(Debug, Clone)]
 pub struct SgiIndex {
     pub convention: StructuralConvention,
     pub bbox: BoundingBox3d,
+    pub bbox4d: BoundingBox4d,
+    pub layout4d: Option<Morton4dLayout>,
     /// Points sorted in ascending `morton` order.
     pub points: Vec<SgiPoint>,
     /// Fast lookup from `NodeId` to rank in `points`.
     rank_of: HashMap<NodeId, usize>,
     /// Index-resident Fenwick tree over Morton ranks for `SUM`.
     fenwick_sum: Option<Fenwick>,
+    /// Index-resident Fenwick tree of `1`s for non-null `measure` counts when needed, plus rank math for `COUNT`.
     /// Index-resident SegmentTree over Morton ranks for `MIN`.
     seg_min: Option<SegmentTree>,
     /// Index-resident SegmentTree over Morton ranks for `MAX`.
@@ -489,6 +938,15 @@ impl SgiIndex {
         let mut raw: Vec<UnrankedPoint> = Vec::new();
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
+        let mut min4 = [f64::INFINITY; 4];
+        let mut max4 = [f64::NEG_INFINITY; 4];
+
+        let layout4d = match &convention.manifold {
+            ManifoldSpec::Spatiotemporal4d { bit_budget, .. } => {
+                Some(Morton4dLayout::new(*bit_budget))
+            }
+            _ => None,
+        };
 
         for id in candidate_nodes {
             let extracted = match &convention.manifold {
@@ -502,7 +960,7 @@ impl SgiIndex {
                     node_f64(store, id, y_prop),
                     node_f64(store, id, z_prop),
                 ) {
-                    (Some(x), Some(y), Some(z)) => Some(([x, y, z], [x, y, z])),
+                    (Some(x), Some(y), Some(z)) => Some(([x, y, z], [x, y, z, 0.0], [x, y, z])),
                     _ => None,
                 },
                 ManifoldSpec::GeoSpherical {
@@ -516,14 +974,13 @@ impl SgiIndex {
                             .as_deref()
                             .and_then(|p| node_f64(store, id, p))
                             .unwrap_or(0.0);
-                        // Project (lat, lon, alt) to 3D spherical / ECEF-like unit sphere scaled by meters
                         let lat_r = lat.to_radians();
                         let lon_r = lon.to_radians();
                         let r = 100.0 + alt * 0.001;
                         let cx = r * lat_r.cos() * lon_r.cos();
                         let cy = r * lat_r.cos() * lon_r.sin();
                         let cz = r * lat_r.sin();
-                        Some(([lon, lat, alt], [cx, cy, cz]))
+                        Some(([lon, lat, alt], [lat, lon, alt, 0.0], [cx, cy, cz]))
                     }
                     _ => None,
                 },
@@ -536,40 +993,76 @@ impl SgiIndex {
                     node_f64(store, id, y_prop),
                     node_f64(store, id, time_prop),
                 ) {
-                    (Some(x), Some(y), Some(t)) => Some(([x, y, t], [x, y, t])),
+                    (Some(x), Some(y), Some(t)) => Some(([x, y, t], [x, y, t, 0.0], [x, y, t])),
+                    _ => None,
+                },
+                ManifoldSpec::Spatiotemporal4d {
+                    lat_prop,
+                    lon_prop,
+                    z_prop,
+                    time_prop,
+                    ..
+                } => match (
+                    node_f64(store, id, lat_prop),
+                    node_f64(store, id, lon_prop),
+                    node_f64(store, id, z_prop),
+                    node_f64(store, id, time_prop),
+                ) {
+                    (Some(lat), Some(lon), Some(z), Some(t)) => {
+                        let lat_r = lat.to_radians();
+                        let lon_r = lon.to_radians();
+                        let r = 100.0 + z * 0.001;
+                        let cx = r * lat_r.cos() * lon_r.cos();
+                        let cy = r * lat_r.cos() * lon_r.sin();
+                        let cz = r * lat_r.sin();
+                        Some(([lon, lat, z], [lat, lon, z, t], [cx, cy, cz]))
+                    }
                     _ => None,
                 },
                 ManifoldSpec::HierarchyPoset { .. } => None,
             };
 
-            if let Some((coords, cart)) = extracted {
+            if let Some((coords, coords4d, cart)) = extracted {
                 for axis in 0..3 {
                     min[axis] = min[axis].min(coords[axis]);
                     max[axis] = max[axis].max(coords[axis]);
                 }
+                for axis in 0..4 {
+                    min4[axis] = min4[axis].min(coords4d[axis]);
+                    max4[axis] = max4[axis].max(coords4d[axis]);
+                }
                 let mval = convention
                     .measure_prop
                     .as_deref()
-                    .and_then(|p| node_f64(store, id, p))
-                    .map(RollupValue::Float);
-                raw.push((id, coords, cart, mval));
+                    .and_then(|p| node_rollup_measure(store, id, p));
+                raw.push((id, coords, coords4d, cart, mval));
             }
         }
 
         if raw.is_empty() {
             min = [0.0; 3];
             max = [0.0; 3];
+            min4 = [0.0; 4];
+            max4 = [0.0; 4];
         }
         let bbox = BoundingBox3d { min, max };
+        let bbox4d = BoundingBox4d {
+            min: min4,
+            max: max4,
+        };
 
         let mut points: Vec<SgiPoint> = raw
             .into_iter()
-            .map(|(node_id, coords, cartesian, measure)| {
-                let morton = Self::quantize_morton(&bbox, coords);
+            .map(|(node_id, coords, coords4d, cartesian, measure)| {
+                let morton = match &layout4d {
+                    Some(l4) => Self::quantize_morton_4d(&bbox4d, l4, coords4d),
+                    None => Self::quantize_morton(&bbox, coords),
+                };
                 SgiPoint {
                     node_id,
                     morton,
                     coords,
+                    coords4d,
                     cartesian,
                     measure,
                 }
@@ -588,9 +1081,17 @@ impl SgiIndex {
         }
 
         let (fenwick_sum, seg_min, seg_max) = if convention.measure_prop.is_some() && !points.is_empty() {
+            let any_float = points
+                .iter()
+                .any(|p| matches!(p.measure, Some(RollupValue::Float(_))));
+            let zero_val = if any_float {
+                RollupValue::Float(0.0)
+            } else {
+                RollupValue::Int(0)
+            };
             let sum_vals: Vec<RollupValue> = points
                 .iter()
-                .map(|p| p.measure.unwrap_or(RollupValue::Float(0.0)))
+                .map(|p| p.measure.unwrap_or(zero_val))
                 .collect();
             let null_vals: Vec<RollupValue> = points
                 .iter()
@@ -608,12 +1109,47 @@ impl SgiIndex {
         Self {
             convention,
             bbox,
+            bbox4d,
+            layout4d,
             points,
             rank_of,
             fenwick_sum,
             seg_min,
             seg_max,
         }
+    }
+
+    /// Quantize `(lat, lon, z, t)` within `bbox4d` into a 64-bit 4D Morton code (`#2654`).
+    #[inline]
+    pub fn quantize_coord_4d(
+        bbox4d: &BoundingBox4d,
+        layout: &Morton4dLayout,
+        axis: usize,
+        val: f64,
+    ) -> u32 {
+        let max_q = layout.max_quant(axis);
+        let span = bbox4d.max[axis] - bbox4d.min[axis];
+        if span <= 0.0 {
+            return 0;
+        }
+        let num_cells = (max_q as u64) + 1;
+        let scaled = ((val - bbox4d.min[axis]) / span) * (num_cells as f64);
+        (scaled.floor() as i64).clamp(0, max_q as i64) as u32
+    }
+
+    /// Quantize a 4D coordinate tuple into its 64-bit Morton code.
+    #[inline]
+    pub fn quantize_morton_4d(
+        bbox4d: &BoundingBox4d,
+        layout: &Morton4dLayout,
+        coords4d: [f64; 4],
+    ) -> u64 {
+        layout.encode([
+            Self::quantize_coord_4d(bbox4d, layout, 0, coords4d[0]),
+            Self::quantize_coord_4d(bbox4d, layout, 1, coords4d[1]),
+            Self::quantize_coord_4d(bbox4d, layout, 2, coords4d[2]),
+            Self::quantize_coord_4d(bbox4d, layout, 3, coords4d[3]),
+        ])
     }
 
     /// Quantize `(x, y, z)` within `bbox` into a 63-bit 3D Morton code.
@@ -733,7 +1269,7 @@ impl SgiIndex {
 
     fn distance_coords(&self, a: [f64; 3], b: [f64; 3]) -> f64 {
         match &self.convention.manifold {
-            ManifoldSpec::GeoSpherical { .. } => {
+            ManifoldSpec::GeoSpherical { .. } | ManifoldSpec::Spatiotemporal4d { .. } => {
                 let horiz = haversine_m((a[0], a[1]), (b[0], b[1]));
                 let dz = a[2] - b[2];
                 (horiz * horiz + dz * dz).sqrt()
@@ -745,6 +1281,490 @@ impl SgiIndex {
                 (dx * dx + dy * dy + dz * dz).sqrt()
             }
         }
+    }
+
+    /// Sub-microsecond 4D space-time hyper-rectangle roll-up (`#2654`) combining
+    /// Tropf–Herzog 4D `BigMin`/`LitMax` Z-order pruning with index-resident
+    /// [`Fenwick`] (`SUM`, `COUNT`) and [`SegmentTree`] (`MIN`, `MAX`) monoid folds
+    /// on strictly contained dyadic cells and exact continuous `f64` boundary verification.
+    pub fn rollup_4d(&self, query_box: &BoundingBox4d, op: RollupOp) -> RollupValue {
+        self.rollup_4d_with_stats(query_box, op).value
+    }
+
+    /// Execute [`Self::rollup_4d`] while recording interior monoid interval folds vs
+    /// boundary point checks.
+    pub fn rollup_4d_with_stats(&self, query_box: &BoundingBox4d, op: RollupOp) -> Rollup4dStats {
+        let empty = || Rollup4dStats {
+            value: if op == RollupOp::Count {
+                RollupValue::Int(0)
+            } else {
+                RollupValue::Null
+            },
+            monoid_intervals: 0,
+            boundary_points_checked: 0,
+        };
+        if self.points.is_empty() {
+            return empty();
+        }
+        for d in 0..4 {
+            if query_box.min[d] > query_box.max[d]
+                || query_box.max[d] < self.bbox4d.min[d]
+                || query_box.min[d] > self.bbox4d.max[d]
+            {
+                return empty();
+            }
+        }
+
+        let Some(layout) = &self.layout4d else {
+            // Fallback on 3D manifolds: project first 3 axes onto `rollup_bbox`.
+            let val = self.rollup_bbox(
+                &BoundingBox3d {
+                    min: [query_box.min[0], query_box.min[1], query_box.min[2]],
+                    max: [query_box.max[0], query_box.max[1], query_box.max[2]],
+                },
+                op,
+            );
+            return Rollup4dStats {
+                value: val,
+                monoid_intervals: 0,
+                boundary_points_checked: self.points.len(),
+            };
+        };
+
+        // Quantize clamped query box with 1-cell safety margin for IEEE-754 boundary rounding
+        // so `BigMin` never skips a boundary-straddling quantized bucket.
+        let mut q_min = [0u32; 4];
+        let mut q_max = [0u32; 4];
+        for d in 0..4 {
+            let max_q = layout.max_quant(d);
+            let cmin = query_box.min[d].clamp(self.bbox4d.min[d], self.bbox4d.max[d]);
+            let cmax = query_box.max[d].clamp(self.bbox4d.min[d], self.bbox4d.max[d]);
+            q_min[d] = Self::quantize_coord_4d(&self.bbox4d, layout, d, cmin).saturating_sub(1);
+            q_max[d] = (Self::quantize_coord_4d(&self.bbox4d, layout, d, cmax) + 1).min(max_q);
+        }
+
+        let m_min = layout.encode(q_min);
+        let m_max = layout.encode(q_max);
+        let lo = self.points.partition_point(|p| p.morton < m_min);
+        let hi = self.points.partition_point(|p| p.morton <= m_max);
+        if lo >= hi {
+            return empty();
+        }
+
+        let mut acc = op.identity();
+        let mut saw_any = false;
+        let mut monoid_intervals = 0usize;
+        let mut boundary_points_checked = 0usize;
+
+        let c_hi_root = [
+            layout.max_quant(0),
+            layout.max_quant(1),
+            layout.max_quant(2),
+            layout.max_quant(3),
+        ];
+
+        self.fold_4d_trie(
+            layout,
+            layout.total_bits as usize,
+            0,
+            [0, 0, 0, 0],
+            c_hi_root,
+            q_min,
+            q_max,
+            query_box,
+            lo,
+            hi,
+            op,
+            &mut acc,
+            &mut saw_any,
+            &mut monoid_intervals,
+            &mut boundary_points_checked,
+        );
+
+        let value = if op == RollupOp::Count {
+            match acc {
+                RollupValue::Int(_) => acc,
+                _ => RollupValue::Int(0),
+            }
+        } else if saw_any {
+            acc
+        } else {
+            RollupValue::Null
+        };
+
+        Rollup4dStats {
+            value,
+            monoid_intervals,
+            boundary_points_checked,
+        }
+    }
+
+    #[inline]
+    fn fold_rank_range(&self, lo: usize, hi_incl: usize, op: RollupOp) -> RollupValue {
+        match op {
+            RollupOp::Count => RollupValue::Int((hi_incl - lo + 1) as i128),
+            RollupOp::Sum => self
+                .fenwick_sum
+                .as_ref()
+                .map(|f| f.range(lo, hi_incl))
+                .unwrap_or(RollupValue::Null),
+            RollupOp::Min => self
+                .seg_min
+                .as_ref()
+                .map(|s| s.range(lo, hi_incl))
+                .unwrap_or(RollupValue::Null),
+            RollupOp::Max => self
+                .seg_max
+                .as_ref()
+                .map(|s| s.range(lo, hi_incl))
+                .unwrap_or(RollupValue::Null),
+        }
+    }
+
+    #[inline]
+    fn cell_continuous_bounds(
+        &self,
+        layout: &Morton4dLayout,
+        axis: usize,
+        q_lo: u32,
+        q_hi: u32,
+    ) -> (f64, f64) {
+        let bmin = self.bbox4d.min[axis];
+        let bmax = self.bbox4d.max[axis];
+        let span = bmax - bmin;
+        if span <= 0.0 {
+            return (bmin, bmax);
+        }
+        let max_q = layout.max_quant(axis);
+        let num_cells = ((max_q as u64) + 1) as f64;
+        let eps = 1e-11 * span.abs().max(1.0);
+        let f_lo = if q_lo == 0 {
+            bmin
+        } else {
+            bmin + ((q_lo as f64) / num_cells) * span - eps
+        };
+        let f_hi = if q_hi >= max_q {
+            bmax
+        } else {
+            bmin + (((q_hi as u64 + 1) as f64) / num_cells) * span + eps
+        };
+        (f_lo, f_hi)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fold_4d_trie(
+        &self,
+        layout: &Morton4dLayout,
+        rem_bits: usize,
+        prefix: u64,
+        c_lo: [u32; 4],
+        c_hi: [u32; 4],
+        q_min: [u32; 4],
+        q_max: [u32; 4],
+        query_box: &BoundingBox4d,
+        lo: usize,
+        hi: usize,
+        op: RollupOp,
+        acc: &mut RollupValue,
+        saw_any: &mut bool,
+        monoid_intervals: &mut usize,
+        boundary_points_checked: &mut usize,
+    ) {
+        if lo >= hi {
+            return;
+        }
+        let mut strictly_inside = true;
+        for d in 0..4 {
+            if c_hi[d] < q_min[d] || c_lo[d] > q_max[d] {
+                return;
+            }
+            let (f_lo, f_hi) = self.cell_continuous_bounds(layout, d, c_lo[d], c_hi[d]);
+            if f_hi < query_box.min[d] || f_lo > query_box.max[d] {
+                return;
+            }
+            if f_lo < query_box.min[d] || f_hi > query_box.max[d] {
+                strictly_inside = false;
+            }
+        }
+
+        if strictly_inside {
+            let part = self.fold_rank_range(lo, hi - 1, op);
+            if !matches!(part, RollupValue::Null) {
+                *acc = op.combine(*acc, part);
+                *saw_any = true;
+            }
+            *monoid_intervals += 1;
+            return;
+        }
+
+        // Leaf / small straddling boundary bucket: check exact `f64` coordinates directly.
+        if hi - lo <= 16 || rem_bits == 0 {
+            // Use Tropf-Herzog BigMin to skip dead prefix points when entering a sparse leaf!
+            let mut idx = lo;
+            while idx < hi {
+                let pt = &self.points[idx];
+                let (in_qbox, bm, _) =
+                    layout.classify_bigmin_litmax(pt.morton, layout.encode(q_min), layout.encode(q_max));
+                if !in_qbox {
+                    match bm {
+                        Some(target_m) => {
+                            let step = self.points[idx + 1..hi]
+                                .partition_point(|p| p.morton < target_m);
+                            idx += 1 + step;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                *boundary_points_checked += 1;
+                if query_box.contains(&pt.coords4d) {
+                    if op == RollupOp::Count {
+                        *acc = op.combine(*acc, RollupValue::Int(1));
+                        *saw_any = true;
+                    } else if let Some(v) = pt.measure {
+                        *acc = op.combine(*acc, v);
+                        *saw_any = true;
+                    }
+                }
+                idx += 1;
+            }
+            return;
+        }
+
+        let pos = rem_bits - 1;
+        let split_morton = prefix | (1u64 << pos);
+        let mid_rank = lo + self.points[lo..hi].partition_point(|p| p.morton < split_morton);
+
+        let (axis, cbit) = layout.pos_to_axis_bit[pos];
+        let a = axis as usize;
+        let coord_mid = c_lo[a] | (1u32 << (cbit as u32));
+
+        if mid_rank > lo && q_min[a] < coord_mid {
+            let mut left_hi = c_hi;
+            left_hi[a] = coord_mid - 1;
+            self.fold_4d_trie(
+                layout,
+                pos,
+                prefix,
+                c_lo,
+                left_hi,
+                q_min,
+                q_max,
+                query_box,
+                lo,
+                mid_rank,
+                op,
+                acc,
+                saw_any,
+                monoid_intervals,
+                boundary_points_checked,
+            );
+        }
+        if mid_rank < hi && q_max[a] >= coord_mid {
+            let mut right_lo = c_lo;
+            right_lo[a] = coord_mid;
+            self.fold_4d_trie(
+                layout,
+                pos,
+                split_morton,
+                right_lo,
+                c_hi,
+                q_min,
+                q_max,
+                query_box,
+                mid_rank,
+                hi,
+                op,
+                acc,
+                saw_any,
+                monoid_intervals,
+                boundary_points_checked,
+            );
+        }
+    }
+
+    /// Linear-time $O(N)$ 4D voxel-hashed spatiotemporal encounter / co-location detector (`#2654`).
+    ///
+    /// Projects `(lat, lon)` onto WGS-84 sphere ECEF metres (`chord <= haversine` guarantees
+    /// zero false negatives across poles and the `±180°` antimeridian!) and hashes `(ix, iy, iz, it)`
+    /// 4D space-time cells (`cell_xyz = radius_m`, `cell_t = window_ms`) to find all pairs within
+    /// `horizontal_distance_m <= radius_m`, `|z_a - z_b| <= z_tolerance` (when `Some`), and
+    /// `|t_a - t_b| <= window_ms`.
+    pub fn spatiotemporal_encounters(
+        &self,
+        store: &GraphStore,
+        radius_m: f64,
+        z_tolerance: Option<f64>,
+        window_ms: f64,
+        exclude_same_group: bool,
+        max_encounters: usize,
+    ) -> Vec<SpatiotemporalEncounter> {
+        if radius_m <= 0.0 || window_ms < 0.0 || self.points.len() < 2 || max_encounters == 0 {
+            return Vec::new();
+        }
+        let is_geo = matches!(
+            self.convention.manifold,
+            ManifoldSpec::GeoSpherical { .. } | ManifoldSpec::Spatiotemporal4d { .. }
+        );
+        let group_prop = match &self.convention.manifold {
+            ManifoldSpec::Spatiotemporal4d { group_by_prop, .. } => group_by_prop.as_deref(),
+            ManifoldSpec::Euclidean3d { group_by_prop, .. } => group_by_prop.as_deref(),
+            _ => None,
+        };
+
+        let groups: Vec<Option<String>> = if group_prop.is_some() {
+            let gp = group_prop.unwrap_or("");
+            self.points
+                .iter()
+                .map(|pt| node_group_string(store, pt.node_id, gp))
+                .collect()
+        } else {
+            vec![None; self.points.len()]
+        };
+
+        let cell_xy = radius_m.max(1e-6);
+        let cell_t = window_ms.max(1e-6);
+
+        // Compute 3D unit-sphere ECEF metres (or Euclidean 3D) + time cell per point.
+        let mut metric_pos: Vec<[f64; 3]> = Vec::with_capacity(self.points.len());
+        let mut grid: rustc_hash::FxHashMap<(i64, i64, i64, i64), Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+
+        for (idx, pt) in self.points.iter().enumerate() {
+            let pos = if is_geo {
+                let lat_r = pt.coords4d[0].to_radians();
+                let lon_r = pt.coords4d[1].to_radians();
+                let r = crate::index::point::EARTH_RADIUS_M;
+                [
+                    r * lat_r.cos() * lon_r.cos(),
+                    r * lat_r.cos() * lon_r.sin(),
+                    r * lat_r.sin(),
+                ]
+            } else {
+                [pt.coords4d[0], pt.coords4d[1], pt.coords4d[2]]
+            };
+            let it = if window_ms == 0.0 {
+                pt.coords4d[3].round() as i64
+            } else {
+                (pt.coords4d[3] / cell_t).floor() as i64
+            };
+            let cell = (
+                (pos[0] / cell_xy).floor() as i64,
+                (pos[1] / cell_xy).floor() as i64,
+                (pos[2] / cell_xy).floor() as i64,
+                it,
+            );
+            metric_pos.push(pos);
+            grid.entry(cell).or_default().push(idx);
+        }
+
+        let mut encounters = Vec::new();
+        for (idx_a, pa) in self.points.iter().enumerate() {
+            let pos_a = metric_pos[idx_a];
+            let it_a = if window_ms == 0.0 {
+                pa.coords4d[3].round() as i64
+            } else {
+                (pa.coords4d[3] / cell_t).floor() as i64
+            };
+            let base = (
+                (pos_a[0] / cell_xy).floor() as i64,
+                (pos_a[1] / cell_xy).floor() as i64,
+                (pos_a[2] / cell_xy).floor() as i64,
+                it_a,
+            );
+            let dt_range = if window_ms == 0.0 { 0..=0 } else { -1..=1 };
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for dt in dt_range.clone() {
+                            let Some(bucket) = grid.get(&(
+                                base.0 + dx,
+                                base.1 + dy,
+                                base.2 + dz,
+                                base.3 + dt,
+                            )) else {
+                                continue;
+                            };
+                            for &idx_b in bucket {
+                                if idx_b <= idx_a {
+                                    continue;
+                                }
+                                if exclude_same_group {
+                                    if let (Some(ga), Some(gb)) = (&groups[idx_a], &groups[idx_b]) {
+                                        if ga == gb {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let pb = &self.points[idx_b];
+                                let delta_t = (pa.coords4d[3] - pb.coords4d[3]).abs();
+                                if delta_t > window_ms {
+                                    continue;
+                                }
+                                let delta_z = (pa.coords4d[2] - pb.coords4d[2]).abs();
+                                if let Some(ztol) = z_tolerance {
+                                    if delta_z > ztol {
+                                        continue;
+                                    }
+                                }
+                                let horiz_m = if is_geo {
+                                    haversine_m(
+                                        (pa.coords4d[1], pa.coords4d[0]),
+                                        (pb.coords4d[1], pb.coords4d[0]),
+                                    )
+                                } else {
+                                    let d0 = pa.coords4d[0] - pb.coords4d[0];
+                                    let d1 = pa.coords4d[1] - pb.coords4d[1];
+                                    (d0 * d0 + d1 * d1).sqrt()
+                                };
+                                if horiz_m <= radius_m {
+                                    let (u, v, ga, gb) =
+                                        if pa.node_id.as_u64() <= pb.node_id.as_u64() {
+                                            (
+                                                pa.node_id.as_u64(),
+                                                pb.node_id.as_u64(),
+                                                groups[idx_a].clone(),
+                                                groups[idx_b].clone(),
+                                            )
+                                        } else {
+                                            (
+                                                pb.node_id.as_u64(),
+                                                pa.node_id.as_u64(),
+                                                groups[idx_b].clone(),
+                                                groups[idx_a].clone(),
+                                            )
+                                        };
+                                    encounters.push(SpatiotemporalEncounter {
+                                        node_a: u,
+                                        node_b: v,
+                                        horizontal_distance_m: horiz_m,
+                                        delta_z,
+                                        delta_time_ms: delta_t,
+                                        group_a: ga,
+                                        group_b: gb,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        encounters.sort_by(|a, b| {
+            a.horizontal_distance_m
+                .partial_cmp(&b.horizontal_distance_m)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    a.delta_time_ms
+                        .partial_cmp(&b.delta_time_ms)
+                        .unwrap_or(Ordering::Equal)
+                })
+                .then_with(|| a.node_a.cmp(&b.node_a))
+                .then_with(|| a.node_b.cmp(&b.node_b))
+        });
+        encounters.truncate(max_encounters);
+        encounters
     }
 
     /// Extract implicit 3D proximity / contact edges within `radius` using a 3D spatial voxel
