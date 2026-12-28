@@ -659,6 +659,36 @@ impl QueryEngine {
         Ok(result)
     }
 
+    /// Execute a read-only Cypher query in a single instrumented + budgeted
+    /// pass, returning a structured [`executor::profile::RepairWitness`]
+    /// whenever the query yields `0` rows or trips a row-budget ceiling (#2588).
+    pub fn execute_with_repair_witness(
+        &self,
+        query_str: &str,
+        store: &crate::graph::GraphStore,
+    ) -> Result<
+        (RecordBatch, Option<executor::profile::RepairWitness>),
+        (Box<dyn std::error::Error>, Option<executor::profile::RepairWitness>),
+    > {
+        let _in_flight = crate::query::metrics::in_flight();
+        let query = self.parse_to_run(query_str).map_err(|e| (e, None))?;
+        let started = std::time::Instant::now();
+        let outcome = executor::profile::execute_monitored_with_witness(
+            &query,
+            store,
+            self.row_budget,
+            self.deadline(None),
+        );
+        self.log_if_slow(
+            query_str,
+            started.elapsed(),
+            outcome.as_ref().map(|(b, _)| b.records.len()).unwrap_or(0),
+            outcome.is_ok(),
+            false,
+        );
+        outcome.map_err(|(e, witness)| (with_span(Box::new(e), query_str), witness))
+    }
+
     /// The read path with rows handed to `sink` while the query is still
     /// running, at most `chunk_rows` per call (API-07, #1393).
     ///
