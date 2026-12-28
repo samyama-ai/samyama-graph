@@ -93,6 +93,7 @@ eight of eighteen documents (#1450).
 - **[SIMD-KERNELS.md](./SIMD-KERNELS.md)** — the vectorized distance, filter, aggregation and scan kernels (AVX2 / NEON / scalar, chosen at run time), what "the same answer" means for each, the measured speedups, and why the query engine does not call them yet (HW-12).
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
+- **[COST.md](./COST.md)** — dollars per million queries, and the smallest machine for 10 million relationships: how each is measured, what it includes, and why no figure is published yet (COST-02, COST-05).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
 - **[LIVE-CLASSROOM-SESSIONS.md](./LIVE-CLASSROOM-SESSIONS.md)** — live classroom shared-session lifecycle (`ACTIVE` -> `HOST_DISCONNECTED` -> `STOPPED`/`EXPIRED`), 128-bit session ID + 256-bit presenter control token split, capability-grant read-only isolation, TTLs, and step-by-step presenter/participant flow (#2668).
 

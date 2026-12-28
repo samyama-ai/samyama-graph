@@ -47,8 +47,9 @@ jobs:
       # output is derived from the ref, which for a branch is the branch name --
       # and the smoke test pulls by this value.
       version: ${{ steps.ver.outputs.version || steps.meta.outputs.version }}
-      # Consumed by mirror-to-ecr: the digest makes the copy exact, and the
-      # tag list keeps the two registries carrying the same set.
+      # Consumed by mirror-to-ecr and mirror-to-dockerhub: the digest makes
+      # each copy exact, and the tag list keeps every registry carrying the
+      # same set.
       digest: ${{ steps.build.outputs.digest }}
       tags: ${{ steps.meta.outputs.tags }}
 
@@ -279,6 +280,92 @@ jobs:
           diff -u /tmp/want.txt /tmp/got.txt || { echo "::error::ECR serves different platform manifests"; exit 1; }
           grep -q '^linux/amd64 ' /tmp/got.txt && grep -q '^linux/arm64 ' /tmp/got.txt \
             || { echo "::error::expected both architectures in ECR's index"; exit 1; }
+          echo "both architectures present, digests identical to GHCR"
+
+  # Mirror the published image to Docker Hub (#2202).
+  #
+  # `docker pull` with no registry resolves to Docker Hub, so a developer who
+  # finds the project and types the obvious command reaches nothing today. The
+  # release manifests live on GHCR and are mirrored to ECR Public; this adds
+  # the third.
+  #
+  # Deliberately a separate job from mirror-to-ecr rather than a matrix over
+  # the two registries: a Docker Hub outage must not fail the ECR mirror, and
+  # one registry's credentials must not be in scope while pushing to the other.
+  #
+  # Inert until configured: with DOCKERHUB_REPOSITORY unset the `if` is false
+  # and the job skips, exactly as the ECR mirror does without its variable.
+  # Gated on the *variable*, not the secret, for the reason given above --
+  # `secrets` is not available in a job-level `if`.
+  mirror-to-dockerhub:
+    needs: [build-and-push, smoke-test]
+    if: vars.DOCKERHUB_REPOSITORY != ''
+    runs-on: ubuntu-24.04
+    # Same as mirror-to-ecr: the credentials are environment secrets, so they
+    # are reachable only from a job that names this environment, and a
+    # required-reviewer rule added later applies without touching this file.
+    environment: dockerhub
+    permissions:
+      # No id-token: Docker Hub has no OIDC trust relationship to assume, so
+      # this is a username and an access token rather than a federated role.
+      contents: read
+
+    steps:
+      - name: Login to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Platform manifests only, for the reason spelled out on the ECR mirror
+      # above: copying the index verbatim carries the attestation manifests
+      # (unknown/unknown), which left ECR serving a dangling reference that
+      # broke everything walking the index. The attestations stay on GHCR,
+      # which is where `gh attestation verify` looks.
+      - name: Mirror every tag, platform manifests only
+        env:
+          SRC: ghcr.io/samyama-ai/samyama-graph@${{ needs.build-and-push.outputs.digest }}
+          DEST: ${{ vars.DOCKERHUB_REPOSITORY }}
+          TAGS: ${{ needs.build-and-push.outputs.tags }}
+        run: |
+          set -euo pipefail
+          PLATFORM_FILTER='.manifests[] | select(.platform.architecture and .platform.architecture != "unknown")'
+          mapfile -t REFS < <(docker buildx imagetools inspect "$SRC" --raw | jq -r "$PLATFORM_FILTER | .digest")
+          [ "${#REFS[@]}" -eq 2 ] || { echo "::error::expected 2 platform manifests, found ${#REFS[@]}"; exit 1; }
+          SRCS=()
+          for d in "${REFS[@]}"; do SRCS+=("ghcr.io/samyama-ai/samyama-graph@$d"); done
+          echo "platform sources: ${SRCS[*]}"
+          count=0
+          while read -r ref; do
+            [ -n "$ref" ] || continue
+            tag="${ref##*:}"
+            echo "--> $DEST:$tag"
+            docker buildx imagetools create --tag "$DEST:$tag" "${SRCS[@]}"
+            count=$((count + 1))
+          done <<< "$TAGS"
+          [ "$count" -gt 0 ] || { echo "::error::no tags to mirror"; exit 1; }
+          echo "mirrored $count tag(s)"
+
+      # The same assertion the ECR mirror makes, against the registry rather
+      # than the push: the index digest is a new index over the same two
+      # manifests and so is not comparable, but the platform digests are what
+      # decide what a user actually runs.
+      - name: Verify what Docker Hub now serves
+        env:
+          SRC: ghcr.io/samyama-ai/samyama-graph@${{ needs.build-and-push.outputs.digest }}
+          DEST: ${{ vars.DOCKERHUB_REPOSITORY }}
+          VERSION: ${{ needs.build-and-push.outputs.version }}
+        run: |
+          set -euo pipefail
+          Q='[.manifests[] | select(.platform.architecture and .platform.architecture != "unknown") | {p: (.platform.os + "/" + .platform.architecture), d: .digest}] | sort_by(.p) | map(.p + " " + .d) | .[]'
+          docker buildx imagetools inspect "$SRC" --raw | jq -r "$Q" > /tmp/want-dh.txt
+          docker buildx imagetools inspect "$DEST:$VERSION" --raw | jq -r "$Q" > /tmp/got-dh.txt
+          echo "--- ghcr       ---"; cat /tmp/want-dh.txt
+          echo "--- docker hub ---"; cat /tmp/got-dh.txt
+          diff -u /tmp/want-dh.txt /tmp/got-dh.txt || { echo "::error::Docker Hub serves different platform manifests"; exit 1; }
+          grep -q '^linux/amd64 ' /tmp/got-dh.txt && grep -q '^linux/arm64 ' /tmp/got-dh.txt \
+            || { echo "::error::expected both architectures in Docker Hub's index"; exit 1; }
           echo "both architectures present, digests identical to GHCR"
 
   # Run on both architectures the image is built for.
