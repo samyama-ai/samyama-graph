@@ -794,6 +794,65 @@ pub fn import_tenant(
     import_tenant_with_dedup(store, reader, &[])
 }
 
+/// Where a restore's time went, phase by phase (#1174).
+///
+/// Restore is 95-99.8% of time to first answer, and #1181 showed it is
+/// linear in nodes and edges rather than in bytes. Which *phase* dominates
+/// decides the fix: a faster decompressor, a cheaper parse (the v3 Parquet
+/// container, #1099), or cheaper node and edge construction (a mapped
+/// snapshot). The phases add up to `total`; `other` is what none of them
+/// covers (the header, a dedup pre-scan, bookkeeping).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ImportPhases {
+    /// Reading the file and decompressing it into lines.
+    pub read_decompress: std::time::Duration,
+    /// Parsing lines into records (JSON), on the rayon pool.
+    pub parse: std::time::Duration,
+    /// Creating, or merging, the nodes.
+    pub nodes: std::time::Duration,
+    /// Creating the edges.
+    pub edges: std::time::Duration,
+    /// `finish_bulk_load`: CSR compaction, the edge-type index, the catalog's
+    /// statistics and the HNSW vector index.
+    pub finish_bulk_load: std::time::Duration,
+    /// Rebuilding hierarchy indexes and the snapshot's declared indexes.
+    pub indexes: std::time::Duration,
+    /// Everything else, so the phases add up to `total`.
+    pub other: std::time::Duration,
+    /// The whole import.
+    pub total: std::time::Duration,
+}
+
+impl ImportPhases {
+    /// Each phase by name, in the order a restore meets them.
+    pub fn named(&self) -> [(&'static str, std::time::Duration); 7] {
+        [
+            ("read_decompress", self.read_decompress),
+            ("parse", self.parse),
+            ("nodes", self.nodes),
+            ("edges", self.edges),
+            ("finish_bulk_load", self.finish_bulk_load),
+            ("indexes", self.indexes),
+            ("other", self.other),
+        ]
+    }
+}
+
+/// [`import_tenant`], also reporting where the time went (#1174).
+///
+/// The same import -- the same records, the same graph, the same undo on
+/// failure -- with a clock around each phase. Timing a record costs two clock
+/// reads, about 1% on a large restore, which is why the plain import does not.
+pub fn import_tenant_profiled(
+    store: &mut GraphStore,
+    reader: impl Read,
+) -> Result<(ImportStats, ImportPhases), Box<dyn std::error::Error>> {
+    let mut phases = ImportPhases::default();
+    let stats = import_counted(store, reader, &[], false, MergeEdges::default(), None, Some(&mut phases))?;
+    Ok((stats, phases))
+}
+
 /// Export encrypted at rest (REL-09).
 ///
 /// The encryption wraps the ordinary snapshot stream rather than replacing it,
@@ -1009,6 +1068,10 @@ struct ParsedRecords<I> {
     finished: bool,
     batch_lines: usize,
     batch_bytes: usize,
+    /// Time spent pulling lines: reading and decompressing the file (#1174).
+    read: std::time::Duration,
+    /// Time spent parsing those lines into records, on the rayon pool.
+    parse: std::time::Duration,
 }
 
 impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
@@ -1024,10 +1087,13 @@ impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
             finished: false,
             batch_lines: batch_lines.max(1),
             batch_bytes,
+            read: std::time::Duration::ZERO,
+            parse: std::time::Duration::ZERO,
         }
     }
 
     fn fill(&mut self) {
+        let reading = std::time::Instant::now();
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         while batch.len() < self.batch_lines && bytes < self.batch_bytes {
@@ -1047,12 +1113,15 @@ impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
                 }
             }
         }
+        self.read += reading.elapsed();
+        let parsing = std::time::Instant::now();
         let parsed: Vec<ParsedRecord> = if batch.len() >= IMPORT_PARALLEL_MIN_LINES {
             use rayon::prelude::*;
             batch.par_iter().map(|line| parse_record(line)).collect()
         } else {
             batch.iter().map(|line| parse_record(line)).collect()
         };
+        self.parse += parsing.elapsed();
         self.ready = parsed.into_iter();
     }
 }
@@ -1447,7 +1516,7 @@ pub fn import_tenant_with_merge_policy(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None)
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None, None)
 }
 
 /// Import with a rewrite applied to every node record before dedup sees it (#319).
@@ -1465,7 +1534,7 @@ pub fn import_tenant_with_node_rewrite(
     merge_edges: MergeEdges,
     rewrite: &dyn Fn(&mut SnapshotNode),
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite))
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite), None)
 }
 
 fn import_counted(
@@ -1475,11 +1544,12 @@ fn import_counted(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
+    phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every import reaches here.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: reader, bytes: 0 };
-    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite);
+    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite, phases);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
     out
 }
@@ -1491,6 +1561,7 @@ fn import_with_undo(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
+    phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // A failed import used to leave whatever it had already applied in the graph: a
     // truncated snapshot returned "unexpected end of file" *and* several million nodes,
@@ -1500,7 +1571,7 @@ fn import_with_undo(
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
-    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
+    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged, phases) {
         Ok(stats) => Ok(stats),
         Err(e) => {
             for undo in merged.into_iter().rev() {
@@ -1522,6 +1593,13 @@ fn import_with_undo(
     }
 }
 
+/// Which phase a record's application is timed under (#1174).
+#[derive(Clone, Copy)]
+enum RecordPhase {
+    Node,
+    Edge,
+}
+
 /// One addition a dedup merge made to a node that existed before the import.
 enum MergeUndo {
     Label(NodeId, Label),
@@ -1539,7 +1617,9 @@ fn import_tenant_inner(
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
     created_nodes: &mut Vec<crate::graph::NodeId>,
     merged: &mut Vec<MergeUndo>,
+    mut phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let started = std::time::Instant::now();
     let decoder = open_lines(reader)?;
     let mut lines = BoundedLines::new(BufReader::new(decoder), MAX_LINE_BYTES);
 
@@ -1654,10 +1734,29 @@ fn import_tenant_inner(
 
     // Parsed on the rayon pool a batch at a time, applied here one record at
     // a time in file order (#329).
-    for record in ParsedRecords::new(lines) {
+    let mut records = ParsedRecords::new(lines);
+    // The record being applied and when it started, flushed into `phases`
+    // before the next record is pulled: a `continue` inside a branch still
+    // lands here, and the pull's own time (read + parse) is never counted.
+    let mut applying: Option<(RecordPhase, std::time::Instant)> = None;
+    loop {
+        if let (Some(p), Some((phase, since))) = (phases.as_deref_mut(), applying.take()) {
+            match phase {
+                RecordPhase::Node => p.nodes += since.elapsed(),
+                RecordPhase::Edge => p.edges += since.elapsed(),
+            }
+        }
+        let Some(record) = records.next() else { break };
         let record = record?;
         if matches!(record, ParsedRecord::Empty) {
             continue;
+        }
+        if phases.is_some() {
+            applying = match record {
+                ParsedRecord::Node(_) => Some((RecordPhase::Node, std::time::Instant::now())),
+                ParsedRecord::Edge(_) => Some((RecordPhase::Edge, std::time::Instant::now())),
+                _ => None,
+            };
         }
         // A read that fails part-way through the body (#2208).
         failpoint!(crate::failpoints::SNAPSHOT_IMPORT_RECORD, |arg: Option<String>| {
@@ -2087,9 +2186,18 @@ fn import_tenant_inner(
     // call because taking half of this list is exactly how the edge-type index
     // and then the catalog each came to be missing after import -- both times
     // leaving data that was entirely correct and a planner that was not.
+    if let Some(p) = phases.as_deref_mut() {
+        p.read_decompress = records.read;
+        p.parse = records.parse;
+    }
+    let finishing = std::time::Instant::now();
     if imported_node_count > 0 || imported_edge_count > 0 {
         store.finish_bulk_load();
     }
+    if let Some(p) = phases.as_deref_mut() {
+        p.finish_bulk_load = finishing.elapsed();
+    }
+    let indexing = std::time::Instant::now();
 
     // Derived merge shape, and the bound that would have caught #1808.
     let merge_groups = merge_group_sizes.len() as u64;
@@ -2353,6 +2461,13 @@ fn import_tenant_inner(
         "none"
     };
     store.set_icon_style(icon_style, icon_source);
+
+    if let Some(p) = phases {
+        p.indexes = indexing.elapsed();
+        p.total = started.elapsed();
+        let covered = p.read_decompress + p.parse + p.nodes + p.edges + p.finish_bulk_load + p.indexes;
+        p.other = p.total.saturating_sub(covered);
+    }
 
     Ok(ImportStats {
         node_count: imported_node_count,
