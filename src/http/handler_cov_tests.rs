@@ -2803,7 +2803,7 @@ async fn nlq_says_a_dead_provider_is_unavailable_and_stops_calling_it() {
         async move { post_json(routes(state_asking(&dead)), "/api/nlq", json!({ "question": format!("q{n}") })).await }
     };
     for n in 1..crate::breaker::FAILURES_TO_OPEN as usize {
-        assert_eq!(ask(n).await.status, StatusCode::BAD_REQUEST);
+        assert_eq!(ask(n).await.status, StatusCode::BAD_GATEWAY);
     }
     for n in 10..12 {
         let r = ask(n).await;
@@ -2811,6 +2811,7 @@ async fn nlq_says_a_dead_provider_is_unavailable_and_stops_calling_it() {
         let j = r.json();
         assert_eq!(j["alive"], false);
         assert_eq!(j["backend"], "language model (OpenAI)");
+        assert_eq!(j["error_kind"], "network_error");
         assert!(j["retry_after_ms"].as_u64().unwrap() > 0, "{j}");
         assert!(!r.text().contains(&dead), "the provider's address is not the caller's business: {j}");
     }

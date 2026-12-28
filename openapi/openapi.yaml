@@ -2549,12 +2549,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        '503':
-          description: NLQ provider configuration error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
 
   /api/hierarchies:
     get:
@@ -3156,6 +3150,9 @@ components:
             properties:
               error:
                 type: string
+              error_kind:
+                type: string
+                description: On `/api/nlq`, what kind of error it was, e.g. `network_error`.
               backend:
                 type: string
                 description: The provider, e.g. `embedding (Ollama)`.
