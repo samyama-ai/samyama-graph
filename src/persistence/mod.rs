@@ -65,7 +65,7 @@ pub use tenant::{
     ConnectionSlot, ResourceQuotas, ResourceUsage, Tenant, TenantError, TenantManager, TenantResult,
     AutoEmbedConfig, NLQConfig, AgentConfig, ToolConfig, LLMProvider,
 };
-pub use tenant::MemoryLifetime;
+pub use tenant::{AiBudget, AiSpend, MemoryLifetime};
 pub use cdc::{ChangePage, ChangeReadError};
 pub use wal::{Wal, WalEntry, WalError, WalResult};
 pub use writer::{PersistedWriteError, PersistedWriter};
