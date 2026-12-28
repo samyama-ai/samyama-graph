@@ -109,7 +109,8 @@ impl SignatureRunner {
         I: Serialize,
         O: DeserializeOwned,
     {
-        self.run(client, Some(store), signature, input).await
+        self.run(client, Some(store), signature, input, |_, _| {})
+            .await
     }
 
     /// Invoke a signature that has no graph-backed invariant. This keeps
@@ -128,6 +129,26 @@ impl SignatureRunner {
         I: Serialize,
         O: DeserializeOwned,
     {
+        self.invoke_without_store_observed(client, signature, input, |_, _| {})
+            .await
+    }
+
+    /// Like [`Self::invoke_without_store`], reporting every provider attempt
+    /// (`Some(&usage)` when the provider responded, `None` when the transport
+    /// call failed) even if output parsing/schema validation later fails or
+    /// triggers repair retries (#2690).
+    pub async fn invoke_without_store_observed<I, O, F>(
+        &self,
+        client: &NLQClient,
+        signature: &SignatureSpec,
+        input: &I,
+        on_attempt: F,
+    ) -> AgentResult<SignatureOutcome<O>>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+        F: FnMut(Option<&TokenUsage>, Duration),
+    {
         if let Some(invariant) = signature.invariants.iter().find(|i| needs_store(i)) {
             return Err(AgentError::ConfigError(format!(
                 "signature {} has an invariant that reads the graph ({invariant:?}); \
@@ -135,19 +156,21 @@ impl SignatureRunner {
                 signature.id,
             )));
         }
-        self.run(client, None, signature, input).await
+        self.run(client, None, signature, input, on_attempt).await
     }
 
-    async fn run<I, O>(
+    async fn run<I, O, F>(
         &self,
         client: &NLQClient,
         store: Option<&GraphStore>,
         signature: &SignatureSpec,
         input: &I,
+        mut on_attempt: F,
     ) -> AgentResult<SignatureOutcome<O>>
     where
         I: Serialize,
         O: DeserializeOwned,
+        F: FnMut(Option<&TokenUsage>, Duration),
     {
         let input = serde_json::to_value(input)
             .map_err(|e| AgentError::ExecutionError(format!("signature input is not JSON: {e}")))?;
@@ -166,10 +189,20 @@ impl SignatureRunner {
         let max_attempts = self.max_repairs.saturating_add(1);
 
         for attempt in 1..=max_attempts {
-            let completion = client
+            let attempt_started = std::time::Instant::now();
+            let completion = match client
                 .complete_structured(&prompt, Some(&response_schema))
                 .await
-                .map_err(|e| AgentError::LLMError(e.to_string()))?;
+            {
+                Ok(completion) => {
+                    on_attempt(Some(&completion.usage), completion.latency);
+                    completion
+                }
+                Err(e) => {
+                    on_attempt(None, attempt_started.elapsed());
+                    return Err(AgentError::LLMError(e.to_string()));
+                }
+            };
             tokens = match (tokens, completion.usage.total_tokens) {
                 (Some(total), Some(call_tokens)) => Some(total.saturating_add(call_tokens)),
                 _ => None,
