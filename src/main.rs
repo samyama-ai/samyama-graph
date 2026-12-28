@@ -136,7 +136,8 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
 }
 
 /// `samyama mcp --snapshot <g.sgsnap> [--catalog <queries.json>]
-/// [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]`
+/// [--tool-mode lazy|progressive|eager|auto] [--max-rows N]
+/// [--inline-budget-bytes N] [--timeout-ms N]`
 ///
 /// Serves the snapshot read-only over MCP's stdio transport (#2215): one
 /// JSON-RPC message per line on stdin, one reply per line on stdout,
@@ -150,7 +151,7 @@ fn cmd_mcp(argv: &[String]) -> i32 {
     /// stdin or stdout failed while serving.
     const EX_IOERR: i32 = 74;
     const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
-        [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]";
+        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--timeout-ms N]";
     let mut config = samyama::mcp::McpConfig::default();
     let mut snapshot: Option<String> = None;
     let mut it = argv.iter().skip(2);
@@ -178,6 +179,12 @@ fn cmd_mcp(argv: &[String]) -> i32 {
                         eprintln!("could not read catalogue {path}: {e}");
                         EX_DATAERR
                     })
+            }),
+            "--tool-mode" => value(a).and_then(|v| {
+                samyama::mcp::ToolMode::parse(&v).map(|m| config.tool_mode = m).map_err(|e| {
+                    eprintln!("{e}\n{USAGE}");
+                    64
+                })
             }),
             "--max-rows" => value(a).and_then(|v| number(a, v)).map(|n| config.max_rows = n),
             "--inline-budget-bytes" => {
@@ -207,10 +214,12 @@ fn cmd_mcp(argv: &[String]) -> i32 {
         eprintln!("could not load {path}: {e}");
         return EX_DATAERR;
     }
+    let mode = config.tool_mode.unwrap_or_else(|| samyama::mcp::auto_mode(&store));
     eprintln!(
-        "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges)",
+        "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges, {} tools)",
         store.node_count(),
-        store.edge_count()
+        store.edge_count(),
+        mode.as_str()
     );
     let server = samyama::mcp::McpServer::new(config);
     let engine = samyama::query::QueryEngine::new();
