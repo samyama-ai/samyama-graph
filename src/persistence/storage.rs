@@ -1155,8 +1155,11 @@ impl PersistentStorage {
         // Absent on every database written before #1477, so a missing column
         // family is not an error here.
         if let Some(cf) = self.db.cf_handle("indices") {
-            let key = format!("catalog:{}", tenant);
-            self.db.delete_cf_opt(&cf, key.as_bytes(), &self.write_opts)?;
+            // Its declarations, and the questions asked of it (#2679): a tenant
+            // created again under this name must not answer the old ones.
+            for key in [format!("catalog:{tenant}"), format!("query_catalog:{tenant}")] {
+                self.db.delete_cf_opt(&cf, key.as_bytes(), &self.write_opts)?;
+            }
         }
 
         debug!("Dropped every node, edge and index declaration for tenant {}", tenant);
@@ -1282,7 +1285,11 @@ mod tests {
 
         // And dropping one must leave the other whole. A range delete over
         // ["acme:n:", "acme:n;") covers every key `acme:n` owns.
+        storage.put_query_catalog("acme", "00", b"{}").unwrap();
+        storage.put_query_catalog("acme:n", "00", b"{}").unwrap();
         storage.delete_graph("acme").unwrap();
+        let left: Vec<_> = storage.scan_query_catalogs().unwrap().into_iter().map(|c| c.0).collect();
+        assert_eq!(left, vec!["acme:n"], "only acme's query catalog goes with it");
         assert!(storage.scan_nodes("acme").unwrap().is_empty(), "acme is gone");
         assert_eq!(
             owners(&storage.scan_nodes("acme:n").unwrap()),
