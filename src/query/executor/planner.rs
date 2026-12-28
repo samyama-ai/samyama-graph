@@ -286,6 +286,7 @@ pub fn unknown_procedure_message(name: &str) -> String {
         .chain(KNOWN_OTHER_PROCEDURES)
         .chain(super::feature_ops::FeatureProcedure::NAMES)
         .chain(super::memory_ops::MemoryProcedure::NAMES)
+        .chain(super::optimizer_ops::OptimizerProcedure::NAMES)
         .copied();
     match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),

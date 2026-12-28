@@ -50,7 +50,19 @@ impl PlanExecutor {
         prompt: &str,
         plan: &ToolPlan,
     ) -> AgentResult<PlanRunResult> {
+        self.execute_traced(prompt, plan).await.map(|(result, _)| result)
+    }
+
+    /// [`Self::execute`], also returning the run's trace id: the id its
+    /// `USED_TOOL` edges carry, by which [`Self::record_outcome`] finds them
+    /// when the answer is judged (#2131).
+    pub async fn execute_traced(
+        &self,
+        prompt: &str,
+        plan: &ToolPlan,
+    ) -> AgentResult<(PlanRunResult, String)> {
         let qid = Self::question_id(prompt);
+        let trace_id = uuid::Uuid::new_v4().simple().to_string();
         let groups = plan.parallel_groups();
         let mut records: Vec<Option<ToolCallRecord>> = vec![None; plan.calls.len()];
 
@@ -83,16 +95,33 @@ impl PlanExecutor {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let tenant = self.tenant.as_str();
         self.writer
-            .write(tenant, |store| write_telemetry(store, tenant, &qid, prompt, &records, now_ms))
+            .write(tenant, |store| write_telemetry(store, tenant, &qid, &trace_id, prompt, &records, now_ms))
             .await
             .map_err(|e| AgentError::ExecutionError(format!("telemetry was not recorded: {e}")))?;
 
-        Ok(PlanRunResult {
-            question_id: qid,
-            records,
-            total_latency_ms,
-            total_token_cost,
-        })
+        Ok((
+            PlanRunResult {
+                question_id: qid,
+                records,
+                total_latency_ms,
+                total_token_cost,
+            },
+            trace_id,
+        ))
+    }
+
+    /// Write a judged run's verified reward onto its telemetry, as one
+    /// persisted write under the executor's tenant (#2131). See
+    /// [`crate::agent::optimizer`].
+    pub async fn record_outcome(
+        &self,
+        outcome: &crate::agent::optimizer::Outcome,
+    ) -> AgentResult<crate::agent::optimizer::OutcomeRecorded> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.writer
+            .write(&self.tenant, |store| crate::agent::optimizer::record_outcome_in(store, outcome, now_ms))
+            .await
+            .map_err(|e| AgentError::ExecutionError(format!("outcome was not recorded: {e}")))
     }
 }
 
@@ -131,8 +160,9 @@ async fn run_one(
 }
 
 /// Heuristic 0..1 score: 1.0 for non-empty Ok, 0.5 for empty Ok, 0.0 for
-/// errors. Refine when AGE has a downstream answer-synthesizer that can
-/// signal whether the tool's output was actually used.
+/// errors. A guess made when the call returns; once the run's answer is
+/// judged, [`PlanExecutor::record_outcome`] writes the verified reward
+/// beside it, and `optimizer::learned_hit_rate` ranks tools by that (#2131).
 fn score_hit_rate(v: &serde_json::Value) -> f64 {
     use serde_json::Value;
     match v {
@@ -166,6 +196,7 @@ fn write_telemetry(
     store: &mut GraphStore,
     tenant: &str,
     qid: &str,
+    trace_id: &str,
     prompt: &str,
     records: &[ToolCallRecord],
     now_ms: i64,
@@ -203,6 +234,8 @@ fn write_telemetry(
         props.insert("hit_rate".into(), PropertyValue::Float(rec.hit_rate));
         props.insert("slot".into(), PropertyValue::Integer(slot as i64));
         props.insert("ts_ms".into(), PropertyValue::Integer(now_ms));
+        // Which run this call belongs to, for the outcome (#2131).
+        props.insert(crate::agent::optimizer::TRACE_ID.into(), PropertyValue::String(trace_id.to_string()));
         if let Some(err) = &rec.error {
             props.insert("error".into(), PropertyValue::String(err.clone()));
         }

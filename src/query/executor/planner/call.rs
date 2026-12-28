@@ -334,6 +334,20 @@ impl QueryPlanner {
             )?));
         }
 
+        // The teleprompter's outcomes and tool statistics (#2131).
+        if let Some(procedure) = crate::query::executor::optimizer_ops::OptimizerProcedure::from_name(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(crate::query::executor::optimizer_ops::OptimizerOperator::new(
+                procedure,
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
         // BM25 + vector + local expansion, fused and reranked (#1279).
         if crate::query::executor::hybrid_ops::is_procedure(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
