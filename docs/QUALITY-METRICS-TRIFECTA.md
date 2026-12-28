@@ -2,7 +2,7 @@
 
 Three groups of metrics that say how healthy a release is. This page defines
 each metric and records a first baseline. Per-release automated collection is
-planned for 29 Dec 2026 (see the last section); it is not in place yet.
+in PR #2774 (see the last section); it is not merged yet.
 
 | Pillar | What it covers | Owner |
 |---|---|---|
@@ -164,9 +164,9 @@ Not measured yet for pillar 3:
 - **Issue resolution time (closed issues).** Only open-issue age is recorded
   here.
 
-## Automated collection (planned for 29 Dec)
+## Automated collection
 
-This is the plan; none of it is in place yet.
+Implemented in PR #2774 (not merged yet).
 
 - One script, `scripts/release_metrics.py`, writes `release-metrics-ledger.yaml`
   with three sections (runtime, build, hygiene). Each entry has the metric ID,
@@ -179,6 +179,12 @@ This is the plan; none of it is in place yet.
   envelope files of the latest full measurement for R4-R16, with their
   release. If the full measurement is older than the release, the ledger says
   so instead of carrying the old value as new.
+- R2 and R4-R16 are written as **not measured** for now. Their values are in
+  the benchmarks repository (`samyama-graph-competitor-benchmarks`:
+  `SCORECARD.json` and `CHANGEPOINTS.md`), which is on Gitea and which the
+  GitHub release workflow cannot read without a Gitea read token stored as a
+  repository secret. Until that token exists, the pillar 1 baseline above is
+  updated by hand from `SCORECARD.json`.
 - Pillar 3: HY1-HY5 from the GitHub API, HY7-HY8 from `git grep` at the tag,
   HY9 from crates.io, PyPI, npm and GHCR, HY10 from both branches' `Cargo.toml`.
   HY6 from the #2672 workflow's output once that merges.
