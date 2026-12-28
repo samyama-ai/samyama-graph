@@ -925,6 +925,13 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: python3 -m unittest discover -s scripts -p test_falkordb_corpus_run.py
 
+      - name: A KG README's schema diagram is the engine's, and --check catches a stale one
+        if: matrix.os == 'ubuntu-24.04'
+        # KG repositories run kg_schema_diagram.py --check against their own
+        # README (KG-02, #1754). A check that wrongly passed would let a
+        # hand-edited diagram stand as a measured one, in every KG at once.
+        run: python3 scripts/test_kg_schema_diagram.py
+
       - name: The triage-SLA measurement counts neither weekends nor labels
         if: matrix.os == 'ubuntu-24.04'
         # The daily measurement itself lives in triage-sla.yml, because whether
