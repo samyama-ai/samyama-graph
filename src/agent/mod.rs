@@ -11,6 +11,7 @@ pub mod memory_dir;
 pub mod memory_labels;
 pub mod optimizer;
 pub mod planner;
+pub mod schema_induction;
 pub mod signature;
 pub mod smriti;
 pub mod context;
