@@ -1380,6 +1380,144 @@ paths:
                 token: 3f9c2a7be41d0c58-42
                 changed: false
 
+  /api/subscribe:
+    get:
+      operationId: subscribeGraphGet
+      summary: Stream coalesced subgraph or continuous Cypher query deltas (SSE & WebSocket, VIS-14 / API-07)
+      description: >
+        Push-based, backpressure-aware subgraph and continuous Cypher query change-feed
+        stamped with `mvcc_seq` watermarks (#2647). Streams Server-Sent Events
+        (`text/event-stream`) by default or upgrades to RFC 6455 WebSocket (`101 Switching
+        Protocols`) when `Upgrade: websocket` is supplied. Supports `Last-Event-ID: <mvcc_seq>`
+        resumability (`delta` when retained, `snapshot_reset` when past retention).
+        Either form holds one of the tenant's `max_connections` until it closes, and each
+        evaluation runs under the tenant's `max_query_time_ms`.
+      parameters:
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [watch_subgraph, watch_query]
+        - name: graph
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+        - name: node_ids
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: frame_interval_ms
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 16
+            maximum: 5000
+            default: 100
+        - name: max_frames
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '101':
+          description: Upgraded to RFC 6455 WebSocket streaming JSON `GraphDeltaFrame` text messages
+        '200':
+          description: Server-Sent Events stream of `GraphDeltaFrame` objects (`snapshot`, `delta`, `snapshot_reset`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Not permitted, or a WebSocket from a web page whose origin is neither this host nor a `--cors-origin`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: subscribeGraphPost
+      summary: Register a subgraph or parameterized continuous Cypher subscription over SSE (VIS-14 / API-07)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode:
+                  type: string
+                  enum: [watch_subgraph, watch_query]
+                graph:
+                  type: string
+                  default: default
+                node_ids:
+                  type: array
+                  items:
+                    type: integer
+                edge_ids:
+                  type: array
+                  items:
+                    type: integer
+                seed_nodes:
+                  type: array
+                  items:
+                    type: integer
+                hops:
+                  type: integer
+                  default: 1
+                bbox:
+                  type: array
+                  items:
+                    type: number
+                hierarchy_index:
+                  type: string
+                hierarchy_root:
+                  type: integer
+                query:
+                  type: string
+                params:
+                  type: object
+                frame_interval_ms:
+                  type: integer
+                  minimum: 16
+                  maximum: 5000
+                  default: 100
+                since_mvcc_seq:
+                  type: integer
+                redact_pii:
+                  type: boolean
+                  default: false
+                max_frames:
+                  type: integer
+                  minimum: 1
+      responses:
+        '200':
+          description: Server-Sent Events stream of `GraphDeltaFrame` objects
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/cdc/events:
     get:
       operationId: getChangeEvents

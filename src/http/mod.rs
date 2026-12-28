@@ -14,6 +14,7 @@ pub mod vector;
 pub mod structure;
 pub mod subgraphs;
 pub mod sparql;
+pub mod subscribe;
 pub mod mcp;
 pub mod icons;
 

@@ -39,6 +39,8 @@ const READ_POSTS: &[&str] = &[
     "POST /api/sparql",
     "POST /api/sample",
     "POST /api/vector-search",
+    // Streams changes made elsewhere.
+    "POST /api/subscribe",
     "POST /api/hierarchies/{name}/cues",
     "POST /api/structure/cues",
     "POST /api/snapshot/export",
