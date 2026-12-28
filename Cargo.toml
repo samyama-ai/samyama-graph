@@ -344,6 +344,10 @@ name = "aggregate_throughput"
 harness = false
 
 [[bench]]
+name = "parquet_vs_csv_ingest"
+harness = false
+
+[[bench]]
 name = "property_access"
 harness = false
 
@@ -450,10 +454,6 @@ harness = false
 
 [[bench]]
 name = "restore_curve"
-harness = false
-
-[[bench]]
-name = "parquet_vs_csv_ingest"
 harness = false
 
 [[bench]]
