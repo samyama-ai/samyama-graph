@@ -2244,6 +2244,15 @@ impl QueryPlanner {
             }
             
             if let Some(call_clause) = &query.call_clause {
+                if call_clause.yield_items.is_empty() {
+                    if let Some(ctdg_proc) = crate::query::executor::ctdg_call::CtdgProcedure::from_name(&call_clause.procedure_name) {
+                        output_columns.extend(
+                            crate::query::executor::ctdg_call::default_columns(ctdg_proc)
+                                .iter()
+                                .map(|s| (*s).to_string()),
+                        );
+                    }
+                }
                 for item in &call_clause.yield_items {
                     output_columns.push(item.alias.clone().unwrap_or_else(|| item.name.clone()));
                 }
