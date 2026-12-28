@@ -297,6 +297,13 @@ class SamyamaClient:
     def triangle_count(
         self, label: str | None = None, edge_type: str | None = None
     ) -> int: ...
+    def simulate_cascade(
+        self,
+        disruptions_cypher: str,
+        config_cypher: str = "{}",
+        graph: str = "default",
+        write_mode: bool = False,
+    ) -> QueryResult: ...
 
     # Vector search.
     def create_vector_index(
@@ -365,6 +372,19 @@ class SamyamaEnv:
         ...
     def verify(self, prediction: list[Any]) -> dict[str, Any]:
         """Score `prediction` without ending the episode."""
+        ...
+    def record_outcome(
+        self,
+        client: SamyamaClient,
+        prediction: list[Any],
+        question_id: str,
+        trace_id: str,
+        used_slots: list[int] | None = None,
+        graph: str = "default",
+    ) -> dict[str, Any]:
+        """Score `prediction` and write the reward onto an agent run's telemetry
+        in `client`'s graph (#2131). Returns `reward`, `score`, `used`,
+        `unused` and `attested`."""
         ...
     @property
     def trajectory(self) -> list[dict[str, Any]]:

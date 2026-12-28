@@ -161,6 +161,74 @@ impl FullTextIndex {
         self.terms.len()
     }
 
+    /// Fast O(terms * log |V|) posting-list selectivity estimator without decoding
+    /// or scoring postings (NDS-07/NDS-12, #2586).
+    ///
+    /// Returns `(doc_count, term_count, total_postings_touched, estimated_selectivity)`.
+    pub fn estimate_query_postings(&self, query: &str) -> (usize, usize, usize, f64) {
+        let doc_count = self.lengths.len();
+        if doc_count == 0 {
+            return (0, 0, 0, 0.0);
+        }
+        let n = doc_count as f64;
+        let parts = split_query(query);
+        let mut term_count = 0usize;
+        let mut postings_touched = 0usize;
+        // Union probability across OR-ed parts: `1 - Π (1 - p_part)`.
+        let mut miss_prob = 1.0_f64;
+
+        for part in parts {
+            match part {
+                QueryPart::Term(t) => {
+                    term_count += 1;
+                    let df = self.terms.get(&t).map_or(0, HashMap::len);
+                    postings_touched += df;
+                    let p = (df as f64 / n).clamp(0.0, 1.0);
+                    miss_prob *= 1.0 - p;
+                }
+                QueryPart::Prefix(prefix) => {
+                    term_count += 1;
+                    let mut prefix_df = 0usize;
+                    for (term, docs) in self.terms.range(prefix.clone()..) {
+                        if !term.starts_with(&prefix) {
+                            break;
+                        }
+                        postings_touched += docs.len();
+                        prefix_df = prefix_df.saturating_add(docs.len());
+                    }
+                    let p = (prefix_df.min(doc_count) as f64 / n).clamp(0.0, 1.0);
+                    miss_prob *= 1.0 - p;
+                }
+                QueryPart::Phrase(words) => {
+                    term_count += words.len();
+                    if words.is_empty() {
+                        continue;
+                    }
+                    let mut min_df = usize::MAX;
+                    for w in &words {
+                        let df = self.terms.get(w).map_or(0, HashMap::len);
+                        postings_touched += df;
+                        min_df = min_df.min(df);
+                    }
+                    if min_df == usize::MAX || min_df == 0 {
+                        continue;
+                    }
+                    // Adjacent phrase is at most as common as its rarest word, discounted by adjacency.
+                    let adjacency_discount = 0.5_f64.powi((words.len().saturating_sub(1)) as i32);
+                    let p = ((min_df as f64 / n) * adjacency_discount).clamp(1.0 / n, 1.0);
+                    miss_prob *= 1.0 - p;
+                }
+            }
+        }
+
+        let selectivity = if postings_touched == 0 {
+            0.0
+        } else {
+            (1.0 - miss_prob).clamp(1.0 / n, 1.0)
+        };
+        (doc_count, term_count, postings_touched, selectivity)
+    }
+
     /// Index `text` under `node`, replacing whatever was there.
     ///
     /// Replacing, not adding: a property that is updated must not leave the
@@ -475,6 +543,12 @@ impl FullTextIndexes {
     pub fn stats(&self, name: &str) -> Option<(usize, usize)> {
         let g = self.by_name.read().unwrap();
         g.get(name).map(|i| (i.documents(), i.distinct_terms()))
+    }
+
+    /// Estimate `(doc_count, term_count, postings_touched, selectivity)` for `query` against `name` (#2586).
+    pub fn estimate_query_postings(&self, name: &str, query: &str) -> Option<(usize, usize, usize, f64)> {
+        let g = self.by_name.read().unwrap();
+        g.get(name).map(|i| i.estimate_query_postings(query))
     }
 
     /// Index `text` for `node` in every index covering `(label, property)`.
