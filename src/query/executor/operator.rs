@@ -843,6 +843,14 @@ pub trait PhysicalOperator: Send {
         None
     }
 
+    /// Exclusive work cost of this operator in normalized row-work units (`ALGO-16`, `#2585`).
+    /// Defaults to `own_rows` so ordinary scan/filter/expand operators keep identical costs,
+    /// while path and `CALL algo.*` kernels report asymptotic traversal work even when
+    /// returning a single path or summary row.
+    fn estimate_self_work(&self, _store: &GraphStore, _children: &[Option<f64>], own_rows: f64) -> f64 {
+        own_rows
+    }
+
     /// Returns true if this operator mutates the graph store
     fn is_mutating(&self) -> bool {
         false
