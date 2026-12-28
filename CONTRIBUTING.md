@@ -72,12 +72,14 @@ git remote add upstream https://github.com/samyama-ai/samyama-graph.git
 git fetch upstream
 ```
 
-Keep your `main` in sync with upstream before starting new work:
+Keep your fork's `dev` branch in sync with upstream before starting new work
+(all contributor pull requests land on `dev` first and are promoted to `main`
+at release time):
 
 ```bash
-git checkout main
-git merge --ff-only upstream/main
-git push origin main
+git fetch upstream
+git checkout -B dev upstream/dev
+git push origin dev
 ```
 
 ## Building, Testing, and Linting
@@ -114,13 +116,16 @@ For more detail on the architecture and available example demos, see
 
 ## Making a Change
 
-1. Create a topic branch off the latest upstream `main`:
+1. Fetch upstream and create a topic branch off the latest `upstream/dev`:
 
    ```bash
-   git checkout -b fix/short-description upstream/main
+   git fetch upstream
+   git checkout -b fix/short-description upstream/dev
    ```
 
    Use a descriptive prefix: `fix/`, `feat/`, `docs/`, `test/`, `refactor/`.
+   (`promote/*`, `release/*`, and `hotfix/*` are reserved for maintainer
+   release/promotion PRs into `main`.)
 
 2. Make your change. Keep the diff focused — one logical change per PR.
 
@@ -201,9 +206,14 @@ docs(quickstart): clarify RESP connection steps
    git push origin fix/short-description
    ```
 
-2. Open a Pull Request against `samyama-ai/samyama-graph`'s `main` branch.
+2. Open a Pull Request against `samyama-ai/samyama-graph`'s **`dev`** branch.
+   GitHub's base-branch dropdown defaults to the repository default branch
+   (`main`), so **explicitly switch the base dropdown from `main` to `dev`**
+   before creating the PR. CI's `base-branch` check rejects feature, fix,
+   docs, test, and refactor PRs targeting `main`.
 
-3. In the PR description, explain **what** changed and **why**, and link any
+3. Verify the **Files changed** tab shows only your own commits and files. In
+   the PR description, explain **what** changed and **why**, and link any
    related issue (e.g. `Closes #123`).
 
    Pull requests merge into `dev`, and GitHub acts on a closing keyword only
@@ -221,11 +231,28 @@ docs(quickstart): clarify RESP connection steps
    what a promotion would close, dispatch the workflow with its PR number; it
    is a dry run unless `dry_run` is unticked.
 
-4. Ensure CI is green. A maintainer (see [`CODEOWNERS`](CODEOWNERS)) will review
-   your change. Please respond to review feedback by pushing additional commits
-   to the same branch.
+4. Ensure CI (`ci-ok`) is green. A maintainer (see [`CODEOWNERS`](CODEOWNERS))
+   will review your change and enqueue it for `dev`. Please respond to review
+   feedback by pushing additional commits to the same branch.
 
 Small, well-scoped PRs are reviewed and merged faster than large ones.
+
+### Already branched from or opened against `main`?
+
+If you accidentally cut your branch from `main` or opened your PR against
+`main`, changing the base dropdown alone will pull any `main`-only release
+commits into your diff. Rebase your commits onto `upstream/dev` first, then
+switch the PR base to `dev`:
+
+```bash
+git fetch upstream
+git rebase --onto upstream/dev upstream/main
+git push --force-with-lease origin fix/short-description
+```
+
+After pushing, click **Edit** on the GitHub Pull Request header, change the
+**base** branch dropdown from `main` to `dev`, and confirm that **Files
+changed** lists only the files you touched.
 
 ### What CI runs, and when
 
@@ -235,6 +262,7 @@ Small, well-scoped PRs are reviewed and merged faster than large ones.
 | **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study; and the nextest stress run (the whole suite repeated for two hours, to surface flakes) | ~50 min |
 | **GPU CI** (`gpu-ci.yml`) | manual dispatch only | GPU-path tests on a self-hosted runner | — |
 | **Triage SLA** (`triage-sla.yml`) | 03:30 UTC on weekdays, or manual dispatch | `scripts/triage_sla.py` — fails if an outside issue waited more than 2 business days for a first response ([SUPPORT.md](SUPPORT.md)) | ~1 min |
+| **Adoption report** (`adoption-report.yml`) | 03:30 UTC on the 1st of each month, or manual dispatch | `scripts/adoption_report.py` — stars, forks, open issues and crates.io/PyPI/npm downloads, with the change since last month's report; the table is on the run's summary page and the JSON is kept as the `adoption-report` artifact (DX-14) | ~1 min |
 | **Close promoted issues** (`close-promoted-issues.yml`) | a `promote/*`, `release/*`, `hotfix/*` or `dev` PR merges into `main`, or manual dispatch (dry run by default) | `scripts/close_promoted_issues.py` — closes the issues named by closing keywords in the dev PRs the promotion carried (see below) | ~1 min |
 
 **`ci-ok` is the one required check on `main` and `dev`.** It waits for every
