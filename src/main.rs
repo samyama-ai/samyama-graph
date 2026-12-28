@@ -1025,6 +1025,72 @@ fn cmd_snapshot_key() -> i32 {
     }
 }
 
+/// Write a file that must not exist yet, readable as `mode` says on Unix.
+///
+/// Refusing an existing path is the point for a key: replacing a private key
+/// makes every archive sealed to the old one unreadable.
+fn write_new_file(path: &str, contents: &str, mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(path)?;
+    let written = file.write_all(contents.as_bytes()).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Ours: `create_new` made it a moment ago.
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+/// Produce `output` from `input` through a temporary file beside `output`,
+/// renamed into place once it is complete and synced. A failure leaves whatever
+/// was at `output` as it was. `input` and `output` may not be the same file.
+fn transform_file(
+    cmd: &str,
+    input: &str,
+    output: &str,
+    transform: impl FnOnce(BufReader<File>, &mut std::io::BufWriter<File>) -> Result<u64, String>,
+) -> Result<u64, i32> {
+    let src = File::open(input).map_err(|e| {
+        eprintln!("{cmd}: could not open {input}: {e}");
+        66
+    })?;
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+        if a == b {
+            eprintln!("{cmd}: the input and the output are the same file: {input}");
+            return Err(64);
+        }
+    }
+    let parent = std::path::Path::new(output)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let could_not_create = |e: std::io::Error| {
+        eprintln!("{cmd}: could not create {output}: {e}");
+        73
+    };
+    // Removed on drop, so every early return below cleans up after itself.
+    let staging = tempfile::Builder::new()
+        .prefix(".samyama-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(could_not_create)?;
+    let (file, staged) = staging.into_parts();
+    let mut out = std::io::BufWriter::new(file);
+    let bytes = transform(BufReader::new(src), &mut out).map_err(|e| {
+        eprintln!("{cmd}: {e}");
+        1
+    })?;
+    let file = out.into_inner().map_err(|e| could_not_create(e.into_error()))?;
+    file.sync_all().map_err(could_not_create)?;
+    staged.persist(output).map_err(|e| could_not_create(e.error))?;
+    Ok(bytes)
+}
+
 /// `samyama snapshot-keygen [--hybrid-pqc] [--out-public <pub.key> --out-private <priv.key>]`
 ///
 /// Generates a hybrid `X25519 + ML-KEM-768` (FIPS 203) public/private keypair
@@ -1053,12 +1119,15 @@ fn cmd_snapshot_keygen(argv: &[String]) -> i32 {
         }
     };
     if let (Some(pub_path), Some(priv_path)) = (out_pub, out_priv) {
-        if let Err(e) = std::fs::write(pub_path, pub_key.to_hex_file()) {
-            eprintln!("snapshot-keygen: could not write {pub_path}: {e}");
+        // The private key first: it is the one that must not be overwritten.
+        if let Err(e) = write_new_file(priv_path, &priv_key.to_hex_file(), 0o600) {
+            eprintln!("snapshot-keygen: could not create {priv_path}: {e}");
             return 73;
         }
-        if let Err(e) = std::fs::write(priv_path, priv_key.to_hex_file()) {
-            eprintln!("snapshot-keygen: could not write {priv_path}: {e}");
+        if let Err(e) = write_new_file(pub_path, &pub_key.to_hex_file(), 0o644) {
+            // Ours: `write_new_file` made it a moment ago.
+            let _ = std::fs::remove_file(priv_path);
+            eprintln!("snapshot-keygen: could not create {pub_path}: {e}");
             return 73;
         }
         println!("wrote hybrid X25519+ML-KEM-768 public key to {pub_path} and private key to {priv_path}");
@@ -1123,35 +1192,15 @@ fn cmd_snapshot_encrypt(argv: &[String]) -> i32 {
         unreachable!()
     };
 
-    let src = match std::fs::File::open(input) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("snapshot-encrypt: could not open {input}: {e}");
-            return 66;
-        }
-    };
-    let dst = match std::fs::File::create(output) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("snapshot-encrypt: could not create {output}: {e}");
-            return 73;
-        }
-    };
-    match encrypt_stream_v2(
-        std::io::BufReader::new(src),
-        std::io::BufWriter::new(dst),
-        aead,
-        &recipient,
-    ) {
+    let done = transform_file("snapshot-encrypt", input, output, |src, dst| {
+        encrypt_stream_v2(src, dst, aead, &recipient)
+    });
+    match done {
         Ok(bytes) => {
             println!("encrypted {input} -> {output} (SGSNAPENC v2, {}, {bytes} plaintext bytes)", aead.as_str());
             0
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(output);
-            eprintln!("snapshot-encrypt: {e}");
-            1
-        }
+        Err(code) => code,
     }
 }
 
@@ -1183,34 +1232,15 @@ fn cmd_snapshot_decrypt(argv: &[String]) -> i32 {
             return 66;
         }
     };
-    let src = match std::fs::File::open(input) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("snapshot-decrypt: could not open {input}: {e}");
-            return 66;
-        }
-    };
-    let dst = match std::fs::File::create(output) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("snapshot-decrypt: could not create {output}: {e}");
-            return 73;
-        }
-    };
-    match decrypt_stream(
-        std::io::BufReader::new(src),
-        std::io::BufWriter::new(dst),
-        &cred,
-    ) {
+    let done = transform_file("snapshot-decrypt", input, output, |src, dst| {
+        decrypt_stream(src, dst, &cred)
+    });
+    match done {
         Ok(bytes) => {
             println!("decrypted {input} -> {output} ({bytes} plaintext bytes)");
             0
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(output);
-            eprintln!("snapshot-decrypt: {e}");
-            1
-        }
+        Err(code) => code,
     }
 }
 
