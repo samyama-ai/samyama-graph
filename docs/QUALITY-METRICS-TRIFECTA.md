@@ -119,16 +119,16 @@ owner:
 
 | ID | Metric | Unit | Source of truth | Target |
 |---|---|---|---|---|
-| H1 | Branches on GitHub, by state | count: long-lived / open PR / merged PR / closed PR / no PR | `gh api repos/samyama-ai/samyama-graph/branches` joined with `gh pr list --state all` | no branch whose PR is merged or closed; no-PR branches tagged `archive/<name>` before deletion |
-| H2 | Open pull requests | count | `gh pr list --state open` | none set |
-| H3 | Open issues and age | count; median age; count older than 30 / 90 days; idle > 30 days | `gh issue list --state open` | none set |
-| H4 | Untriaged issues | unassigned count; unlabelled count | same | 0 |
-| H5 | First-response SLA | outside issues with no maintainer reply in 2 business days | `scripts/triage_sla.py` (daily `triage-sla.yml`) | 0 missed since 2026-10-26 |
-| H6 | Open issues whose PR has merged | count | manual sweep today; workflow in #2672 | 0 not explained by a remaining-scope checklist |
-| H7 | Known-defect ignored tests (burn-down) | `#[ignore = "known bug ..."]` + `#[ignore = "known failure ..."]` | `git grep` over `*.rs` at each tag | falling release on release; each one tracked by an open issue |
-| H8 | Fuzz / fault-injection / DAST escapes | defects found by those suites and not fixed | the H7 entries from #2206 (fuzz, Miri, TLP/NoREC) and #2208 (failpoints, network simulation) | 0 |
-| H9 | Registry release parity | published version per package vs latest GitHub release | crates.io, PyPI, npm, GHCR APIs | every package at the release version |
-| H10 | main / dev version drift | `Cargo.toml` version on `dev` vs `main` | `git show origin/<branch>:Cargo.toml` | equal after each back-merge |
+| HY1 | Branches on GitHub, by state | count: long-lived / open PR / merged PR / closed PR / no PR | `gh api repos/samyama-ai/samyama-graph/branches` joined with `gh pr list --state all` | no branch whose PR is merged or closed; no-PR branches tagged `archive/<name>` before deletion |
+| HY2 | Open pull requests | count | `gh pr list --state open` | none set |
+| HY3 | Open issues and age | count; median age; count older than 30 / 90 days; idle > 30 days | `gh issue list --state open` | none set |
+| HY4 | Untriaged issues | unassigned count; unlabelled count | same | 0 |
+| HY5 | First-response SLA | outside issues with no maintainer reply in 2 business days | `scripts/triage_sla.py` (daily `triage-sla.yml`) | 0 missed since 2026-10-26 |
+| HY6 | Open issues whose PR has merged | count | manual sweep today; workflow in #2672 | 0 not explained by a remaining-scope checklist |
+| HY7 | Known-defect ignored tests (burn-down) | `#[ignore = "known bug ..."]` + `#[ignore = "known failure ..."]` | `git grep` over `*.rs` at each tag | falling release on release; each one tracked by an open issue |
+| HY8 | Fuzz / fault-injection / DAST escapes | defects found by those suites and not fixed | the HY7 entries from #2206 (fuzz, Miri, TLP/NoREC) and #2208 (failpoints, network simulation) | 0 |
+| HY9 | Registry release parity | published version per package vs latest GitHub release | crates.io, PyPI, npm, GHCR APIs | every package at the release version |
+| HY10 | main / dev version drift | `Cargo.toml` version on `dev` vs `main` | `git show origin/<branch>:Cargo.toml` | equal after each back-merge |
 
 ### Baseline
 
@@ -136,21 +136,21 @@ Read on 2026-12-28, `dev` at `f7b17c45`.
 
 | ID | Baseline value | Source |
 |---|---|---|
-| H1 | **109** branches: 3 long-lived (`main`, `dev`, `release-gate`), 54 with an open PR, 49 whose PR is merged, 1 whose PR is closed, 2 with no PR. (After the 23 Dec cleanup the count was 40; #2669 item 1) | GitHub branches API + PR list |
-| H2 | **78** open PRs | `gh pr list --state open` |
-| H3 | **187** open issues; median age **43 days**, oldest 157 days; **123** older than 30 days, **20** older than 90; **69** idle (no update) for over 30 days | `gh issue list --state open` |
-| H4 | **48** unassigned, **29** unlabelled | same |
-| H5 | **0** missed since the policy took effect (2026-10-26). Two outside issues from before it are recorded as missed and do not count: #275, #542. Last run 2026-12-25: success | `triage-sla.yml` run 51774222936 |
-| H6 | **42** at the 2026-12-23 sweep, of which 6 were closed as done (#2219 was closed before the sweep and counts as the 6th); the rest have a comment with the merged PR or remaining scope. On 2026-12-28, 7 more were closed by hand after their PRs merged into `dev` (#2457, #1621, #2611, #2487, #2475, #2001, #2489). **Not measured automatically**: no script counts it yet | #2669 item 3 |
-| H7 | **13** at `dev` (6 "known bug", 7 "known failure"). By tag: v1.18.0 **0**, v1.19.0 **6**, v1.20.0 **6**, v1.21.0 **13**. The count rises because the new fuzz and fault suites keep finding defects, not because fixes are missing; none has been burned down yet | `git grep '#[ignore = "known ...'` at each tag |
-| H8 | **13**, the same entries: 6 from fault injection (5 in `tests/failpoint_recovery.rs` and `tests/corrupt_files_give_typed_errors.rs`, 1 in `tests/net_fault_simulation.rs`) and 7 from fuzzing (5 in `tests/fuzz_properties.rs`, 1 in `tests/cypher_tlp_norec.rs`, 1 Miri in `soundness/miri/tests/encryption.rs`). Both tracking issues, #2206 and #2208, are **closed**, so no open issue tracks these defects. O1 (`cypher_tlp_norec.rs`) may be fixed by #2595; not checked | test sources; `gh issue view 2206 2208` |
-| H9 | GitHub release **v1.21.0** (2026-12-22). At v1.21.0: `samyama-gpu`, `samyama-graph-algorithms`, `samyama-optimization` (crates.io), `samyama` (PyPI), `samyama-sdk` (npm), `ghcr.io/samyama-ai/samyama-graph:1.21.0`. **At 1.14.0 on crates.io (2026-11-03): `samyama`, `samyama-sdk`, `samyama-cli`, `samyama-convert`**, seven releases behind. Cause: `publish-crate` returns 403 for `samyama`, and the three after it are never tried (v1.21.0 release notes) | crates.io, PyPI, npm APIs; GHCR tag list |
-| H10 | `main` **1.21.0**, `dev` **1.20.0** (main to dev back-merge after v1.21.0 not yet done) | `Cargo.toml` on both branches |
+| HY1 | **109** branches: 3 long-lived (`main`, `dev`, `release-gate`), 54 with an open PR, 49 whose PR is merged, 1 whose PR is closed, 2 with no PR. (After the 23 Dec cleanup the count was 40; #2669 item 1) | GitHub branches API + PR list |
+| HY2 | **78** open PRs | `gh pr list --state open` |
+| HY3 | **187** open issues; median age **43 days**, oldest 157 days; **123** older than 30 days, **20** older than 90; **69** idle (no update) for over 30 days | `gh issue list --state open` |
+| HY4 | **48** unassigned, **29** unlabelled | same |
+| HY5 | **0** missed since the policy took effect (2026-10-26). Two outside issues from before it are recorded as missed and do not count: #275, #542. Last run 2026-12-25: success | `triage-sla.yml` run 51774222936 |
+| HY6 | **42** at the 2026-12-23 sweep, of which 6 were closed as done (#2219 was closed before the sweep and counts as the 6th); the rest have a comment with the merged PR or remaining scope. On 2026-12-28, 7 more were closed by hand after their PRs merged into `dev` (#2457, #1621, #2611, #2487, #2475, #2001, #2489). **Not measured automatically**: no script counts it yet | #2669 item 3 |
+| HY7 | **13** at `dev` (6 "known bug", 7 "known failure"). By tag: v1.18.0 **0**, v1.19.0 **6**, v1.20.0 **6**, v1.21.0 **13**. The count rises because the new fuzz and fault suites keep finding defects, not because fixes are missing; none has been burned down yet | `git grep '#[ignore = "known ...'` at each tag |
+| HY8 | **13**, the same entries: 6 from fault injection (5 in `tests/failpoint_recovery.rs` and `tests/corrupt_files_give_typed_errors.rs`, 1 in `tests/net_fault_simulation.rs`) and 7 from fuzzing (5 in `tests/fuzz_properties.rs`, 1 in `tests/cypher_tlp_norec.rs`, 1 Miri in `soundness/miri/tests/encryption.rs`). Both tracking issues, #2206 and #2208, are **closed**, so no open issue tracks these defects. O1 (`cypher_tlp_norec.rs`) may be fixed by #2595; not checked | test sources; `gh issue view 2206 2208` |
+| HY9 | GitHub release **v1.21.0** (2026-12-22). At v1.21.0: `samyama-gpu`, `samyama-graph-algorithms`, `samyama-optimization` (crates.io), `samyama` (PyPI), `samyama-sdk` (npm), `ghcr.io/samyama-ai/samyama-graph:1.21.0`. **At 1.14.0 on crates.io (2026-11-03): `samyama`, `samyama-sdk`, `samyama-cli`, `samyama-convert`**, seven releases behind. Cause: `publish-crate` returns 403 for `samyama`, and the three after it are never tried (v1.21.0 release notes) | crates.io, PyPI, npm APIs; GHCR tag list |
+| HY10 | `main` **1.21.0**, `dev` **1.20.0** (main to dev back-merge after v1.21.0 not yet done) | `Cargo.toml` on both branches |
 
 Not measured yet for pillar 3:
 
-- **H6 automatically.** Today's value is the 23 Dec manual sweep.
-- **DAST escapes other than the H8 entries.** The `api-fuzz` job (Schemathesis
+- **HY6 automatically.** Today's value is the 23 Dec manual sweep.
+- **DAST escapes other than the HY8 entries.** The `api-fuzz` job (Schemathesis
   over the HTTP routes) and `tls-scan` block a merge, so their failures do not
   reach `dev`. Defects they found and that were filed as issues are not
   labelled in a way that can be counted.
@@ -172,7 +172,7 @@ This is the plan; none of it is in place yet.
   envelope files of the latest full measurement for R4-R16, with their
   release. If the full measurement is older than the release, the ledger says
   so instead of carrying the old value as new.
-- Pillar 3: H1-H5 from the GitHub API, H7-H8 from `git grep` at the tag,
-  H9 from crates.io, PyPI, npm and GHCR, H10 from both branches' `Cargo.toml`.
-  H6 from the #2672 workflow's output once that merges.
+- Pillar 3: HY1-HY5 from the GitHub API, HY7-HY8 from `git grep` at the tag,
+  HY9 from crates.io, PyPI, npm and GHCR, HY10 from both branches' `Cargo.toml`.
+  HY6 from the #2672 workflow's output once that merges.
 - Pillar 2: Kalyan adds the build section to the same ledger.
