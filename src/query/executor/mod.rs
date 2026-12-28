@@ -93,6 +93,7 @@ pub mod projection_ops;
 pub mod structure_ops;
 pub mod network_cost;
 pub mod point_ops;
+pub mod ctdg_call;
 pub mod shacl_call;
 pub mod rag_ops;
 pub mod claim_ops;
