@@ -7,10 +7,12 @@
 
 use std::collections::HashSet;
 use crate::graph::catalog::GraphCatalog;
+use crate::graph::store::GraphStatistics;
 use crate::graph::types::{Label, EdgeType};
 use crate::index::manager::IndexManager;
+use crate::index::sketch::CorrelationSketchSet;
 use crate::query::ast::{WhereClause, Expression, BinaryOp};
-use super::cost_model::estimate_plan_cost;
+use super::cost_model::{estimate_plan_cost_with_diagnostics, CostModelContext};
 use super::logical_plan::{LogicalPlanNode, PatternGraph, PatternEdge, ExpandDirection};
 use super::logical_optimizer::optimize;
 
@@ -39,6 +41,37 @@ pub fn enumerate_plans(
     index: &IndexManager,
     config: &EnumerationConfig,
 ) -> Vec<(LogicalPlanNode, f64)> {
+    let ctx = CostModelContext::catalog_only(catalog);
+    enumerate_plans_with_context(pattern, where_clause, &ctx, index, config)
+}
+
+/// Enumerate candidate plans using full `GraphStatistics` (`PropertyStats` MCV +
+/// 64-bucket `Histogram`) and optional multi-column `CorrelationSketchSet` (#2583).
+pub fn enumerate_plans_with_stats(
+    pattern: &PatternGraph,
+    where_clause: Option<&WhereClause>,
+    catalog: &GraphCatalog,
+    stats: Option<&GraphStatistics>,
+    sketches: Option<&CorrelationSketchSet>,
+    index: &IndexManager,
+    config: &EnumerationConfig,
+) -> Vec<(LogicalPlanNode, f64)> {
+    let ctx = match stats {
+        Some(s) => CostModelContext::with_store_stats(catalog, s, sketches),
+        None => CostModelContext::catalog_only(catalog),
+    };
+    enumerate_plans_with_context(pattern, where_clause, &ctx, index, config)
+}
+
+/// Enumerate candidate plans under an explicit [`CostModelContext`] (including
+/// per-constant ablation flags) (#2583).
+pub fn enumerate_plans_with_context(
+    pattern: &PatternGraph,
+    where_clause: Option<&WhereClause>,
+    ctx: &CostModelContext<'_>,
+    index: &IndexManager,
+    config: &EnumerationConfig,
+) -> Vec<(LogicalPlanNode, f64)> {
     let mut candidates: Vec<(LogicalPlanNode, f64)> = Vec::new();
 
     // Flatten WHERE into individual AND predicates
@@ -48,20 +81,24 @@ pub fn enumerate_plans(
 
     // Inline node properties, e.g. `(n:Person {name: 'Alice'})`, are treated as
     // additional equality predicates so they participate in index selection the
-    // same way an equivalent WHERE clause would.
+    // same way an equivalent WHERE clause would. Skip duplicates when
+    // `prepare_for_enumeration` already lifted them into `where_clause` (#2583).
     let mut node_names: Vec<&String> = pattern.nodes.keys().collect();
     node_names.sort();
     for var_name in &node_names {
         let node = &pattern.nodes[*var_name];
         for (prop, val) in &node.properties {
-            predicates.push(Expression::Binary {
+            let eq_pred = Expression::Binary {
                 left: Box::new(Expression::Property {
                     variable: (*var_name).clone(),
                     property: prop.clone(),
                 }),
                 op: BinaryOp::Eq,
                 right: Box::new(Expression::Literal(val.clone())),
-            });
+            };
+            if !predicates.contains(&eq_pred) {
+                predicates.push(eq_pred);
+            }
         }
     }
 
@@ -71,9 +108,9 @@ pub fn enumerate_plans(
             break;
         }
 
-        let plan = build_plan_from_start(var_name, pattern, &predicates, catalog, index);
+        let plan = build_plan_from_start(var_name, pattern, &predicates, ctx.catalog, index);
         let optimized = optimize(plan);
-        let cost = estimate_plan_cost(&optimized, catalog);
+        let (cost, _) = estimate_plan_cost_with_diagnostics(&optimized, ctx);
         candidates.push((optimized, cost));
     }
 
