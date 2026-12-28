@@ -24,6 +24,8 @@ mcp-legacy = [
     "fastmcp>=2.0",
     "pyyaml>=6.0",
 ]
+# samyama_integrations.langgraph: the checkpoint saver (#2134).
+langgraph = ["langgraph-checkpoint>=2"]
 # samyama_integrations.langchain / .llamaindex (#1285). Only the core packages:
 # langchain-community, where LangChain's graph stores used to live, is being
 # retired upstream.
