@@ -360,7 +360,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.parquet", "result.parquet"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -371,7 +371,7 @@ pub async fn export_handler(
             Ok(b) => (b, "application/vnd.apache.arrow.stream", "result.arrows"),
             Err(e) => {
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    export_error_status(&e),
                     Json(json!({ "error": e.to_string() })),
                 )
                     .into_response()
@@ -521,11 +521,27 @@ pub async fn import_parquet_handler(
             Json(json!({ "error": e.to_string(), "stats": null })),
         )
             .into_response(),
+        // A build without the `arrow` feature (the Edge build, #1623).
+        Err(e @ crate::export::ExportError::NotInThisBuild(_)) => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": e.to_string(), "stats": null })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// The status for an export that could not be produced: 501 when this build
+/// has no code for the format (built without the `arrow` feature, #1623), 500
+/// for a failure in the encoder itself.
+fn export_error_status(e: &crate::export::ExportError) -> StatusCode {
+    match e {
+        crate::export::ExportError::NotInThisBuild(_) => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -2138,6 +2154,8 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     out.push_str(&crate::query::metrics::render());
     // And what the model calls behind NLQ cost (COST-07).
     out.push_str(&crate::nlq::metrics::render());
+    // Live MCP sessions and bounded result-cursor memory (#2548).
+    out.push_str(&crate::http::mcp::render_metrics());
 
     (
         [(
@@ -4195,6 +4213,16 @@ pub async fn export_snapshot_handler(
         )
             .into_response();
     }
+    // v3 is Parquet; a build without `arrow` (the Edge build, #1623) refuses
+    // it by name, as it does Parquet export and import.
+    #[cfg(not(feature = "arrow"))]
+    if opts.version == crate::snapshot::v3::VERSION {
+        return (
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "snapshot version 3 (Parquet) is not in this build: it was built without the `arrow` feature, as the Edge build is; export version 2, or use a build with default features" })),
+        )
+            .into_response();
+    }
     let store_guard = crate::store_lock::read(&state.store).await;
 
     let mut buf = Vec::new();
@@ -4256,6 +4284,95 @@ pub struct SnapshotImportParams {
     pub dedup_allow_conflicts: bool,
     #[serde(default)]
     pub merge_edges: crate::snapshot::MergeEdges,
+    /// Replace the graph's reference data with this snapshot instead of adding
+    /// it, matching nodes on this property (#2217). Nodes with none of the
+    /// snapshot's labels are local data and are left alone.
+    #[serde(default)]
+    pub replace_key: Option<String>,
+}
+
+/// `POST /api/snapshot/import?replace_key=<key>`: swap the graph's reference
+/// data for the uploaded snapshot's (#2217).
+///
+/// The file is read whole into a scratch store first, with no lock held, so a
+/// truncated, corrupt or wrongly keyed upload is refused while queries keep
+/// running and the graph is untouched. Only the swap itself takes the write
+/// lock, and it lands whole or not at all.
+async fn replace_reference_from_upload(
+    state: &AppState,
+    data: &[u8],
+    key: &str,
+) -> axum::response::Response {
+    let mut incoming = crate::graph::GraphStore::new();
+    if let Err(e) = crate::snapshot::import_tenant_maybe_encrypted(
+        &mut incoming,
+        std::io::Cursor::new(data),
+        state.snapshot_key.as_deref(),
+    ) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("the snapshot could not be read, nothing was replaced: {e}") })),
+        )
+            .into_response();
+    }
+
+    let mut store_guard = crate::store_lock::write(&state.store).await;
+    if state.persistence.is_some() {
+        store_guard.enable_write_log();
+    }
+    let admission = state
+        .persistence
+        .as_ref()
+        .and_then(|pm| pm.write_admission(&default_graph()))
+        .map(|mut a| {
+            a.nodes_used = a.nodes_used.max(store_guard.node_count() as u64);
+            a.edges_used = a.edges_used.max(store_guard.edge_count() as u64);
+            a
+        });
+    let replaced = store_guard.with_write_admission(admission, |store| {
+        crate::snapshot::replace::replace_reference(store, &incoming, key)
+    });
+    let journal = if state.persistence.is_some() {
+        store_guard.take_write_log()
+    } else {
+        Vec::new()
+    };
+    let stats = match replaced {
+        Ok(stats) => stats,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("nothing was replaced: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    if let Some(pm) = &state.persistence {
+        if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
+            crate::persistence::health::mark_degraded(e.to_string());
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": format!(
+                        "the reference data was replaced but could not be saved, \
+                         so it will not survive a restart: {e}"
+                    ),
+                })),
+            )
+                .into_response();
+        }
+    }
+    Json(json!({
+        "status": "ok",
+        "replaced_on": key,
+        "nodes_updated": stats.nodes_updated,
+        "nodes_added": stats.nodes_added,
+        "nodes_removed": stats.nodes_removed,
+        "edges_removed": stats.edges_removed,
+        "edges_added": stats.edges_added,
+        "local_edges_cut": stats.local_edges_cut,
+    }))
+    .into_response()
 }
 
 /// POST /api/snapshot/import — import a .sgsnap snapshot
@@ -4302,6 +4419,17 @@ pub async fn restore_snapshot_handler(
                 .into_response()
         }
     };
+
+    if let Some(key) = params.replace_key.as_deref() {
+        if params.dedup_key.is_some() {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "replace_key and dedup_key cannot be combined: a replace matches on its own key" })),
+            )
+                .into_response();
+        }
+        return replace_reference_from_upload(&state, &data, key).await;
+    }
 
     // #1495: a file whose header declares more than the quota allows is
     // refused whole, before any of it is written. This is only the early
@@ -4490,19 +4618,10 @@ pub async fn restore_snapshot_handler(
             };
 
             // The graph's data was replaced, so its catalog's questions are
-            // about a graph that is gone (#2026). The sidecar, checked above,
-            // takes its place.
+            // about a graph that is gone (#2026). Persist the replacement (or
+            // drop) alongside the rows so a restart sees the same catalog
+            // state (#2679).
             let graph = default_graph();
-            super::queries::drop_catalog(&state.query_catalogs, &graph);
-            let loaded = sidecar
-                .map(|(bytes, c)| super::queries::install(&state.query_catalogs, &graph, bytes, c));
-            let queries = json!({
-                "linked": queries_link.is_some(),
-                "expected_file": queries_link.as_ref().map(|l| &l.file),
-                "sha256": queries_link.as_ref().map(|l| &l.sha256),
-                "loaded": loaded.is_some(),
-            });
-
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
                     // The rows are in memory but not on disk. Said so here
@@ -4522,6 +4641,43 @@ pub async fn restore_snapshot_handler(
                         .into_response();
                 }
             }
+
+            let catalog_persist_err = match &sidecar {
+                Some((bytes, c)) => super::queries::install_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                    bytes,
+                    c.clone(),
+                )
+                .err(),
+                None => super::queries::drop_catalog_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                )
+                .err(),
+            };
+            if let Some(e) = catalog_persist_err {
+                crate::persistence::health::mark_degraded(e.clone());
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "error": format!(
+                            "the snapshot was imported but its query catalog could not be saved: {e}"
+                        ),
+                        "nodes_imported": stats.node_count,
+                        "edges_imported": stats.edge_count,
+                    })),
+                )
+                    .into_response();
+            }
+            let queries = json!({
+                "linked": queries_link.is_some(),
+                "expected_file": queries_link.as_ref().map(|l| &l.file),
+                "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                "loaded": sidecar.is_some(),
+            });
 
             Json(json!({
                 "status": "ok",
@@ -5767,7 +5923,14 @@ pub async fn nlq_handler(
     let config = match resolved {
         Ok(c) => c,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": e,
+                    "error_kind": "config_error",
+                })),
+            )
+                .into_response();
         }
     };
 
@@ -5775,11 +5938,7 @@ pub async fn nlq_handler(
     let pipeline = match NLQPipeline::new(config) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return nlq_error_response(&e, None);
         }
     };
 
@@ -5789,7 +5948,7 @@ pub async fn nlq_handler(
         store_guard.schema_summary()
     };
 
-    match pipeline.translate(&payload.question, &schema).await {
+    match pipeline.translate_detailed(&payload.question, &schema).await {
         // What the call cost, so a caller can account for it per access
         // method (COST-07 #1790, AI-15 #1732): tokens, latency and dollars.
         // `cost_usd` is priced from `NLQ_PRICES` for the model that ran, and is
@@ -5818,12 +5977,31 @@ pub async fn nlq_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(failure) => nlq_error_response(&failure.error, failure.cypher.as_deref()),
     }
+}
+
+/// Map [`crate::nlq::NLQError`] variants to proper HTTP status codes (#2692)
+/// and attach the rejected generated query text when present (#2362).
+fn nlq_error_response(
+    err: &crate::nlq::NLQError,
+    rejected_cypher: Option<&str>,
+) -> axum::response::Response {
+    use crate::nlq::NLQError;
+    let status = match err {
+        NLQError::ValidationError(_) => StatusCode::BAD_REQUEST,
+        NLQError::ConfigError(_) => StatusCode::SERVICE_UNAVAILABLE,
+        NLQError::NetworkError(_) | NLQError::ApiError(_) | NLQError::SerializationError(_) => {
+            StatusCode::BAD_GATEWAY
+        }
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), json!(err.to_string()));
+    body.insert("error_kind".into(), json!(err.error_kind()));
+    if let Some(cypher) = rejected_cypher {
+        body.insert("cypher".into(), json!(cypher));
+    }
+    (status, Json(serde_json::Value::Object(body))).into_response()
 }
 
 #[cfg(test)]

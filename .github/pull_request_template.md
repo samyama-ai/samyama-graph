@@ -1,3 +1,7 @@
+## Base Branch Target 🎯
+
+- [ ] Base branch is **`dev`** (switch GitHub's base dropdown from `main` to `dev` — only `promote/*`, `release/*`, and `hotfix/*` PRs target `main`; if you branched from `main`, run `git fetch upstream && git rebase --onto upstream/dev upstream/main` first)
+
 ## Description 📝
 
 > Please provide a clear description of what this PR does and why.

@@ -11,8 +11,10 @@
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
-use samyama::graph::NodeId;
-use samyama::index::hierarchy::{oeh::Encoding, OehIndex, Poset, RollupOp, RollupValue};
+use samyama::graph::{EdgeType, GraphStore, NodeId};
+use samyama::index::hierarchy::{
+    oeh::Encoding, HierarchySpec, OehIndex, Poset, RollupOp, RollupValue,
+};
 
 /// Balanced tree with `depth` levels of `fanout`. Node ids are dense from 0.
 fn balanced_tree(depth: usize, fanout: usize) -> Poset {
@@ -172,12 +174,75 @@ fn bench_encoding_comparison(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compare incremental maintenance against rebuilding the hierarchy after every edge
+/// mutation. Each iteration inserts and removes one covering edge between existing nodes
+/// in the chain-encoding regime; the live index must remain usable in both cases.
+fn bench_topology_churn(c: &mut Criterion) {
+    fn indexed_graph() -> (GraphStore, NodeId, NodeId) {
+        let mut store = GraphStore::new();
+        let mut layers = Vec::new();
+        for _ in 0..3 {
+            layers.push((0..12).map(|_| store.create_node("Technique")).collect::<Vec<_>>());
+        }
+        for layer in 1..3 {
+            for i in 0..12 {
+                store
+                    .create_edge(layers[layer][i], layers[layer - 1][i], "MAPS_TO")
+                    .unwrap();
+                store
+                    .create_edge(layers[layer][i], layers[layer - 1][(i + 1) % 12], "MAPS_TO")
+                    .unwrap();
+            }
+        }
+        store
+            .hierarchy_index
+            .create(&store, HierarchySpec::new("h", vec![EdgeType::new("MAPS_TO")]))
+            .unwrap();
+        (store, layers[2][0], layers[0][3])
+    }
+
+    let mut group = c.benchmark_group("hierarchy/topology_churn");
+    group.throughput(Throughput::Elements(2)); // one insertion and one deletion
+    for rebuild_after_each_write in [false, true] {
+        let name = if rebuild_after_each_write {
+            "rebuild-each-write"
+        } else {
+            "incremental"
+        };
+        let (mut store, child, parent) = indexed_graph();
+        let manager = std::sync::Arc::clone(&store.hierarchy_index);
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                let edge = store.create_edge(child, parent, "MAPS_TO").unwrap();
+                if rebuild_after_each_write {
+                    black_box(manager.rebuild(&store, "h").unwrap());
+                }
+                assert!(
+                    black_box(manager.usable_for_edge_type(&EdgeType::new("MAPS_TO")).is_some()),
+                    "hierarchy index became stale after topology insertion"
+                );
+
+                store.delete_edge(edge).unwrap();
+                if rebuild_after_each_write {
+                    black_box(manager.rebuild(&store, "h").unwrap());
+                }
+                assert!(
+                    black_box(manager.usable_for_edge_type(&EdgeType::new("MAPS_TO")).is_some()),
+                    "hierarchy index became stale after topology deletion"
+                );
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_build,
     bench_subsumption,
     bench_rollup_by_subtree_size,
     bench_descendants,
-    bench_encoding_comparison
+    bench_encoding_comparison,
+    bench_topology_churn
 );
 criterion_main!(benches);

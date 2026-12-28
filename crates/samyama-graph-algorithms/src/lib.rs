@@ -11,6 +11,7 @@ mod gpu_parity_coverage;
 mod gpu_parity_tests;
 pub mod pagerank;
 pub mod guided_path;
+pub mod spatial_louvain;
 pub mod incremental;
 pub mod frontier;
 pub mod graphrag;
@@ -30,6 +31,7 @@ pub mod centrality;
 pub mod centrality_extra;
 pub mod link_prediction;
 pub mod neighbour_sampling;
+pub mod ctdg_sampler;
 pub mod subgraph_sampling;
 pub mod negative_sampling;
 pub mod community_detect;
@@ -37,6 +39,7 @@ pub mod metrics;
 pub mod pathfinding_extra;
 pub mod traversal;
 pub mod temporal;
+pub mod cascade;
 pub mod embeddings;
 pub mod split;
 pub mod contamination;
@@ -49,6 +52,7 @@ pub use constrained_path::{
 pub use pagerank::{page_rank, page_rank_with, PageRankConfig};
 pub use progress::{NoProgress, Progress, Stopped};
 pub use guided_path::{guided_shortest_path, GuidedPath};
+pub use spatial_louvain::{spatial_louvain, spatial_modularity, SpatialCommunities, SpatialError};
 pub use incremental::{
     IncrementalDegree, IncrementalPageRank, IncrementalPageRankError, IncrementalWcc, RESIDUAL_TOLERANCE,
 };
