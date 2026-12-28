@@ -224,3 +224,83 @@ async fn a_session_is_only_served_to_the_credential_that_started_it() {
     let (status, _) = send(&app, end("ann-token")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
+
+/// A store with 50 rows' worth of items, so a full read is cut.
+fn items() -> Arc<RwLock<GraphStore>> {
+    let engine = samyama::query::QueryEngine::new();
+    let mut store = GraphStore::new();
+    engine.execute_mut("UNWIND range(1, 50) AS i CREATE (:Item {n: i})", &mut store, "default").unwrap();
+    Arc::new(RwLock::new(store))
+}
+
+fn in_session(body: &Value, bearer: Option<&str>, session: Option<&str>) -> Request<Body> {
+    let mut req = post(body, bearer);
+    if let Some(s) = session {
+        req.headers_mut().insert("mcp-session-id", s.parse().unwrap());
+    }
+    req
+}
+
+async fn initialize(app: &axum::Router, bearer: Option<&str>) -> String {
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+    let res = app.clone().oneshot(post(&init, bearer)).await.unwrap();
+    res.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_cut_answer_over_http_pages_within_its_session_only() {
+    let app = HttpServer::new(items(), 0).router();
+    let id = initialize(&app, None).await;
+    let query = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "graph_query_readonly",
+        "arguments": {"cypher": "MATCH (i:Item) RETURN i.n AS n ORDER BY n"}}});
+    let (status, body) = send(&app, in_session(&query, None, Some(&id))).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = &body.unwrap()["result"]["structuredContent"];
+    let uri = answer["resource_uri"].as_str().expect("a session's cut answer has a resource_uri").to_string();
+    assert_eq!(answer["summary"]["n"]["max"], 50.0);
+
+    let read = |session: Option<&str>| {
+        in_session(&json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": format!("{uri}?offset=45")}}), None, session)
+    };
+    let (_, body) = send(&app, read(Some(&id))).await;
+    let page: Value = serde_json::from_str(body.unwrap()["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(page["rows"], json!([{"n": 46}, {"n": 47}, {"n": 48}, {"n": 49}, {"n": 50}]));
+
+    // Another session, or none, cannot read it.
+    let other = initialize(&app, None).await;
+    let (_, body) = send(&app, read(Some(&other))).await;
+    assert_eq!(body.unwrap()["error"]["code"], -32002);
+    let (_, body) = send(&app, read(None)).await;
+    assert_eq!(body.unwrap()["error"]["code"], -32002);
+
+    // Without a session the answer says how to get one.
+    let (_, body) = send(&app, in_session(&query, None, None)).await;
+    let answer = &body.unwrap()["result"]["structuredContent"];
+    assert!(answer.get("resource_uri").is_none());
+    assert!(answer["paging"].as_str().unwrap().contains("Mcp-Session-Id"));
+}
+
+#[tokio::test]
+async fn the_slow_query_log_over_http_is_an_operators_only() {
+    use sha2::{Digest, Sha256};
+    let digest = |t: &str| -> String { Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("creds.txt");
+    std::fs::write(&file, format!("reader:{}:roles=read\nop:{}:roles=admin\n", digest("reader-token"), digest("op-token"))).unwrap();
+    let app = HttpServer::new(items(), 0).with_credentials(read_credentials(&file).unwrap()).router();
+    let read = json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "samyama://default/diagnostics/slowlog"}});
+    let (status, body) = send(&app, post(&read, Some("reader-token"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body.unwrap();
+    assert_eq!(body["error"]["code"], -32002, "a reader is refused: {body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("Admin"));
+    let (_, body) = send(&app, post(&read, Some("op-token"))).await;
+    let text = body.unwrap()["result"]["contents"][0]["text"].as_str().unwrap().to_string();
+    assert!(serde_json::from_str::<Value>(&text).unwrap()["entries"].is_array());
+    // resources/list follows the same rule.
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "resources/list"});
+    let (_, body) = send(&app, post(&list, Some("reader-token"))).await;
+    assert!(!body.unwrap().to_string().contains("slowlog"));
+    let (_, body) = send(&app, post(&list, Some("op-token"))).await;
+    assert!(body.unwrap().to_string().contains("slowlog"));
+}

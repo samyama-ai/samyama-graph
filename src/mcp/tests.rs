@@ -102,7 +102,7 @@ fn notifications_get_no_reply_and_bad_messages_get_json_rpc_errors() {
     assert_eq!(code("{not json"), PARSE_ERROR);
     assert_eq!(code(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#), INVALID_REQUEST, "no batches since 2025-06-18");
     assert_eq!(code(r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#), INVALID_REQUEST);
-    assert_eq!(code(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#), METHOD_NOT_FOUND);
+    assert_eq!(code(r#"{"jsonrpc":"2.0","id":1,"method":"logging/setLevel"}"#), METHOD_NOT_FOUND);
     assert_eq!(code(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}"#), INVALID_PARAMS);
     let pong: J = serde_json::from_str(&s.handle_text(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#, &store, &engine).unwrap()).unwrap();
     assert_eq!(pong, json!({"jsonrpc": "2.0", "id": "p", "result": {}}));
@@ -177,7 +177,7 @@ fn the_tool_list_is_fixed_read_only_and_small_whatever_the_graph() {
     let s = progressive();
     let tools = rpc(&s, &store, &engine, "tools/list", json!({}))["result"]["tools"].clone();
     let tools = tools.as_array().unwrap();
-    assert_eq!(tools.len(), 7, "no catalogue, so no graph_invoke_catalog_query");
+    assert_eq!(tools.len(), 8, "no catalogue, so no graph_invoke_catalog_query");
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], true, "{}", t["name"]);
         assert_eq!(t["annotations"]["destructiveHint"], false, "{}", t["name"]);
@@ -519,7 +519,7 @@ fn search_tools_ranks_by_intent_and_finds_catalogued_questions() {
         tool_mode: Some(ToolMode::Progressive),
         ..McpConfig::default()
     });
-    assert_eq!(rpc(&s, &store, &engine, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(rpc(&s, &store, &engine, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 9);
 
     let (_, out) = call(&s, &store, &engine, "graph_search_tools", json!({"intent_query": "which company does a person work at"}));
     assert_eq!(out["matches"][0]["entry_id"], "colleagues", "{out}");
@@ -643,20 +643,20 @@ fn on_a_30_label_50_type_graph_tools_list_stays_within_the_issues_token_budgets(
     let (eager_n, eager) = tokens(ToolMode::Eager);
     eprintln!("tools/list on 30 labels + 50 types: lazy {lazy_n} tools ~{lazy} tokens, \
                progressive {prog_n} ~{prog}, eager {eager_n} ~{eager}");
-    assert_eq!(lazy_n, 1);
+    assert_eq!(lazy_n, 2, "samyama_search_tools and samyama_read_resource");
     assert!(lazy <= 400, "lazy tools/list is ~{lazy} tokens; #2215 allows 400");
-    assert_eq!(prog_n, 7);
+    assert_eq!(prog_n, 8);
     assert!(prog <= 2500, "progressive tools/list is ~{prog} tokens; #2215 allows 2,500");
     // Eager is the shape the budgets exist to avoid on a graph this wide.
-    assert_eq!(eager_n, 7 + 30 + 50);
+    assert_eq!(eager_n, 8 + 30 + 50);
     assert!(eager > 2500, "eager on this graph is ~{eager} tokens");
     // And `auto` does not pick it here.
     let (r, _) = rpc_in(&McpServer::default(), &mut Session::default(), &store, &engine, "tools/list", json!({}));
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 8);
 }
 
 #[test]
-fn a_lazy_session_starts_with_one_tool_and_keeps_what_it_finds() {
+fn a_lazy_session_starts_with_its_entry_points_and_keeps_what_it_finds() {
     let (store, engine) = graph();
     let s = with_mode(ToolMode::Lazy);
     let mut session = Session::default();
@@ -664,7 +664,7 @@ fn a_lazy_session_starts_with_one_tool_and_keeps_what_it_finds() {
     let (init, _) = rpc_in(&s, &mut session, &store, &engine, "initialize", json!({"protocolVersion": "2025-06-18"}));
     assert_eq!(init["result"]["capabilities"]["tools"]["listChanged"], true, "a lazy list changes, and says so");
     assert!(init["result"]["instructions"].as_str().unwrap().contains(LAZY_SEARCH));
-    assert_eq!(listed(&s, &mut session, &store, &engine), [LAZY_SEARCH]);
+    assert_eq!(listed(&s, &mut session, &store, &engine), [LAZY_SEARCH, READ_RESOURCE]);
 
     // A search finds tools, hands over their schemas, and adds them.
     let (r, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
@@ -673,7 +673,7 @@ fn a_lazy_session_starts_with_one_tool_and_keeps_what_it_finds() {
     assert_eq!(found["name"], "graph_run_algorithm", "{r}");
     assert_eq!(found["inputSchema"]["required"], json!(["algorithm"]), "the schema comes with the match");
     assert!(list_changed(&n), "the client is told: {n:?}");
-    assert_eq!(listed(&s, &mut session, &store, &engine), [LAZY_SEARCH, "graph_run_algorithm"]);
+    assert_eq!(listed(&s, &mut session, &store, &engine), [LAZY_SEARCH, "graph_run_algorithm", READ_RESOURCE]);
 
     // Found once, it stays: the same search changes nothing.
     let (_, n) = rpc_in(&s, &mut session, &store, &engine, "tools/call",
@@ -690,13 +690,13 @@ fn a_lazy_session_starts_with_one_tool_and_keeps_what_it_finds() {
     assert!(n.is_empty());
     assert_eq!(
         listed(&s, &mut session, &store, &engine),
-        [LAZY_SEARCH, "graph_discover_schema", "graph_run_algorithm"],
+        [LAZY_SEARCH, "graph_discover_schema", "graph_run_algorithm", READ_RESOURCE],
         "in the server's order, whatever order they were found in"
     );
     assert_eq!(session.active_tools().collect::<Vec<_>>(), ["graph_discover_schema", "graph_run_algorithm"]);
 
     // Another session starts from one tool again.
-    assert_eq!(listed(&s, &mut Session::default(), &store, &engine), [LAZY_SEARCH]);
+    assert_eq!(listed(&s, &mut Session::default(), &store, &engine), [LAZY_SEARCH, READ_RESOURCE]);
 
     // Eager-only tools and names that do not exist are not reachable.
     for name in ["find_Person", "graph_nonsense"] {
@@ -735,8 +735,8 @@ fn progressive_lists_the_meta_tools_and_eager_adds_one_per_label_and_type() {
     let e = with_mode(ToolMode::Eager);
     let mut session = Session::default();
     let names = listed(&e, &mut session, &store, &engine);
-    assert_eq!(&names[..7], &listed(&p, &mut Session::default(), &store, &engine)[..]);
-    assert_eq!(&names[7..], ["expand_KNOWS", "expand_WORKS_AT", "find_Company", "find_Person"]);
+    assert_eq!(&names[..8], &listed(&p, &mut Session::default(), &store, &engine)[..]);
+    assert_eq!(&names[8..], ["expand_KNOWS", "expand_WORKS_AT", "find_Company", "find_Person"]);
     let (r, n) = rpc_in(&e, &mut session, &store, &engine, "tools/call", json!({"name": LAZY_SEARCH, "arguments": {}}));
     assert_eq!(r["error"]["code"], -32602, "{r}");
     assert!(n.is_empty());
@@ -779,7 +779,7 @@ fn generated_tool_names_are_valid_and_two_labels_never_share_one() {
     }
     let e = with_mode(ToolMode::Eager);
     let names = listed(&e, &mut Session::default(), &store, &engine);
-    let generated = &names[7..];
+    let generated = &names[8..];
     for n in generated {
         assert!(!n.is_empty() && n.len() <= 128, "{n}");
         assert!(n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{n} is not a valid tool name");
@@ -799,14 +799,14 @@ fn a_sessions_mode_is_fixed_at_its_first_message_even_if_the_graph_grows() {
     let (mut store, engine) = graph();
     let s = McpServer::default();
     let mut session = Session::default();
-    assert_eq!(listed(&s, &mut session, &store, &engine).len(), 7 + 4, "small graph: eager");
+    assert_eq!(listed(&s, &mut session, &store, &engine).len(), 8 + 4, "small graph: eager");
     assert_eq!(session.mode(), Some(ToolMode::Eager));
     for i in 0..20 {
         engine.execute_mut(&format!("CREATE (:Grown{i})"), &mut store, "default").unwrap();
     }
     assert_eq!(auto_mode(&store), ToolMode::Progressive, "a new session would be progressive");
     assert_eq!(session_mode_of(&s, &mut session, &store), ToolMode::Eager, "this one stays eager");
-    assert_eq!(listed(&s, &mut session, &store, &engine).len(), 7 + 4 + 20, "with the graph's new labels");
+    assert_eq!(listed(&s, &mut session, &store, &engine).len(), 8 + 4 + 20, "with the graph's new labels");
 }
 
 fn session_mode_of(s: &McpServer, session: &mut Session, store: &GraphStore) -> ToolMode {
@@ -829,13 +829,13 @@ fn stdio_is_one_session_and_writes_a_notification_after_the_reply_that_caused_it
     assert_eq!(lines[1], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
     assert_eq!(lines[2]["id"], 2);
     let tools: Vec<&str> = lines[2]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tools, [LAZY_SEARCH, "graph_discover_schema"], "the second line saw what the first found");
+    assert_eq!(tools, [LAZY_SEARCH, "graph_discover_schema", READ_RESOURCE], "the second line saw what the first found");
 }
 
 #[test]
 fn absorbing_a_concurrent_copy_keeps_the_tools_both_found() {
-    let mut a = Session { mode: Some(ToolMode::Lazy), active: ["graph_traverse".to_string()].into() };
-    let b = Session { mode: None, active: ["graph_query_readonly".to_string()].into() };
+    let mut a = Session { mode: Some(ToolMode::Lazy), active: ["graph_traverse".to_string()].into(), ..Session::default() };
+    let b = Session { mode: None, active: ["graph_query_readonly".to_string()].into(), ..Session::default() };
     a.absorb(&b);
     assert_eq!(a.mode(), Some(ToolMode::Lazy), "a fixed mode stays");
     assert_eq!(a.active_tools().collect::<Vec<_>>(), ["graph_query_readonly", "graph_traverse"]);
@@ -880,6 +880,197 @@ fn every_argument_of_every_tool_in_every_mode_is_described() {
         }
     }
     let _ = engine;
+}
+
+#[test]
+fn vector_and_embedding_properties_are_elided_in_tool_answers_unless_requested() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    engine
+        .execute_mut(
+            "CREATE (a:Doc {name: 'paper-1'})-[:SIMILAR_TO]->(b:Doc {name: 'paper-2'})",
+            &mut store,
+            "default",
+        )
+        .unwrap();
+    let a_id = NodeId::new(id_of(&store, &engine, "paper-1") as u64);
+    let b_id = NodeId::new(id_of(&store, &engine, "paper-2") as u64);
+    store
+        .set_node_property("default", a_id, "embedding", PropertyValue::Vector(vec![0.125_f32; 1536]))
+        .unwrap();
+    store
+        .set_node_property("default", b_id, "embedding", PropertyValue::Vector(vec![0.25_f32; 1536]))
+        .unwrap();
+    let edge_id = store.get_outgoing_edges(a_id)[0].id;
+    store.set_edge_property_sparse(edge_id, "edge_vec", PropertyValue::Vector(vec![0.5_f32; 768]));
+
+    // Also test Cypher float-array embeddings (registered on a vector index and >=32-d unindexed).
+    let mut params = BoundParams::new();
+    params.insert("v64".into(), PropertyValue::Array((0..64).map(|i| PropertyValue::Float(i as f64 * 0.01)).collect()));
+    engine
+        .execute_mut("CREATE (:Chunk {name: 'c1', idx_vec: [0.1, 0.2, 0.3, 0.4]})", &mut store, "default")
+        .unwrap();
+    engine
+        .execute_mut(
+            "CREATE VECTOR INDEX chunk_vec FOR (c:Chunk) ON (c.idx_vec) OPTIONS {dimensions: 4, similarity: 'cosine'}",
+            &mut store,
+            "default",
+        )
+        .unwrap();
+    let c_id = NodeId::new(id_of(&store, &engine, "c1") as u64);
+    store
+        .set_node_property(
+            "default",
+            c_id,
+            "raw_float_emb",
+            PropertyValue::Array((0..64).map(|i| PropertyValue::Float(i as f64 * 0.01)).collect()),
+        )
+        .unwrap();
+
+    let s = McpServer::default();
+    let (err, out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Doc", "key": "name", "value": "paper-1"}),
+    );
+    assert!(!err, "{out}");
+    assert_eq!(out["returned"], 1);
+    assert!(
+        out.to_string().len() < DEFAULT_INLINE_BUDGET_BYTES,
+        "1536-d vector answer must stay under inline_budget_bytes ({}): got {} bytes",
+        DEFAULT_INLINE_BUDGET_BYTES,
+        out.to_string().len()
+    );
+    assert_eq!(
+        out["rows"][0]["n"]["properties"]["embedding"],
+        json!({"_vector_dims": 1536})
+    );
+
+    // Edge vectors and direct scalar vector projections are elided too.
+    let (err, q_out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_query_readonly",
+        json!({"cypher": "MATCH (a:Doc {name: 'paper-1'})-[r:SIMILAR_TO]->() RETURN a.embedding AS emb, r"}),
+    );
+    assert!(!err, "{q_out}");
+    assert_eq!(q_out["rows"][0]["emb"], json!({"_vector_dims": 1536}));
+    assert_eq!(q_out["rows"][0]["r"]["properties"]["edge_vec"], json!({"_vector_dims": 768}));
+
+    // Cypher float-array embeddings (vector-indexed and >=32-d) are elided too.
+    let (err, c_out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Chunk", "key": "name", "value": "c1"}),
+    );
+    assert!(!err, "{c_out}");
+    assert_eq!(c_out["rows"][0]["n"]["properties"]["idx_vec"], json!({"_vector_dims": 4}));
+    assert_eq!(c_out["rows"][0]["n"]["properties"]["raw_float_emb"], json!({"_vector_dims": 64}));
+
+    // Opt-in include_vectors: true returns the raw vector array.
+    let (err, raw_out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Doc", "key": "name", "value": "paper-1", "include_vectors": true}),
+    );
+    assert!(!err, "{raw_out}");
+    assert_eq!(
+        raw_out["rows"][0]["n"]["properties"]["embedding"].as_array().map(Vec::len),
+        Some(1536)
+    );
+}
+
+#[test]
+fn first_row_does_not_bypass_inline_budget_bytes_and_long_strings_are_truncated() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    let huge_body = "a".repeat(12_000);
+    let node_id = store.create_node("Article");
+    store.set_node_property("default", node_id, "name", PropertyValue::String("a1".into())).unwrap();
+    store.set_node_property("default", node_id, "body", PropertyValue::String(huge_body)).unwrap();
+
+    // 1. Long string property (>1 KiB) is truncated with explicit marker so single entity lookup fits budget.
+    let s = McpServer::default();
+    let (err, out) = call(
+        &s,
+        &store,
+        &engine,
+        "graph_lookup_entity",
+        json!({"label": "Article", "key": "name", "value": "a1"}),
+    );
+    assert!(!err, "{out}");
+    assert_eq!(out["returned"], 1);
+    assert!(out.to_string().len() <= DEFAULT_INLINE_BUDGET_BYTES, "got {} bytes", out.to_string().len());
+    let rendered_body = out["rows"][0]["n"]["properties"]["body"].as_str().unwrap();
+    assert!(rendered_body.contains("…(truncated, 12000 bytes)"), "{rendered_body}");
+
+    // 2. Even if Row 0 itself is larger than inline_budget_bytes, data tools enforce inline_budget_bytes on Row 0!
+    let tight = McpServer::new(McpConfig { inline_budget_bytes: 180, ..McpConfig::default() });
+    let (err, over) = call(
+        &tight,
+        &store,
+        &engine,
+        "graph_query_readonly",
+        json!({"cypher": "UNWIND range(1, 30) AS i RETURN collect('entry-' + toString(i)) AS items"}),
+    );
+    assert!(!err, "{over}");
+    assert_eq!(over["row_count"], 1);
+    // Without a session there is no cursor to page it from, so the row comes
+    // back rather than an answer with nothing in it; the cut is still reported.
+    // (With a session the row is left out and paged from the cursor: see
+    // resources_tests::an_oversized_first_row_is_paged_from_the_cursor_in_a_session.)
+    assert_eq!(over["returned"], 1, "a session-less caller still gets row 0: {over}");
+    assert_eq!(over["rows"][0]["items"].as_array().map(Vec::len), Some(30));
+    assert_eq!(over["truncated"], true);
+    assert_eq!(over["truncated_by"], "inline_budget_bytes");
+    assert!(over.get("__first_row").is_none(), "the internal key is removed: {over}");
+
+    // 3. graph_discover_schema still returns its single token-budgeted schema row whole.
+    let (err, schema) = call(&tight, &store, &engine, "graph_discover_schema", json!({"token_budget": 500}));
+    assert!(!err, "{schema}");
+    assert_eq!(schema["returned"], 1);
+}
+
+#[test]
+fn a_list_the_query_builds_is_returned_whole_however_many_numbers_it_holds() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    engine
+        .execute_mut("UNWIND range(1, 40) AS i CREATE (:Product {price: toFloat(i) + 0.5})", &mut store, "default")
+        .unwrap();
+    let (err, out) = call(
+        &McpServer::default(),
+        &store,
+        &engine,
+        "graph_query_readonly",
+        json!({"cypher": "MATCH (p:Product) RETURN collect(p.price) AS prices"}),
+    );
+    assert!(!err, "{out}");
+    let prices = out["rows"][0]["prices"].as_array().unwrap_or_else(|| panic!("40 prices, not a vector summary: {out}"));
+    assert_eq!(prices.len(), 40);
+    assert!(prices.contains(&json!(1.5)) && prices.contains(&json!(40.5)), "{out}");
+}
+
+#[test]
+fn a_long_string_the_query_projects_is_returned_whole() {
+    let engine = QueryEngine::new();
+    let mut store = GraphStore::new();
+    let n = store.create_node("Paper");
+    store.set_node_property("default", n, "abstract", PropertyValue::String("x".repeat(1800))).unwrap();
+    let s = McpServer::default();
+    let (err, out) = call(&s, &store, &engine, "graph_query_readonly", json!({"cypher": "MATCH (p:Paper) RETURN p.abstract AS a"}));
+    assert!(!err, "{out}");
+    assert_eq!(out["rows"][0]["a"].as_str().map(str::len), Some(1800), "{out}");
+    // Inside a whole node it is still cut, so a node stays small.
+    let (_, node) = call(&s, &store, &engine, "graph_query_readonly", json!({"cypher": "MATCH (p:Paper) RETURN p"}));
+    assert!(node["rows"][0]["p"]["properties"]["abstract"].as_str().unwrap().contains("…(truncated, 1800 bytes)"), "{node}");
 }
 
 // ---- gaps the mutation check found (#2453) ---------------------------------
