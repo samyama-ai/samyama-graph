@@ -293,7 +293,7 @@ default-features = false
 # so the crates are built for Linux only; elsewhere the flag is refused.
 # A browser build (HW-14, #1692). It has no OS to ask for randomness or the time,
 # so both come from JavaScript: std's clocks compile there and panic when read.
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 uuid = { version = "1.8", features = ["v4", "js"] }
 web-time = { version = "1.1", features = ["serde"] }

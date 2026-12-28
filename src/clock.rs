@@ -5,7 +5,7 @@
 //! `web-time`, which asks JavaScript. Engine code takes them from here;
 //! `tests/without_rocksdb.rs` checks that it does.
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[cfg(not(target_family = "wasm"))]
 pub use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[cfg(target_family = "wasm")]
 pub use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
