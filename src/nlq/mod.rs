@@ -6,6 +6,7 @@ pub mod cache;
 pub mod client;
 pub mod pricing;
 pub mod metrics;
+pub mod repair;
 #[cfg(test)]
 #[path = "test_http_cov.rs"]
 pub(crate) mod test_http;
