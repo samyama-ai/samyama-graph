@@ -568,6 +568,33 @@ impl Column {
         }
     }
 
+    /// A dense integer column a block at a time, as `(first row, values,
+    /// present)`, the layout the vectorized kernels read ([`super::simd`],
+    /// #1688): slot `i` is row `first + i`. Returns `false`, having visited
+    /// nothing, for a sparse or non-integer column.
+    ///
+    /// In blocks because the column is bit-packed (#2489) and has no `&[i64]`
+    /// to lend: each block is decoded into one reused buffer. Blocks with no
+    /// present row are skipped.
+    pub fn for_each_dense_i64_block(&self, visit: impl FnMut(usize, &[i64], &[u64])) -> bool {
+        match self {
+            Column::Int(IntData::Packed(p)) => {
+                p.for_each_block(visit);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A dense float column as `(base, values, present)`: slot `i` is row
+    /// `base + i`. `None` for a sparse or non-float column.
+    pub fn dense_f64(&self) -> Option<(usize, &[f64], &[u64])> {
+        match self {
+            Column::Float(ColumnData::Dense { base, values, present, .. }) => Some((*base, values, present)),
+            _ => None,
+        }
+    }
+
     /// Whether this column is stored densely. Diagnostics and tests only --
     /// no caller should behave differently based on it.
     pub fn is_dense(&self) -> bool {
