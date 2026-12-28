@@ -1,0 +1,7 @@
+# The reference implementations scripts/opt_parity.py compares against
+# (OPT-04, #1760). Pinned: a reference is only a reference at a stated version.
+numpy==2.2.6
+scipy==1.18.1
+pymoo==0.6.2
+deap==1.4
+cma==4.6.0

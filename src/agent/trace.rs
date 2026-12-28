@@ -145,10 +145,14 @@ pub fn ingest_trace_in(
         },
         now,
     )?;
+    // One external run is one trace, as one of the engine's own runs is: a
+    // fresh id per call, the same shape `AgentExecutor` gives its telemetry.
+    let trace_id = uuid::Uuid::new_v4().simple().to_string();
     write_telemetry(
         store,
         tenant,
         &question_id,
+        &trace_id,
         input.question.trim(),
         &records,
         now,

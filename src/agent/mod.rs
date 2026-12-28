@@ -9,10 +9,13 @@ pub mod lifetime;
 pub mod memory;
 pub mod memory_dir;
 pub mod memory_labels;
+pub mod optimizer;
 pub mod planner;
+pub mod schema_induction;
 pub mod signature;
 pub mod smriti;
 pub mod trace;
+pub mod context;
 pub mod tools;
 
 use crate::graph::GraphStore;
@@ -27,7 +30,11 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-pub use executor::PlanExecutor;
+pub use executor::{
+    detect_monotonicity_violation, LatticeCompletenessAnnotation, MonotonicLoopConfig,
+    MonotonicLoopOutcome, MonotonicStepProposal, MonotonicityViolation, PlanExecutor,
+    SubgraphCoverage, TerminationReason,
+};
 pub use planner::{PlanRunResult, ToolCall, ToolCallRecord, ToolPlan};
 
 #[derive(Error, Debug)]
