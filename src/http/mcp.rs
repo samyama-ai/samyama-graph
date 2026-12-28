@@ -54,6 +54,7 @@ use axum::{
 };
 
 use crate::http::server::{AppState, Subject};
+use crate::mcp::guard::GuardMode;
 use crate::mcp::{McpConfig, McpServer, Session, ToolMode};
 
 /// The header that carries a session's id, both ways.
@@ -102,7 +103,22 @@ fn server() -> &'static McpServer {
     SERVER.get_or_init(|| {
         let tool_mode = tool_mode_from(std::env::var(TOOL_MODE_ENV).ok().as_deref());
         let max_row_bytes = max_row_bytes_from(std::env::var(MAX_ROW_BYTES_ENV).ok().as_deref());
-        McpServer::new(McpConfig { tool_mode, max_row_bytes, ..McpConfig::default() })
+        let injection_guard = injection_guard_from(std::env::var(INJECTION_GUARD_ENV).ok().as_deref());
+        McpServer::new(McpConfig { tool_mode, max_row_bytes, injection_guard, ..McpConfig::default() })
+    })
+}
+
+/// Sets [`McpConfig::injection_guard`] for `POST /mcp` (#2220).
+pub const INJECTION_GUARD_ENV: &str = "SAMYAMA_MCP_INJECTION_GUARD";
+
+/// The guard mode `value` (the environment variable's, if set) names. The
+/// default when it is unset or names none, which is logged: a misspelt `off`
+/// leaves the guard on, and a misspelt mode never turns it off.
+pub fn injection_guard_from(value: Option<&str>) -> GuardMode {
+    let Some(v) = value else { return GuardMode::default() };
+    GuardMode::parse(v).unwrap_or_else(|e| {
+        tracing::warn!("{INJECTION_GUARD_ENV}: {e}; using wrap");
+        GuardMode::default()
     })
 }
 
@@ -440,7 +456,8 @@ pub fn render_metrics() -> String {
          samyama_mcp_cursor_bytes {cursor_bytes}\n\
          # HELP samyama_mcp_cursor_evictions_total MCP result cursors evicted under the per-session cap or process-wide cursor memory budget.\n\
          # TYPE samyama_mcp_cursor_evictions_total counter\n\
-         samyama_mcp_cursor_evictions_total {cursor_evictions}\n"
+         samyama_mcp_cursor_evictions_total {cursor_evictions}\n{}",
+        crate::mcp::guard::render_metrics()
     )
 }
 
@@ -450,6 +467,23 @@ mod tests {
 
     fn entry(owner: Option<&str>, at: Instant) -> Entry {
         Entry { session: Session::default(), last_used: at, owner: owner.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_misspelt_guard_mode_leaves_the_guard_on() {
+        assert_eq!(injection_guard_from(None), GuardMode::Wrap);
+        assert_eq!(injection_guard_from(Some("off")), GuardMode::Off);
+        assert_eq!(injection_guard_from(Some("wrap-all")), GuardMode::WrapAll);
+        for typo in ["of", "OFF", "", "none"] {
+            assert_eq!(injection_guard_from(Some(typo)), GuardMode::Wrap, "{typo:?}");
+        }
+    }
+
+    #[test]
+    fn metrics_carry_the_guards_counters() {
+        let m = render_metrics();
+        assert!(m.contains("samyama_mcp_cursor_evictions_total ") && m.contains("samyama_mcp_injection_warnings_total{symptom=\"tool_call\"} "), "{m}");
+        assert!(m.ends_with('\n') && !m.contains("\n\n"), "{m:?}");
     }
 
     #[test]
