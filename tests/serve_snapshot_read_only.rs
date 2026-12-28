@@ -34,6 +34,8 @@ const READ_POSTS: &[&str] = &[
     "POST /api/query",
     "POST /api/query/export",
     "POST /api/nlq",
+    // Plans a query at several estimates; runs nothing.
+    "POST /api/planner/diagram",
     "POST /api/sparql",
     "POST /api/sample",
     "POST /api/vector-search",
