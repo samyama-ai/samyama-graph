@@ -17,11 +17,20 @@ pub mod eval_gen;
 pub mod format;
 pub mod icons;
 pub mod keys;
+pub mod bench_synth;
 pub mod mapping;
+pub mod moiety;
 pub mod provenance_coverage;
+pub mod content;
 pub mod persist;
+pub mod replace;
 pub mod verify;
 pub mod results;
+#[cfg(feature = "arrow")]
+pub mod v3;
+// Without Parquet (the Edge build, #1623): v3 is recognised and refused by name.
+#[cfg(not(feature = "arrow"))]
+#[path = "v3_absent.rs"]
 pub mod v3;
 pub mod publish_gate;
 
@@ -206,11 +215,29 @@ pub fn export_tenant_with_options(
     writer: impl Write,
     opts: &WriteOptions,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_tenant_with_options_and_catalog(store, writer, opts, None)
+}
+
+/// [`export_tenant_with_options`], embedding `catalog` into the snapshot header
+/// when one is loaded for the graph (#2680).
+pub fn export_tenant_with_options_and_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    opts: &WriteOptions,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    if let Some(cat) = catalog {
+        check_embedded_catalog_limits(cat)?;
+    }
     match opts.version {
-        SNAPSHOT_VERSION => {
-            export_v2(store, writer, opts.compression_level, opts.include_agent_memory)
-        }
-        v3::VERSION => v3::export_with(store, writer, opts.include_agent_memory),
+        SNAPSHOT_VERSION => export_v2_with_catalog(
+            store,
+            writer,
+            opts.compression_level,
+            opts.include_agent_memory,
+            catalog,
+        ),
+        v3::VERSION => v3::export_with_catalog(store, writer, opts.include_agent_memory, catalog),
         other => Err(format!(
             "unsupported snapshot version {other} to write: expected {} or {}",
             SNAPSHOT_VERSION,
@@ -385,11 +412,22 @@ fn export_v2(
     compression_level: u32,
     include_agent_memory: bool,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_v2_with_catalog(store, writer, compression_level, include_agent_memory, None)
+}
+
+fn export_v2_with_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    compression_level: u32,
+    include_agent_memory: bool,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every v2 export passes here, encrypted ones too.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: writer, bytes: 0 };
     let memory = MemoryFilter::new(store, include_agent_memory);
-    let out = export_tenant_counted(store, &mut counted, compression_level, &memory);
+    let out =
+        export_tenant_counted(store, &mut counted, compression_level, &memory, catalog);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Export, counted.bytes, started);
     out
 }
@@ -424,6 +462,7 @@ fn export_tenant_counted(
     writer: impl Write,
     compression_level: u32,
     memory: &MemoryFilter,
+    catalog: Option<&verify::QueryCatalog>,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
     // Agent memory, unless asked for (#2242): these nodes are not written, and
     // neither is any relationship with one of them at either end.
@@ -524,6 +563,7 @@ fn export_tenant_counted(
         sources,
         structures: store.structure_registry.list(),
         icons: store.icon_style().cloned(),
+        catalog: catalog.cloned(),
     };
     let header_json = serde_json::to_string(&header)?;
     gz.write_all(header_json.as_bytes())?;
@@ -786,6 +826,65 @@ pub fn import_tenant(
     import_tenant_with_dedup(store, reader, &[])
 }
 
+/// Where a restore's time went, phase by phase (#1174).
+///
+/// Restore is 95-99.8% of time to first answer, and #1181 showed it is
+/// linear in nodes and edges rather than in bytes. Which *phase* dominates
+/// decides the fix: a faster decompressor, a cheaper parse (the v3 Parquet
+/// container, #1099), or cheaper node and edge construction (a mapped
+/// snapshot). The phases add up to `total`; `other` is what none of them
+/// covers (the header, a dedup pre-scan, bookkeeping).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ImportPhases {
+    /// Reading the file and decompressing it into lines.
+    pub read_decompress: std::time::Duration,
+    /// Parsing lines into records (JSON), on the rayon pool.
+    pub parse: std::time::Duration,
+    /// Creating, or merging, the nodes.
+    pub nodes: std::time::Duration,
+    /// Creating the edges.
+    pub edges: std::time::Duration,
+    /// `finish_bulk_load`: CSR compaction, the edge-type index, the catalog's
+    /// statistics and the HNSW vector index.
+    pub finish_bulk_load: std::time::Duration,
+    /// Rebuilding hierarchy indexes and the snapshot's declared indexes.
+    pub indexes: std::time::Duration,
+    /// Everything else, so the phases add up to `total`.
+    pub other: std::time::Duration,
+    /// The whole import.
+    pub total: std::time::Duration,
+}
+
+impl ImportPhases {
+    /// Each phase by name, in the order a restore meets them.
+    pub fn named(&self) -> [(&'static str, std::time::Duration); 7] {
+        [
+            ("read_decompress", self.read_decompress),
+            ("parse", self.parse),
+            ("nodes", self.nodes),
+            ("edges", self.edges),
+            ("finish_bulk_load", self.finish_bulk_load),
+            ("indexes", self.indexes),
+            ("other", self.other),
+        ]
+    }
+}
+
+/// [`import_tenant`], also reporting where the time went (#1174).
+///
+/// The same import -- the same records, the same graph, the same undo on
+/// failure -- with a clock around each phase. Timing a record costs two clock
+/// reads, about 1% on a large restore, which is why the plain import does not.
+pub fn import_tenant_profiled(
+    store: &mut GraphStore,
+    reader: impl Read,
+) -> Result<(ImportStats, ImportPhases), Box<dyn std::error::Error>> {
+    let mut phases = ImportPhases::default();
+    let stats = import_counted(store, reader, &[], false, MergeEdges::default(), None, Some(&mut phases))?;
+    Ok((stats, phases))
+}
+
 /// Export encrypted at rest (REL-09).
 ///
 /// The encryption wraps the ordinary snapshot stream rather than replacing it,
@@ -812,10 +911,65 @@ pub fn export_tenant_encrypted_with_options(
     key: &[u8; encryption::KEY_BYTES],
     opts: &WriteOptions,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_tenant_encrypted_with_options_and_catalog(store, writer, key, opts, None)
+}
+
+/// [`export_tenant_encrypted_with_options`], embedding `catalog` into the
+/// sealed snapshot header when present (#2680).
+pub fn export_tenant_encrypted_with_options_and_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    key: &[u8; encryption::KEY_BYTES],
+    opts: &WriteOptions,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
     let mut enc = encryption::EncryptingWriter::new(writer, key)?;
+    let stats = export_tenant_with_options_and_catalog(store, &mut enc, opts, catalog)?;
+    enc.finish()?;
+    Ok(stats)
+}
+
+/// Export encrypted using the `SGSNAPENC\0\0\x02` crypto-agility header (#2458),
+/// supporting `ChaCha20-Poly1305` or `AES-256-GCM` and either a raw symmetric
+/// key or a hybrid `X25519 + ML-KEM-768` recipient public key.
+pub fn export_tenant_encrypted_v2(
+    store: &GraphStore,
+    writer: impl Write,
+    aead_alg: encryption::AeadAlgorithm,
+    recipient: &encryption::SnapshotEncryptionRecipient,
+    opts: &WriteOptions,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    let mut enc = encryption::EncryptingWriter::new_v2(writer, aead_alg, recipient)?;
     let stats = export_tenant_with_options(store, &mut enc, opts)?;
     enc.finish()?;
     Ok(stats)
+}
+
+/// Import a snapshot that may be unencrypted, `SGSNAPENC v1`, or `SGSNAPENC v2`
+/// (symmetric or hybrid `X25519 + ML-KEM-768`, #2458).
+pub fn import_tenant_with_decryption_key(
+    store: &mut GraphStore,
+    mut reader: impl Read,
+    credential: Option<&encryption::SnapshotDecryptionKey>,
+) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let mut head = [0u8; 12];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    let head = &head[..filled];
+
+    if !encryption::looks_encrypted(head) {
+        return import_tenant_with_dedup(store, head.chain(reader), &[]);
+    }
+    let cred = credential.ok_or(
+        "this snapshot is encrypted and no key was given: pass --snapshot-key or --decrypt-key",
+    )?;
+    let dec = encryption::DecryptingReader::with_decryption_key(reader, cred, head)?;
+    import_tenant_with_dedup(store, dec, &[])
 }
 
 /// Import a snapshot that may or may not be encrypted.
@@ -1001,6 +1155,10 @@ struct ParsedRecords<I> {
     finished: bool,
     batch_lines: usize,
     batch_bytes: usize,
+    /// Time spent pulling lines: reading and decompressing the file (#1174).
+    read: std::time::Duration,
+    /// Time spent parsing those lines into records, on the rayon pool.
+    parse: std::time::Duration,
 }
 
 impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
@@ -1016,10 +1174,13 @@ impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
             finished: false,
             batch_lines: batch_lines.max(1),
             batch_bytes,
+            read: std::time::Duration::ZERO,
+            parse: std::time::Duration::ZERO,
         }
     }
 
     fn fill(&mut self) {
+        let reading = std::time::Instant::now();
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         while batch.len() < self.batch_lines && bytes < self.batch_bytes {
@@ -1039,12 +1200,15 @@ impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
                 }
             }
         }
+        self.read += reading.elapsed();
+        let parsing = std::time::Instant::now();
         let parsed: Vec<ParsedRecord> = if batch.len() >= IMPORT_PARALLEL_MIN_LINES {
             use rayon::prelude::*;
             batch.par_iter().map(|line| parse_record(line)).collect()
         } else {
             batch.iter().map(|line| parse_record(line)).collect()
         };
+        self.parse += parsing.elapsed();
         self.ready = parsed.into_iter();
     }
 }
@@ -1091,6 +1255,7 @@ pub fn peek_header(reader: impl Read) -> Result<SnapshotHeader, Box<dyn std::err
         )
         .into());
     }
+    validate_header_catalog_fields(&header)?;
     Ok(header)
 }
 
@@ -1182,9 +1347,183 @@ pub fn relink_queries(
 ) -> Result<SnapshotHeader, Box<dyn std::error::Error>> {
     edit_header(reader, writer, |obj| {
         match &queries {
-            Some(q) => obj.insert("queries".to_string(), serde_json::to_value(q)?),
-            None => obj.remove("queries"),
+            Some(q) => {
+                if obj.get("catalog").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "snapshot header already embeds a `catalog`; clear it with \
+                         `samyama snapshot-catalog <snap> --clear` before linking a sidecar"
+                            .into(),
+                    );
+                }
+                obj.insert("queries".to_string(), serde_json::to_value(q)?);
+            }
+            None => {
+                obj.remove("queries");
+            }
         };
+        Ok(())
+    })
+}
+
+/// Validate that an embedded [`verify::QueryCatalog`] fits within
+/// [`crate::http::queries::MAX_CATALOG_BYTES`] and passes the same shape and
+/// read-only checks as `POST /api/queries/import` (#2680).
+pub fn check_embedded_catalog_limits(
+    catalog: &verify::QueryCatalog,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let bytes = verify::embedded_catalog_bytes(catalog)?;
+    crate::http::queries::parse_catalog(&bytes)?;
+    Ok(bytes)
+}
+
+/// Validate that `header` does not carry both an embedded `catalog` and a
+/// linked `queries` sidecar (#2680), and that any embedded catalog fits within
+/// [`crate::http::queries::MAX_CATALOG_BYTES`].
+pub(crate) fn validate_header_catalog_fields(
+    header: &SnapshotHeader,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if header.queries.is_some() && header.catalog.is_some() {
+        return Err(
+            "snapshot header carries both `catalog` (embedded) and `queries` (linked sidecar); \
+             a snapshot may carry one or the other, not both"
+                .into(),
+        );
+    }
+    if let Some(cat) = &header.catalog {
+        crate::http::queries::check_catalog_size(cat)?;
+    }
+    Ok(())
+}
+
+/// Canonical field declaration order of [`SnapshotHeader`], so [`edit_header`]
+/// emits keys in the exact order `serde_json::to_string(&SnapshotHeader)` does
+/// without re-serializing individual values through lossy reader sanitizers
+/// (such as `IconStyle`'s lenient `Deserialize`).
+const HEADER_KEY_ORDER: &[&str] = &[
+    "format",
+    "version",
+    "tenant",
+    "node_count",
+    "edge_count",
+    "labels",
+    "edge_types",
+    "created_at",
+    "samyama_version",
+    "dropped",
+    "queries",
+    "read_only",
+    "results",
+    "sources",
+    "structures",
+    "icons",
+    "catalog",
+];
+
+/// Serialize an edited header map in [`SnapshotHeader`]'s canonical struct
+/// field order (including nested structs such as [`format::Dropped`]) while
+/// preserving malformed raw `"icons"` payloads (#2029) and any unknown
+/// forward-compatible keys from newer builds (#1154, #2680).
+pub(crate) fn serialize_header_preserving_unknown(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(SnapshotHeader, String), Box<dyn std::error::Error>> {
+    let mut header: SnapshotHeader =
+        serde_json::from_value(serde_json::Value::Object(obj.clone()))?;
+    validate_header_catalog_fields(&header)?;
+
+    // Detect whether `obj["icons"]` had raw unparsed entries that `IconStyle`'s
+    // lenient reader sanitized during `from_value` (so import-time warning
+    // tests and raw header edits pass through untouched).
+    let raw_icons_override = match obj.get("icons") {
+        Some(raw) if !raw.is_null() => {
+            let round_tripped = match &header.icons {
+                Some(ic) => Some(serde_json::to_value(ic)?),
+                None => None,
+            };
+            if round_tripped.as_ref() != Some(raw) {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    let saved_icons = if raw_icons_override.is_some() {
+        header.icons.take()
+    } else {
+        None
+    };
+    let mut canonical = serde_json::to_string(&header)?;
+    if saved_icons.is_some() {
+        header.icons = saved_icons;
+    }
+
+    let mut extras = String::new();
+    if let Some(raw_icons) = raw_icons_override {
+        extras.push_str(",\"icons\":");
+        extras.push_str(&serde_json::to_string(raw_icons)?);
+    }
+    for (k, v) in obj {
+        if !HEADER_KEY_ORDER.contains(&k.as_str()) {
+            extras.push(',');
+            extras.push_str(&serde_json::to_string(k)?);
+            extras.push(':');
+            extras.push_str(&serde_json::to_string(v)?);
+        }
+    }
+    if !extras.is_empty() && canonical.ends_with('}') {
+        canonical.pop();
+        canonical.push_str(&extras);
+        canonical.push('}');
+    }
+    Ok((header, canonical))
+}
+
+#[cfg(test)]
+mod header_key_order {
+    /// A field missing from the list would be written twice by [`super::edit_header`].
+    #[test]
+    fn header_key_order_names_every_field_that_is_always_written() {
+        let mut out = Vec::new();
+        super::export_tenant(&crate::graph::GraphStore::new(), &mut out).unwrap();
+        let header = serde_json::to_value(super::peek_header(&out[..]).unwrap()).unwrap();
+        for key in header.as_object().unwrap().keys() {
+            assert!(super::HEADER_KEY_ORDER.contains(&key.as_str()), "{key}");
+        }
+    }
+}
+
+/// Rewrite a snapshot's header to embed `catalog`, or to remove an embedded
+/// catalog when `None` (#2680).
+///
+/// Refuses an encrypted snapshot, a catalog past
+/// [`crate::http::queries::MAX_CATALOG_BYTES`], a catalog with writing or
+/// non-parameterized entries, and a header that already links a sidecar via
+/// `queries`.
+pub fn embed_catalog(
+    reader: impl Read,
+    writer: impl Write,
+    catalog: Option<&verify::QueryCatalog>,
+) -> Result<SnapshotHeader, Box<dyn std::error::Error>> {
+    if let Some(cat) = catalog {
+        check_embedded_catalog_limits(cat)?;
+    }
+    edit_header(reader, writer, |obj| {
+        match catalog {
+            Some(cat) => {
+                if obj.get("queries").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "snapshot header already links a `queries` sidecar; unlink it \
+                         before embedding a catalog"
+                            .into(),
+                    );
+                }
+                obj.insert("catalog".to_string(), serde_json::to_value(cat)?);
+            }
+            None => {
+                obj.remove("catalog");
+            }
+        }
         Ok(())
     })
 }
@@ -1228,15 +1567,22 @@ pub fn edit_header(
         return Err(format!("invalid snapshot format: expected \"sgsnap\", got {format}").into());
     }
     edit(&mut obj)?;
-    let header_json = serde_json::to_string(&obj)?;
-    let header: SnapshotHeader = serde_json::from_str(&header_json)?;
+    let (header, header_json) = serialize_header_preserving_unknown(&obj)?;
 
-    let mut gz = GzEncoder::new(writer, Compression::new(DEFAULT_SNAPSHOT_COMPRESSION));
+    // Use the exact same `EXPORT_BUFFER_BYTES` buffer in front of `GzEncoder`
+    // that `export_v2` uses (#314), so adding and then clearing an optional
+    // header field (`snapshot-catalog --clear`) produces a file byte-identical
+    // to the original export (#2680).
+    let mut gz = std::io::BufWriter::with_capacity(
+        EXPORT_BUFFER_BYTES,
+        GzEncoder::new(writer, Compression::new(DEFAULT_SNAPSHOT_COMPRESSION)),
+    );
     gz.write_all(header_json.as_bytes())?;
     gz.write_all(b"\n")?;
     // Reading to the end also checks the gzip trailer, so a truncated source
     // fails here instead of being relinked into a well-formed partial file.
     std::io::copy(&mut src, &mut gz)?;
+    let gz = gz.into_inner().map_err(|e| e.into_error())?;
     gz.finish()?;
     Ok(header)
 }
@@ -1439,7 +1785,7 @@ pub fn import_tenant_with_merge_policy(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None)
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, None, None)
 }
 
 /// Import with a rewrite applied to every node record before dedup sees it (#319).
@@ -1457,7 +1803,7 @@ pub fn import_tenant_with_node_rewrite(
     merge_edges: MergeEdges,
     rewrite: &dyn Fn(&mut SnapshotNode),
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite))
+    import_counted(store, reader, dedup_keys, allow_conflicts, merge_edges, Some(rewrite), None)
 }
 
 fn import_counted(
@@ -1467,11 +1813,12 @@ fn import_counted(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
+    phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every import reaches here.
     let started = std::time::Instant::now();
     let mut counted = Counted { inner: reader, bytes: 0 };
-    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite);
+    let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite, phases);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
     out
 }
@@ -1483,35 +1830,65 @@ fn import_with_undo(
     allow_conflicts: bool,
     merge_edges: MergeEdges,
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
+    phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // A failed import used to leave whatever it had already applied in the graph: a
     // truncated snapshot returned "unexpected end of file" *and* several million nodes,
     // so the caller saw an error and a partially-populated graph, with no way to tell how
     // much of it had landed (#199). Track what this import creates and undo it on failure.
+    let log_start = store.write_log_len();
     let mut created_nodes: Vec<crate::graph::NodeId> = Vec::new();
     // What a dedup merge added to nodes that existed before this import, undone
     // too: a refused import must leave existing nodes as it found them (#1604).
     let mut merged: Vec<MergeUndo> = Vec::new();
-    match import_tenant_inner(store, reader, dedup_keys, allow_conflicts, merge_edges, rewrite, &mut created_nodes, &mut merged) {
-        Ok(stats) => Ok(stats),
-        Err(e) => {
-            for undo in merged.into_iter().rev() {
-                match undo {
-                    MergeUndo::Label(id, label) => {
-                        let _ = store.remove_label_from_node(id, &label);
-                    }
-                    MergeUndo::Property(id, key) => {
-                        store.remove_node_property(id, &key);
-                    }
-                }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        import_tenant_inner(
+            store,
+            reader,
+            dedup_keys,
+            allow_conflicts,
+            merge_edges,
+            rewrite,
+            &mut created_nodes,
+            &mut merged,
+            phases,
+        )
+    }));
+    let err: Box<dyn std::error::Error> = match outcome {
+        Ok(Ok(stats)) => return Ok(stats),
+        Ok(Err(e)) => e,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_else(|| "internal snapshot import panic".to_string());
+            format!("snapshot import aborted unexpectedly: {msg}").into()
+        }
+    };
+    for undo in merged.into_iter().rev() {
+        match undo {
+            MergeUndo::Label(id, label) => {
+                let _ = store.remove_label_from_node(id, &label);
             }
-            // Reverse order so edges go with their endpoints.
-            for id in created_nodes.iter().rev() {
-                let _ = store.delete_node("default", *id);
+            MergeUndo::Property(id, key) => {
+                store.remove_node_property(id, &key);
             }
-            Err(e)
         }
     }
+    // Reverse order so edges go with their endpoints.
+    for id in created_nodes.iter().rev() {
+        let _ = store.delete_node("default", *id);
+    }
+    store.truncate_write_log(log_start);
+    Err(err)
+}
+
+/// Which phase a record's application is timed under (#1174).
+#[derive(Clone, Copy)]
+enum RecordPhase {
+    Node,
+    Edge,
 }
 
 /// One addition a dedup merge made to a node that existed before the import.
@@ -1531,7 +1908,9 @@ fn import_tenant_inner(
     rewrite: Option<&dyn Fn(&mut SnapshotNode)>,
     created_nodes: &mut Vec<crate::graph::NodeId>,
     merged: &mut Vec<MergeUndo>,
+    mut phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
+    let started = std::time::Instant::now();
     let decoder = open_lines(reader)?;
     let mut lines = BoundedLines::new(BufReader::new(decoder), MAX_LINE_BYTES);
 
@@ -1572,6 +1951,7 @@ fn import_tenant_inner(
         )
         .into());
     }
+    validate_header_catalog_fields(&header)?;
     let use_stubs = header.version >= 2;
 
     let mut id_remap: HashMap<u64, NodeId> = HashMap::new();
@@ -1646,10 +2026,29 @@ fn import_tenant_inner(
 
     // Parsed on the rayon pool a batch at a time, applied here one record at
     // a time in file order (#329).
-    for record in ParsedRecords::new(lines) {
+    let mut records = ParsedRecords::new(lines);
+    // The record being applied and when it started, flushed into `phases`
+    // before the next record is pulled: a `continue` inside a branch still
+    // lands here, and the pull's own time (read + parse) is never counted.
+    let mut applying: Option<(RecordPhase, std::time::Instant)> = None;
+    loop {
+        if let (Some(p), Some((phase, since))) = (phases.as_deref_mut(), applying.take()) {
+            match phase {
+                RecordPhase::Node => p.nodes += since.elapsed(),
+                RecordPhase::Edge => p.edges += since.elapsed(),
+            }
+        }
+        let Some(record) = records.next() else { break };
         let record = record?;
         if matches!(record, ParsedRecord::Empty) {
             continue;
+        }
+        if phases.is_some() {
+            applying = match record {
+                ParsedRecord::Node(_) => Some((RecordPhase::Node, std::time::Instant::now())),
+                ParsedRecord::Edge(_) => Some((RecordPhase::Edge, std::time::Instant::now())),
+                _ => None,
+            };
         }
         // A read that fails part-way through the body (#2208).
         failpoint!(crate::failpoints::SNAPSHOT_IMPORT_RECORD, |arg: Option<String>| {
@@ -2079,9 +2478,18 @@ fn import_tenant_inner(
     // call because taking half of this list is exactly how the edge-type index
     // and then the catalog each came to be missing after import -- both times
     // leaving data that was entirely correct and a planner that was not.
+    if let Some(p) = phases.as_deref_mut() {
+        p.read_decompress = records.read;
+        p.parse = records.parse;
+    }
+    let finishing = std::time::Instant::now();
     if imported_node_count > 0 || imported_edge_count > 0 {
         store.finish_bulk_load();
     }
+    if let Some(p) = phases.as_deref_mut() {
+        p.finish_bulk_load = finishing.elapsed();
+    }
+    let indexing = std::time::Instant::now();
 
     // Derived merge shape, and the bound that would have caught #1808.
     let merge_groups = merge_group_sizes.len() as u64;
@@ -2345,6 +2753,13 @@ fn import_tenant_inner(
         "none"
     };
     store.set_icon_style(icon_style, icon_source);
+
+    if let Some(p) = phases {
+        p.indexes = indexing.elapsed();
+        p.total = started.elapsed();
+        let covered = p.read_decompress + p.parse + p.nodes + p.edges + p.finish_bulk_load + p.indexes;
+        p.other = p.total.saturating_sub(covered);
+    }
 
     Ok(ImportStats {
         node_count: imported_node_count,
@@ -3310,6 +3725,7 @@ mod tests {
             sources: Vec::new(),
             structures: Vec::new(),
             icons: None,
+            catalog: None,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();
@@ -3343,6 +3759,7 @@ mod tests {
             sources: Vec::new(),
             structures: Vec::new(),
             icons: None,
+            catalog: None,
         };
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let header_json = serde_json::to_string(&header).unwrap();

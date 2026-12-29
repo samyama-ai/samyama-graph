@@ -4299,6 +4299,7 @@ dependencies = [
  "argon2",
  "arrow",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "bincode",
  "bytes",
@@ -4352,10 +4353,10 @@ dependencies = [
  "rumqttc",
  "rust-embed",
  "rustc-hash 2.1.3",
+ "rustls",
  "samyama-gpu",
  "samyama-graph-algorithms",
  "samyama-optimization",
- "samyama-sdk",
  "seccompiler",
  "serde",
  "serde_json",
@@ -4409,11 +4410,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "samyama-examples"
+version = "1.20.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "flate2",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "samyama",
+ "samyama-sdk",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "samyama-gpu"
 version = "1.20.0"
 dependencies = [
  "bytemuck",
  "cudarc",
+ "fail",
  "pollster",
  "tracing",
  "wgpu",
@@ -4423,6 +4445,7 @@ dependencies = [
 name = "samyama-graph-algorithms"
 version = "1.20.0"
 dependencies = [
+ "fail",
  "ndarray",
  "rand 0.8.8",
  "rayon",
