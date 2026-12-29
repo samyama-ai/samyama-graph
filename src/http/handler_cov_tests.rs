@@ -80,10 +80,10 @@ fn routes(state: AppState) -> Router {
         .route("/api/import/csv", post(import_csv_handler))
         .route("/api/import/json", post(import_json_handler))
         .route("/api/enrich/policy", post(set_enrich_policy_handler))
-        .route("/api/enrich", post(enrich_handler))
+        .route("/api/enrich", post(tenant_enrich_handler))
         .route("/api/verify", post(verify_handler))
         .route("/api/retract", post(retract_handler))
-        .route("/api/nlq", post(nlq_handler))
+        .route("/api/nlq", post(tenant_nlq_handler))
         .route("/api/status", get(status_handler))
         .route("/api/memory", get(memory_handler))
         .route("/metrics", get(metrics_handler))
@@ -2934,6 +2934,7 @@ async fn metrics_lists_the_model_call_counters() {
         "samyama_llm_prompt_tokens_total",
         "samyama_llm_completion_tokens_total",
         "samyama_llm_call_duration_seconds_total",
+        "samyama_llm_budget_refusals_total",
     ] {
         assert!(t.contains(&format!("# TYPE {name} counter")), "{name}");
     }
