@@ -455,6 +455,121 @@ impl Default for MemoryLifetime {
     }
 }
 
+fn default_ai_budget_period_secs() -> u64 {
+    86_400
+}
+
+/// Per-tenant AI spend ceiling over a rolling period (#2689, AI-15).
+///
+/// Kept beside [`Tenant`] in [`TenantManager`] (like [`MemoryLifetime`]) so
+/// existing struct literals and serialized tenant snapshots remain semver-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AiBudget {
+    /// Maximum dollar spend allowed within one period (`None` = unlimited dollars).
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    /// Maximum total tokens (`prompt + completion`) allowed within one period (`None` = unlimited tokens).
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Rolling budget window in seconds (defaults to 86,400 = 24 hours).
+    #[serde(default = "default_ai_budget_period_secs")]
+    pub period_secs: u64,
+}
+
+impl AiBudget {
+    /// Validate that the budget specifies at least one finite non-negative limit
+    /// and a positive rolling period.
+    pub fn validate(&self, tenant: &str) -> TenantResult<()> {
+        if self.period_secs == 0 {
+            return Err(TenantError::InvalidSetting {
+                tenant: tenant.to_string(),
+                message: "ai_budget.period_secs must be greater than zero".into(),
+            });
+        }
+        if self.max_cost_usd.is_none() && self.max_tokens.is_none() {
+            return Err(TenantError::InvalidSetting {
+                tenant: tenant.to_string(),
+                message: "ai_budget must set at least one of max_cost_usd or max_tokens".into(),
+            });
+        }
+        if let Some(cost) = self.max_cost_usd {
+            if !cost.is_finite() || cost < 0.0 {
+                return Err(TenantError::InvalidSetting {
+                    tenant: tenant.to_string(),
+                    message: "ai_budget.max_cost_usd must be a finite non-negative number".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Observed AI usage and dollar spend for a tenant in its active budget window (#2689, AI-15).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AiSpend {
+    pub calls: u64,
+    pub prompt_tokens_used: u64,
+    pub completion_tokens_used: u64,
+    pub tokens_used: u64,
+    pub cost_usd: f64,
+    /// Unix epoch milliseconds when the current accounting window started.
+    pub period_started_at_ms: u64,
+    /// Unix epoch milliseconds when the current window resets (`None` if no `AiBudget` is set).
+    pub period_resets_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AiSpendWindow {
+    calls: u64,
+    prompt_tokens_used: u64,
+    completion_tokens_used: u64,
+    tokens_used: u64,
+    cost_usd: f64,
+    started_at_ms: u64,
+}
+
+impl AiSpendWindow {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            calls: 0,
+            prompt_tokens_used: 0,
+            completion_tokens_used: 0,
+            tokens_used: 0,
+            cost_usd: 0.0,
+            started_at_ms: now_ms,
+        }
+    }
+
+    fn roll_if_expired(&mut self, budget: Option<AiBudget>, now_ms: u64) {
+        if let Some(b) = budget {
+            let period_ms = b.period_secs.saturating_mul(1_000);
+            if period_ms > 0 && now_ms >= self.started_at_ms.saturating_add(period_ms) {
+                *self = Self::new(now_ms);
+            }
+        }
+    }
+
+    fn to_public(self, budget: Option<AiBudget>) -> AiSpend {
+        AiSpend {
+            calls: self.calls,
+            prompt_tokens_used: self.prompt_tokens_used,
+            completion_tokens_used: self.completion_tokens_used,
+            tokens_used: self.tokens_used,
+            cost_usd: self.cost_usd,
+            period_started_at_ms: self.started_at_ms,
+            period_resets_at_ms: budget
+                .map(|b| self.started_at_ms.saturating_add(b.period_secs.saturating_mul(1_000))),
+        }
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
 /// Tenant manager - manages all tenants and their resources
 pub struct TenantManager {
     /// All tenants
@@ -466,6 +581,10 @@ pub struct TenantManager {
     agent_memory: RwLock<Option<crate::agent::memory_dir::AgentMemoryDir>>,
     /// Per-tenant memory lifetimes; a tenant not here has the default.
     memory_lifetimes: RwLock<HashMap<String, MemoryLifetime>>,
+    /// Optional per-tenant AI spend/token ceilings (#2689, AI-15).
+    ai_budgets: RwLock<HashMap<String, AiBudget>>,
+    /// Rolling per-tenant AI token and dollar spend (#2689, AI-15).
+    ai_spend: RwLock<HashMap<String, AiSpendWindow>>,
 }
 
 /// A connection counted against its tenant's `max_connections`, given back
@@ -515,20 +634,22 @@ impl TenantManager {
             usage: Arc::new(RwLock::new(usage)),
             agent_memory: RwLock::new(None),
             memory_lifetimes: RwLock::new(HashMap::new()),
+            ai_budgets: RwLock::new(HashMap::new()),
+            ai_spend: RwLock::new(HashMap::new()),
         }
     }
 
     /// The `agent_memory/` folder a deleted tenant's files are removed from.
     /// The persistence manager sets it to the one under its data path.
     pub fn set_agent_memory_dir(&self, dir: Option<crate::agent::memory_dir::AgentMemoryDir>) {
-        *self.agent_memory.write().unwrap() = dir;
+        *self.agent_memory.write().unwrap_or_else(|p| p.into_inner()) = dir;
     }
 
     /// The tenant's memory lifetime: the one set, or the default (90 days).
     pub fn memory_lifetime(&self, id: &str) -> MemoryLifetime {
         self.memory_lifetimes
             .read()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .get(id)
             .copied()
             .unwrap_or_default()
@@ -537,7 +658,7 @@ impl TenantManager {
     /// Set the tenant's memory lifetime. A retention of 0 days would delete
     /// every episode on the next pass, so it is refused.
     pub fn set_memory_lifetime(&self, id: &str, lifetime: MemoryLifetime) -> TenantResult<()> {
-        if !self.tenants.read().unwrap().contains_key(id) {
+        if !self.tenants.read().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
             return Err(TenantError::NotFound(id.to_string()));
         }
         if lifetime.retention_days == 0 {
@@ -548,15 +669,150 @@ impl TenantManager {
         }
         self.memory_lifetimes
             .write()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(id.to_string(), lifetime);
         Ok(())
     }
 
+    /// Return the tenant's configured AI budget, if any (#2689).
+    pub fn ai_budget(&self, id: &str) -> Option<AiBudget> {
+        self.ai_budgets.read().unwrap_or_else(|p| p.into_inner()).get(id).copied()
+    }
+
+    /// Configure or clear (`None`) a tenant's AI budget (#2689).
+    pub fn set_ai_budget(&self, id: &str, budget: Option<AiBudget>) -> TenantResult<()> {
+        self.set_ai_budget_at(id, budget, unix_now_ms())
+    }
+
+    /// As [`Self::set_ai_budget`], anchored at `now_ms` for deterministic period testing.
+    pub fn set_ai_budget_at(
+        &self,
+        id: &str,
+        budget: Option<AiBudget>,
+        now_ms: u64,
+    ) -> TenantResult<()> {
+        if !self.tenants.read().unwrap_or_else(|p| p.into_inner()).contains_key(id) {
+            return Err(TenantError::NotFound(id.to_string()));
+        }
+        if let Some(b) = &budget {
+            b.validate(id)?;
+        }
+        let mut budgets = self.ai_budgets.write().unwrap_or_else(|p| p.into_inner());
+        let mut spend = self.ai_spend.write().unwrap_or_else(|p| p.into_inner());
+        match budget {
+            Some(b) => {
+                budgets.insert(id.to_string(), b);
+                let win = spend
+                    .entry(id.to_string())
+                    .or_insert_with(|| AiSpendWindow::new(now_ms));
+                win.roll_if_expired(Some(b), now_ms);
+            }
+            None => {
+                budgets.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Current AI spend for `id` in its active window (#2689).
+    pub fn ai_spend(&self, id: &str) -> AiSpend {
+        self.ai_spend_at(id, unix_now_ms())
+    }
+
+    /// As [`Self::ai_spend`], evaluated at `now_ms`.
+    pub fn ai_spend_at(&self, id: &str, now_ms: u64) -> AiSpend {
+        let budget = self.ai_budget(id);
+        let mut spend = self.ai_spend.write().unwrap_or_else(|p| p.into_inner());
+        let win = spend
+            .entry(id.to_string())
+            .or_insert_with(|| AiSpendWindow::new(now_ms));
+        win.roll_if_expired(budget, now_ms);
+        win.to_public(budget)
+    }
+
+    /// Check whether `id` is permitted to start another AI call (`Ok(())`), or
+    /// refuse with a clear diagnostic naming the tenant and its budget (#2689).
+    pub fn check_ai_budget(&self, id: &str) -> Result<(), String> {
+        self.check_ai_budget_at(id, unix_now_ms())
+    }
+
+    /// As [`Self::check_ai_budget`], evaluated at `now_ms`.
+    pub fn check_ai_budget_at(&self, id: &str, now_ms: u64) -> Result<(), String> {
+        let Some(budget) = self.ai_budget(id) else {
+            return Ok(());
+        };
+        let mut spend = self.ai_spend.write().unwrap_or_else(|p| p.into_inner());
+        let win = spend
+            .entry(id.to_string())
+            .or_insert_with(|| AiSpendWindow::new(now_ms));
+        win.roll_if_expired(Some(budget), now_ms);
+
+        if let Some(max_cost) = budget.max_cost_usd {
+            if win.cost_usd >= max_cost {
+                return Err(format!(
+                    "AI budget exceeded for tenant '{id}': spend ${:.6} has reached max_cost_usd ${:.6} in the current {}s period",
+                    win.cost_usd, max_cost, budget.period_secs
+                ));
+            }
+        }
+        if let Some(max_tokens) = budget.max_tokens {
+            if win.tokens_used >= max_tokens {
+                return Err(format!(
+                    "AI budget exceeded for tenant '{id}': {} tokens used has reached max_tokens {} in the current {}s period",
+                    win.tokens_used, max_tokens, budget.period_secs
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Record tokens and dollar cost spent by an AI operation on `id` (#2689).
+    pub fn record_ai_spend(
+        &self,
+        id: &str,
+        calls: u64,
+        usage: &crate::nlq::client::TokenUsage,
+        cost_usd: Option<f64>,
+    ) {
+        self.record_ai_spend_at(id, calls, usage, cost_usd, unix_now_ms());
+    }
+
+    /// As [`Self::record_ai_spend`], evaluated at `now_ms`.
+    pub fn record_ai_spend_at(
+        &self,
+        id: &str,
+        calls: u64,
+        usage: &crate::nlq::client::TokenUsage,
+        cost_usd: Option<f64>,
+        now_ms: u64,
+    ) {
+        if calls == 0 {
+            return;
+        }
+        let budget = self.ai_budget(id);
+        let mut spend = self.ai_spend.write().unwrap_or_else(|p| p.into_inner());
+        let win = spend
+            .entry(id.to_string())
+            .or_insert_with(|| AiSpendWindow::new(now_ms));
+        win.roll_if_expired(budget, now_ms);
+        win.calls = win.calls.saturating_add(calls);
+        let p = usage.prompt_tokens.unwrap_or(0);
+        let c = usage.completion_tokens.unwrap_or(0);
+        let total = usage.total_tokens.unwrap_or_else(|| p.saturating_add(c));
+        win.prompt_tokens_used = win.prompt_tokens_used.saturating_add(p);
+        win.completion_tokens_used = win.completion_tokens_used.saturating_add(c);
+        win.tokens_used = win.tokens_used.saturating_add(total);
+        if let Some(cost) = cost_usd {
+            if cost.is_finite() && cost > 0.0 {
+                win.cost_usd += cost;
+            }
+        }
+    }
+
     /// Create a new tenant
     pub fn create_tenant(&self, id: String, name: String, quotas: Option<ResourceQuotas>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
-        let mut usage = self.usage.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         if tenants.contains_key(&id) {
             return Err(TenantError::AlreadyExists(id));
@@ -582,8 +838,8 @@ impl TenantManager {
             return Err(TenantError::PermissionDenied("Cannot delete default tenant".to_string()));
         }
 
-        let mut tenants = self.tenants.write().unwrap();
-        let mut usage = self.usage.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         if !tenants.contains_key(id) {
             return Err(TenantError::NotFound(id.to_string()));
@@ -592,7 +848,7 @@ impl TenantManager {
         // Its agent memory files go first (#2244): if they cannot be removed
         // the tenant stays, so the delete can be retried rather than leaving
         // its conversations on disk under a tenant that no longer exists.
-        if let Some(dir) = self.agent_memory.read().unwrap().as_ref() {
+        if let Some(dir) = self.agent_memory.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
             dir.remove_tenant(id).map_err(|e| TenantError::Storage {
                 tenant: id.to_string(),
                 message: format!("could not remove its agent_memory files: {e}"),
@@ -601,7 +857,9 @@ impl TenantManager {
 
         tenants.remove(id);
         usage.remove(id);
-        self.memory_lifetimes.write().unwrap().remove(id);
+        self.memory_lifetimes.write().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.ai_budgets.write().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.ai_spend.write().unwrap_or_else(|p| p.into_inner()).remove(id);
 
         info!("Deleted tenant: {}", id);
 
@@ -610,7 +868,7 @@ impl TenantManager {
 
     /// Get tenant information
     pub fn get_tenant(&self, id: &str) -> TenantResult<Tenant> {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants.get(id)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(id.to_string()))
@@ -620,7 +878,7 @@ impl TenantManager {
     /// or `None` for no limit of its own or a tenant that does not exist. The
     /// query engine takes the shorter of this and the server's (#1593).
     pub fn query_time_limit(&self, id: &str) -> Option<std::time::Duration> {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants
             .get(id)?
             .quotas
@@ -630,13 +888,13 @@ impl TenantManager {
 
     /// List all tenants
     pub fn list_tenants(&self) -> Vec<Tenant> {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants.values().cloned().collect()
     }
 
     /// Check if a tenant exists and is enabled
     pub fn is_tenant_enabled(&self, id: &str) -> bool {
-        let tenants = self.tenants.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
         tenants.get(id)
             .map(|t| t.enabled)
             .unwrap_or(false)
@@ -646,8 +904,8 @@ impl TenantManager {
     pub fn check_quota(&self, tenant_id: &str, resource: &str) -> TenantResult<()> {
         #[cfg(test)]
         QUOTA_CHECKS.with(|c| c.set(c.get() + 1));
-        let tenants = self.tenants.read().unwrap();
-        let usage = self.usage.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
+        let usage = self.usage.read().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -686,8 +944,8 @@ impl TenantManager {
         if new_nodes == 0 && new_edges == 0 {
             return true;
         }
-        let tenants = self.tenants.read().unwrap();
-        let usage = self.usage.read().unwrap();
+        let tenants = self.tenants.read().unwrap_or_else(|p| p.into_inner());
+        let usage = self.usage.read().unwrap_or_else(|p| p.into_inner());
         let (Some(tenant), Some(used)) = (tenants.get(tenant_id), usage.get(tenant_id)) else {
             return false;
         };
@@ -712,7 +970,7 @@ impl TenantManager {
     /// A tenant that does not exist has no quota to count against, and is
     /// admitted with a slot that counts nothing.
     pub fn admit_connection(&self, tenant_id: &str) -> TenantResult<ConnectionSlot> {
-        let max = match self.tenants.read().unwrap().get(tenant_id) {
+        let max = match self.tenants.read().unwrap_or_else(|p| p.into_inner()).get(tenant_id) {
             Some(t) => t.quotas.max_connections,
             None => {
                 return Ok(ConnectionSlot {
@@ -721,7 +979,7 @@ impl TenantManager {
                 })
             }
         };
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
         let tenant_usage = usage.entry(tenant_id.to_string()).or_default();
         if let Some(max) = max {
             if tenant_usage.active_connections >= max {
@@ -740,7 +998,7 @@ impl TenantManager {
 
     /// Increment resource usage
     pub fn increment_usage(&self, tenant_id: &str, resource: &str, amount: usize) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -773,7 +1031,7 @@ impl TenantManager {
         net: i64,
         low: i64,
     ) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage
             .get_mut(tenant_id)
@@ -799,7 +1057,7 @@ impl TenantManager {
 
     /// Decrement resource usage
     pub fn decrement_usage(&self, tenant_id: &str, resource: &str, amount: usize) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -828,7 +1086,7 @@ impl TenantManager {
     /// A count read from storage is the truth, not a delta to apply to whatever the
     /// counter happens to hold, so it is assigned.
     pub fn set_usage(&self, tenant_id: &str, resource: &str, amount: usize) -> TenantResult<()> {
-        let mut usage = self.usage.write().unwrap();
+        let mut usage = self.usage.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant_usage = usage
             .get_mut(tenant_id)
@@ -850,7 +1108,7 @@ impl TenantManager {
 
     /// Get resource usage for a tenant
     pub fn get_usage(&self, tenant_id: &str) -> TenantResult<ResourceUsage> {
-        let usage = self.usage.read().unwrap();
+        let usage = self.usage.read().unwrap_or_else(|p| p.into_inner());
         usage.get(tenant_id)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))
@@ -858,7 +1116,7 @@ impl TenantManager {
 
     /// Update tenant quotas
     pub fn update_quotas(&self, tenant_id: &str, quotas: ResourceQuotas) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -872,7 +1130,7 @@ impl TenantManager {
 
     /// Update Auto-Embed configuration for a tenant
     pub fn update_embed_config(&self, tenant_id: &str, config: Option<AutoEmbedConfig>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -892,7 +1150,7 @@ impl TenantManager {
 
     /// Update NLQ configuration for a tenant
     pub fn update_nlq_config(&self, tenant_id: &str, config: Option<NLQConfig>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -906,7 +1164,7 @@ impl TenantManager {
 
     /// Update Agent configuration for a tenant
     pub fn update_agent_config(&self, tenant_id: &str, config: Option<AgentConfig>) -> TenantResult<()> {
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;
@@ -924,7 +1182,7 @@ impl TenantManager {
             return Err(TenantError::PermissionDenied("Cannot disable default tenant".to_string()));
         }
 
-        let mut tenants = self.tenants.write().unwrap();
+        let mut tenants = self.tenants.write().unwrap_or_else(|p| p.into_inner());
 
         let tenant = tenants.get_mut(tenant_id)
             .ok_or_else(|| TenantError::NotFound(tenant_id.to_string()))?;

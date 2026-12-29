@@ -91,130 +91,116 @@ fn build_topology_by_hub_skew(kind: &str) -> (GraphStore, Vec<MatchClause>) {
     }
 }
 
+fn triple(s: &str, e: &str, t: &str) -> (String, String, String) {
+    (s.to_string(), e.to_string(), t.to_string())
+}
+
+/// 40 `Person` nodes in a `KNOWS` chain, plus `extra` edges between its ends.
+fn chain(extra: &[&str]) -> GraphStore {
+    let mut g = GraphStore::new();
+    let p: Vec<_> = (0..40).map(|_| g.create_node("Person")).collect();
+    for w in p.windows(2) {
+        g.create_edge(w[0], w[1], "KNOWS").unwrap();
+    }
+    for ty in extra {
+        g.create_edge(p[0], p[39], *ty).unwrap();
+    }
+    g
+}
+
+fn person_config(epsilon: f64) -> DpCatalogConfig {
+    DpCatalogConfig {
+        epsilon,
+        triples: vec![triple("Person", "KNOWS", "Person"), triple("Person", "ACCUSED", "Person")],
+        ..DpCatalogConfig::default()
+    }
+}
+
 #[test]
-fn statistical_randomized_neighbor_indistinguishability_for_edge_dp_and_clipped_node_dp() {
-    // 1. Edge-DP neighbor test: G1 and G2 differ by exactly 1 edge (`:Person -[:KNOWS]-> :Person`).
-    let mut g1 = GraphStore::new();
-    let mut p1 = Vec::new();
-    for _ in 0..40 {
-        p1.push(g1.create_node("Person"));
-    }
-    for i in 0..39 {
-        g1.create_edge(p1[i], p1[i + 1], "KNOWS").unwrap();
-    }
-
-    let mut g2 = GraphStore::new();
-    let mut p2 = Vec::new();
-    for _ in 0..40 {
-        p2.push(g2.create_node("Person"));
-    }
-    for i in 0..39 {
-        g2.create_edge(p2[i], p2[i + 1], "KNOWS").unwrap();
-    }
-    // Single extra edge in G2!
-    g2.create_edge(p2[0], p2[39], "KNOWS").unwrap();
-
-    let eps = 1.0;
+fn one_edge_changes_output_odds_by_less_than_the_budget() {
+    let (g1, g2) = (chain(&[]), chain(&["KNOWS"]));
+    let cfg = person_config(1.0);
     let trials = 3_000usize;
-    // Event S: exported `KNOWS` count >= 40
-    let mut hits_g1 = 0usize;
-    let mut hits_g2 = 0usize;
-    for s in 0..trials {
-        let cfg1 = DpCatalogConfig {
-            epsilon: eps,
-            delta: 0.0,
-            model: DpPrivacyModel::EdgeDp,
-            mechanism: DpNoiseMechanism::Laplace,
-            max_labels_per_node: 1,
-            max_triples_per_node: 1,
-            seed: Some(100_000 + s as u64),
-        };
-        let cfg2 = DpCatalogConfig {
-            seed: Some(500_000 + s as u64),
-            ..cfg1.clone()
-        };
-        let c1 = DpGraphCatalog::export_from_store(&g1, &cfg1).unwrap();
-        let c2 = DpGraphCatalog::export_from_store(&g2, &cfg2).unwrap();
-        if c1.triples[0].count >= 40 {
-            hits_g1 += 1;
-        }
-        if c2.triples[0].count >= 40 {
-            hits_g2 += 1;
-        }
-    }
-    let p_g1 = (hits_g1 as f64) / (trials as f64);
-    let p_g2 = (hits_g2 as f64) / (trials as f64);
-    // Note: eps_counts = 0.35 * eps (strictly stronger than eps!), so Pr[M(G2) in S] / Pr[M(G1) in S] <= exp(eps)
-    let ratio_edge = p_g2.max(p_g1) / p_g1.min(p_g2).max(1e-6);
-    assert!(
-        ratio_edge <= (eps.exp() * 1.15),
-        "Edge-DP empirical likelihood ratio {ratio_edge:.3} exceeded exp(eps)={:.3} (p1={p_g1:.3}, p2={p_g2:.3})",
-        eps.exp()
-    );
+    let share = |g: &GraphStore| {
+        let hits = (0..trials)
+            .filter(|_| {
+                let c = DpGraphCatalog::export_from_store(g, &cfg).unwrap();
+                c.triples.iter().any(|t| t.edge_type == "KNOWS" && t.count >= 40)
+            })
+            .count();
+        hits as f64 / trials as f64
+    };
+    let (p1, p2) = (share(&g1), share(&g2));
+    assert!(p1 > 0.0 && p1 < 1.0 && p2 > 0.0 && p2 < 1.0, "noise reaches both sides: {p1} {p2}");
+    // The counts get 0.35 of epsilon; 1.15 is room for sampling error.
+    let bound = 0.35_f64.exp() * 1.15;
+    assert!(p2 / p1 <= bound && p1 / p2 <= bound, "p1={p1:.3} p2={p2:.3} bound={bound:.3}");
+}
 
-    // 2. Bounded-Degree Node-DP neighbor test: G_hub differs from G_base by adding ONE degree-200 super-hub!
-    // Under degree_clip_tau = 4, the super-hub's 200 edges are clipped cleanly so the mechanism satisfies
-    // (eps, delta)-Node-DP without blowing up sensitivity to 200!
-    let mut g_base = GraphStore::new();
-    let targets_base: Vec<_> = (0..200).map(|_| g_base.create_node("Target")).collect();
-    let sources_base: Vec<_> = (0..50).map(|_| g_base.create_node("Actor")).collect();
-    for (i, &src) in sources_base.iter().enumerate() {
-        g_base.create_edge(src, targets_base[i * 2], "CALLED").unwrap();
-        g_base.create_edge(src, targets_base[i * 2 + 1], "CALLED").unwrap();
-    }
+/// Which relationship types exist is private. A release that lists only the types the
+/// store holds tells a reader, with certainty, that one `ACCUSED` edge exists.
+#[test]
+fn a_release_lists_the_declared_triples_and_not_the_ones_that_exist() {
+    let cfg = person_config(1.0);
+    let names = |g: &GraphStore| -> Vec<String> {
+        let c = DpGraphCatalog::export_from_store(g, &cfg).unwrap();
+        c.triples.into_iter().map(|t| t.edge_type).collect()
+    };
+    assert_eq!(names(&chain(&[])), ["ACCUSED", "KNOWS"]);
+    assert_eq!(names(&chain(&["ACCUSED"])), ["ACCUSED", "KNOWS"]);
+    // Undeclared, so absent rather than announced.
+    assert_eq!(names(&chain(&["SECRET"])), ["ACCUSED", "KNOWS"]);
 
-    let mut g_hub = GraphStore::new();
-    let targets_hub: Vec<_> = (0..200).map(|_| g_hub.create_node("Target")).collect();
-    let sources_hub: Vec<_> = (0..50).map(|_| g_hub.create_node("Actor")).collect();
-    for (i, &src) in sources_hub.iter().enumerate() {
-        g_hub.create_edge(src, targets_hub[i * 2], "CALLED").unwrap();
-        g_hub.create_edge(src, targets_hub[i * 2 + 1], "CALLED").unwrap();
-    }
-    // Add 1 super-hub Actor connected to all 200 Targets!
-    let super_hub = g_hub.create_node("Actor");
-    for &t in &targets_hub {
-        g_hub.create_edge(super_hub, t, "CALLED").unwrap();
-    }
+    // The zero is noised like any other count: over 200 releases of a graph with no
+    // `ACCUSED` edge, some report one. (Each does with probability 0.42.)
+    let g = chain(&[]);
+    let nonzero = (0..200)
+        .filter(|_| DpGraphCatalog::export_from_store(&g, &cfg).unwrap().triples[0].count > 0)
+        .count();
+    assert!(nonzero > 0, "an absent triple was released as an exact zero");
 
-    let node_eps = 1.2;
-    let mut hub_hits_base = 0usize;
-    let mut hub_hits_plus = 0usize;
-    for s in 0..trials {
-        let cfg_b = DpCatalogConfig {
-            epsilon: node_eps,
-            delta: 1e-5,
-            model: DpPrivacyModel::BoundedNodeDp { degree_clip_tau: 4 },
-            mechanism: DpNoiseMechanism::Gaussian,
-            max_labels_per_node: 1,
-            max_triples_per_node: 1,
-            seed: Some(900_000 + s as u64),
-        };
-        let cfg_h = DpCatalogConfig {
-            seed: Some(1_300_000 + s as u64),
-            ..cfg_b.clone()
-        };
-        let cb = DpGraphCatalog::export_from_store(&g_base, &cfg_b).unwrap();
-        let ch = DpGraphCatalog::export_from_store(&g_hub, &cfg_h).unwrap();
-        // Verify raw max_out_degree=200 is NEVER exposed (capped by tau=4!)
-        assert!(
-            ch.triples[0].dp_upper_degree_p99 <= 4,
-            "BoundedNodeDp leaked unclipped super-hub degree: {}",
-            ch.triples[0].dp_upper_degree_p99
-        );
-        if cb.triples[0].count >= 104 {
-            hub_hits_base += 1;
-        }
-        if ch.triples[0].count >= 104 {
-            hub_hits_plus += 1;
-        }
+    let undeclared = DpCatalogConfig { triples: Vec::new(), ..cfg };
+    assert!(DpGraphCatalog::export_from_store(&g, &undeclared).is_err());
+}
+
+/// The caller cannot fix the noise, in code or in a deserialized request.
+#[test]
+fn the_same_request_twice_gets_different_noise() {
+    let g = chain(&[]);
+    let mut request = serde_json::to_value(person_config(0.05)).unwrap();
+    assert!(request.get("seed").is_none());
+    request["seed"] = serde_json::json!(1);
+    let cfg: DpCatalogConfig = serde_json::from_value(request).unwrap();
+    let first = DpGraphCatalog::export_from_store(&g, &cfg).unwrap();
+    assert!((0..5).any(|_| DpGraphCatalog::export_from_store(&g, &cfg).unwrap() != first));
+}
+
+#[test]
+fn parameters_that_would_void_the_guarantee_are_refused() {
+    let g = chain(&[]);
+    let gaussian = |epsilon: f64, delta: f64| DpCatalogConfig {
+        epsilon,
+        delta,
+        mechanism: DpNoiseMechanism::Gaussian,
+        ..person_config(1.0)
+    };
+    for bad in [
+        // The Gaussian formula is proven for epsilon < 1 in each share of the budget.
+        gaussian(5.0, 1e-5),
+        gaussian(2.86, 1e-5),
+        // Scales that overflow, which used to be read as "no noise".
+        gaussian(1.0, 1e-320),
+        gaussian(1.0, 0.0),
+        person_config(1e-320),
+        person_config(f64::INFINITY),
+        person_config(f64::NAN),
+        person_config(0.0),
+    ] {
+        let got = DpGraphCatalog::export_from_store(&g, &bad);
+        assert!(matches!(got, Err(DpCatalogError::InvalidParameter(_))), "{bad:?} gave {got:?}");
     }
-    let pb = (hub_hits_base as f64) / (trials as f64);
-    let ph = (hub_hits_plus as f64) / (trials as f64);
-    assert!(
-        ph <= node_eps.exp() * pb + 0.05,
-        "BoundedNodeDp empirical bound violated: ph={ph:.3} vs exp(eps)*pb={:.3}",
-        node_eps.exp() * pb
-    );
+    assert!(DpGraphCatalog::export_from_store(&g, &gaussian(2.8, 1e-5)).is_ok());
+    assert!(DpGraphCatalog::export_from_store(&g, &person_config(5.0)).is_ok());
 }
 
 #[test]
@@ -231,15 +217,17 @@ fn structural_invariants_zero_raw_degree_leakage_and_budget_ledger_enforcement()
 
     // Even under extreme high-noise regime (epsilon = 0.05), all structural invariants hold
     // and cost_model produces finite, positive plan costs with zero NaNs!
-    for trial in 0..40 {
+    for _ in 0..40 {
         let cfg = DpCatalogConfig {
             epsilon: 0.05,
             delta: 0.0,
-            model: DpPrivacyModel::BoundedNodeDp { degree_clip_tau: 8 },
+            model: DpPrivacyModel::EdgeDp,
             mechanism: DpNoiseMechanism::Laplace,
             max_labels_per_node: 1,
-            max_triples_per_node: 2,
-            seed: Some(77_000 + trial),
+            triples: vec![
+                triple("Host", "EMITTED_ALERT", "Alert"),
+                triple("Alert", "CONTACTED_IP", "IpAddr"),
+            ],
         };
         let dp = DpGraphCatalog::export_from_store(&store, &cfg).expect("dp export");
         dp.verify_structural_invariants()
@@ -274,7 +262,7 @@ fn structural_invariants_zero_raw_degree_leakage_and_budget_ledger_enforcement()
         delta: 4e-6,
         model: DpPrivacyModel::EdgeDp,
         mechanism: DpNoiseMechanism::Gaussian,
-        seed: Some(1),
+        triples: vec![triple("Host", "EMITTED_ALERT", "Alert")],
         ..DpCatalogConfig::default()
     };
     assert!(ledger.authorize_and_export("fed-peer-alpha", &store, &req).is_ok());
@@ -293,30 +281,15 @@ fn structural_invariants_zero_raw_degree_leakage_and_budget_ledger_enforcement()
 fn privacy_plan_quality_frontier_across_epsilons_and_hub_densities() {
     let epsilons = [0.1, 0.5, 1.0, 2.0, 5.0, f64::INFINITY];
 
-    for (topo, model, mech, delta) in [
-        ("ldbc", DpPrivacyModel::EdgeDp, DpNoiseMechanism::Laplace, 0.0),
-        (
-            "synthea_omop",
-            DpPrivacyModel::BoundedNodeDp { degree_clip_tau: 45 },
-            DpNoiseMechanism::Gaussian,
-            1e-5,
-        ),
-        ("cyber_hub", DpPrivacyModel::EdgeDp, DpNoiseMechanism::Laplace, 0.0),
-        (
-            "cyber_hub",
-            DpPrivacyModel::BoundedNodeDp { degree_clip_tau: 35 },
-            DpNoiseMechanism::Gaussian,
-            1e-5,
-        ),
-    ] {
+    for topo in ["ldbc", "synthea_omop", "cyber_hub"] {
         let (store, workload) = build_topology_by_hub_skew(topo);
         let frontier = evaluate_privacy_plan_frontier(
             &store,
             &workload,
             &epsilons,
-            model,
-            mech,
-            delta,
+            DpPrivacyModel::EdgeDp,
+            DpNoiseMechanism::Laplace,
+            0.0,
             15,
         )
         .expect("frontier eval");
@@ -343,35 +316,19 @@ fn privacy_plan_quality_frontier_across_epsilons_and_hub_densities() {
         let low_eps = &frontier[0]; // eps = 0.1
         let high_eps = &frontier[4]; // eps = 5.0
         let inf_eps = &frontier[5]; // eps = inf
-        if matches!(model, DpPrivacyModel::EdgeDp) {
-            assert!(
-                high_eps.p90_q_error <= low_eps.p90_q_error + 0.05,
-                "{topo}: expected p90 Q-error at eps=5.0 ({:.3}) <= eps=0.1 ({:.3})",
-                high_eps.p90_q_error,
-                low_eps.p90_q_error
-            );
-            assert!(
-                high_eps.median_plan_regret <= 1.25,
-                "{topo}: expected <= 1.25x median plan regret at eps=5.0, got {:.3}x",
-                high_eps.median_plan_regret
-            );
-            // Unclipped Edge-DP at eps = inf reproduces exact catalog (`Q-error == 1.0`, `regret == 1.0`)
-            assert!((inf_eps.median_q_error - 1.0).abs() < 1e-6);
-            assert!((inf_eps.median_plan_regret - 1.0).abs() < 1e-6);
-        } else {
-            // Clipped BoundedNodeDp trades bounded sensitivity Δ <= τ for tail-clipping bias on extreme hubs,
-            // improving Q-error monotonically from eps=0.1 to eps=5.0 -> inf.
-            assert!(
-                high_eps.median_q_error <= low_eps.median_q_error + 0.10,
-                "{topo} (NodeDP): expected median Q-error at eps=5.0 ({:.3}) <= eps=0.1 ({:.3})",
-                high_eps.median_q_error,
-                low_eps.median_q_error
-            );
-            assert!(
-                inf_eps.median_plan_regret <= 1.50,
-                "{topo} (NodeDP): expected clipped eps=inf regret <= 1.50x, got {:.3}x",
-                inf_eps.median_plan_regret
-            );
-        }
+        assert!(
+            high_eps.p90_q_error <= low_eps.p90_q_error + 0.05,
+            "{topo}: expected p90 Q-error at eps=5.0 ({:.3}) <= eps=0.1 ({:.3})",
+            high_eps.p90_q_error,
+            low_eps.p90_q_error
+        );
+        assert!(
+            high_eps.median_plan_regret <= 1.25,
+            "{topo}: expected <= 1.25x median plan regret at eps=5.0, got {:.3}x",
+            high_eps.median_plan_regret
+        );
+        // Without noise the released statistics are the exact ones.
+        assert!((inf_eps.median_q_error - 1.0).abs() < 1e-6);
+        assert!((inf_eps.median_plan_regret - 1.0).abs() < 1e-6);
     }
 }
