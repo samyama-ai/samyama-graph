@@ -264,6 +264,9 @@ jobs:
           # release writes (#2657).
           .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core graphiti-core==1.0.1
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          # google-adk: SamyamaMemoryService's suite (#2134), installed for
+          # the same reason.
+          .venv/bin/pip install --quiet google-adk
 
       - name: Tests that need the compiled binding
         working-directory: sdk/python
@@ -271,6 +274,7 @@ jobs:
         # tolerance for skips are: every suite named here must actually run.
         run: |
           .venv/bin/python -m pytest -q -rs \
+            tests/test_integrations_adk_memory.py \
             tests/test_embedded.py tests/test_vector.py \
             tests/test_async_client.py tests/test_notebook_magic.py \
             tests/test_connection.py tests/test_stream.py \
