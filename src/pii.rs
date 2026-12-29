@@ -418,6 +418,28 @@ pub fn classify(value: &str) -> Option<&'static str> {
         })
 }
 
+/// A bare run of digits long enough to be an identifier rather than a quantity.
+///
+/// [`classify`] deliberately lets these through: nine digits in a graph is far more often a
+/// key than a US SSN. This detector is for the opposite setting, an artifact that is claimed
+/// to contain no source values at all, where any identifier-shaped integer is a leak to look
+/// at. 9 to 19 digits, no leading zero, and not a single repeated digit.
+pub fn classify_numeric_identifier(value: &str) -> Option<&'static str> {
+    let t = value.trim();
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    if digits.len() < 9 || digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.starts_with('0') {
+        return None;
+    }
+    let first = digits.as_bytes()[0];
+    if digits.bytes().all(|b| b == first) {
+        return None;
+    }
+    Some("bare-numeric-id")
+}
+
 // ─────────────────────────────────────────────────────────────── the scan
 
 /// Accumulates hits by `(kind, location)`.
@@ -425,6 +447,7 @@ pub fn classify(value: &str) -> Option<&'static str> {
 pub struct Scanner {
     hits: BTreeMap<(&'static str, String), BTreeSet<String>>,
     report: Report,
+    strict_numeric: bool,
 }
 
 impl Scanner {
@@ -432,9 +455,33 @@ impl Scanner {
         Self::default()
     }
 
+    /// A scanner that also reports bare numeric identifiers ([`classify_numeric_identifier`]).
+    ///
+    /// Opt-in, and never the default: on a real graph most long integers are ordinary keys,
+    /// counts and timestamps, and reporting them would be the alarm this module refuses to
+    /// be. It exists for artifacts that are supposed to carry no source values at all, such
+    /// as a synthesized benchmark snapshot.
+    pub fn new_strict() -> Self {
+        Self {
+            strict_numeric: true,
+            ..Self::default()
+        }
+    }
+
     /// Offer one property value, seen at `location`.
     pub fn observe(&mut self, location: &str, value: &str) {
         self.report.values_scanned += 1;
+        let strict_hit = if self.strict_numeric {
+            classify_numeric_identifier(value)
+        } else {
+            None
+        };
+        if let Some(kind) = strict_hit {
+            self.hits
+                .entry((kind, location.to_string()))
+                .or_default()
+                .insert(value.to_string());
+        }
         if let Some(kind) = classify(value) {
             self.hits
                 .entry((kind, location.to_string()))
@@ -487,9 +534,20 @@ impl Scanner {
 /// the check need as much memory as the graph. A snapshot too big to load is
 /// exactly the one nobody would scan.
 pub fn scan_snapshot<R: std::io::BufRead>(reader: R) -> Result<Report, String> {
+    scan_snapshot_with(Scanner::new(), reader)
+}
+
+/// [`scan_snapshot`] plus bare numeric identifiers ([`Scanner::new_strict`]).
+pub fn scan_snapshot_strict<R: std::io::BufRead>(reader: R) -> Result<Report, String> {
+    scan_snapshot_with(Scanner::new_strict(), reader)
+}
+
+fn scan_snapshot_with<R: std::io::BufRead>(
+    mut scanner: Scanner,
+    reader: R,
+) -> Result<Report, String> {
     use std::io::BufRead;
 
-    let mut scanner = Scanner::new();
     for (i, line) in reader.lines().enumerate() {
         let line = line.map_err(|e| format!("line {}: {e}", i + 1))?;
         if line.trim().is_empty() {
@@ -674,3 +732,9 @@ pub fn triage<'a>(report: &'a Report, waivers: &'a [Waiver]) -> Triage<'a> {
 }
 
 #[cfg(test)] #[path = "pii_cov_tests.rs"] mod cov_tests;
+
+// Re-export differentially-private GraphCatalog exporter & privacy budget ledger (TRUST-13, #2592).
+pub use crate::graph::dp_catalog::{
+    DpCatalogConfig, DpCatalogError, DpGraphCatalog, DpNoiseMechanism, DpPrivacyModel,
+    DpTripleStats, FrontierPoint, PrivacyBudgetLedger,
+};

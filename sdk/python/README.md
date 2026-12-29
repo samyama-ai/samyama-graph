@@ -77,6 +77,20 @@ print(len(result))      # 1
 `graph` argument, which defaults to `"default"`; this build serves a single
 graph and rejects any other name.
 
+Pass values as `params` and refer to them as `$name`; a value is bound, never
+written into the query text, so a quote in it is just a character:
+
+```python
+client.query_readonly(
+    "MATCH (p:Person) WHERE p.name = $name RETURN p.name",
+    params={"name": "O'Brien"},
+)
+```
+
+A value may be `None`, a `bool`, an `int` (64-bit), a finite `float`, a `str`,
+or a `list`, `tuple` or `dict` (with `str` keys) of these, nested up to 64
+deep. `AsyncSamyamaClient` takes the same `params`.
+
 A `QueryResult` exposes `columns`, `records`, `nodes`, `edges`, and `len()`.
 
 Other methods on the client: `status()` (returns a `ServerStatus` with
@@ -110,6 +124,45 @@ open("people.parquet", "wb").write(raw)
   refuses one.
 - **Async and cancellable.** Both methods take `cancel=`, and `samyama_aio` has
   both.
+
+## PyTorch and HuggingFace datasets
+
+`samyama_torch` turns a query result into a PyTorch dataset, and `samyama_hf`
+into a HuggingFace `datasets.Dataset`. Both start from `query_arrow`, so the
+rows come across as Arrow and are never parsed from text.
+
+```python
+from samyama_torch import GraphDataset
+
+ds = GraphDataset.from_query(
+    "MATCH (p:Paper) RETURN id(p) AS node, p.year AS year, p.embedding AS emb, p.field AS field",
+    client=client, features=["year", "emb"], label="field", id_column="node",
+)
+for x, y in ds.dataloader(batch_size=64, shuffle=True):
+    ...                           # x: float32 [64, 1 + dim(emb)], y: int64 [64]
+ds.classes                        # the text labels, in index order
+
+from samyama_hf import load_dataset
+
+hf = load_dataset("MATCH (d:Doc) RETURN d.text AS text, d.topic AS label", client=client)
+splits = hf.train_test_split(test_size=0.2, seed=0)
+```
+
+- **Features** are numbers, booleans and lists of numbers (embeddings), joined
+  into one `float32` row in the order you name them. **Labels** are integers or
+  booleans (classes), floats (regression), or text (classes, sorted, kept in
+  `classes`).
+- **Nothing is filled in for you.** A null, a ragged embedding or a text column
+  used as a feature raises `ValueError` naming the column and the fix to make in
+  the query (`coalesce`, a `WHERE`).
+- **PyTorch is needed only for `dataloader()` and `tensors()`.** The dataset is
+  NumPy arrays, and a `DataLoader` turns them into tensors.
+- **The HuggingFace dataset shares the result's memory.** It is built on the same
+  Arrow buffers, with no copy, and the whole `datasets` API applies from there
+  (`map`, `filter`, `with_format("torch")`, `push_to_hub`).
+- Without `client=`, both read the server's export over HTTP, through
+  `samyama_arrow`.
+- Install what you use: `pip install "samyama[torch]"` or `pip install "samyama[hf]"`.
 
 ## Snapshots
 
@@ -226,6 +279,84 @@ query without leaving the process, for tests.
 
 A remote client asks the server (`POST /api/nlq`), which chooses its own
 provider, so passing any of these arguments to it raises `ValueError`.
+
+## LangChain and LlamaIndex
+
+`samyama_integrations` plugs the graph into both frameworks. Each module
+imports its framework only when imported, so install the extra you use:
+
+```bash
+pip install 'samyama[langchain]'     # langchain-core
+pip install 'samyama[llamaindex]'    # llama-index-core
+```
+
+**LangChain.** `SamyamaGraph` has the methods of LangChain's `GraphStore`
+(`query`, `get_schema`, `get_structured_schema`, `refresh_schema`,
+`add_graph_documents`), so it takes the place of `Neo4jGraph` in a Cypher QA
+chain or as the target of `LLMGraphTransformer`. `SamyamaCypherTool` gives
+an agent read-only Cypher, with the schema in its description; a query that
+writes is refused by the engine and the model sees the error.
+
+```python
+from samyama_integrations.langchain import SamyamaGraph, SamyamaCypherTool
+
+graph = SamyamaGraph()                                # embedded; or url="http://localhost:8080"
+graph.add_graph_documents(graph_docs, include_source=True)
+graph.query("MATCH (d:Drug {id: $id})-[:TREATS]->(x) RETURN x.id", {"id": "Aspirin"})
+tool = SamyamaCypherTool(graph=graph)
+```
+
+Extracted nodes are stored as `(:__Entity__:<type> {id, ...})`, merged on
+`id`; source documents as `(:Document {id, text, ...metadata})` with
+`-[:MENTIONS]->` to what was extracted from them.
+
+**LlamaIndex.** `SamyamaPropertyGraphStore` is a `PropertyGraphStore`:
+
+```python
+from llama_index.core import PropertyGraphIndex
+from samyama_integrations.llamaindex import SamyamaPropertyGraphStore
+
+store = SamyamaPropertyGraphStore()                   # embedded; or url=...
+index = PropertyGraphIndex.from_documents(docs, property_graph_store=store)
+```
+
+Nodes are `(:__Node__:<label> {id, ...})`; Cypher works through
+`structured_query`, and `get_schema_str` feeds text-to-Cypher retrievers.
+It does not answer vector queries: give the index a vector store beside it.
+
+**Graphiti (Zep's agent memory).** `SamyamaDriver` (`samyama_graphiti`) is a
+`GraphDriver` for `graphiti-core` 1.x: `pip install 'samyama[graphiti]'`.
+
+```python
+from graphiti_core import Graphiti
+from samyama_graphiti import SamyamaDriver
+
+driver = SamyamaDriver.embedded(path="agent_mem.sgsnap", vector_dimensions=1536)
+# or a server: SamyamaDriver(url="http://localhost:8080")
+await driver.build_indices_and_constraints()
+graphiti = Graphiti(graph_driver=driver)
+```
+
+It rewrites the Neo4j-only parts of the Cypher Graphiti sends. What to know:
+
+- **Facts have no full-text index.** Text search over facts reads every fact of
+  the searched groups and scores it in Python. Node, episode and community
+  text search use the engine's index.
+- **Transactions** are atomic in embedded mode only. Against a server each
+  statement commits on its own.
+- **Groups** share one graph and are kept apart by `group_id`; `clone()`
+  returns the same driver, as Graphiti's Neo4j driver does. A server refuses a
+  `database` it does not serve.
+- **Credentials** are not sent; `user` / `password` raise.
+- Embeddings travel inside the query text, so bulk writes are large statements.
+
+Without `graphiti-core` the driver still offers its own `add_episode`,
+`facts_as_of` and `hybrid_search`.
+
+The client sends query text without a parameter map, so both adapters write
+`$name` parameters into the query as escaped literals, and every label and
+property name as a backticked name. In embedded mode there is one graph,
+`default`; a server serves several, chosen with `graph=`.
 
 ## More
 
