@@ -4,6 +4,7 @@ pub mod budget;
 pub mod common;
 pub mod constraints;
 pub mod moo;
+pub mod reroute;
 pub mod stats;
 
 /// Re-export common types

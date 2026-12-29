@@ -372,6 +372,15 @@ impl Spent {
         self.completion_tokens = sum(self.completion_tokens, usage.and_then(|u| u.completion_tokens));
     }
 
+    /// Add another total to this one; an unknown count stays unknown.
+    pub(crate) fn merge(&mut self, other: Spent) {
+        let sum = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a + b);
+        self.calls += other.calls;
+        self.latency += other.latency;
+        self.prompt_tokens = sum(self.prompt_tokens, other.prompt_tokens);
+        self.completion_tokens = sum(self.completion_tokens, other.completion_tokens);
+    }
+
     /// The totals as the token counts a provider reports.
     pub fn usage(&self) -> crate::nlq::client::TokenUsage {
         crate::nlq::client::TokenUsage {
@@ -405,6 +414,11 @@ impl EnrichmentWorker {
     /// What this worker's calls have cost so far.
     pub fn spent(&self) -> Spent {
         *self.spent.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Self::spent`], starting again from zero.
+    pub(crate) fn take_spent(&self) -> Spent {
+        std::mem::take(&mut *self.spent.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Records one provider attempt: its usage when the provider answered
@@ -960,9 +974,19 @@ pub(crate) fn seed_promoted_enrichment(store: &mut GraphStore) -> (NodeId, NodeI
 
 /// Build an [`EnrichmentWorker`] from environment config (same knobs as `/api/nlq`).
 pub fn worker_from_env() -> Result<EnrichmentWorker, String> {
-    // Same refusal as `/api/nlq`, and it matters more here: enrichment sends the
-    // gap node's actual property **values**, not just schema metadata.
-    let mut config = crate::nlq::config_from_env()?;
+    worker_from_config(crate::nlq::config_from_env()?)
+}
+
+/// Build an [`EnrichmentWorker`] for `graph`'s tenant (`nlq_config` first, falling
+/// back to environment variables when the tenant has no `nlq_config`) (#2689).
+pub fn worker_for_tenant(
+    tenants: &crate::persistence::tenant::TenantManager,
+    graph: &str,
+) -> Result<EnrichmentWorker, String> {
+    worker_from_config(crate::nlq::config_for_tenant(tenants, graph)?)
+}
+
+fn worker_from_config(mut config: crate::persistence::tenant::NLQConfig) -> Result<EnrichmentWorker, String> {
     let model = config.model.clone();
     // Neutral domain prompt — the NLQ client otherwise defaults to "You are a Cypher
     // expert", which biases enrichment answers toward Cypher instead of facts.
