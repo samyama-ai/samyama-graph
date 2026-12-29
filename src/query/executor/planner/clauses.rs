@@ -240,6 +240,21 @@ impl QueryPlanner {
             });
         }
 
+        if let Some(ddl) = &query.exclusive_temporal_ddl {
+            return Ok(ExecutionPlan {
+                root: Box::new(
+                    crate::query::executor::bitemporal_ops::ExclusiveTemporalDdlOperator::new(
+                        ddl.clone(),
+                    ),
+                ),
+                output_columns: vec![],
+                is_write: true,
+                candidates_evaluated: 0,
+                chosen_plan_cost: 0.0,
+                candidate_costs: Vec::new(),
+            });
+        }
+
         if let Some(clause) = &query.drop_fulltext_index_clause {
             return Ok(ExecutionPlan {
                 root: Box::new(DropFullTextIndexOperator::new(clause.index_name.clone())),
@@ -656,6 +671,32 @@ impl QueryPlanner {
             known_vars.insert(u.variable.clone());
         }
 
+        // `LOAD CSV` and `LOAD PARQUET` in `plan_inner` are always leading row
+        // sources (#2640): seeding the pipeline here — before `pre_with_clauses`
+        // runs — puts `load.variable` in `known_vars` so a directly following
+        // `MATCH (a:P {id: toInteger(row.src)}), (b:P {id: toInteger(row.dst)})`
+        // plans `CorrelatedIndexLookup` per row (and `OPTIONAL MATCH` attaches
+        // its join predicate on `LeftOuterJoin`) instead of scanning every node
+        // pair below `LoadCsv` / `LoadParquet`.
+        if let Some(load) = &query.load_csv_clause {
+            use crate::query::executor::operator::{LoadCsvOperator, SingleRowOperator};
+            let base: OperatorBox = match operator.take() {
+                Some(op) => op,
+                None => Box::new(SingleRowOperator::new()),
+            };
+            operator = Some(Box::new(LoadCsvOperator::new(base, load.clone())));
+            known_vars.insert(load.variable.clone());
+        }
+        if let Some(load) = &query.load_parquet_clause {
+            use crate::query::executor::operator::{LoadParquetOperator, SingleRowOperator};
+            let base: OperatorBox = match operator.take() {
+                Some(op) => op,
+                None => Box::new(SingleRowOperator::new()),
+            };
+            operator = Some(Box::new(LoadParquetOperator::new(base, load.clone())));
+            known_vars.insert(load.variable.clone());
+        }
+
         // Predicates deferred past match planning because they name a leading
         // UNWIND's variable. Kept rather than dropped: the claim above -- that
         // the top-level WHERE re-applies them -- holds only when there is no
@@ -791,7 +832,15 @@ impl QueryPlanner {
                     continue;
                 }
             }
-            if Self::can_pushdown_match(match_clause, &known_vars)
+            let bitemporal_op = crate::query::executor::bitemporal_ops::try_plan_bitemporal_match(
+                match_idx,
+                match_clause,
+                &query.bitemporal_matches,
+                per_match_where[match_idx].as_ref(),
+                store,
+            );
+            if bitemporal_op.is_none()
+                && Self::can_pushdown_match(match_clause, &known_vars)
                 && !Self::prefers_anchored_join(match_clause, &known_vars)
                 && operator.is_some()
             {
@@ -855,7 +904,12 @@ impl QueryPlanner {
                 }
             }
 
-            let match_op = self.dispatch_plan_match(match_clause, per_match_where[match_idx].as_ref(), store)?;
+            let match_op = match bitemporal_op {
+                Some(op) => op,
+                None => {
+                    self.dispatch_plan_match(match_clause, per_match_where[match_idx].as_ref(), store)?
+                }
+            };
 
             let clause_vars = pre_match_var_sets[match_idx].clone();
 
@@ -991,29 +1045,6 @@ impl QueryPlanner {
         let unwind_before_barrier = query.unwind_leading
             || query.with_clause.is_some()
             || !query.extra_with_stages.is_empty();
-
-        // `LOAD CSV` is a source: it opens the file and produces the rows the rest of
-        // the query is written against, so it goes at the bottom of the pipeline, the
-        // same place a leading UNWIND goes.
-        if let Some(load) = &query.load_csv_clause {
-            use crate::query::executor::operator::{CreateFullTextIndexOperator, DropFullTextIndexOperator, FullTextSearchOperator, LoadCsvOperator, SingleRowOperator};
-            let base: OperatorBox = match operator.take() {
-                Some(op) => op,
-                None => Box::new(SingleRowOperator::new()),
-            };
-            operator = Some(Box::new(LoadCsvOperator::new(base, load.clone())));
-            known_vars.insert(load.variable.clone());
-        }
-        // `LOAD PARQUET` is a source in exactly the same way.
-        if let Some(load) = &query.load_parquet_clause {
-            use crate::query::executor::operator::{LoadParquetOperator, SingleRowOperator};
-            let base: OperatorBox = match operator.take() {
-                Some(op) => op,
-                None => Box::new(SingleRowOperator::new()),
-            };
-            operator = Some(Box::new(LoadParquetOperator::new(base, load.clone())));
-            known_vars.insert(load.variable.clone());
-        }
 
         if unwind_before_barrier && !unwind_at_base {
             // A batch lookup against an index is planned as an index probe per
@@ -1814,6 +1845,9 @@ impl QueryPlanner {
 
         // Determine output columns
         let mut output_columns = Vec::new();
+
+        // The clauses below write; none of it may be seen by the reads above.
+        operator = Self::isolate_reads_from_writes(operator, query);
 
         // Check if this is a MATCH...CREATE query (create edges between matched nodes)
         let is_write = if let Some(create_clause) = &query.create_clause {
