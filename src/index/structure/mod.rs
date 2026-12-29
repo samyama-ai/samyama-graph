@@ -218,7 +218,9 @@ impl StructureRegistry {
         let epoch = store.data_changes();
         if let Some((cached_epoch, idx)) = self.cached_indexes.read().unwrap().get(&convention.name)
         {
-            if *cached_epoch == epoch {
+            // The convention is compared too: a reader that looked it up before a
+            // redefinition may have cached an index built from the old one.
+            if *cached_epoch == epoch && idx.convention == *convention {
                 return std::sync::Arc::clone(idx);
             }
         }
@@ -884,6 +886,40 @@ pub struct SpatiotemporalEncounter {
     pub group_b: Option<String>,
 }
 
+/// A candidate encounter while the closest `max_encounters` are being selected,
+/// ordered by distance, then time apart, then node ids.
+#[derive(Debug, Clone, Copy)]
+struct EncounterRank {
+    distance_m: f64,
+    delta_time_ms: f64,
+    node_a: u64,
+    node_b: u64,
+    delta_z: f64,
+    rank_a: usize,
+    rank_b: usize,
+}
+
+impl Ord for EncounterRank {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance_m
+            .total_cmp(&other.distance_m)
+            .then_with(|| self.delta_time_ms.total_cmp(&other.delta_time_ms))
+            .then_with(|| self.node_a.cmp(&other.node_a))
+            .then_with(|| self.node_b.cmp(&other.node_b))
+    }
+}
+impl PartialOrd for EncounterRank {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for EncounterRank {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for EncounterRank {}
+
 /// One indexed point in [`SgiIndex`], ordered by 63-bit 3D or 64-bit 4D Morton code.
 #[derive(Debug, Clone)]
 pub struct SgiPoint {
@@ -1316,16 +1352,20 @@ impl SgiIndex {
         }
 
         let Some(layout) = &self.layout4d else {
-            // Fallback on 3D manifolds: project first 3 axes onto `rollup_bbox`.
-            let val = self.rollup_bbox(
-                &BoundingBox3d {
-                    min: [query_box.min[0], query_box.min[1], query_box.min[2]],
-                    max: [query_box.max[0], query_box.max[1], query_box.max[2]],
-                },
-                op,
-            );
+            // A manifold with no 4D layout has no 4D Morton order to prune with, so
+            // every point is tested on `coords4d` -- `(lat, lon, alt, 0)` for a
+            // geographic index, the axis order the query box uses. `coords` is
+            // `(lon, lat, alt)` there and would swap the two.
+            let mut acc = op.identity();
+            for pt in self.points.iter().filter(|p| query_box.contains(&p.coords4d)) {
+                if op == RollupOp::Count {
+                    acc = op.combine(acc, RollupValue::Int(1));
+                } else if let Some(v) = pt.measure {
+                    acc = op.combine(acc, v);
+                }
+            }
             return Rollup4dStats {
-                value: val,
+                value: acc,
                 monoid_intervals: 0,
                 boundary_points_checked: self.points.len(),
             };
@@ -1340,7 +1380,9 @@ impl SgiIndex {
             let cmin = query_box.min[d].clamp(self.bbox4d.min[d], self.bbox4d.max[d]);
             let cmax = query_box.max[d].clamp(self.bbox4d.min[d], self.bbox4d.max[d]);
             q_min[d] = Self::quantize_coord_4d(&self.bbox4d, layout, d, cmin).saturating_sub(1);
-            q_max[d] = (Self::quantize_coord_4d(&self.bbox4d, layout, d, cmax) + 1).min(max_q);
+            q_max[d] = Self::quantize_coord_4d(&self.bbox4d, layout, d, cmax)
+                .saturating_add(1)
+                .min(max_q);
         }
 
         let m_min = layout.encode(q_min);
@@ -1403,11 +1445,15 @@ impl SgiIndex {
     fn fold_rank_range(&self, lo: usize, hi_incl: usize, op: RollupOp) -> RollupValue {
         match op {
             RollupOp::Count => RollupValue::Int((hi_incl - lo + 1) as i128),
-            RollupOp::Sum => self
-                .fenwick_sum
-                .as_ref()
-                .map(|f| f.range(lo, hi_incl))
-                .unwrap_or(RollupValue::Null),
+            // The Fenwick tree stores 0 for a point with no measure. MIN over the
+            // range is null exactly when no point in it has one, and then SUM is
+            // null too, as it is on the point-by-point path.
+            RollupOp::Sum => match (&self.fenwick_sum, &self.seg_min) {
+                (Some(f), Some(m)) if m.range(lo, hi_incl) != RollupValue::Null => {
+                    f.range(lo, hi_incl)
+                }
+                _ => RollupValue::Null,
+            },
             RollupOp::Min => self
                 .seg_min
                 .as_ref()
@@ -1599,8 +1645,36 @@ impl SgiIndex {
         exclude_same_group: bool,
         max_encounters: usize,
     ) -> Vec<SpatiotemporalEncounter> {
+        self.spatiotemporal_encounters_until(
+            store,
+            radius_m,
+            z_tolerance,
+            window_ms,
+            exclude_same_group,
+            max_encounters,
+            &|| false,
+        )
+        .unwrap_or_default()
+    }
+
+    /// [`Self::spatiotemporal_encounters`], asking `should_stop` every few thousand
+    /// candidate pairs and returning `None` once it says yes.
+    ///
+    /// Holds at most `max_encounters` pairs at a time -- the closest found so far --
+    /// however many match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spatiotemporal_encounters_until(
+        &self,
+        store: &GraphStore,
+        radius_m: f64,
+        z_tolerance: Option<f64>,
+        window_ms: f64,
+        exclude_same_group: bool,
+        max_encounters: usize,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Option<Vec<SpatiotemporalEncounter>> {
         if radius_m <= 0.0 || window_ms < 0.0 || self.points.len() < 2 || max_encounters == 0 {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let is_geo = matches!(
             self.convention.manifold,
@@ -1658,7 +1732,10 @@ impl SgiIndex {
             grid.entry(cell).or_default().push(idx);
         }
 
-        let mut encounters = Vec::new();
+        // Max-heap: the farthest pair kept is on top, and is the one replaced.
+        let mut nearest: std::collections::BinaryHeap<EncounterRank> =
+            std::collections::BinaryHeap::new();
+        let mut examined = 0usize;
         for (idx_a, pa) in self.points.iter().enumerate() {
             let pos_a = metric_pos[idx_a];
             let it_a = if window_ms == 0.0 {
@@ -1678,14 +1755,18 @@ impl SgiIndex {
                     for dz in -1..=1 {
                         for dt in dt_range.clone() {
                             let Some(bucket) = grid.get(&(
-                                base.0 + dx,
-                                base.1 + dy,
-                                base.2 + dz,
-                                base.3 + dt,
+                                base.0.saturating_add(dx),
+                                base.1.saturating_add(dy),
+                                base.2.saturating_add(dz),
+                                base.3.saturating_add(dt),
                             )) else {
                                 continue;
                             };
                             for &idx_b in bucket {
+                                examined += 1;
+                                if examined.is_multiple_of(4096) && should_stop() {
+                                    return None;
+                                }
                                 if idx_b <= idx_a {
                                     continue;
                                 }
@@ -1718,31 +1799,27 @@ impl SgiIndex {
                                     (d0 * d0 + d1 * d1).sqrt()
                                 };
                                 if horiz_m <= radius_m {
-                                    let (u, v, ga, gb) =
-                                        if pa.node_id.as_u64() <= pb.node_id.as_u64() {
-                                            (
-                                                pa.node_id.as_u64(),
-                                                pb.node_id.as_u64(),
-                                                groups[idx_a].clone(),
-                                                groups[idx_b].clone(),
-                                            )
-                                        } else {
-                                            (
-                                                pb.node_id.as_u64(),
-                                                pa.node_id.as_u64(),
-                                                groups[idx_b].clone(),
-                                                groups[idx_a].clone(),
-                                            )
-                                        };
-                                    encounters.push(SpatiotemporalEncounter {
-                                        node_a: u,
-                                        node_b: v,
-                                        horizontal_distance_m: horiz_m,
-                                        delta_z,
+                                    let (ia, ib) = if pa.node_id.as_u64() <= pb.node_id.as_u64() {
+                                        (idx_a, idx_b)
+                                    } else {
+                                        (idx_b, idx_a)
+                                    };
+                                    let found = EncounterRank {
+                                        distance_m: horiz_m,
                                         delta_time_ms: delta_t,
-                                        group_a: ga,
-                                        group_b: gb,
-                                    });
+                                        node_a: self.points[ia].node_id.as_u64(),
+                                        node_b: self.points[ib].node_id.as_u64(),
+                                        delta_z,
+                                        rank_a: ia,
+                                        rank_b: ib,
+                                    };
+                                    if nearest.len() < max_encounters {
+                                        nearest.push(found);
+                                    } else if let Some(mut farthest) = nearest.peek_mut() {
+                                        if found < *farthest {
+                                            *farthest = found;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1751,20 +1828,21 @@ impl SgiIndex {
             }
         }
 
-        encounters.sort_by(|a, b| {
-            a.horizontal_distance_m
-                .partial_cmp(&b.horizontal_distance_m)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| {
-                    a.delta_time_ms
-                        .partial_cmp(&b.delta_time_ms)
-                        .unwrap_or(Ordering::Equal)
+        Some(
+            nearest
+                .into_sorted_vec()
+                .into_iter()
+                .map(|e| SpatiotemporalEncounter {
+                    node_a: e.node_a,
+                    node_b: e.node_b,
+                    horizontal_distance_m: e.distance_m,
+                    delta_z: e.delta_z,
+                    delta_time_ms: e.delta_time_ms,
+                    group_a: groups[e.rank_a].clone(),
+                    group_b: groups[e.rank_b].clone(),
                 })
-                .then_with(|| a.node_a.cmp(&b.node_a))
-                .then_with(|| a.node_b.cmp(&b.node_b))
-        });
-        encounters.truncate(max_encounters);
-        encounters
+                .collect(),
+        )
     }
 
     /// Extract implicit 3D proximity / contact edges within `radius` using a 3D spatial voxel
@@ -2303,6 +2381,48 @@ pub fn build_structural_visual_cues(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encounter_search_ends_when_told_to_stop() {
+        let mut store = GraphStore::new();
+        for i in 0..200 {
+            let id = store.create_node("Fix");
+            for (key, value) in [("lat", 1e-6 * f64::from(i)), ("lon", 0.0), ("z", 0.0), ("t", 0.0)] {
+                store
+                    .set_node_property("default", id, key, PropertyValue::Float(value))
+                    .unwrap();
+            }
+        }
+        let index = SgiIndex::build(
+            &store,
+            StructuralConvention {
+                name: "fixes".to_string(),
+                label: Some("Fix".to_string()),
+                manifold: ManifoldSpec::Spatiotemporal4d {
+                    lat_prop: "lat".to_string(),
+                    lon_prop: "lon".to_string(),
+                    z_prop: "z".to_string(),
+                    time_prop: "t".to_string(),
+                    bit_budget: default_4d_bit_budget(),
+                    group_by_prop: None,
+                    crs: default_crs_wgs84(),
+                    contact_radius_m: None,
+                    time_window_ms: None,
+                },
+                visual_preset: None,
+                measure_prop: None,
+            },
+        );
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let found =
+            index.spatiotemporal_encounters_until(&store, 1e6, None, 1.0, false, 10, &stop);
+        assert_eq!(found, None);
+        assert_eq!(asked.get(), 1, "it stops at the first request");
+    }
 
     #[test]
     fn morton_3d_roundtrip_preserves_21_bit_coordinates() {
