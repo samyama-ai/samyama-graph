@@ -65,7 +65,7 @@ pub use tenant::{
     ConnectionSlot, ResourceQuotas, ResourceUsage, Tenant, TenantError, TenantManager, TenantResult,
     AutoEmbedConfig, NLQConfig, AgentConfig, ToolConfig, LLMProvider,
 };
-pub use tenant::MemoryLifetime;
+pub use tenant::{AiBudget, AiSpend, MemoryLifetime};
 pub use cdc::{ChangePage, ChangeReadError};
 pub use wal::{Wal, WalEntry, WalError, WalResult};
 pub use writer::{PersistedWriteError, PersistedWriter};
@@ -260,7 +260,7 @@ impl PersistenceManager {
     /// cost that measures half the path is a cost that understates.
     #[doc(hidden)]
     pub fn set_wal_sync_for_test(&self, sync: bool) {
-        self.wal.lock().unwrap().set_sync_mode(sync);
+        wal::lock(&self.wal).set_sync_mode(sync);
     }
 
     /// Make the next [`Self::apply_mutations`] fail, once.
@@ -368,7 +368,7 @@ impl PersistenceManager {
             labels: node.labels.iter().map(|l| l.as_str().to_string()).collect(),
             properties,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.put_node(tenant, node)?;
@@ -396,7 +396,7 @@ impl PersistenceManager {
             edge_type: edge.edge_type.as_str().to_string(),
             properties,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.put_edge(tenant, edge)?;
@@ -414,7 +414,7 @@ impl PersistenceManager {
             tenant: tenant.to_string(),
             node_id,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.delete_node(tenant, node_id)?;
@@ -432,7 +432,7 @@ impl PersistenceManager {
             tenant: tenant.to_string(),
             edge_id,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
 
         // Write to storage
         self.storage.delete_edge(tenant, edge_id)?;
@@ -1052,7 +1052,7 @@ impl PersistenceManager {
             properties: properties_bytes,
             version,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
         Ok(())
     }
 
@@ -1071,7 +1071,7 @@ impl PersistenceManager {
             properties: properties_bytes,
             version,
         };
-        self.wal.lock().unwrap().append(entry)?;
+        wal::lock(&self.wal).append(entry)?;
         Ok(())
     }
 
@@ -1282,14 +1282,14 @@ impl PersistenceManager {
         info!("Creating checkpoint");
 
         // Flush WAL before flushing storage so both logs are caught up.
-        self.wal.lock().unwrap().flush()?;
+        wal::lock(&self.wal).flush()?;
 
         // Flush storage
         self.storage.flush()?;
 
         // Record checkpoint and delete pre-checkpoint WAL segments under one lock.
         {
-            let mut wal = self.wal.lock().unwrap();
+            let mut wal = wal::lock(&self.wal);
             let sequence = wal.current_sequence();
             wal.checkpoint(sequence)?;
         }
@@ -1302,14 +1302,14 @@ impl PersistenceManager {
     /// Override WAL segment rotation and retention limits (primarily for tests
     /// and embedded callers tuning `wal/` disk ceiling, #2506).
     pub fn set_wal_retention_limits(&self, max_segment_bytes: u64, max_retained_bytes: Option<u64>) {
-        let mut wal = self.wal.lock().unwrap();
+        let mut wal = wal::lock(&self.wal);
         wal.set_max_segment_bytes(max_segment_bytes);
         wal.set_max_retained_bytes(max_retained_bytes);
     }
 
     /// Flush all pending writes
     pub fn flush(&self) -> Result<(), PersistenceError> {
-        self.wal.lock().unwrap().flush()?;
+        wal::lock(&self.wal).flush()?;
         self.storage.flush()?;
         Ok(())
     }

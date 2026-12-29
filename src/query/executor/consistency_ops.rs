@@ -74,7 +74,7 @@ pub const NAME: &str = "eval.checkConsistency";
 pub const COLUMNS: [&str; 4] = ["class", "violation", "nodes", "relationships"];
 
 /// The keys the rule map accepts.
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 10] = [
     "label",
     "exclusive",
     "exclusiveLabels",
@@ -83,6 +83,8 @@ pub const KEYS: [&str; 8] = [
     "cardinality",
     "unique",
     "required",
+    "causalPrecedence",
+    "exclusiveTemporal",
 ];
 
 /// Which way a cardinality rule counts relationships.
@@ -114,6 +116,8 @@ pub struct Rules {
     pub cardinality: Vec<Cardinality>,
     pub unique: Vec<String>,
     pub required: Vec<String>,
+    pub causal_precedence: Vec<String>,
+    pub exclusive_temporal: Vec<String>,
 }
 
 /// One broken rule.
@@ -298,6 +302,12 @@ impl Rules {
                 "cardinality" => rules.cardinality = cardinalities(value)?,
                 "unique" => rules.unique = names("unique", value)?,
                 "required" => rules.required = names("required", value)?,
+                "causalPrecedence" => {
+                    rules.causal_precedence = names("causalPrecedence", value)?
+                }
+                "exclusiveTemporal" => {
+                    rules.exclusive_temporal = names("exclusiveTemporal", value)?
+                }
                 _ => unreachable!("checked against KEYS above"),
             }
         }
@@ -486,6 +496,88 @@ pub fn check(store: &GraphStore, rules: &Rules) -> Vec<Violation> {
                     nodes: vec![n.id],
                     relationships: vec![],
                 });
+            }
+        }
+    }
+
+    // Bi-temporal & causal precedence rules (EVAL-08, #2653):
+    // 1. `causalPrecedence`: directed cycles (`cycle_in_causal_precedence`) and temporal
+    //    precedence inversions (`source.valid_from > target.valid_from` -> `temporal_impossibility`).
+    for rel_type in &rules.causal_precedence {
+        for mut v in cycles(store, &nodes, rel_type) {
+            v.class = "cycle_in_causal_precedence";
+            out.push(v);
+        }
+        let rel = EdgeType::new(rel_type.as_str());
+        let in_scope: BTreeSet<NodeId> = nodes.iter().map(|n| n.id).collect();
+        for n in &nodes {
+            let Some(src_vf) = present(store, n, "valid_from") else {
+                continue;
+            };
+            let mut edges = store.get_outgoing_edges(n.id);
+            edges.sort_by_key(|e| e.id);
+            for e in edges {
+                if e.edge_type != rel || !in_scope.contains(&e.target) {
+                    continue;
+                }
+                let Some(dst_node) = store.get_node(e.target) else {
+                    continue;
+                };
+                let Some(dst_vf) = present(store, dst_node, "valid_from") else {
+                    continue;
+                };
+                if cypher_ordering(&dst_vf, &src_vf) == Some(std::cmp::Ordering::Less) {
+                    out.push(Violation {
+                        class: "temporal_impossibility",
+                        violation: format!(
+                            "causal relationship `:{rel_type}` ({} -> {}) has target `valid_from` ({}) before source `valid_from` ({})",
+                            n.id.as_u64(),
+                            e.target.as_u64(),
+                            describe(&dst_vf),
+                            describe(&src_vf)
+                        ),
+                        nodes: vec![n.id, e.target],
+                        relationships: vec![e.id],
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. `exclusiveTemporal`: mutually exclusive valid-time intervals `[valid_from, valid_to)`
+    //    among outgoing relationships of `rel_type` from the same node.
+    for rel_type in &rules.exclusive_temporal {
+        let rel = EdgeType::new(rel_type.as_str());
+        for n in &nodes {
+            let mut intervals: Vec<(i128, i128, EdgeId, NodeId)> = Vec::new();
+            for e in store.get_outgoing_edges(n.id) {
+                if e.edge_type != rel {
+                    continue;
+                }
+                let (vf, vt, _sf, st, _) =
+                    crate::graph::bitemporal::extract_bounds_from_fn(|k| store.edge_property(e.id, k));
+                if st == crate::graph::bitemporal::POS_INF_NS && vf < vt {
+                    intervals.push((vf, vt, e.id, e.target));
+                }
+            }
+            intervals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+            for i in 0..intervals.len() {
+                for j in (i + 1)..intervals.len() {
+                    if intervals[j].0 >= intervals[i].1 {
+                        break;
+                    }
+                    out.push(Violation {
+                        class: "mutually_exclusive_intervals",
+                        violation: format!(
+                            "node {} has overlapping `:{rel_type}` valid-time intervals on relationships {} and {}",
+                            n.id.as_u64(),
+                            intervals[i].2.as_u64(),
+                            intervals[j].2.as_u64()
+                        ),
+                        nodes: vec![n.id, intervals[i].3, intervals[j].3],
+                        relationships: vec![intervals[i].2, intervals[j].2],
+                    });
+                }
             }
         }
     }
