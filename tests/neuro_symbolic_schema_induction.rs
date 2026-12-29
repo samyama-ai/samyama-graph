@@ -8,11 +8,14 @@ use samyama::agent::schema_induction::{
     evaluate_against_gold_schema, extract_candidates_from_documents, induce_schema,
     CorpusDocument, InductionMode, SchemaInductionConfig, UpperOntology,
 };
-use samyama::graph::GraphStore;
+use samyama::graph::{GraphStore, PropertyValue};
 use samyama::provenance::{of as provenance_of, redistributable, Redistributable};
 
-/// Build a multi-domain SKOS/OWL Turtle ontology + synthetic held-out multi-document corpus
-/// simulating realistic noisy LLM open-IE extractions across 3 domains:
+/// Build a multi-domain SKOS/OWL Turtle ontology and a hand-written corpus across 3 domains.
+///
+/// The corpus is written here, in the shape stage 1 reads (`Mention [Label] --REL--> ...`),
+/// and some of its surface forms are the ontology's own synonyms. It exercises alignment and
+/// pruning; it is not held-out text and says nothing about extraction from prose.
 /// 1. Biomedical Literature (`Drug`, `Gene`, `Disease`, plus novel corpus relation `SENSITIZES_TO`)
 /// 2. Industrial Maintenance Logs (`AssetOpsBench`: `Equipment`, `Sensor`, `FailureMode`, `WorkOrder`)
 /// 3. Cybersecurity Advisories (`Vulnerability`, `SoftwareProduct`, `ThreatActor`, `Mitigation`)
@@ -355,7 +358,13 @@ fn build_domain_benchmark(
 }
 
 #[test]
-fn neuro_symbolic_mdl_improves_f1_by_over_15pp_and_bounds_schema_sublinearly() {
+fn ontology_alignment_and_mdl_beat_unconstrained_extraction_on_the_handwritten_corpora() {
+    // What this shows: on the three corpora written out in this file, aligning to the seed
+    // ontology and pruning by MDL recovers more of the gold schema than taking surface
+    // phrases as types, and keeps the type count flat as the corpus grows tenfold.
+    // What it does not show: how any extractor behaves on text it has not seen. There is no
+    // model in this pipeline -- stage 1 reads tuples that are already typed -- so these F1
+    // numbers measure the alignment and pruning stages, not extraction.
     for domain in ["biomedical", "industrial", "cybersecurity"] {
         let (ont, docs_100, gold_labels, gold_triples) = build_domain_benchmark(domain, 100);
         let tuples_100 = extract_candidates_from_documents(&docs_100);
@@ -428,7 +437,8 @@ fn neuro_symbolic_mdl_improves_f1_by_over_15pp_and_bounds_schema_sublinearly() {
             mdl_report.mdl_bits_before
         );
 
-        // Verify sub-linear / bounded schema growth across D = 10 -> 100 documents:
+        // Bounded *type* growth across D = 10 -> 100 documents. Property keys are not
+        // counted here and do grow with the corpus; the bound is on labels and edge types.
         let (_, docs_10, _, _) = build_domain_benchmark(domain, 10);
         let tuples_10 = extract_candidates_from_documents(&docs_10);
         let neural_10 = induce_schema(
@@ -447,8 +457,8 @@ fn neuro_symbolic_mdl_improves_f1_by_over_15pp_and_bounds_schema_sublinearly() {
         let neural_types_10 =
             neural_10.schema_doc.labels.len() + neural_10.schema_doc.edge_types.len();
         let mdl_types_10 = mdl_10.schema_doc.labels.len() + mdl_10.schema_doc.edge_types.len();
-        // Over a 10x corpus increase (10 -> 100 docs), unconstrained neural proliferates massively,
-        // whereas Ont+MDL grows sub-linearly (in fact staying flat on the canonical + novel types!).
+        // Over a 10x corpus increase (10 -> 100 docs) the unconstrained baseline proliferates
+        // types, while Ont+MDL stays flat on canonical + novel types.
         assert!(
             m_neural.distinct_type_count > neural_types_10 * 3,
             "{domain}: unconstrained baseline should proliferate as corpus grows"
@@ -535,5 +545,251 @@ fn deterministic_schema_doc_provenance_ingestion_and_typed_mcp_tool_generation()
     assert_eq!(
         store_ont.lowest_common_ancestor("Drug", "ChemicalEntity"),
         Some("ChemicalEntity".to_string())
+    );
+}
+
+
+/// A phrase that asserts the opposite of an ontology relation must not be aligned onto it.
+#[test]
+fn alignment_refuses_to_flip_polarity_and_keeps_the_raw_phrase() {
+    let ttl = r#"
+        @prefix ex: <http://example.org/onto#> .
+        ex:Drug a owl:Class .
+        ex:Disease a owl:Class .
+        ex:TREATS a owl:ObjectProperty ; rdfs:domain ex:Drug ; rdfs:range ex:Disease .
+        ex:ASSOCIATED_WITH a owl:ObjectProperty ; rdfs:domain ex:Drug ; rdfs:range ex:Disease .
+    "#;
+    let ont = UpperOntology::from_turtle(ttl);
+    assert!(ont.relations.contains_key("TREATS"));
+
+    let docs = vec![CorpusDocument {
+        doc_id: "d1".to_string(),
+        source_uri: "urn:test:d1".to_string(),
+        source_version: "v1".to_string(),
+        license: Some("CC-BY-4.0".to_string()),
+        text: [
+            "Thalidomide [Drug] --CONTRAINDICATED_FOR--> Pregnancy [Disease]",
+            "Aspirin [Drug] --NOT_ASSOCIATED_WITH--> Asthma [Disease]",
+        ]
+        .join("\n"),
+    }];
+    let tuples = extract_candidates_from_documents(&docs);
+    assert_eq!(tuples.len(), 2);
+    let report = induce_schema(&tuples, Some(&ont), &SchemaInductionConfig::default());
+
+    for phrase in ["CONTRAINDICATED_FOR", "NOT_ASSOCIATED_WITH"] {
+        let dec = report
+            .relation_alignments
+            .get(phrase)
+            .unwrap_or_else(|| panic!("no alignment decision for {phrase}"));
+        assert!(
+            dec.stage != "stage2-ontology-aligned",
+            "{phrase} was aligned to {} -- that is the opposite claim",
+            dec.canonical_target
+        );
+        assert_eq!(
+            dec.canonical_target, phrase,
+            "an unaligned phrase must keep its own name"
+        );
+    }
+}
+
+/// Each phrase on its own against one ontology relation: only same-polarity ones may align.
+#[test]
+fn alignment_needs_the_same_polarity_not_just_similar_words() {
+    // (relation, its synonyms, phrase, may it align)
+    let cases = [
+        ("ACTIVATES_EXPRESSION_OF", "", "INHIBITS_EXPRESSION_OF", false),
+        ("ACTIVATES_EXPRESSION_OF", "", "INACTIVATES_EXPRESSION_OF", false),
+        ("INCREASES_RISK_OF", "", "DECREASES_RISK_OF", false),
+        ("UPREGULATES_GENE", "", "DOWNREGULATES_GENE", false),
+        // The ontology relation states no direction, so mapping onto it would lose one.
+        ("AFFECTS_EXPRESSION_OF", "", "INHIBITS_EXPRESSION_OF", false),
+        // ... unless the ontology lists the phrase itself.
+        ("AFFECTS_EXPRESSION_OF", "INHIBITS_EXPRESSION_OF", "INHIBITS_EXPRESSION_OF", true),
+        // The synonym is checked even when the canonical name is of the other polarity.
+        ("INHIBITS_EXPRESSION_OF", "ACTIVATES_EXPRESSION_OF", "ACTIVATES_EXPRESSION_OF", true),
+        ("HAS_SIDE_EFFECT", "", "LACKS_SIDE_EFFECT", false),
+        ("INCREASES_RISK_OF", "", "INCREASED_RISK_OF", true),
+        // `de` and `dis` start ordinary words too.
+        ("DETECTS_DISEASE", "", "DETECTS_DISEASE_IN", true),
+    ];
+    for (relation, synonyms, phrase, may_align) in cases {
+        let alt = if synonyms.is_empty() {
+            String::new()
+        } else {
+            format!(" ; skos:altLabel \"{synonyms}\"")
+        };
+        let ont = UpperOntology::from_turtle(&format!(
+            "ex:Thing a owl:Class .\nex:{relation} a owl:ObjectProperty{alt} .\n"
+        ));
+        assert!(ont.relations.contains_key(relation), "{relation} did not load");
+        let docs = vec![one_doc(&format!("A1 [Thing] --{phrase}--> B1 [Thing]"))];
+        let tuples = extract_candidates_from_documents(&docs);
+        let report = induce_schema(&tuples, Some(&ont), &SchemaInductionConfig::default());
+        let dec = &report.relation_alignments[phrase];
+        assert_eq!(
+            dec.stage == "stage2-ontology-aligned",
+            may_align,
+            "{phrase} against {relation} [{synonyms}]: {dec:?}"
+        );
+        if !may_align {
+            assert_eq!(dec.canonical_target, phrase, "the raw phrase must be kept");
+        }
+    }
+}
+
+/// The MDL stage merges near-duplicates by the same similarity, so it needs the same guard.
+#[test]
+fn mdl_merging_does_not_flip_polarity() {
+    let docs = vec![one_doc(
+        "A1 [Protein] --BINDS_TO_RECEPTOR_SITE--> B1 [Receptor]\n\
+         A2 [Protein] --BINDS_TO_RECEPTOR_SITE--> B2 [Receptor]\n\
+         A3 [Protein] --NOT_BINDS_TO_RECEPTOR_SITE--> B3 [Receptor]\n\
+         A4 [Protein] --BINDS_TO_THE_RECEPTOR_SITE--> B4 [Receptor]",
+    )];
+    let tuples = extract_candidates_from_documents(&docs);
+    let report = induce_schema(&tuples, None, &SchemaInductionConfig::default());
+    let target = |phrase: &str| report.relation_alignments[phrase].canonical_target.as_str();
+    assert_eq!(target("NOT_BINDS_TO_RECEPTOR_SITE"), "NOT_BINDS_TO_RECEPTOR_SITE");
+    // The control: a harmless near-duplicate is still merged, so the guard is what decided.
+    assert_eq!(target("BINDS_TO_THE_RECEPTOR_SITE"), "BINDS_TO_RECEPTOR_SITE");
+}
+
+fn one_doc(text: &str) -> CorpusDocument {
+    CorpusDocument {
+        doc_id: "d1".to_string(),
+        source_uri: "urn:test:d1".to_string(),
+        source_version: "v1".to_string(),
+        license: Some("CC-BY-4.0".to_string()),
+        text: text.to_string(),
+    }
+}
+
+/// An unrecognised licence is not permission to redistribute.
+#[test]
+fn an_unknown_licence_is_not_redistributable() {
+    use samyama::agent::schema_induction::redistributable_for_license;
+    assert_eq!(
+        redistributable_for_license(Some("All rights reserved")),
+        Redistributable::No
+    );
+    assert_eq!(
+        redistributable_for_license(Some("Internal-Use-Only-2026")),
+        Redistributable::Unknown
+    );
+    assert_eq!(redistributable_for_license(None), Redistributable::Unknown);
+    // Both contain the letters MIT.
+    for not_mit in ["Limited use", "Redistribution permitted on request"] {
+        assert_eq!(
+            redistributable_for_license(Some(not_mit)),
+            Redistributable::Unknown,
+            "{not_mit}"
+        );
+    }
+    assert_eq!(redistributable_for_license(Some("MIT License")), Redistributable::Yes);
+    assert_eq!(
+        redistributable_for_license(Some("CC-BY-4.0")),
+        Redistributable::Yes
+    );
+
+    let docs = vec![CorpusDocument {
+        doc_id: "d1".to_string(),
+        source_uri: "urn:test:d1".to_string(),
+        source_version: "v1".to_string(),
+        license: Some("All rights reserved".to_string()),
+        text: "AcmeDrug [Drug] --TREATS--> Flu [Disease]".to_string(),
+    }];
+    let tuples = extract_candidates_from_documents(&docs);
+    assert_eq!(
+        tuples[0].span.redistributable,
+        Redistributable::No,
+        "a licence string is not a grant"
+    );
+    assert!(
+        !tuples[0].span.retrieved_at.starts_with("2026-12-26T00:00:00"),
+        "retrieved_at must be the time of the run, not a constant"
+    );
+
+    let report = induce_schema(&tuples, None, &SchemaInductionConfig::default());
+    let mut store = GraphStore::new();
+    report.ingest_into_store(&tuples, &mut store, "default").unwrap();
+    for node in store.all_nodes() {
+        assert_eq!(redistributable(&store, node.id), Redistributable::No);
+    }
+}
+
+/// Reification turns an attribute-like target into a property; it must not overwrite the
+/// entity's own name, lose a second value, or delete a real entity.
+#[test]
+fn reification_keeps_the_entity_name_every_value_and_every_real_node() {
+    let docs = vec![CorpusDocument {
+        doc_id: "d1".to_string(),
+        source_uri: "urn:test:d1".to_string(),
+        source_version: "v1".to_string(),
+        license: Some("CC-BY-4.0".to_string()),
+        text: [
+            "Chiller-1 [Chiller] --HAS_NAME--> CH-ONE [NameLiteral]",
+            "Chiller-1 [Chiller] --HAS_READING--> 4.1 [MeasurementValue]",
+            "Chiller-1 [Chiller] --HAS_READING--> 4.7 [MeasurementValue]",
+            "Chiller-1 [Chiller] --SERVICED_BY--> Acme Field Services [ServiceVendor]",
+            // Digits in a name, attribute words inside a label, and a phrase whose first
+            // target is a value and whose second is an entity.
+            "Chiller-1 [Chiller] --HAS_VARIANT--> TP53 [Marker]",
+            "Chiller-1 [Chiller] --PLACED_IN--> North Wing [Residence]",
+            "Chiller-1 [Chiller] --LINKED_TO--> 7 [MeasurementValue]",
+            "Chiller-1 [Chiller] --LINKED_TO--> Pump-1 [Pump]",
+        ]
+        .join("\n"),
+    }];
+    let tuples = extract_candidates_from_documents(&docs);
+    let report = induce_schema(&tuples, None, &SchemaInductionConfig::default());
+    let mut store = GraphStore::new();
+    report.ingest_into_store(&tuples, &mut store, "default").unwrap();
+
+    let chiller = store
+        .all_nodes()
+        .into_iter()
+        .find(|n| n.labels.iter().any(|l| l.as_str() == "Chiller"))
+        .expect("chiller node");
+    assert_eq!(
+        store.node_property(chiller.id, "name"),
+        Some(PropertyValue::String("Chiller-1".to_string())),
+        "reifying HAS_NAME must not replace the entity's own name"
+    );
+    match store.node_property(chiller.id, "reading") {
+        Some(PropertyValue::Array(vals)) => assert_eq!(vals.len(), 2, "both readings kept"),
+        other => panic!("expected both reified readings, got {other:?}"),
+    }
+    for label in ["ServiceVendor", "Marker", "Residence", "Pump"] {
+        assert!(
+            store
+                .all_nodes()
+                .iter()
+                .any(|n| n.labels.iter().any(|l| l.as_str() == label)),
+            "reification deleted the :{label} entity"
+        );
+    }
+}
+
+/// Full IRIs contain dots; splitting a Turtle file on every dot parsed nothing and said so
+/// to no one.
+#[test]
+fn turtle_with_full_iris_parses() {
+    let ttl = r#"
+        <http://purl.obolibrary.org/obo/CHEBI_23888> a <http://www.w3.org/2002/07/owl#Class> .
+        <http://purl.obolibrary.org/obo/MONDO_0000001> a <http://www.w3.org/2002/07/owl#Class> .
+        <http://example.org/v1.2/TREATS> a <http://www.w3.org/2002/07/owl#ObjectProperty> ;
+            <http://www.w3.org/2000/01/rdf-schema#domain> <http://purl.obolibrary.org/obo/CHEBI_23888> .
+    "#;
+    let ont = UpperOntology::from_turtle(ttl);
+    assert!(
+        ont.classes.contains_key("CHEBI_23888") && ont.classes.contains_key("MONDO_0000001"),
+        "classes from full-IRI statements must be parsed, got {:?}",
+        ont.classes.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        ont.relations.contains_key("TREATS"),
+        "object property declared with a dotted IRI must be parsed"
     );
 }

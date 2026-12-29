@@ -167,6 +167,29 @@ impl CountDistinctSet {
 }
 
 impl AggregatorState {
+    /// Values this state keeps. The accumulators keep none, and a `DISTINCT`
+    /// state keeps a repeated value once.
+    fn held_values(&self) -> usize {
+        match self {
+            Self::CountDistinct(s) => s.len(),
+            Self::Collect(v) => v.len(),
+            Self::CollectDistinct(s) => s.len(),
+            Self::Percentile { values, .. } | Self::StDev { values, .. } => values.len(),
+            _ => 0,
+        }
+    }
+
+    /// `update`, returning the bytes the state now holds beyond before (#2276).
+    pub(super) fn update_charged(&mut self, val: &Value) -> usize {
+        let before = self.held_values();
+        self.update(val);
+        if self.held_values() > before {
+            std::mem::size_of::<Value>() + val.approx_heap_bytes()
+        } else {
+            0
+        }
+    }
+
     pub(super) fn new(func: &AggregateType, distinct: bool) -> Self {
         match (func, distinct) {
             (AggregateType::Count, true) => AggregatorState::CountDistinct(CountDistinctSet::new()),
@@ -992,17 +1015,26 @@ impl AggregateOperator {
         // an entry to ~40 (#570).
         let mut groups: rustc_hash::FxHashMap<IdentityKey, Vec<AggregatorState>> =
             rustc_hash::FxHashMap::default();
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Aggregate");
+        let track = slot.is_active();
+        let mut state_heap = 0usize;
+        let state_vec_bytes = self.aggregates.len() * std::mem::size_of::<AggregatorState>();
 
         while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
             check_deadline()?;
             for record in batch.records {
                 let key = IdentityKey::of(record.get(var));
+                let mut inserted = false;
                 let states = groups.entry(key).or_insert_with(|| {
+                    inserted = true;
                     self.aggregates
                         .iter()
                         .map(|agg| AggregatorState::new(&agg.func, agg.distinct))
                         .collect()
                 });
+                if track && inserted {
+                    state_heap = state_heap.saturating_add(state_vec_bytes);
+                }
 
                 if all_simple_count {
                     for state in states.iter_mut() {
@@ -1012,12 +1044,21 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        reader.update(&mut states[i], &record, store)?;
+                        if track {
+                            let val = reader.read(&record, store)?;
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            reader.update(&mut states[i], &record, store)?;
+                        }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
                     }
                 }
+            }
+            if track {
+                let table = groups.capacity() * (std::mem::size_of::<IdentityKey>() + std::mem::size_of::<Vec<AggregatorState>>() + 8);
+                slot.set_bytes(table + state_heap)?;
             }
         }
 
@@ -1094,6 +1135,10 @@ impl AggregateOperator {
         // again on every hit -- 1.68M allocations for 96,862 groups on IC5.
         // Probing first means the allocation happens once per group.
         let mut scratch: Vec<Value> = Vec::with_capacity(self.group_by.len());
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Aggregate");
+        let track = slot.is_active();
+        let mut state_heap = 0usize;
+        let state_vec_bytes = self.aggregates.len() * std::mem::size_of::<AggregatorState>();
 
         while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
             check_deadline()?;
@@ -1105,9 +1150,16 @@ impl AggregateOperator {
 
                 let states = match groups.get_mut(&scratch) {
                     Some(states) => states,
-                    None => groups.entry(scratch.clone()).or_insert_with(|| {
-                        self.aggregates.iter().map(|agg| AggregatorState::new(&agg.func, agg.distinct)).collect()
-                    }),
+                    None => {
+                        if track {
+                            let kbytes = scratch.len() * std::mem::size_of::<Value>()
+                                + scratch.iter().map(Value::approx_heap_bytes).sum::<usize>();
+                            state_heap = state_heap.saturating_add(kbytes + state_vec_bytes);
+                        }
+                        groups.entry(scratch.clone()).or_insert_with(|| {
+                            self.aggregates.iter().map(|agg| AggregatorState::new(&agg.func, agg.distinct)).collect()
+                        })
+                    }
                 };
 
                 if all_simple_count {
@@ -1118,12 +1170,21 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        reader.update(&mut states[i], &record, store)?;
+                        if track {
+                            let val = reader.read(&record, store)?;
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            reader.update(&mut states[i], &record, store)?;
+                        }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
                     }
                 }
+            }
+            if track {
+                let table = groups.capacity() * (std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<Vec<AggregatorState>>() + 8);
+                slot.set_bytes(table + state_heap)?;
             }
         }
 
@@ -1153,15 +1214,24 @@ impl AggregateOperator {
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
 
         let all_simple_count = Self::all_simple_count(&self.aggregates);
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Aggregate");
+        let track = slot.is_active();
+        let mut state_heap = 0usize;
+        let state_vec_bytes = self.aggregates.len() * std::mem::size_of::<AggregatorState>();
 
         while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
             check_deadline()?;
             for record in batch.records {
                 let key = key_reader.read(&record, store)?;
-
+                let key_heap = if track { key.approx_heap_bytes() } else { 0 };
+                let mut inserted = false;
                 let states = groups.entry(key).or_insert_with(|| {
+                    inserted = true;
                     self.aggregates.iter().map(|agg| AggregatorState::new(&agg.func, agg.distinct)).collect()
                 });
+                if track && inserted {
+                    state_heap = state_heap.saturating_add(key_heap + state_vec_bytes);
+                }
 
                 if all_simple_count {
                     // Fast path: just increment all counters without evaluating aggregate expressions
@@ -1172,12 +1242,21 @@ impl AggregateOperator {
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        reader.update(&mut states[i], &record, store)?;
+                        if track {
+                            let val = reader.read(&record, store)?;
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            reader.update(&mut states[i], &record, store)?;
+                        }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
                     }
                 }
+            }
+            if track {
+                let table = groups.capacity() * (std::mem::size_of::<Value>() + std::mem::size_of::<Vec<AggregatorState>>() + 8);
+                slot.set_bytes(table + state_heap)?;
             }
         }
 
@@ -1206,6 +1285,9 @@ impl AggregateOperator {
         let all_simple_count = Self::all_simple_count(&self.aggregates);
         let mut readers: Vec<RowReader> =
             self.aggregates.iter().map(|a| RowReader::for_expression(&a.expr)).collect();
+        let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Aggregate");
+        let track = slot.is_active();
+        let mut state_heap = 0usize;
 
         while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
             check_deadline()?;
@@ -1221,11 +1303,19 @@ impl AggregateOperator {
             } else {
                 for record in batch.records {
                     for (i, reader) in readers.iter_mut().enumerate() {
-                        reader.update(&mut states[i], &record, store)?;
+                        if track {
+                            let val = reader.read(&record, store)?;
+                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                        } else {
+                            reader.update(&mut states[i], &record, store)?;
+                        }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
                         }
                     }
+                }
+                if track {
+                    slot.set_bytes(state_heap)?;
                 }
             }
         }
