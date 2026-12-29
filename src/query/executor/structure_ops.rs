@@ -19,7 +19,7 @@ use crate::graph::{GraphStore, PropertyValue};
 use crate::index::structure::{ManifoldSpec, SgiIndex, StructuralConvention};
 use crate::query::ast::CreateStructureIndexClause;
 
-use super::operator::{OperatorDescription, PhysicalOperator};
+use super::operator::{check_deadline, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
 
@@ -449,6 +449,39 @@ impl PhysicalOperator for RebuildStructureIndexOperator {
     }
 }
 
+/// The most rows one `sgi.encounters` call may ask for: the closest `limit`
+/// pairs are held in memory together.
+const MAX_ENCOUNTERS: i64 = 1_000_000;
+
+/// The index `name`, built if need be, for a procedure that needs time as an axis.
+///
+/// Any other manifold is refused: its points carry no time, so `tMin`/`tMax`
+/// and `windowMs` would be ignored without a word.
+fn spatiotemporal_index(
+    store: &GraphStore,
+    name: &str,
+    who: &str,
+) -> ExecutionResult<std::sync::Arc<crate::index::structure::SgiIndex>> {
+    let registry = &store.structure_registry;
+    // Declared names first: detection samples every label to find the rest.
+    let convention = registry
+        .get(name)
+        .or_else(|| registry.effective_conventions(store).into_iter().find(|c| c.name == name))
+        .ok_or_else(|| {
+            ExecutionError::RuntimeError(format!("{who}: no structure index named '{name}'"))
+        })?;
+    if !matches!(convention.manifold, ManifoldSpec::Spatiotemporal4d { .. }) {
+        return Err(ExecutionError::RuntimeError(format!(
+            "{who}: structure index '{name}' has no time axis; it needs one created ON \
+             :Label(lat, lon, z, time)"
+        )));
+    }
+    check_deadline()?;
+    let index = registry.get_or_build_index(store, &convention);
+    check_deadline()?;
+    Ok(index)
+}
+
 /// `CALL sgi.rollup4d(index_name, {latMin, latMax, lonMin, lonMax, zMin, zMax, tMin, tMax, op})` (`#2654`).
 pub struct SgiRollup4dCallOperator {
     index_name: String,
@@ -563,18 +596,7 @@ impl PhysicalOperator for SgiRollup4dCallOperator {
             return Ok(None);
         }
         self.executed = true;
-        let convention = store
-            .structure_registry
-            .effective_conventions(store)
-            .into_iter()
-            .find(|c| c.name == self.index_name)
-            .ok_or_else(|| {
-                ExecutionError::RuntimeError(format!(
-                    "sgi.rollup4d: no structure index named '{}'",
-                    self.index_name
-                ))
-            })?;
-        let sgi = store.structure_registry.get_or_build_index(store, &convention);
+        let sgi = spatiotemporal_index(store, &self.index_name, "sgi.rollup4d")?;
         let stats = sgi.rollup_4d_with_stats(&self.bbox4d, self.op);
         let pv = crate::query::executor::hierarchy_ops::rollup_to_property(stats.value);
 
@@ -679,10 +701,10 @@ impl SgiEncountersCallOperator {
         };
         let limit = match cfg.get("limit") {
             None => 1_000usize,
-            Some(PropertyValue::Integer(i)) if *i > 0 => *i as usize,
+            Some(PropertyValue::Integer(i)) if (1..=MAX_ENCOUNTERS).contains(i) => *i as usize,
             Some(other) => {
                 return Err(ExecutionError::PlanningError(format!(
-                    "sgi.encounters: `limit` must be a positive integer, got {other:?}"
+                    "sgi.encounters: `limit` must be an integer from 1 to {MAX_ENCOUNTERS}, got {other:?}"
                 )))
             }
         };
@@ -722,26 +744,18 @@ impl SgiEncountersCallOperator {
 impl PhysicalOperator for SgiEncountersCallOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if self.rows.is_none() {
-            let convention = store
-                .structure_registry
-                .effective_conventions(store)
-                .into_iter()
-                .find(|c| c.name == self.index_name)
-                .ok_or_else(|| {
-                    ExecutionError::RuntimeError(format!(
-                        "sgi.encounters: no structure index named '{}'",
-                        self.index_name
-                    ))
-                })?;
-            let sgi = store.structure_registry.get_or_build_index(store, &convention);
-            let hits = sgi.spatiotemporal_encounters(
-                store,
-                self.radius_m,
-                self.z_tolerance,
-                self.window_ms,
-                self.exclude_same_group,
-                self.limit,
-            );
+            let sgi = spatiotemporal_index(store, &self.index_name, "sgi.encounters")?;
+            let hits = sgi
+                .spatiotemporal_encounters_until(
+                    store,
+                    self.radius_m,
+                    self.z_tolerance,
+                    self.window_ms,
+                    self.exclude_same_group,
+                    self.limit,
+                    &|| check_deadline().is_err(),
+                )
+                .ok_or_else(super::operator::stopped_error)?;
             let mut built = Vec::with_capacity(hits.len());
             for hit in hits {
                 let mut rec = Record::new();

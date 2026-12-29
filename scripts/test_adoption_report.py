@@ -684,11 +684,13 @@ def t_a_redirect_to_another_host_does_not_carry_the_token_along():
                      "/downgrade": "http://127.0.0.1:1/x",
                      "/same": f"http://127.0.0.1:{self.server.server_port}/final"}.get(self.path)
             if self.path == "/final":
+                # Record it before answering: the client may return, and the
+                # assertion run, as soon as the body has arrived.
+                seen["final_auth"] = self.headers.get("Authorization")
                 self.send_response(200)
-                self.send_header("Content-Length", "6")
+                self.send_header("Content-Length", "7")
                 self.end_headers()
                 self.wfile.write(b'{"a":1}')
-                seen["final_auth"] = self.headers.get("Authorization")
                 return
             self.send_response(302)
             self.send_header("Location", where)
