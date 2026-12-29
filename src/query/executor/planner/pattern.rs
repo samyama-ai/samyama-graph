@@ -591,9 +591,10 @@ impl QueryPlanner {
     /// `pick`-th cheapest, counting from 0 -- the cheapest unless `CYPHER
     /// plan=N` forced another (#1616).
     pub(super) fn plan_match_native(&self, match_clause: &MatchClause, where_clause: Option<&WhereClause>, store: &GraphStore, pick: usize) -> ExecutionResult<OperatorBox> {
+        use crate::query::executor::cost_model::CostModelContext;
         use crate::query::executor::logical_plan::PatternGraph;
-        use crate::query::executor::plan_enumerator::{enumerate_plans, EnumerationConfig};
-        use crate::query::executor::physical_planner::logical_to_physical;
+        use crate::query::executor::plan_enumerator::{enumerate_plans_with_context, EnumerationConfig};
+        use crate::query::executor::physical_planner::logical_to_physical_with_estimates;
 
         if let Some(why) = Self::not_enumerable(match_clause) {
             return Err(ExecutionError::PlanningError(format!("the cost-based enumerator does not plan {why}")));
@@ -608,11 +609,16 @@ impl QueryPlanner {
 
         let pg = PatternGraph::from_match_clause(&clause);
         let catalog = store.catalog();
+        let stats = store.statistics();
+        // No correlation sketches: the enumerator gives every conjunct its own
+        // `Filter`, so the pairwise estimate that reads them is never reached
+        // from here, and building them samples 512 nodes of every label.
+        let ctx = CostModelContext::with_store_stats(catalog, &stats, None);
         let config = EnumerationConfig {
             max_candidate_plans: self.config.max_candidate_plans,
         };
 
-        let candidates = enumerate_plans(&pg, where_clause.as_ref(), catalog, &store.property_index, &config);
+        let candidates = enumerate_plans_with_context(&pg, where_clause.as_ref(), &ctx, &store.property_index, &config);
         if candidates.is_empty() {
             return Err(ExecutionError::PlanningError("No valid plans enumerated".to_string()));
         }
@@ -635,7 +641,7 @@ impl QueryPlanner {
         let chosen_cost = candidates[pick].1;
 
         let (chosen_plan, _) = candidates.into_iter().nth(pick).expect("pick is in range");
-        let physical = logical_to_physical(&chosen_plan);
+        let physical = logical_to_physical_with_estimates(&chosen_plan, &ctx);
 
         // Store diagnostics in thread-local for EXPLAIN to pick up
         PLAN_DIAGNOSTICS.with(|diag| {
@@ -946,7 +952,11 @@ impl QueryPlanner {
                         },
                     },
                 };
-                // Add property filter for target node
+                // Add property filter for target node, and push ready `WHERE`
+                // predicates on `{target_var}` (and cross-endpoint predicates
+                // on `{start_var, target_var}`) BEFORE `ShortestPathOperator`
+                // (#2585, ALGO-16) so selective endpoint predicates prune
+                // candidate pairs prior to path search instead of after.
                 let target_op = if let Some(ref props) = last_segment.node.properties {
                     if !props.is_empty() {
                         let filter_expr = self.build_property_filter(&target_var, props);
@@ -957,8 +967,18 @@ impl QueryPlanner {
                 } else {
                     target_scan
                 };
+                let mut target_bound = HashSet::new();
+                target_bound.insert(target_var.clone());
+                let target_op =
+                    Self::apply_ready_predicates(target_op, &mut deferred_predicates, &target_bound);
 
-                let combined = Box::new(CartesianProductOperator::new(path_operator, target_op));
+                let combined: OperatorBox =
+                    Box::new(CartesianProductOperator::new(path_operator, target_op));
+                let mut pair_bound = HashSet::new();
+                pair_bound.insert(start_var.clone());
+                pair_bound.insert(target_var.clone());
+                let combined =
+                    Self::apply_ready_predicates(combined, &mut deferred_predicates, &pair_bound);
                 path_operator = Box::new(ShortestPathOperator::new(
                     combined,
                     start_var.clone(),
@@ -2451,7 +2471,7 @@ impl QueryPlanner {
             candidates.extend(flatten_and_predicates(&w.predicate));
         }
         let mut looked: Vec<String> = Vec::new();
-        let mut steps: Vec<(String, Label, String, Expression)> = Vec::new();
+        let mut steps: Vec<(String, Label, String, Expression, Option<Expression>)> = Vec::new();
         let mut used: Vec<usize> = Vec::new();
         while !pending.is_empty() {
             let is_bound = |x: &str| bound(x) || looked.iter().any(|y| y == x);
@@ -2460,15 +2480,22 @@ impl QueryPlanner {
             });
             let Some((pos, (i, property, key))) = found else { return Err(base) };
             let (v, l) = pending.remove(pos);
-            if i < preds.len() {
+            let satisfied = if i < preds.len() {
                 used.push(i);
-            }
+                Some(candidates[i].clone())
+            } else {
+                None
+            };
             looked.push(v.clone());
-            steps.push((v.clone(), l.clone(), property, key));
+            steps.push((v.clone(), l.clone(), property, key, satisfied));
         }
         let mut op = base;
-        for (v, l, property, key) in steps {
-            op = Box::new(CorrelatedIndexLookupOperator::new(op, v, l, property, key));
+        for (v, l, property, key, satisfied) in steps {
+            let mut lookup = CorrelatedIndexLookupOperator::new(op, v, l, property, key);
+            if let Some(pred) = satisfied {
+                lookup = lookup.with_satisfied(pred);
+            }
+            op = Box::new(lookup);
         }
         for (start, seg) in hops {
             let target = seg.node.variable.clone().expect("lookup_hop requires a named target");

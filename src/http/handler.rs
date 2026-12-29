@@ -383,10 +383,9 @@ pub async fn export_handler(
         StatusCode::OK,
         {
             let mut headers = axum::http::HeaderMap::new();
-            headers.insert(
-                axum::http::header::CONTENT_TYPE,
-                content_type.parse().expect("a static content type parses"),
-            );
+            if let Ok(ct) = content_type.parse() {
+                headers.insert(axum::http::header::CONTENT_TYPE, ct);
+            }
             if let Ok(v) = format!("attachment; filename=\"{filename}\"").parse() {
                 headers.insert(axum::http::header::CONTENT_DISPOSITION, v);
             }
@@ -883,11 +882,12 @@ async fn run_query(
     let mut stats = QueryStats { is_write, ..QueryStats::default() };
     let asked = std::time::Instant::now();
     let mut agent_change = None;
-    let (result, full_props) = if is_write {
-        // `mutate` records the changes and persists them: a write here used to reach
-        // memory only, and returned 200 all the same (#1094).
-        let (result, version, props) = state
-            .mutate(&payload.graph, |store| {
+    let ((result, version, props), persist_err) = if is_write {
+        // `try_mutate` records the changes and persists them: a write here used to reach
+        // memory only, and returned 200 all the same (#1094); if the disk write fails
+        // (`ENOSPC` / `EIO`), we refuse to answer 200 for an unpersisted write (#1655, #2208).
+        match state
+            .try_mutate(&payload.graph, |store| {
                 stats.lock_wait_ms = ms(asked.elapsed());
                 let started = std::time::Instant::now();
                 let agent_log_start = if audit_log.is_some() && payload.agent_id.is_some() {
@@ -945,9 +945,11 @@ async fn run_query(
                 let hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(store));
                 (result, (store.current_version, hash), props)
             })
-            .await;
-        (snapshot_version, snapshot_hash) = version;
-        (result, props)
+            .await
+        {
+            Ok(v) => (v, None),
+            Err((v, e)) => (v, Some(e)),
+        }
     } else {
         let store_guard = {
             use tracing::Instrument;
@@ -989,14 +991,19 @@ async fn run_query(
         // Read while the guard is still held: taken afterwards it could name a
         // version this result was not computed against, which is worse than
         // no provenance at all.
-        snapshot_version = store_guard.current_version;
-        snapshot_hash = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(&store_guard));
+        let sv = store_guard.current_version;
+        let sh = want_hash.then(|| crate::snapshot::content_hash::cached_content_hash(&store_guard));
         let props = result
             .as_ref()
             .map(|b| merged_node_properties(&b.records, &store_guard))
             .unwrap_or_default();
-        (result, props)
+        ((result, (sv, sh), props), None)
     };
+    (snapshot_version, snapshot_hash) = version;
+    let full_props = props;
+    if let (Ok(_), Some(e)) = (&result, persist_err) {
+        return not_saved(&e);
+    }
 
     let mut response = render_query_result(
         result,
@@ -1379,7 +1386,9 @@ async fn query_in_transaction(
         }
         return sessions.refused(tx);
     }
-    let txn = sessions.get_mut(tx).expect("checked above");
+    let Some(txn) = sessions.get_mut(tx) else {
+        return sessions.refused(tx);
+    };
     let store: &mut crate::graph::GraphStore = &mut txn.guard;
     let is_write = state
         .engine
@@ -1713,6 +1722,20 @@ pub(crate) fn answer_seen(seen: crate::idempotency::Lookup) -> Option<axum::resp
     }
 }
 
+/// The reply to a write that is in memory and did not reach disk (#1655).
+fn not_saved(e: &crate::persistence::PersistenceError) -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": format!(
+                "[Samyama.DatabaseError.Transaction.TransactionCommitFailed] \
+                 write could not be saved to disk and will not survive a restart: {e}"
+            )
+        })),
+    )
+        .into_response()
+}
+
 /// An autocommit write sent with an `Idempotency-Key` (#2176).
 ///
 /// The key is looked up and recorded under the store's write lock, in the same
@@ -1763,7 +1786,7 @@ async fn keyed_write(
     let want_hash = payload.include_snapshot_hash;
     let asked = std::time::Instant::now();
     let outcome = state
-        .mutate(&payload.graph, |store| {
+        .try_mutate(&payload.graph, |store| {
             stats.lock_wait_ms = ms(asked.elapsed());
             let seen =
                 store
@@ -1804,8 +1827,10 @@ async fn keyed_write(
         })
         .await;
     match outcome {
-        Ok((status, body)) => json_bytes(status, body),
-        Err(reply) => *reply,
+        // Undone in the key's log too, so a retry is not told it succeeded.
+        Err((Ok((status, _)), e)) if status.is_success() => not_saved(&e),
+        Ok(Ok((status, body))) | Err((Ok((status, body)), _)) => json_bytes(status, body),
+        Ok(Err(reply)) | Err((Err(reply), _)) => *reply,
     }
 }
 
@@ -2154,6 +2179,8 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     out.push_str(&crate::query::metrics::render());
     // And what the model calls behind NLQ cost (COST-07).
     out.push_str(&crate::nlq::metrics::render());
+    // Live MCP sessions and bounded result-cursor memory (#2548).
+    out.push_str(&crate::http::mcp::render_metrics());
 
     (
         [(
@@ -4224,14 +4251,33 @@ pub async fn export_snapshot_handler(
             .into_response();
     }
     let store_guard = crate::store_lock::read(&state.store).await;
+    let loaded_catalog = state
+        .query_catalogs
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&default_graph())
+        .map(|c| c.catalog.clone());
 
     let mut buf = Vec::new();
     // Encrypted when a key is configured (REL-09). The filename below says so
     // too, because a `.sgsnap` an operator cannot open without a key should not
-    // be indistinguishable from one they can.
+    // be indistinguishable from one they can. When the graph has a loaded query
+    // catalog, it is embedded in `header.catalog` (#2680) so export -> import
+    // preserves data, icons and queries in one file.
     let exported = match &state.snapshot_key {
-        None => crate::snapshot::export_tenant_with_options(&store_guard, &mut buf, &opts),
-        Some(k) => crate::snapshot::export_tenant_encrypted_with_options(&store_guard, &mut buf, k, &opts),
+        None => crate::snapshot::export_tenant_with_options_and_catalog(
+            &store_guard,
+            &mut buf,
+            &opts,
+            loaded_catalog.as_ref(),
+        ),
+        Some(k) => crate::snapshot::export_tenant_encrypted_with_options_and_catalog(
+            &store_guard,
+            &mut buf,
+            k,
+            &opts,
+            loaded_catalog.as_ref(),
+        ),
     };
     match exported {
         Ok(stats) => {
@@ -4447,44 +4493,18 @@ pub async fn restore_snapshot_handler(
     )
     .ok();
     let queries_link = peeked.as_ref().and_then(|h| h.queries.clone());
+    let embedded_raw = peeked.as_ref().and_then(|h| h.catalog.clone());
 
-    // A sidecar is checked, and parsed, before anything is written: a catalog
-    // that is not the one the header names answers questions about some other
-    // graph, and refusing it after the import would leave the data replaced
-    // and the catalog gone.
-    let sidecar = match (&queries_data, &queries_link) {
-        (None, _) => None,
-        (Some(_), None) => {
-            return super::queries::refusal(
-                axum::http::StatusCode::CONFLICT,
-                "catalog_mismatch",
-                "a `queries` part was sent, but this snapshot's header links no catalog, \
-                 so there is nothing to check it against"
-                    .into(),
-                [("expected".to_string(), serde_json::Value::Null)]
-                    .into_iter()
-                    .collect(),
-            )
-        }
-        (Some(bytes), Some(link)) => {
-            if let Err(e) = crate::snapshot::verify::check_queries_ref(link, bytes) {
-                return super::queries::refusal(
-                    axum::http::StatusCode::CONFLICT,
-                    "catalog_mismatch",
-                    e,
-                    [
-                        ("expected".to_string(), json!(link.sha256)),
-                        (
-                            "got".to_string(),
-                            json!(crate::snapshot::verify::queries_sha256(bytes)),
-                        ),
-                    ]
-                    .into_iter()
-                    .collect(),
-                );
-            }
-            match super::queries::parse_catalog(bytes) {
-                Ok(c) => Some((bytes, c)),
+    // An embedded catalog (#2680) is validated with the exact same checks and
+    // size limit as `POST /api/queries/import` before anything is written to
+    // the graph. If a `queries` multipart part is also uploaded alongside an
+    // embedded catalog and differs from it, refuse with 409 `catalog_mismatch`
+    // and write nothing, just as for a linked sidecar.
+    let embedded_catalog = match embedded_raw {
+        None => None,
+        Some(cat) => {
+            let bytes = match crate::snapshot::verify::embedded_catalog_bytes(&cat) {
+                Ok(b) => b,
                 Err(e) => {
                     return super::queries::refusal(
                         axum::http::StatusCode::BAD_REQUEST,
@@ -4492,6 +4512,88 @@ pub async fn restore_snapshot_handler(
                         e,
                         Default::default(),
                     )
+                }
+            };
+            let validated = match super::queries::parse_catalog(&bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "invalid_catalog",
+                        e,
+                        Default::default(),
+                    )
+                }
+            };
+            if let Some(uploaded) = &queries_data {
+                if let Err((expected, got, msg)) =
+                    crate::snapshot::verify::check_embedded_catalog(&validated, uploaded)
+                {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::CONFLICT,
+                        "catalog_mismatch",
+                        msg,
+                        [
+                            ("expected".to_string(), json!(expected)),
+                            ("got".to_string(), json!(got)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                }
+            }
+            Some((bytes, validated))
+        }
+    };
+
+    // A sidecar is checked, and parsed, before anything is written: a catalog
+    // that is not the one the header names answers questions about some other
+    // graph, and refusing it after the import would leave the data replaced
+    // and the catalog gone.
+    let sidecar = if embedded_catalog.is_some() {
+        None
+    } else {
+        match (&queries_data, &queries_link) {
+            (None, _) => None,
+            (Some(_), None) => {
+                return super::queries::refusal(
+                    axum::http::StatusCode::CONFLICT,
+                    "catalog_mismatch",
+                    "a `queries` part was sent, but this snapshot's header links no catalog, \
+                     so there is nothing to check it against"
+                        .into(),
+                    [("expected".to_string(), serde_json::Value::Null)]
+                        .into_iter()
+                        .collect(),
+                )
+            }
+            (Some(bytes), Some(link)) => {
+                if let Err(e) = crate::snapshot::verify::check_queries_ref(link, bytes) {
+                    return super::queries::refusal(
+                        axum::http::StatusCode::CONFLICT,
+                        "catalog_mismatch",
+                        e,
+                        [
+                            ("expected".to_string(), json!(link.sha256)),
+                            (
+                                "got".to_string(),
+                                json!(crate::snapshot::verify::queries_sha256(bytes)),
+                            ),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                }
+                match super::queries::parse_catalog(bytes) {
+                    Ok(c) => Some((bytes, c)),
+                    Err(e) => {
+                        return super::queries::refusal(
+                            axum::http::StatusCode::BAD_REQUEST,
+                            "invalid_catalog",
+                            e,
+                            Default::default(),
+                        )
+                    }
                 }
             }
         }
@@ -4618,24 +4720,17 @@ pub async fn restore_snapshot_handler(
             };
 
             // The graph's data was replaced, so its catalog's questions are
-            // about a graph that is gone (#2026). The sidecar, checked above,
-            // takes its place.
+            // about a graph that is gone (#2026). Persist the replacement (or
+            // drop) alongside the rows so a restart sees the same catalog
+            // state (#2679).
             let graph = default_graph();
-            super::queries::drop_catalog(&state.query_catalogs, &graph);
-            let loaded = sidecar
-                .map(|(bytes, c)| super::queries::install(&state.query_catalogs, &graph, bytes, c));
-            let queries = json!({
-                "linked": queries_link.is_some(),
-                "expected_file": queries_link.as_ref().map(|l| &l.file),
-                "sha256": queries_link.as_ref().map(|l| &l.sha256),
-                "loaded": loaded.is_some(),
-            });
-
             if let Some(pm) = &state.persistence {
                 if let Err(e) = pm.apply_mutations(&default_graph(), &store_guard, &journal) {
                     // The rows are in memory but not on disk. Said so here
                     // rather than answered "ok": a restart would lose them.
                     crate::persistence::health::mark_degraded(e.to_string());
+                    // The old catalog's questions are about the replaced graph.
+                    super::queries::drop_catalog(&state.query_catalogs, &graph);
                     return (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({
@@ -4650,6 +4745,62 @@ pub async fn restore_snapshot_handler(
                         .into_response();
                 }
             }
+
+            // The snapshot's own catalog, embedded (#2680) or linked (#1154):
+            // both are saved the same way.
+            let embedded = embedded_catalog.is_some();
+            let incoming = match &embedded_catalog {
+                Some((bytes, c)) => Some((bytes.as_slice(), c)),
+                None => sidecar.as_ref().map(|(bytes, c)| (&bytes[..], c)),
+            };
+            let saved = match incoming {
+                Some((bytes, c)) => super::queries::install_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                    bytes,
+                    c.clone(),
+                )
+                .map(Some),
+                None => super::queries::drop_catalog_persisted(
+                    &state.query_catalogs,
+                    state.persistence.as_deref(),
+                    &graph,
+                )
+                .map(|_| None),
+            };
+            let installed = match saved {
+                Ok(summary) => summary,
+                Err(e) => {
+                    super::queries::drop_catalog(&state.query_catalogs, &graph);
+                    crate::persistence::health::mark_degraded(e.clone());
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": format!(
+                                "the snapshot was imported but its query catalog could not be saved: {e}"
+                            ),
+                            "nodes_imported": stats.node_count,
+                            "edges_imported": stats.edge_count,
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let queries = if embedded {
+                json!({
+                    "embedded": true,
+                    "loaded": true,
+                    "sha256": installed.as_ref().map(|s| &s["sha256"]),
+                })
+            } else {
+                json!({
+                    "linked": queries_link.is_some(),
+                    "expected_file": queries_link.as_ref().map(|l| &l.file),
+                    "sha256": queries_link.as_ref().map(|l| &l.sha256),
+                    "loaded": installed.is_some(),
+                })
+            };
 
             Json(json!({
                 "status": "ok",
@@ -4728,6 +4879,17 @@ pub struct EnrichRequest {
     /// that can be looked up or reverted through `/api/agent/changes`.
     #[serde(default)]
     pub agent_id: Option<String>,
+}
+
+/// [`EnrichRequest`] naming the tenant whose AI config and budget pay for it.
+#[derive(Deserialize)]
+pub struct TenantEnrichRequest {
+    #[serde(flatten)]
+    pub request: EnrichRequest,
+    /// The paying tenant. The writes always go to the one graph this build
+    /// serves. Defaults to "default".
+    #[serde(default = "default_graph")]
+    pub graph: String,
 }
 
 #[derive(Deserialize)]
@@ -5400,7 +5562,9 @@ fn apply_agent_revert(
 /// POST /api/enrich/policy — set the single-graph enrichment policy (`EnrichConfig`).
 pub async fn set_enrich_policy_handler(Json(cfg): Json<EnrichConfig>) -> impl IntoResponse {
     let declared: usize = cfg.policies.values().map(|m| m.len()).sum();
-    *enrich::global_config().write().unwrap() = cfg;
+    *enrich::global_config()
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = cfg;
     (
         StatusCode::OK,
         Json(json!({ "status": "ok", "declared_properties": declared })),
@@ -5408,21 +5572,81 @@ pub async fn set_enrich_policy_handler(Json(cfg): Json<EnrichConfig>) -> impl In
         .into_response()
 }
 
+/// Refuse an AI request `graph` may not pay for, or `None` to proceed.
+///
+/// A credential bound to a tenant spends only that tenant's budget. A name no
+/// tenant has is refused: it carries no budget, so serving it would let any
+/// caller past every limit by making one up.
+fn refuse_ai_tenant(
+    state: &AppState,
+    subject: &Option<Extension<Subject>>,
+    graph: &str,
+) -> Option<axum::response::Response> {
+    if let Some(Extension(Subject(user))) = subject {
+        if let Err(e) = user.authorize_graph(graph) {
+            return Some((StatusCode::FORBIDDEN, Json(json!({ "error": e }))).into_response());
+        }
+    }
+    let tm = state.tenant_manager.as_ref()?;
+    if tm.get_tenant(graph).is_err() {
+        return Some(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": format!("unknown tenant '{graph}'"),
+                    "error_kind": "unknown_tenant",
+                })),
+            )
+                .into_response(),
+        );
+    }
+    let refusal = tm.check_ai_budget(graph).err()?;
+    crate::nlq::metrics::record_budget_refusal();
+    Some(
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": refusal,
+                "error_kind": "budget_exceeded",
+                "tenant": graph,
+            })),
+        )
+            .into_response(),
+    )
+}
+
+/// [`tenant_enrich_handler`] for the default tenant and no credential.
+pub async fn enrich_handler(
+    state: State<AppState>,
+    audit_enabled: Option<Extension<AuditEnabled>>,
+    Json(request): Json<EnrichRequest>,
+) -> axum::response::Response {
+    let request = TenantEnrichRequest { request, graph: default_graph() };
+    tenant_enrich_handler(state, audit_enabled, None, Json(request)).await
+}
+
 /// POST /api/enrich — run `query` to surface nodes, detect declared-enrichable gaps on them,
 /// fill each from the LLM, and **quarantine** under `_enrichment` (honest-decline on UNKNOWN).
 /// Real properties are untouched until POST /api/verify.
-pub async fn enrich_handler(
+pub async fn tenant_enrich_handler(
     State(state): State<AppState>,
     audit_enabled: Option<Extension<AuditEnabled>>,
-    Json(req): Json<EnrichRequest>,
+    subject: Option<Extension<Subject>>,
+    Json(TenantEnrichRequest { request: req, graph }): Json<TenantEnrichRequest>,
 ) -> axum::response::Response {
     let capture_audit = audit_enabled.is_some();
     let agent_id = match validate_agent_attribution(req.agent_id, capture_audit) {
         Ok(agent_id) => agent_id,
         Err(response) => return response,
     };
+    if let Some(refusal) = refuse_ai_tenant(&state, &subject, &graph) {
+        return refusal;
+    }
     let statement = req.query;
-    let cfg = enrich::global_config().read().unwrap().clone();
+    let cfg = enrich::global_config()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
 
     // Read phase: nothing async is awaited while the store guard or the (non-Send) batch lives.
     let (gaps, ctxs) = {
@@ -5458,7 +5682,11 @@ pub async fn enrich_handler(
     };
 
     // Fill phase: async LLM calls, no locks held.
-    let worker = match enrich::worker_from_env() {
+    let worker_res = match state.tenant_manager.as_ref() {
+        Some(tm) => enrich::worker_for_tenant(tm, &graph),
+        None => enrich::worker_from_env(),
+    };
+    let worker = match worker_res {
         Ok(w) => w,
         Err(e) => {
             return (
@@ -5470,18 +5698,33 @@ pub async fn enrich_handler(
     };
     let mut outcomes = Vec::new();
     let mut declined = 0usize;
+    let mut spent = enrich::Spent::default();
     for g in &gaps {
+        if let Some(tm) = state.tenant_manager.as_ref() {
+            if tm.check_ai_budget(&graph).is_err() {
+                declined += 1;
+                continue;
+            }
+        }
         let ctx = ctxs.get(&g.node_id).cloned().unwrap_or_default();
         match worker.fill(g, &ctx).await {
             Some(o) => outcomes.push(o),
             None => declined += 1,
         }
+        // Taken per gap: one call with an unknown token count makes only its
+        // own gap's total unknown, not every later one's.
+        let gap_spent = worker.take_spent();
+        if let Some(tm) = state.tenant_manager.as_ref() {
+            let usage = gap_spent.usage();
+            let cost = crate::nlq::pricing::cost_usd(&usage, worker.model());
+            tm.record_ai_spend(&graph, gap_spent.calls, &usage, cost);
+        }
+        spent.merge(gap_spent);
     }
 
-    // Write phase: quarantine.
-    // `/api/enrich` is single-graph by design -- `EnrichRequest` carries no graph and
-    // the policy is global -- so the tenant is the default one. A per-graph enrich
-    // would have to thread the name through here as well.
+    // Write phase: quarantine. Always the default graph, whoever pays: the
+    // store holds one graph, and `mutate` persists under the name it is given,
+    // so another name would save these nodes a second time as that tenant's.
     let mut node_ids: Vec<crate::graph::NodeId> = outcomes
         .iter()
         .map(|outcome| crate::graph::NodeId(outcome.node_id))
@@ -5505,7 +5748,6 @@ pub async fn enrich_handler(
     // What the model calls cost (AI-15, #1732): every call this request made,
     // summed. A token total is null when any call left its count unknown, and
     // `cost_usd` is null when the model has no price in `NLQ_PRICES`.
-    let spent = worker.spent();
     let usage = spent.usage();
     let mut response = (
         StatusCode::OK,
@@ -5565,7 +5807,10 @@ pub async fn verify_handler(
         )
             .into_response();
     }
-    let cfg = enrich::global_config().read().unwrap().clone();
+    let cfg = enrich::global_config()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let statement = req.query;
     let engine = state.engine.clone();
     // Select, snapshot and promote under the same writer lock so the audit
@@ -5866,6 +6111,14 @@ pub struct NlqRequest {
     pub graph: String,
 }
 
+/// [`tenant_nlq_handler`] for a server with no credentials.
+pub async fn nlq_handler(
+    state: State<AppState>,
+    payload: Json<NlqRequest>,
+) -> impl IntoResponse {
+    tenant_nlq_handler(state, None, payload).await
+}
+
 /// POST /api/nlq -- translate a natural-language question into read-only Cypher using the
 /// schema-grounded NLQ pipeline, and return it. Execution is left to the caller (`/api/query`)
 /// so this stays a thin, side-effect-free translation endpoint.
@@ -5875,11 +6128,16 @@ pub struct NlqRequest {
 /// sent to OpenAI), `NLQ_MODEL` (default `gpt-4o`), the provider's own key variable
 /// (`OPENAI_API_KEY`, `GEMINI_API_KEY`), optional `NLQ_API_BASE_URL`. `text_to_cypher`
 /// already rejects any generated query that contains write operations.
-pub async fn nlq_handler(
+pub async fn tenant_nlq_handler(
     State(state): State<AppState>,
+    subject: Option<Extension<Subject>>,
     Json(payload): Json<NlqRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     use crate::nlq::NLQPipeline;
+
+    if let Some(refusal) = refuse_ai_tenant(&state, &subject, &payload.graph) {
+        return refusal;
+    }
 
     // The tenant's own `nlq_config` first, the environment when it has none
     // (#438). Before this, a tenant's saved provider was never read by any
@@ -5895,7 +6153,14 @@ pub async fn nlq_handler(
     let config = match resolved {
         Ok(c) => c,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": e,
+                    "error_kind": "config_error",
+                })),
+            )
+                .into_response();
         }
     };
 
@@ -5903,11 +6168,7 @@ pub async fn nlq_handler(
     let pipeline = match NLQPipeline::new(config) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return nlq_error_response(&e, None);
         }
     };
 
@@ -5917,7 +6178,19 @@ pub async fn nlq_handler(
         store_guard.schema_summary()
     };
 
-    match pipeline.translate(&payload.question, &schema).await {
+    // Charged per model call, not per answer: a question the pipeline refuses
+    // after its repair attempts has still been paid for.
+    let charge = |usage: Option<&crate::nlq::client::TokenUsage>| {
+        if let Some(tm) = state.tenant_manager.as_ref() {
+            let usage = usage.cloned().unwrap_or_default();
+            let cost = crate::nlq::pricing::cost_usd(&usage, &model);
+            tm.record_ai_spend(&payload.graph, 1, &usage, cost);
+        }
+    };
+    let translated = pipeline
+        .translate_observed(&payload.question, &schema, charge)
+        .await;
+    match translated {
         // What the call cost, so a caller can account for it per access
         // method (COST-07 #1790, AI-15 #1732): tokens, latency and dollars.
         // `cost_usd` is priced from `NLQ_PRICES` for the model that ran, and is
@@ -5946,12 +6219,31 @@ pub async fn nlq_handler(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(failure) => nlq_error_response(&failure.error, failure.cypher.as_deref()),
     }
+}
+
+/// Map [`crate::nlq::NLQError`] variants to proper HTTP status codes (#2692)
+/// and attach the rejected generated query text when present (#2362).
+fn nlq_error_response(
+    err: &crate::nlq::NLQError,
+    rejected_cypher: Option<&str>,
+) -> axum::response::Response {
+    use crate::nlq::NLQError;
+    let status = match err {
+        NLQError::ValidationError(_) => StatusCode::BAD_REQUEST,
+        NLQError::ConfigError(_) => StatusCode::SERVICE_UNAVAILABLE,
+        NLQError::NetworkError(_) | NLQError::ApiError(_) | NLQError::SerializationError(_) => {
+            StatusCode::BAD_GATEWAY
+        }
+    };
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), json!(err.to_string()));
+    body.insert("error_kind".into(), json!(err.error_kind()));
+    if let Some(cypher) = rejected_cypher {
+        body.insert("cypher".into(), json!(cypher));
+    }
+    (status, Json(serde_json::Value::Object(body))).into_response()
 }
 
 #[cfg(test)]

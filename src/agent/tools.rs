@@ -15,15 +15,29 @@ pub struct CypherTool {
     engine: Arc<QueryEngine>,
     store: Arc<RwLock<GraphStore>>,
     tenant: String,
+    include_repair_witness: bool,
 }
 
 impl CypherTool {
     pub fn new(engine: Arc<QueryEngine>, store: Arc<RwLock<GraphStore>>) -> Self {
-        Self { engine, store, tenant: "default".to_string() }
+        Self {
+            engine,
+            store,
+            tenant: "default".to_string(),
+            include_repair_witness: false,
+        }
     }
 
     pub fn with_tenant(mut self, tenant: impl Into<String>) -> Self {
         self.tenant = tenant.into();
+        self
+    }
+
+    /// Attach a structured [`crate::query::executor::profile::RepairWitness`]
+    /// in `"repair_witness"` whenever a query returns `0` rows or trips a row
+    /// budget ceiling (#2588).
+    pub fn with_repair_witness(mut self, enabled: bool) -> Self {
+        self.include_repair_witness = enabled;
         self
     }
 }
@@ -48,6 +62,40 @@ impl Tool for CypherTool {
             AgentError::ToolError("missing 'query' parameter".into())
         })?;
         let store = crate::store_lock::read(&self.store).await;
+        if self.include_repair_witness {
+            let (batch, witness) = self
+                .engine
+                .execute_with_repair_witness(query, &*store)
+                .map_err(|(e, w)| match w {
+                    Some(witness) => AgentError::ToolError(format!(
+                        "cypher: {e}; repair_witness={}",
+                        serde_json::to_string(&witness).unwrap_or_default()
+                    )),
+                    None => AgentError::ToolError(format!("cypher: {e}")),
+                })?;
+            let records: Vec<Vec<Value>> = batch
+                .records
+                .iter()
+                .map(|r| {
+                    batch
+                        .columns
+                        .iter()
+                        .map(|col| r.get(col).map(value_to_json).unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect();
+            let mut out = json!({ "headers": batch.columns, "records": records });
+            if let Some(w) = witness {
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "repair_witness".to_string(),
+                        serde_json::to_value(w).unwrap_or(Value::Null),
+                    );
+                }
+            }
+            return Ok(out);
+        }
+
         let batch = self
             .engine
             .execute(query, &*store)

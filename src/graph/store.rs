@@ -1258,6 +1258,74 @@ impl NodeUndo {
     }
 }
 
+/// Registry of active read-only MVCC snapshot epoch pins (`#2590`), behind a
+/// mutex held only to add, drop or read a count.
+///
+/// Allows ID-vector late-materialization pipelines holding `&GraphStore` to
+/// pin their `snapshot_version` against `gc_versions` / `gc_auto` without
+/// taking `&mut GraphStore` or blocking concurrent non-conflicting writers.
+#[derive(Debug, Default)]
+pub struct SnapshotPinRegistry {
+    pins: std::sync::Mutex<std::collections::BTreeMap<u64, usize>>,
+}
+
+impl SnapshotPinRegistry {
+    pub fn acquire(self: &Arc<Self>, version: u64) -> SnapshotEpochPin {
+        if let Ok(mut g) = self.pins.lock() {
+            *g.entry(version).or_insert(0) += 1;
+        }
+        SnapshotEpochPin {
+            registry: Arc::clone(self),
+            version,
+        }
+    }
+
+    pub fn min_pinned(&self) -> Option<u64> {
+        self.pins
+            .lock()
+            .ok()
+            .and_then(|g| g.keys().next().copied())
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.pins
+            .lock()
+            .ok()
+            .map(|g| g.values().sum())
+            .unwrap_or(0)
+    }
+
+    fn release(&self, version: u64) {
+        if let Ok(mut g) = self.pins.lock() {
+            if let Some(cnt) = g.get_mut(&version) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    g.remove(&version);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard pinning an MVCC `snapshot_version` until dropped (`#2590`).
+#[derive(Debug)]
+pub struct SnapshotEpochPin {
+    registry: Arc<SnapshotPinRegistry>,
+    version: u64,
+}
+
+impl SnapshotEpochPin {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+impl Drop for SnapshotEpochPin {
+    fn drop(&mut self) {
+        self.registry.release(self.version);
+    }
+}
+
 /// What a node looked like before its recent writes (#1200).
 ///
 /// Held only for a node created or written after version 1, so a store whose
@@ -1271,6 +1339,9 @@ struct NodeHistory {
     /// The newest `at` garbage collection dropped: the version a read reports
     /// when every write it could name is gone.
     pruned_to: u64,
+    /// True only if at least one `NodeUndo::Label` was pushed (`#2590`): lets
+    /// `node_has_label_at_version` skip property-only undo chains in O(1).
+    has_label_undo: bool,
 }
 
 /// Where a loaded graph's bytes are, by structure (`GraphStore::memory_report`).
@@ -1397,6 +1468,12 @@ struct SessionTxn {
     freed_node_ids: Vec<u64>,
     /// Relationship ids it freed, held back for the same reason.
     freed_edge_ids: Vec<u64>,
+    /// Relationships it recorded a superseded belief for, one entry each, so
+    /// ROLLBACK can take them back (#2653).
+    superseded: Vec<EdgeId>,
+    /// Relationships it deleted that had superseded beliefs. Dropped on COMMIT,
+    /// when their ids can be reused.
+    deleted_beliefs: Vec<EdgeId>,
 }
 
 #[derive(Debug)]
@@ -1473,6 +1550,9 @@ pub struct GraphStore {
     /// Empty, and never consulted past one `is_pinned` check, while no
     /// checkpoint is held.
     checkpoints: checkpoint::Checkpoints,
+
+    /// Read-only MVCC snapshot epoch pins (#2590).
+    snapshot_pins: Arc<SnapshotPinRegistry>,
 
     /// Free node IDs for reuse
     free_node_ids: Vec<u64>,
@@ -1601,6 +1681,10 @@ pub struct GraphStore {
     /// Declarative feature definitions and their latest values (ML-07).
     /// In memory only; see `crate::graph::feature`.
     pub features: Arc<crate::graph::feature::FeatureRegistry>,
+
+    /// Native 2D bi-temporal (`Valid Time x System Time`) interval index,
+    /// historical superseded belief column, and `EXCLUSIVE TEMPORAL` rules (#2653).
+    pub bitemporal: Arc<super::bitemporal::BiTemporalStore>,
 
     /// Per-label retention rules (#2217). Persisted through the index
     /// catalog; see [`crate::graph::retention`].
@@ -1744,6 +1828,7 @@ impl GraphStore {
             node_history: HashMap::new(),
             session_txn: None,
             checkpoints: checkpoint::Checkpoints::default(),
+            snapshot_pins: Arc::new(SnapshotPinRegistry::default()),
             edge_last_commit: HashMap::new(),
             free_node_ids: Vec::new(),
             free_edge_ids: Vec::new(),
@@ -1768,6 +1853,7 @@ impl GraphStore {
             icon_style_source: "none",
             graph_projections: Arc::new(crate::graph::projection::GraphProjections::new()),
             features: Arc::new(crate::graph::feature::FeatureRegistry::new()),
+            bitemporal: Arc::new(super::bitemporal::BiTemporalStore::new()),
             retention: Default::default(),
             subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
@@ -2790,6 +2876,197 @@ NodeDeleted { id, .. } => {
         Some(node)
     }
 
+    /// Acquire a shared pin on the store's current MVCC version
+    /// (`self.current_version`) so `gc_auto` / `gc_versions` retains undo deltas
+    /// newer than this snapshot until the returned [`SnapshotEpochPin`] drops,
+    /// without acquiring `&mut self` or blocking writers (`#2590`).
+    pub fn pin_snapshot_epoch(&self) -> SnapshotEpochPin {
+        self.pin_snapshot_version(self.current_version)
+    }
+
+    /// Acquire a shared pin on an explicit MVCC `version` (`#2590`).
+    pub fn pin_snapshot_version(&self, version: u64) -> SnapshotEpochPin {
+        self.snapshot_pins.acquire(version)
+    }
+
+    /// Number of currently active [`SnapshotEpochPin`] guards on this store.
+    pub fn active_snapshot_pins(&self) -> usize {
+        self.snapshot_pins.active_count()
+    }
+
+    /// O(1) MVCC point-visibility check for `id` at `version` **without**
+    /// materializing `Node` properties or walking `NodeHistory::undo` (`#2590`).
+    pub fn is_node_visible_at_version(&self, id: NodeId, version: u64) -> bool {
+        if !self.has_node(id) {
+            return false;
+        }
+        let born = self
+            .node_history
+            .get(&id)
+            .and_then(|h| h.born)
+            .unwrap_or(1);
+        version >= born
+    }
+
+    /// O(1) MVCC point-visibility check for `id` at `version` without
+    /// materializing edge property maps (`#2590`).
+    pub fn is_edge_visible_at_version(&self, id: EdgeId, version: u64) -> bool {
+        if !self.has_edge(id) {
+            return false;
+        }
+        let born = self
+            .edge_history
+            .get(&id)
+            .and_then(|h| h.born)
+            .unwrap_or(1);
+        version >= born
+    }
+
+    /// Nodes that carried `label` at MVCC `version`, in ascending id (`#2590`), and
+    /// the undo entries walked to find out.
+    ///
+    /// The label index holds current members only, so nodes that have lost the
+    /// label since are found through the histories that record a label change.
+    pub fn node_ids_by_label_at_version(
+        &self,
+        label: &Label,
+        version: u64,
+    ) -> (Vec<NodeId>, usize) {
+        let mut candidates = self.node_ids_by_label(label, None);
+        candidates.extend(
+            self.node_history
+                .iter()
+                .filter(|(_, h)| h.has_label_undo)
+                .map(|(id, _)| *id),
+        );
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut walked = 0;
+        candidates.retain(|&id| {
+            let (had, steps) = self.node_has_label_at_version(id, label, version);
+            walked += steps;
+            had
+        });
+        (candidates, walked)
+    }
+
+    /// Resolve a single node label membership `(id, label)` at MVCC `version`
+    /// without materializing `ColumnStore` properties (`#2590`).
+    ///
+    /// Returns `(has_label, undo_entries_walked)`.
+    pub fn node_has_label_at_version(
+        &self,
+        id: NodeId,
+        label: &Label,
+        version: u64,
+    ) -> (bool, usize) {
+        let Some(node) = self.get_node(id) else {
+            return (false, 0);
+        };
+        let history = self.node_history.get(&id);
+        let born = history.and_then(|h| h.born).unwrap_or(1);
+        if version < born {
+            return (false, 0);
+        }
+        let present = node.has_label(label);
+        let Some(history) = history.filter(|h| h.has_label_undo && version < node.version) else {
+            return (present, 0);
+        };
+        let mut present = present;
+        let mut steps = 0usize;
+        for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
+            steps += 1;
+            if let NodeUndo::Label {
+                label: l, had, ..
+            } = entry
+            {
+                if l == label {
+                    present = *had;
+                }
+            }
+        }
+        (present, steps)
+    }
+
+    /// Resolve **one** node property `(id, key)` at MVCC `version` without
+    /// materializing other columns or allocating a `Node` (`#2590`).
+    ///
+    /// Returns `(value_or_none_if_invisible_or_absent, undo_entries_walked)`.
+    pub fn resolve_node_property_at_version(
+        &self,
+        id: NodeId,
+        key: &str,
+        version: u64,
+    ) -> (Option<PropertyValue>, usize) {
+        let Some(node) = self.get_node(id) else {
+            return (None, 0);
+        };
+        let history = self.node_history.get(&id);
+        let born = history.and_then(|h| h.born).unwrap_or(1);
+        if version < born {
+            return (None, 0);
+        }
+        let Some(history) = history.filter(|_| version < node.version) else {
+            return (self.node_property(id, key), 0);
+        };
+        let mut steps = 0usize;
+        let mut overridden: Option<Option<PropertyValue>> = None;
+        for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
+            steps += 1;
+            if let NodeUndo::Property { key: k, old, .. } = entry {
+                if k == key {
+                    overridden = Some(old.clone());
+                }
+            }
+        }
+        match overridden {
+            Some(v) => (v, steps),
+            None => (self.node_property(id, key), steps),
+        }
+    }
+
+    /// Resolve **one** edge property `(id, key)` at MVCC `version` without
+    /// cloning unrelated edge properties (`#2590`).
+    ///
+    /// Returns `(value_or_none_if_invisible_or_absent, undo_entries_walked)`.
+    pub fn resolve_edge_property_at_version(
+        &self,
+        id: EdgeId,
+        key: &str,
+        version: u64,
+    ) -> (Option<PropertyValue>, usize) {
+        if !self.has_edge(id) {
+            return (None, 0);
+        }
+        let history = self.edge_history.get(&id);
+        let born = history.and_then(|h| h.born).unwrap_or(1);
+        if version < born {
+            return (None, 0);
+        }
+        let current_val = || self.edge_property(id, key);
+        let Some(history) = history else {
+            return (current_val(), 0);
+        };
+        let mut steps = 0usize;
+        let mut overridden: Option<Option<PropertyValue>> = None;
+        for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
+            steps += 1;
+            match entry {
+                EdgeUndo::Property { key: k, old, .. } if k == key => {
+                    overridden = Some(old.clone());
+                }
+                EdgeUndo::Map { old, .. } => {
+                    overridden = Some(old.get(key).cloned());
+                }
+                _ => {}
+            }
+        }
+        match overridden {
+            Some(v) => (v, steps),
+            None => (current_val(), steps),
+        }
+    }
+
     /// The current node. The arena holds only the current state; an earlier
     /// one is rebuilt by `get_node_at_version`.
     pub fn get_node(&self, id: NodeId) -> Option<&Node> {
@@ -2899,7 +3176,7 @@ NodeDeleted { id, .. } => {
     }
 
     /// Intern an edge type string → u16 index. Returns existing index if already interned.
-    fn intern_edge_type(&mut self, edge_type: &EdgeType) -> u16 {
+    pub fn intern_edge_type(&mut self, edge_type: &EdgeType) -> u16 {
         if let Some(&id) = self.edge_type_to_id.get(edge_type) {
             return id;
         }
@@ -2907,6 +3184,111 @@ NodeDeleted { id, .. } => {
         self.edge_type_table.push(edge_type.clone());
         self.edge_type_to_id.insert(edge_type.clone(), id);
         id
+    }
+
+    /// Pre-reserve capacity in `edge_type_ids` and `edge_endpoints` ahead of
+    /// billion-edge bulk loads to avoid geometric `Vec` doubling spikes (#2525).
+    pub fn reserve_edges(&mut self, total_edges: usize) {
+        if total_edges > self.edge_type_ids.capacity() {
+            self.edge_type_ids
+                .reserve_exact(total_edges - self.edge_type_ids.len());
+        }
+        if total_edges > self.edge_endpoints.capacity() {
+            self.edge_endpoints
+                .reserve_exact(total_edges - self.edge_endpoints.len());
+        }
+    }
+
+    /// Non-atomic epoch & data-change bump exploiting `&mut self` exclusive access (#2525).
+    #[inline(always)]
+    fn bump_epoch_mut(&mut self) {
+        *self.epoch.get_mut() += 1;
+        *self.data_changes.get_mut() += 1;
+    }
+
+    /// Fast bulk stub-edge insertion using a pre-interned `type_id` from
+    /// [`Self::intern_edge_type`] (#2525).
+    ///
+    /// Eliminates per-edge `EdgeType` allocation, `edge_type_to_id` hash lookup,
+    /// and atomic `RwLock` / `AtomicU64` traffic by exploiting `&mut self`
+    /// exclusive access (`get_mut()`), while preserving every cache-invalidation,
+    /// admission-accounting, journal, and structure-log invariant of
+    /// [`Self::create_edge_stub`].
+    ///
+    /// # Panics
+    /// Panics if `type_id` was not previously returned by [`Self::intern_edge_type`]
+    /// on this store.
+    #[inline]
+    pub fn create_edge_stub_fast(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        type_id: u16,
+    ) -> EdgeId {
+        assert!(
+            (type_id as usize) < self.edge_type_table.len(),
+            "edge type_id {type_id} is out of range (interned types: {})",
+            self.edge_type_table.len()
+        );
+
+        // Non-atomic epoch & cache invalidation via `&mut self` exclusive access.
+        self.bump_epoch_mut();
+        if let Ok(slot) = self.statistics_cache.get_mut() {
+            *slot = None;
+        } else {
+            *self.statistics_cache.write().unwrap() = None;
+        }
+        if *self.type_adj_live.get_mut() {
+            *self.type_adj_live.get_mut() = false;
+            if let Ok(map) = self.type_adj.get_mut() {
+                map.clear();
+            } else {
+                self.type_adj.write().unwrap().clear();
+            }
+        }
+        if !self.hierarchy_index.is_empty() {
+            let et = self.edge_type_table[type_id as usize].clone();
+            self.invalidate_hierarchies_for_edge_type(&et);
+        }
+
+        let edge_id_u64 = if !self.free_edge_ids.is_empty() {
+            if let Some(id) = self.checkpoints.reuse(&mut self.free_edge_ids) {
+                id
+            } else {
+                let id = self.next_edge_id;
+                self.next_edge_id += 1;
+                id
+            }
+        } else {
+            let id = self.next_edge_id;
+            self.next_edge_id += 1;
+            id
+        };
+        let edge_id = EdgeId::new(edge_id_u64);
+        let idx = edge_id_u64 as usize;
+
+        self.outgoing.push(source.as_u64() as usize, (target, edge_id));
+        self.buffer_edge_count += 1;
+        self.incoming.push(target.as_u64() as usize, (source, edge_id));
+
+        if idx >= self.edge_type_ids.len() {
+            self.edge_type_ids.resize(idx + 1, Self::EDGE_TYPE_UNSET);
+        }
+        self.edge_type_ids[idx] = type_id;
+
+        if idx >= self.edge_endpoints.len() {
+            self.edge_endpoints
+                .resize(idx + 1, (NodeId::new(0), NodeId::new(0)));
+        }
+        self.edge_endpoints[idx] = (source, target);
+
+        self.catalog.note_degrees_may_be_stale();
+        self.note_edge_created(edge_id);
+        if self.write_log.is_some() {
+            self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
+        }
+        self.structure_log.edge_added(edge_id);
+        edge_id
     }
 
     /// Get edge type for an edge — checks compact type array first, then full Edge store.
@@ -3906,6 +4288,9 @@ NodeDeleted { id, .. } => {
     /// Record the value a write to `key` is about to replace (#1200 step 5).
     /// Every setter calls this before it writes.
     fn log_edge_write(&mut self, edge_id: EdgeId, key: &str) {
+        if self.bitemporal.is_recording() && super::bitemporal::is_temporal_key(key) {
+            self.bitemporal.note_changed(edge_id, || super::bitemporal::edge_bounds(self, edge_id));
+        }
         if !self.edge_undo_needed(edge_id, Some(key)) {
             return;
         }
@@ -3922,6 +4307,9 @@ NodeDeleted { id, .. } => {
     /// Record the whole map before `get_edge_properties_mut` hands it out,
     /// since it does not say which key will change.
     fn log_edge_map(&mut self, edge_id: EdgeId) {
+        if self.bitemporal.is_recording() {
+            self.bitemporal.note_changed(edge_id, || super::bitemporal::edge_bounds(self, edge_id));
+        }
         if !self.edge_undo_needed(edge_id, None) {
             return;
         }
@@ -3934,6 +4322,9 @@ NodeDeleted { id, .. } => {
     /// An edge created after the first version did not exist at earlier ones.
     /// Also drops whatever history a reused id still carried.
     fn note_edge_created(&mut self, edge_id: EdgeId) {
+        if self.bitemporal.is_recording() {
+            self.bitemporal.note_created(edge_id);
+        }
         self.admission_births.1 += 1;
         let current = self.current_version;
         self.checkpoints.touch_edge(current, edge_id);
@@ -4077,6 +4468,13 @@ NodeDeleted { id, .. } => {
             // Below the watermark every id is in a frozen segment: ids that
             // low are never handed out again until a merge releases them.
             self.frozen_dead_edges += 1;
+        }
+        // The id is reused; the next edge must not inherit this one's past.
+        if self.bitemporal.has_history(id) {
+            match &mut self.session_txn {
+                Some(txn) => txn.deleted_beliefs.push(id),
+                None => self.bitemporal.forget_edge(id),
+            }
         }
 
         // Remove from edge type index
@@ -6043,6 +6441,50 @@ NodeDeleted { id, .. } => {
         self.edge_type_index.get(edge_type).map(|s| s.len()).unwrap_or(0)
     }
 
+    /// Return all live `EdgeId`s carrying `edge_type` (for lazy bi-temporal indexing, #2653).
+    pub fn edge_ids_of_type(&self, edge_type: &EdgeType) -> Vec<EdgeId> {
+        self.edge_type_index
+            .get(edge_type)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Register a declarative `EXCLUSIVE TEMPORAL` rule (#2653).
+    pub fn register_exclusive_temporal_rule(
+        &mut self,
+        rule: super::bitemporal::ExclusiveTemporalRule,
+    ) {
+        self.invalidate_statistics_cache();
+        self.bitemporal.register_exclusive_rule(rule);
+    }
+
+    /// Apply the `EXCLUSIVE TEMPORAL` rules to every relationship the statement
+    /// wrote (#2653). An error leaves the statement half applied, for
+    /// [`Self::atomically`] to undo.
+    pub fn enforce_temporal_rules(&mut self) -> GraphResult<()> {
+        let written = self.bitemporal.take_statement_writes();
+        if written.is_empty() {
+            return Ok(());
+        }
+        self.invalidate_statistics_cache();
+        for (edge_id, before) in written {
+            super::bitemporal::enforce_exclusive_temporal_on_store_edge(self, edge_id, before)?;
+        }
+        Ok(())
+    }
+
+    /// Remember what `edge_id` said until now, for `AS OF ... SYSTEM ...`.
+    pub(crate) fn record_superseded(
+        &mut self,
+        assertion: super::bitemporal::HistoricalEdgeAssertion,
+    ) {
+        self.bump_epoch();
+        if let Some(txn) = &mut self.session_txn {
+            txn.superseded.push(assertion.edge_id);
+        }
+        self.bitemporal.record_superseded_edge(assertion);
+    }
+
     /// Get all label names in the graph
     pub fn all_labels(&self) -> Vec<&Label> {
         self.label_index.keys().collect()
@@ -6369,7 +6811,11 @@ NodeDeleted { id, .. } => {
 
     fn push_node_undo(&mut self, id: NodeId, entry: NodeUndo) {
         self.checkpoints.touch_node(entry.at(), id);
-        self.node_history.entry(id).or_default().undo.push(entry);
+        let h = self.node_history.entry(id).or_default();
+        if matches!(entry, NodeUndo::Label { .. }) {
+            h.has_label_undo = true;
+        }
+        h.undo.push(entry);
     }
 
     /// A node created now did not exist at any earlier version. Also drops
@@ -6434,6 +6880,9 @@ NodeDeleted { id, .. } => {
         // The ids it freed stay free now that nothing can put them back.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        for id in txn.deleted_beliefs {
+            self.bitemporal.forget_edge(id);
+        }
         Ok(txn.version)
     }
 
@@ -6490,6 +6939,9 @@ NodeDeleted { id, .. } => {
         // transaction both created and deleted.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        for id in txn.superseded.iter().rev() {
+            self.bitemporal.drop_last_belief(*id);
+        }
 
         for (node, properties) in txn.deleted_nodes {
             let id = node.id;
@@ -6947,9 +7399,12 @@ NodeDeleted { id, .. } => {
         // Old versions are invisible to every reader left, so dropping them
         // changes no data a query can see.
         self.bump_epoch_for_housekeeping();
-        // Never past a pinned checkpoint: its history lives only here, and
-        // `diff_since` and `rollback_to` read every entry after it (#2093).
+        // Never past a pinned checkpoint or an active SnapshotEpochPin (#2093, #2590).
         let min_version = match self.checkpoints.oldest() {
+            Some(pinned) => min_version.min(pinned),
+            None => min_version,
+        };
+        let min_version = match self.snapshot_pins.min_pinned() {
             Some(pinned) => min_version.min(pinned),
             None => min_version,
         };
@@ -6998,11 +7453,19 @@ NodeDeleted { id, .. } => {
     /// Versions below this watermark are safe to garbage-collect.
     /// Returns `current_version` if no active transactions exist.
     pub fn gc_watermark(&self) -> u64 {
-        self.active_transactions.values()
+        let txn_min = self
+            .active_transactions
+            .values()
             .filter(|txn| txn.status == TxnStatus::Active)
             .map(|txn| txn.start_version)
-            .min()
-            .unwrap_or(self.current_version)
+            .min();
+        let pin_min = self.snapshot_pins.min_pinned();
+        match (txn_min, pin_min) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => self.current_version,
+        }
     }
 
     /// Run GC using the safe watermark (respects active transactions).
@@ -7049,6 +7512,9 @@ NodeDeleted { id, .. } => {
         self.graph_projections = Arc::new(crate::graph::projection::GraphProjections::new());
         // Materialized feature values name nodes `clear` just removed.
         self.features = Arc::new(crate::graph::feature::FeatureRegistry::new());
+        // Rules go with the constraints, and beliefs name relationships that
+        // are gone.
+        self.bitemporal = Arc::new(super::bitemporal::BiTemporalStore::new());
         self.retention.clear();
         self.subgraphs.clear();
         self.node_columns = ColumnStore::new();
@@ -8512,6 +8978,11 @@ NodeDeleted { id, .. } => {
         self.vector_index.index_names()
     }
 
+    /// True when `(label, property_key)` has a registered vector index.
+    pub fn has_vector_index(&self, label: &str, property_key: &str) -> bool {
+        self.vector_index.get_index(label, property_key).is_some()
+    }
+
     /// Search for nearest neighbors using a vector index
     pub fn vector_search(
         &self,
@@ -9058,6 +9529,7 @@ mod tests {
             ("note_node_birth", "records a new node's creation version for reads at an earlier version; a query reads the current version, which never consults it (#1200)"),
             ("journal", "appends to the journal, which no query reads"),
             ("shrink_to_fit", "returns unused capacity; every element and every id is unchanged"),
+            ("reserve_edges", "pre-allocates edge array capacity ahead of bulk loading; every element, count and id is unchanged (#2525)"),
             ("optimize_label_index", "re-encodes each label's bitmap in its smallest container form; every member, count and order is unchanged (#2488)"),
             ("intern_edge_type", "adds a type name to the table; no edge exists at that type until the caller creates one, and that path bumps"),
             ("begin_transaction", "opens a transaction record; nothing is visible until commit_transaction, which bumps"),
@@ -9130,7 +9602,7 @@ mod tests {
         // `bump_epoch_for_housekeeping` moves the epoch too; it only leaves
         // `data_changes` alone (ALGO-05), which is not what this test guards.
         let mut bumps: std::collections::HashSet<String> =
-            ["bump_epoch", "bump_epoch_for_housekeeping", "invalidate_statistics_cache"]
+            ["bump_epoch", "bump_epoch_mut", "bump_epoch_for_housekeeping", "invalidate_statistics_cache"]
                 .iter().map(|s| s.to_string()).collect();
         loop {
             let mut grew = false;
