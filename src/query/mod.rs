@@ -97,6 +97,7 @@ pub use executor::{
     Record, RecordBatch, Value,
     MutQueryExecutor,  // Added for CREATE/DELETE/SET support
 };
+pub use executor::memory_budget::QueryMemoryPool;
 
 /// Parameter values a caller supplied for one statement (#1463).
 ///
@@ -201,6 +202,11 @@ pub struct QueryEngine {
     /// Rows a single operator may produce before the query is refused
     /// (0 = unlimited). See `executor::budget`.
     row_budget: u64,
+    /// Bytes a single query's intermediate + result buffers may hold before
+    /// the query is refused with `MemoryBudgetExceeded` (0 = unlimited, #2276).
+    memory_budget: usize,
+    /// Server-wide cap across concurrent in-flight queries (#2276).
+    memory_pool: Option<Arc<executor::memory_budget::QueryMemoryPool>>,
     /// Result cache: (normalized query, bound params, graph epoch) -> rows (#1153).
     ///
     /// Deliberately **not** consulted by `execute`. A caller opts in by calling
@@ -299,7 +305,7 @@ impl QueryEngine {
 
     /// Create a new query engine with a specific cache capacity
     pub fn with_capacity(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(1).unwrap());
+        let cap = NonZeroUsize::new(capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
         Self {
             ast_cache: Mutex::new(LruCache::new(cap)),
             stats: CacheStats::new(),
@@ -308,6 +314,8 @@ impl QueryEngine {
             slow_query_ms: std::env::var("SLOW_QUERY_MS")
                 .ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SLOW_QUERY_MS),
             row_budget: executor::budget::configured_budget(),
+            memory_budget: executor::memory_budget::configured_query_memory_budget(),
+            memory_pool: executor::memory_budget::process_pool(),
             result_cache: Mutex::new(LruCache::new(cap)),
             result_cache_bytes: Mutex::new(0),
             result_cache_budget: std::env::var("SAMYAMA_RESULT_CACHE_BYTES")
@@ -408,6 +416,45 @@ impl QueryEngine {
         self.row_budget
     }
 
+    /// Set the per-query memory budget in bytes (`0` disables enforcement) (#2276).
+    ///
+    /// A query exceeding `bytes` in intermediate or result buffers is refused
+    /// with `Samyama.ClientError.Statement.MemoryBudgetExceeded`.
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = bytes;
+        self
+    }
+
+    /// The per-query memory budget in force (`0` = unlimited) (#2276).
+    pub fn memory_budget(&self) -> usize {
+        self.memory_budget
+    }
+
+    /// Set a ceiling on the combined memory of this engine's concurrent
+    /// queries (`0` disables the pool) (#2276).
+    ///
+    /// The pool is this engine's own. Engines built without this call share
+    /// one pool per process, from `SAMYAMA_IN_FLIGHT_QUERY_MEMORY_CAP`.
+    pub fn with_in_flight_memory_cap(mut self, bytes: usize) -> Self {
+        self.memory_pool = (bytes > 0)
+            .then(|| Arc::new(executor::memory_budget::QueryMemoryPool::new(bytes)));
+        self
+    }
+
+    /// Share an explicit [`QueryMemoryPool`] across multiple `QueryEngine` instances (#2276).
+    pub fn with_memory_pool(
+        mut self,
+        pool: Arc<executor::memory_budget::QueryMemoryPool>,
+    ) -> Self {
+        self.memory_pool = (pool.cap() > 0).then_some(pool);
+        self
+    }
+
+    /// The server-wide in-flight query memory cap in force (`0` = unlimited) (#2276).
+    pub fn in_flight_memory_cap(&self) -> usize {
+        self.memory_pool.as_ref().map_or(0, |p| p.cap())
+    }
+
     /// Return a reference to the cache statistics (hits/misses).
     pub fn cache_stats(&self) -> &CacheStats {
         &self.stats
@@ -415,7 +462,7 @@ impl QueryEngine {
 
     /// Return the current number of entries in the cache.
     pub fn cache_len(&self) -> usize {
-        self.ast_cache.lock().unwrap().len()
+        self.ast_cache.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Parse with caching — normalizes whitespace for cache hits.
@@ -431,7 +478,12 @@ impl QueryEngine {
         let normalized = query_str.split_whitespace().collect::<Vec<_>>().join(" ");
 
         // Check cache (LruCache::get promotes to most-recently-used)
-        let hit = self.ast_cache.lock().unwrap().get(&normalized).cloned();
+        let hit = self
+            .ast_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&normalized)
+            .cloned();
         span.record("cache_hit", hit.is_some());
         if let Some(cached) = hit {
             self.stats.record_hit();
@@ -447,7 +499,7 @@ impl QueryEngine {
         // on execution alone missed exactly those. `pest`'s own grammar errors
         // already carry a caret and are left alone.
         let query = Arc::new(parse_query(query_str).map_err(|e| with_span(Box::new(e), query_str))?);
-        self.ast_cache.lock().unwrap().put(normalized, Arc::clone(&query));
+        self.ast_cache.lock().unwrap_or_else(|p| p.into_inner()).put(normalized, Arc::clone(&query));
         Ok(query)
     }
 
@@ -621,33 +673,58 @@ impl QueryEngine {
             query = Arc::new(own);
         }
 
-        let mut executor = if let Some(scope) = subgraph {
-            QueryExecutor::with_planner(
-                store,
-                executor::planner::QueryPlanner::new().with_subgraph(Arc::clone(scope)),
-            )
-        } else if graph_native_enabled() {
-            QueryExecutor::with_planner(store, executor::planner::QueryPlanner::with_config(
-                executor::planner::PlannerConfig { graph_native: true, max_candidate_plans: 64 }
-            ))
-        } else {
-            QueryExecutor::new(store)
-        };
-        if let Some(deadline) = self.deadline(time_limit) {
-            executor = executor.with_deadline(deadline);
-        }
+        let deadline = self.deadline(time_limit);
         // Both sides of this: the span on the error (#1358) and the timing
         // for the slow-query log. Taking either alone would silently revert
         // the other -- two correct fixes at one call site.
         let started = std::time::Instant::now();
-        let outcome = tracing::debug_span!("samyama.query.execute").in_scope(|| {
-            executor
-                .with_row_budget(self.row_budget)
-                .with_plan_hash(self.plan_hash)
-                .with_step_trace(traced)
-                .with_params(params.clone())
-                .execute(&query)
-        });
+        let mut min_hint = 0usize;
+        let outcome = loop {
+            let attempt = tracing::debug_span!("samyama.query.execute").in_scope(|| {
+                let _mem_scope = executor::memory_budget::MemoryScope::enter(
+                    self.memory_budget,
+                    self.memory_pool.as_ref(),
+                    min_hint,
+                    deadline,
+                )?;
+                let mut executor = if let Some(scope) = subgraph {
+                    QueryExecutor::with_planner(
+                        store,
+                        executor::planner::QueryPlanner::new().with_subgraph(Arc::clone(scope)),
+                    )
+                } else if graph_native_enabled() {
+                    QueryExecutor::with_planner(
+                        store,
+                        executor::planner::QueryPlanner::with_config(
+                            executor::planner::PlannerConfig {
+                                graph_native: true,
+                                max_candidate_plans: 64,
+                            },
+                        ),
+                    )
+                } else {
+                    QueryExecutor::new(store)
+                };
+                if let Some(dl) = deadline {
+                    executor = executor.with_deadline(dl);
+                }
+                executor
+                    .with_row_budget(self.row_budget)
+                    .with_memory_budget(self.memory_budget)
+                    .with_plan_hash(self.plan_hash)
+                    .with_step_trace(traced)
+                    .with_params(params.clone())
+                    .execute(&query)
+            });
+            // `attempt`'s partial buffers are already dropped here, so nothing
+            // is held while the retry waits at admission.
+            match attempt.as_ref().err().and_then(|e| {
+                executor::memory_budget::contention_retry_hint(e, min_hint)
+            }) {
+                Some(hint) => min_hint = hint,
+                None => break attempt,
+            }
+        };
         // Logged before the `?`, so a query that ran for two minutes and then
         // failed is in the log. That one is usually the more interesting of
         // the two.
@@ -732,6 +809,7 @@ impl QueryEngine {
         let _in_flight = crate::query::metrics::in_flight();
         let query = self.parse_to_run(query_str)?;
 
+        let deadline = self.deadline(time_limit);
         let mut executor = if graph_native_enabled() {
             QueryExecutor::with_planner(store, executor::planner::QueryPlanner::with_config(
                 executor::planner::PlannerConfig { graph_native: true, max_candidate_plans: 64 }
@@ -739,22 +817,53 @@ impl QueryEngine {
         } else {
             QueryExecutor::new(store)
         };
-        if let Some(deadline) = self.deadline(time_limit) {
-            executor = executor.with_deadline(deadline);
+        if let Some(dl) = deadline {
+            executor = executor.with_deadline(dl);
         }
         let executor = executor
             .with_row_budget(self.row_budget)
+            .with_memory_budget(self.memory_budget)
             .with_plan_hash(self.plan_hash)
             .with_step_trace(traced)
             .with_params(params.clone());
 
         let started = std::time::Instant::now();
         let mut rows = 0usize;
-        let outcome = tracing::debug_span!("samyama.query.execute").in_scope(|| {
-            executor.execute_each(&query, chunk_rows, &mut |columns, records| {
-                rows += records.len();
-                sink(columns, records).map_err(executor::ExecutionError::RuntimeError)
-            })
+        let mut sent = false;
+        let mut min_hint = 0usize;
+        let outcome = loop {
+            let attempt = tracing::debug_span!("samyama.query.execute").in_scope(|| {
+                let _mem_scope = executor::memory_budget::MemoryScope::enter(
+                    self.memory_budget,
+                    self.memory_pool.as_ref(),
+                    min_hint,
+                    deadline,
+                )?;
+                executor.execute_each(&query, chunk_rows, &mut |columns, records| {
+                    sent = true;
+                    rows += records.len();
+                    sink(columns, records).map_err(executor::ExecutionError::RuntimeError)
+                })
+            });
+            // Once the sink has had rows, running again would send them twice.
+            match attempt.as_ref().err().filter(|_| !sent).and_then(|e| {
+                executor::memory_budget::contention_retry_hint(e, min_hint)
+            }) {
+                Some(hint) => min_hint = hint,
+                None => break attempt,
+            }
+        }
+        .map_err(|e| {
+            if let Some(needed) = executor::memory_budget::contention_retry_hint(&e, 0) {
+                executor::ExecutionError::Coded {
+                    code: error_code::MEMORY_BUDGET_EXCEEDED,
+                    message: format!(
+                        "streamed query exceeded available in-flight query memory capacity ({needed} bytes requested)"
+                    ),
+                }
+            } else {
+                e
+            }
         });
         self.log_if_slow(query_str, started.elapsed(), rows, outcome.is_ok(), false);
         let (columns, plan_hash) = outcome.map_err(|e| with_span(Box::new(e), query_str))?;
@@ -768,7 +877,7 @@ impl QueryEngine {
 
     /// Entries currently held in the result cache.
     pub fn result_cache_len(&self) -> usize {
-        self.result_cache.lock().unwrap().len()
+        self.result_cache.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Execute a read-only query, serving it from the result cache when the
@@ -842,7 +951,7 @@ impl QueryEngine {
         };
 
         {
-            let mut cache = self.result_cache.lock().unwrap();
+            let mut cache = self.result_cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(hit) = cache.get(&key) {
                 self.result_stats.record_hit();
                 // A hit is a query answered, and it returned before anything
@@ -877,7 +986,10 @@ impl QueryEngine {
 
     /// Bytes the result cache currently holds.
     pub fn result_cache_bytes(&self) -> usize {
-        *self.result_cache_bytes.lock().unwrap()
+        *self
+            .result_cache_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// The byte ceiling in force for this engine.
@@ -909,8 +1021,11 @@ impl QueryEngine {
             return;
         }
 
-        let mut cache = self.result_cache.lock().unwrap();
-        let mut held = self.result_cache_bytes.lock().unwrap();
+        let mut cache = self.result_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = self
+            .result_cache_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
 
         // Replacing an existing key returns what it displaced; charge the
         // difference rather than the new entry, or the total drifts up forever.
@@ -958,8 +1073,11 @@ impl QueryEngine {
     /// Drop every cached result. For tests and for an operator who wants the
     /// memory back; correctness never depends on calling this.
     pub fn clear_result_cache(&self) {
-        self.result_cache.lock().unwrap().clear();
-        *self.result_cache_bytes.lock().unwrap() = 0;
+        self.result_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        *self
+            .result_cache_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = 0;
     }
 
     /// Parse and execute a write Cypher query (CREATE, DELETE, SET, etc.)
@@ -1018,6 +1136,12 @@ impl QueryEngine {
         let started = std::time::Instant::now();
         let execute = tracing::debug_span!("samyama.query.execute");
         let outcome = execute.in_scope(|| store.atomically(|store| {
+            let _mem_scope = executor::memory_budget::MemoryScope::enter(
+                self.memory_budget,
+                self.memory_pool.as_ref(),
+                0,
+                deadline,
+            )?;
             let mut executor =
                 MutQueryExecutor::new(store, tenant_id.to_string()).with_params(params.clone());
             if let Some(deadline) = deadline {
@@ -1025,10 +1149,22 @@ impl QueryEngine {
             }
             executor
                 .with_row_budget(self.row_budget)
+                .with_memory_budget(self.memory_budget)
                 .with_plan_hash(self.plan_hash)
                 .with_step_trace(traced)
                 .execute(&query)
-        }));
+        })).map_err(|e| {
+            if let Some(needed) = executor::memory_budget::contention_retry_hint(&e, 0) {
+                executor::ExecutionError::Coded {
+                    code: error_code::MEMORY_BUDGET_EXCEEDED,
+                    message: format!(
+                        "write query exceeded available in-flight query memory capacity ({needed} bytes requested)"
+                    ),
+                }
+            } else {
+                e
+            }
+        });
         // Logged before the `?`, so a query that ran for two minutes and then
         // failed is in the log. That one is usually the more interesting of
         // the two.

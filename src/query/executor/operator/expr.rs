@@ -77,7 +77,7 @@ pub(crate) fn java_double_string(f: f64) -> String {
     }
 }
 
-pub(super) fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<Value> {
+pub(in crate::query::executor) fn eval_binary_op(op: &BinaryOp, left: Value, right: Value) -> ExecutionResult<Value> {
     // Identity comparison for the three entity kinds (Cypher: n1 = n2, r1 = r2,
     // p1 = p2).
     //
@@ -2502,7 +2502,7 @@ pub(super) fn collect_expression_names(expr: &Expression, out: &mut HashSet<Stri
 /// to prevent (#1456). The procedure surface does not need them:
 /// `is_known_function` lets every dotted name through.
 pub const KNOWN_FUNCTIONS: &[&str] = &[
-    "abs", "acos", "asin", "atan", "atan2", "ceil", "coalesce", "cos", "cosh", "cot",
+    "abs", "acos", "asin", "atan", "atan2", "bitemporal.heldbefore", "ceil", "coalesce", "cos", "cosh", "cot",
     "date", "date.truncate", "datetime", "datetime.fromepoch",
     "datetime.fromepochmillis", "datetime.truncate", "degrees", "distance", "duration",
     "duration.between", "duration.indays", "duration.inmonths", "duration.inseconds",
@@ -2710,6 +2710,7 @@ pub(super) const MIN_ARITY: &[(&str, usize)] = &[
     ("type", 1),
     ("valuetype", 1),
     ("atan2", 2),
+    ("bitemporal.heldbefore", 2),
     ("haslabels", 2),
     ("point.distance", 2),
     ("point.withinbbox", 3),
