@@ -136,7 +136,7 @@ owner:
 | HY8 | Fuzz / fault-injection / DAST escapes | defects found by those suites and not fixed | the HY7 entries from #2206 (fuzz, Miri, TLP/NoREC) and #2208 (failpoints, network simulation) | 0 |
 | HY9 | Registry release parity | published version per package vs latest GitHub release | crates.io, PyPI, npm, GHCR APIs | every package at the release version |
 | HY10 | main / dev version drift | `Cargo.toml` version on `dev` vs `main` | `git show origin/<branch>:Cargo.toml` | equal after each back-merge |
-| HY11 | `dev` red time | minutes per release cycle during which the latest push-event `ci.yml` run on `dev` is not `success`, and the first-parent commit that turned it red each time | GitHub Actions runs API (`ci.yml`, branch `dev`, event `push`), from the previous release tag's commit to this one's | 0 |
+| HY11 | `dev` red time | minutes per release cycle during which `dev` is red, and the first-parent commit that turned it red each time. Red means the latest completed push-event `ci.yml` run on `dev` concluded failure; cancelled, skipped and in-progress runs are ignored and the previous state carries forward | GitHub Actions runs API (`ci.yml`, branch `dev`, event `push`), from the previous release tag's commit to this one's | 0 |
 | HY12 | Unguarded merges | first-parent commits on `dev` with no green `merge_group` `ci-ok` for their SHA; commits on `main` whose PR head is not `promote/*`, `release/*` or `hotfix/*` (or that came from no PR) | `git log --first-parent` over the release cycle, joined with the Actions runs API (`merge_group` runs and their `ci-ok` job) and each `main` commit's PR | 0 |
 
 ### Baseline
