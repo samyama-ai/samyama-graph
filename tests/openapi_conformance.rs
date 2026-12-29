@@ -140,6 +140,12 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("DELETE", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("GET", "/api/algorithms/catalog") => vec![bare("catalog", "/api/algorithms/catalog")],
+        ("POST", "/api/planner/diagram") => vec![
+            json("default json diagram", "/api/planner/diagram", r#"{"grid_size": 8}"#),
+            json("svg diagram", "/api/planner/diagram", r#"{"grid_size": 8, "format": "svg"}"#),
+            json("invalid grid size", "/api/planner/diagram", r#"{"grid_size": 1}"#),
+            json("broken JSON", "/api/planner/diagram", BROKEN),
+        ],
         ("POST", "/api/import/csv") => vec![
             raw("not multipart", "/api/import/csv", "application/json", "{}"),
             raw(
@@ -280,6 +286,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/changes") => vec![
             bare("no token", "/api/changes"),
             bare("a token that does not parse", "/api/changes?since=nope"),
+        ],
+        ("GET", "/api/subscribe") => vec![
+            bare("bounded subgraph snapshot", "/api/subscribe?node_ids=1&max_frames=1"),
+            bare("empty watch_subgraph", "/api/subscribe"),
+            bare("interval out of range", "/api/subscribe?node_ids=1&frame_interval_ms=5"),
+        ],
+        ("POST", "/api/subscribe") => vec![
+            json(
+                "bounded query snapshot",
+                "/api/subscribe",
+                r#"{"mode": "watch_query", "query": "MATCH (n) RETURN n LIMIT 1", "max_frames": 1}"#,
+            ),
+            json(
+                "write query refused",
+                "/api/subscribe",
+                r#"{"mode": "watch_query", "query": "CREATE (:Hack)"}"#,
+            ),
+            json("broken JSON", "/api/subscribe", BROKEN),
         ],
         ("GET", "/api/cdc/events") => vec![
             bare("no data directory", "/api/cdc/events"),

@@ -481,6 +481,10 @@ name = "late_materialization_bench"
 harness = false
 
 [[bench]]
+name = "teleprompter_select_benchmark"
+harness = false
+
+[[bench]]
 name = "graph_optimization_benchmark"
 harness = false
 

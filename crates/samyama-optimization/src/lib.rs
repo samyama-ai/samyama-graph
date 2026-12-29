@@ -6,6 +6,7 @@ pub mod constraints;
 pub mod interop;
 pub mod linear;
 pub mod moo;
+pub mod reroute;
 pub mod stats;
 
 /// Re-export common types

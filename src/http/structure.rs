@@ -120,7 +120,7 @@ pub async fn hierarchy_cues_handler(
             .into_response();
     };
 
-    let entry = entry_arc.read().unwrap();
+    let entry = entry_arc.read().unwrap_or_else(|p| p.into_inner());
     if let Some(reason) = &entry.declined {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -356,7 +356,7 @@ pub async fn structure_cues_handler(
             )
                 .into_response();
         };
-        let entry = entry_arc.read().unwrap();
+        let entry = entry_arc.read().unwrap_or_else(|p| p.into_inner());
         let Some(oeh) = &entry.index else {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,

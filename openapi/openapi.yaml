@@ -455,6 +455,90 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/planner/diagram:
+    post:
+      operationId: postPlannerDiagram
+      summary: Generate a 2-D selectivity and topology-axis plan-stability diagram
+      description: >
+        Sweeps a G x G 2-D parameter grid across predicate selectivity and
+        hub-density / degree asymmetry (`VIS-06`, `#2584`), returning either a
+        JSON plan-stability report (plan-ID matrix, cost surface, direction-flip
+        boundary cells, Shannon entropy, and Haritsa anorexic reduction curve)
+        or a self-contained SVG visualization (`format: "svg"`). Read-only
+        (`Read` role). `grid_size` and `max_candidates` are refused with 400
+        past the maximum below, and so is a sweep that does not finish in 10
+        seconds; ask for a smaller one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode:
+                  type: string
+                  enum: [selectivity2d, selectivity_by_topology]
+                regime:
+                  type: string
+                  enum: [flat_constants, histogram_and_topology]
+                template:
+                  type: string
+                  enum: [ldbc_ic2_chain, cyclic_triangle_tag, ldbc_bi6_complex]
+                grid_size:
+                  type: integer
+                  minimum: 2
+                  maximum: 100
+                  default: 32
+                max_candidates:
+                  type: integer
+                  minimum: 1
+                  maximum: 64
+                  default: 64
+                  description: Plans scored per cell, at most.
+                dominated_prefix_pruning:
+                  type: boolean
+                  default: true
+                min_selectivity:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  default: 0.0001
+                  description: First value of a selectivity axis; above `max_selectivity`, the axis runs downward.
+                max_selectivity:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  default: 1.0
+                  description: Last value of a selectivity axis.
+                min_hub_density:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  default: 0.001
+                  description: First value of the hub-density axis; above `max_hub_density`, the axis runs downward.
+                max_hub_density:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  default: 0.3
+                  description: Last value of the hub-density axis.
+                format:
+                  type: string
+                  enum: [json, svg]
+                  default: json
+      responses:
+        '200':
+          description: Plan-stability diagram in JSON or SVG format
+          content:
+            application/json:
+              schema:
+                type: object
+            image/svg+xml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
   /api/algorithms/catalog:
     get:
       operationId: getAlgorithmCatalog
@@ -1463,6 +1547,144 @@ paths:
                 token: 3f9c2a7be41d0c58-42
                 changed: false
 
+  /api/subscribe:
+    get:
+      operationId: subscribeGraphGet
+      summary: Stream coalesced subgraph or continuous Cypher query deltas (SSE & WebSocket, VIS-14 / API-07)
+      description: >
+        Push-based, backpressure-aware subgraph and continuous Cypher query change-feed
+        stamped with `mvcc_seq` watermarks (#2647). Streams Server-Sent Events
+        (`text/event-stream`) by default or upgrades to RFC 6455 WebSocket (`101 Switching
+        Protocols`) when `Upgrade: websocket` is supplied. Supports `Last-Event-ID: <mvcc_seq>`
+        resumability (`delta` when retained, `snapshot_reset` when past retention).
+        Either form holds one of the tenant's `max_connections` until it closes, and each
+        evaluation runs under the tenant's `max_query_time_ms`.
+      parameters:
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [watch_subgraph, watch_query]
+        - name: graph
+          in: query
+          required: false
+          schema:
+            type: string
+            default: default
+        - name: node_ids
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: frame_interval_ms
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 16
+            maximum: 5000
+            default: 100
+        - name: max_frames
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        '101':
+          description: Upgraded to RFC 6455 WebSocket streaming JSON `GraphDeltaFrame` text messages
+        '200':
+          description: Server-Sent Events stream of `GraphDeltaFrame` objects (`snapshot`, `delta`, `snapshot_reset`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Not permitted, or a WebSocket from a web page whose origin is neither this host nor a `--cors-origin`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: subscribeGraphPost
+      summary: Register a subgraph or parameterized continuous Cypher subscription over SSE (VIS-14 / API-07)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode:
+                  type: string
+                  enum: [watch_subgraph, watch_query]
+                graph:
+                  type: string
+                  default: default
+                node_ids:
+                  type: array
+                  items:
+                    type: integer
+                edge_ids:
+                  type: array
+                  items:
+                    type: integer
+                seed_nodes:
+                  type: array
+                  items:
+                    type: integer
+                hops:
+                  type: integer
+                  default: 1
+                bbox:
+                  type: array
+                  items:
+                    type: number
+                hierarchy_index:
+                  type: string
+                hierarchy_root:
+                  type: integer
+                query:
+                  type: string
+                params:
+                  type: object
+                frame_interval_ms:
+                  type: integer
+                  minimum: 16
+                  maximum: 5000
+                  default: 100
+                since_mvcc_seq:
+                  type: integer
+                redact_pii:
+                  type: boolean
+                  default: false
+                max_frames:
+                  type: integer
+                  minimum: 1
+      responses:
+        '200':
+          description: Server-Sent Events stream of `GraphDeltaFrame` objects
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/cdc/events:
     get:
       operationId: getChangeEvents
@@ -2121,7 +2343,8 @@ paths:
       operationId: importQueryCatalog
       summary: Load a .sgqueries catalog for a graph
       description: >
-        Replaces the graph's catalog. Held in memory: a restart drops it.
+        Replaces the graph's catalog. Saved with the graph, so it survives a
+        restart, unless the server runs with `--ephemeral`.
         Refused whole if any entry's query writes, is assembled by string
         substitution, or declares parameters that do not match it. Needs write
         permission.
@@ -2386,6 +2609,9 @@ paths:
                 query:
                   type: string
                   description: The Cypher query whose surfaced nodes are enriched.
+                graph:
+                  type: string
+                  description: Optional tenant/graph identifier for per-tenant NLQ config and AI budget accounting (defaults to "default").
       responses:
         '200':
           description: Enrichment completed
@@ -2423,6 +2649,24 @@ paths:
                     type: string
         '400':
           description: Query or enrichment error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The credential is bound to another tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No tenant has the name given in `graph`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Per-tenant AI budget exceeded
           content:
             application/json:
               schema:
@@ -2635,6 +2879,9 @@ paths:
                 question:
                   type: string
                   description: The natural-language question to translate.
+                graph:
+                  type: string
+                  description: Tenant whose NLQ config and AI budget to use (defaults to "default").
             examples:
               ask:
                 summary: Ask for equipment by work-order count
@@ -2714,6 +2961,24 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
           description: NLQ provider configuration error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The credential is bound to another tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No tenant has the name given in `graph`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Per-tenant AI budget exceeded
           content:
             application/json:
               schema:
@@ -4032,9 +4297,13 @@ components:
     CatalogLinkState:
       type: object
       description: >-
-        `linked: false` is a snapshot whose header names no catalog.
-        `linked: true, loaded: false` means the client should ask for the file.
+        `embedded: true, loaded: true` is a snapshot whose header carries its
+        `.sgqueries` catalog directly (`catalog`, #2680). Otherwise
+        `linked: false` is a snapshot whose header names no catalog, and
+        `linked: true, loaded: false` means the client should upload the linked
+        sidecar file.
       properties:
+        embedded: {type: boolean}
         linked: {type: boolean}
         expected_file: {type: [string, 'null']}
         sha256: {type: [string, 'null']}
@@ -4069,6 +4338,47 @@ components:
           type: object
           nullable: true
           description: Auto-embed configuration
+        ai_budget:
+          $ref: '#/components/schemas/AiBudget'
+        ai_spend:
+          $ref: '#/components/schemas/AiSpend'
+
+    AiBudget:
+      type: object
+      nullable: true
+      description: Per-tenant AI spend ceiling over a rolling period (AI-15, #2689).
+      properties:
+        max_cost_usd:
+          type: number
+          nullable: true
+          description: Maximum dollar spend allowed within one period (null = unlimited).
+        max_tokens:
+          type: integer
+          nullable: true
+          description: Maximum total tokens allowed within one period (null = unlimited).
+        period_secs:
+          type: integer
+          description: Rolling budget window in seconds (default 86400).
+
+    AiSpend:
+      type: object
+      description: Observed AI usage and dollar spend for a tenant in its active budget window (AI-15, #2689).
+      properties:
+        calls:
+          type: integer
+        prompt_tokens_used:
+          type: integer
+        completion_tokens_used:
+          type: integer
+        tokens_used:
+          type: integer
+        cost_usd:
+          type: number
+        period_started_at_ms:
+          type: integer
+        period_resets_at_ms:
+          type: integer
+          nullable: true
 
     ResourceQuotas:
       type: object
@@ -4112,6 +4422,8 @@ components:
           description: Display name
         quotas:
           $ref: '#/components/schemas/ResourceQuotas'
+        ai_budget:
+          $ref: '#/components/schemas/AiBudget'
 
     UpdateTenantRequest:
       type: object
@@ -4130,6 +4442,8 @@ components:
         embed_config:
           type: object
           description: Auto-embed configuration
+        ai_budget:
+          $ref: '#/components/schemas/AiBudget'
 
     UsageResponse:
       type: object
