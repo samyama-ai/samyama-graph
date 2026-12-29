@@ -1907,6 +1907,8 @@ mod tests {
             create_fulltext_index_clause: None,
             drop_fulltext_index_clause: None,
             point_index_ddl: None,
+            exclusive_temporal_ddl: None,
+            bitemporal_matches: Vec::new(),
             create_index_clause: None,
             drop_index_clause: None,
             create_constraint_clause: None,

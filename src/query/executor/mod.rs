@@ -97,6 +97,7 @@ pub mod network_cost;
 pub mod point_ops;
 pub mod ctdg_call;
 pub mod shacl_call;
+pub mod bitemporal_ops;
 pub mod rag_ops;
 pub mod claim_ops;
 pub mod udf_ops;
@@ -1100,7 +1101,16 @@ impl<'a> MutQueryExecutor<'a> {
             || query.create_index_clause.is_some()
             || query.create_hierarchy_index_clause.is_some();
         let steps = trace_steps(self.step_trace, &mut plan, plan_hash);
-        let batch = self.execute_plan_mut(plan, index_build);
+        // `EXCLUSIVE TEMPORAL` rules judge what the statement leaves behind,
+        // not the intervals it passes through on the way (#2653).
+        self.store.bitemporal.begin_statement();
+        let batch = self.execute_plan_mut(plan, index_build).and_then(|batch| {
+            self.store
+                .enforce_temporal_rules()
+                .map(|()| batch)
+                .map_err(|e| ExecutionError::RuntimeError(e.to_string()))
+        });
+        self.store.bitemporal.end_statement();
         if let Some((hash, steps)) = steps {
             crate::usdt::operator_steps(hash, &steps);
             operator_trace::emit(&steps);
@@ -1302,6 +1312,19 @@ fn substitute_params(query: &mut Query, params: &HashMap<String, crate::graph::P
                     substitute_expr(&mut item.expression, p)?;
                 }
             }
+        }
+    }
+    for (_, bt) in &mut query.bitemporal_matches {
+        match &mut bt.valid {
+            Some(crate::query::ast::BiTemporalValidBound::Point(e)) => substitute_expr(e, p)?,
+            Some(crate::query::ast::BiTemporalValidBound::Between { start, end }) => {
+                substitute_expr(start, p)?;
+                substitute_expr(end, p)?;
+            }
+            None => {}
+        }
+        if let Some(se) = &mut bt.system {
+            substitute_expr(se, p)?;
         }
     }
     resolve_row_count(&mut query.deferred_skip, &mut query.skip, p)?;
