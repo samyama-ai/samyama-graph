@@ -329,3 +329,105 @@ fn two_graphs_persist_distinct_catalogs_and_corrupt_saved_catalogs_do_not_block_
         assert_eq!(guard["surveillance"].sha256, sha_b);
     }
 }
+
+/// A server over `dir`, recovered the way a restart recovers it.
+fn boot(dir: &std::path::Path) -> axum::Router {
+    let pm = Arc::new(PersistenceManager::new(dir).unwrap());
+    let mut store = GraphStore::new();
+    pm.recover_into("default", &mut store).unwrap();
+    HttpServer::new(Arc::new(RwLock::new(store)), 0)
+        .with_persistence(pm)
+        .router()
+}
+
+/// A catalog embedded in the snapshot header (#2680) is saved as a linked one
+/// is (#2679).
+#[tokio::test]
+async fn an_embedded_catalog_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cat, _) = catalog_and_bytes();
+    let mut snap = Vec::new();
+    samyama::snapshot::export_tenant_with_options_and_catalog(
+        &seed_graph(),
+        &mut snap,
+        &Default::default(),
+        Some(&cat),
+    )
+    .unwrap();
+    let sha = {
+        let app = boot(dir.path());
+        let (ct, body) = multipart(&[("file", &snap)]);
+        let (st, resp) = send(&app, Method::POST, "/api/snapshot/import", Some(ct), body).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert_eq!(resp["queries"]["embedded"], true, "{resp}");
+        resp["queries"]["sha256"].as_str().unwrap().to_string()
+    };
+    verify_all_entries_match_catalog(&boot(dir.path()), &cat, &sha).await;
+}
+
+/// A catalog the server accepted must not make its own exports fail. As compact
+/// JSON this one is under the 8 MiB limit; indented it is over.
+#[tokio::test]
+async fn a_catalog_over_the_limit_only_when_indented_round_trips() {
+    let limit = samyama::http::queries::MAX_CATALOG_BYTES;
+    let mut cat = catalog_and_bytes().0;
+    let template = cat.entries[0].clone();
+    for i in 0..20_000 {
+        let mut e = template.clone();
+        e.id = format!("q{i}");
+        cat.entries.push(e);
+    }
+    let pad = limit - 1024 - serde_json::to_vec(&cat).unwrap().len();
+    cat.entries[0].question.push_str(&"x".repeat(pad));
+    let compact = serde_json::to_vec(&cat).unwrap();
+    assert!(compact.len() < limit && serde_json::to_vec_pretty(&cat).unwrap().len() > limit);
+
+    let dir = tempfile::tempdir().unwrap();
+    let snap = {
+        let app = boot(dir.path());
+        let (ct, body) = multipart(&[("file", &compact)]);
+        let (st, resp) = send(&app, Method::POST, "/api/queries/import", Some(ct), body).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/snapshot/export")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let st = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)]));
+        bytes
+    };
+
+    // Imported elsewhere, and still there after that server restarts.
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (ct, body) = multipart(&[("file", &snap)]);
+        let (st, resp) =
+            send(&boot(dir.path()), Method::POST, "/api/snapshot/import", Some(ct), body).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+    }
+    let (st, resp) = send(&boot(dir.path()), Method::GET, "/api/queries", None, Vec::new()).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["total"], cat.entries.len());
+}
+
+/// A small upload whose stored form is over the limit is refused on the way in,
+/// not on export.
+#[tokio::test]
+async fn a_catalog_that_could_not_be_exported_is_refused_on_import() {
+    let entries: Vec<J> = (0..130_000)
+        .map(|i| json!({"id": format!("q{i}"), "cypher": "RETURN 1", "rows": 1, "hash": ""}))
+        .collect();
+    let bytes = serde_json::to_vec(&json!({
+        "format": "samyama.queries/1", "generated_by": "t", "entries": entries,
+    }))
+    .unwrap();
+    assert!(bytes.len() < samyama::http::queries::MAX_CATALOG_BYTES);
+    let app = HttpServer::new(Arc::new(RwLock::new(GraphStore::new())), 0).router();
+    let (ct, body) = multipart(&[("file", &bytes)]);
+    let (st, resp) = send(&app, Method::POST, "/api/queries/import", Some(ct), body).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(resp.to_string().contains("as compact JSON"), "{resp}");
+}
