@@ -132,10 +132,12 @@ owner:
 | HY4 | Untriaged issues | unassigned count; unlabelled count | same | 0 |
 | HY5 | First-response SLA | outside issues with no maintainer reply in 2 business days | `scripts/triage_sla.py` (daily `triage-sla.yml`) | 0 missed since 2026-10-26 |
 | HY6 | Open issues whose PR has merged | count | manual sweep today; workflow in #2672 | 0 not explained by a remaining-scope checklist |
-| HY7 | Known-defect ignored tests (burn-down) | `#[ignore = "known bug ..."]` + `#[ignore = "known failure ..."]` | `git grep` over `*.rs` at each tag | falling release on release; each one tracked by an open issue |
+| HY7 | Known-defect ignored tests (burn-down) | `#[ignore = "known bug ..."]` + `#[ignore = "known failure ..."]` | `git grep` over `*.rs` at each tag | falling release on release; each one tracked by an open issue. #2775 makes that a rule: a known-defect ignore names its open issue, `#[ignore = "known bug #NNNN: ..."]` |
 | HY8 | Fuzz / fault-injection / DAST escapes | defects found by those suites and not fixed | the HY7 entries from #2206 (fuzz, Miri, TLP/NoREC) and #2208 (failpoints, network simulation) | 0 |
 | HY9 | Registry release parity | published version per package vs latest GitHub release | crates.io, PyPI, npm, GHCR APIs | every package at the release version |
 | HY10 | main / dev version drift | `Cargo.toml` version on `dev` vs `main` | `git show origin/<branch>:Cargo.toml` | equal after each back-merge |
+| HY11 | `dev` red time | minutes per release cycle during which the latest push-event `ci.yml` run on `dev` is not `success`, and the first-parent commit that turned it red each time | GitHub Actions runs API (`ci.yml`, branch `dev`, event `push`), from the previous release tag's commit to this one's | 0 |
+| HY12 | Unguarded merges | first-parent commits on `dev` with no green `merge_group` `ci-ok` for their SHA; commits on `main` whose PR head is not `promote/*`, `release/*` or `hotfix/*` (or that came from no PR) | `git log --first-parent` over the release cycle, joined with the Actions runs API (`merge_group` runs and their `ci-ok` job) and each `main` commit's PR | 0 |
 
 ### Baseline
 
@@ -150,13 +152,17 @@ Read on 2026-12-28, `dev` at `f7b17c45`.
 | HY5 | **0** missed since the policy took effect (2026-10-26). Two outside issues from before it are recorded as missed and do not count: #275, #542. Last run 2026-12-25: success | `triage-sla.yml` run 51774222936 |
 | HY6 | **42** at the 2026-12-23 sweep, of which 6 were closed as done (#2219 was closed before the sweep and counts as the 6th); the rest have a comment with the merged PR or remaining scope. On 2026-12-28, 7 more were closed by hand after their PRs merged into `dev` (#2457, #1621, #2611, #2487, #2475, #2001, #2489). **Not measured automatically**: no script counts it yet | #2669 item 3 |
 | HY7 | **13** at `dev` (6 "known bug", 7 "known failure"). By tag: v1.18.0 **0**, v1.19.0 **6**, v1.20.0 **6**, v1.21.0 **13**. The count rises because the new fuzz and fault suites keep finding defects, not because fixes are missing; none has been burned down yet | `git grep '#[ignore = "known ...'` at each tag |
-| HY8 | **13**, the same entries: 6 from fault injection (5 in `tests/failpoint_recovery.rs` and `tests/corrupt_files_give_typed_errors.rs`, 1 in `tests/net_fault_simulation.rs`) and 7 from fuzzing (5 in `tests/fuzz_properties.rs`, 1 in `tests/cypher_tlp_norec.rs`, 1 Miri in `soundness/miri/tests/encryption.rs`). Both tracking issues, #2206 and #2208, are **closed**, so no open issue tracks these defects. O1 (`cypher_tlp_norec.rs`) may be fixed by #2595; not checked | test sources; `gh issue view 2206 2208` |
+| HY8 | **13**, the same entries: 6 from fault injection (5 in `tests/failpoint_recovery.rs` and `tests/corrupt_files_give_typed_errors.rs`, 1 in `tests/net_fault_simulation.rs`) and 7 from fuzzing (5 in `tests/fuzz_properties.rs`, 1 in `tests/cypher_tlp_norec.rs`, 1 Miri in `soundness/miri/tests/encryption.rs`). Both tracking issues, #2206 and #2208, are **closed**, so no open issue tracks these defects. #2775 is to give each one an open issue named in the attribute (`#[ignore = "known bug #NNNN: ..."]`); the tests are not changed here O1 (`cypher_tlp_norec.rs`) may be fixed by #2595; not checked | test sources; `gh issue view 2206 2208` |
 | HY9 | GitHub release **v1.21.0** (2026-12-22). At v1.21.0: `samyama-gpu`, `samyama-graph-algorithms`, `samyama-optimization` (crates.io), `samyama` (PyPI), `samyama-sdk` (npm), `ghcr.io/samyama-ai/samyama-graph:1.21.0`. **At 1.14.0 on crates.io (2026-11-03): `samyama`, `samyama-sdk`, `samyama-cli`, `samyama-convert`**, seven releases behind. Cause: `publish-crate` returns 403 for `samyama`, and the three after it are never tried (v1.21.0 release notes) | crates.io, PyPI, npm APIs; GHCR tag list |
 | HY10 | `main` **1.21.0**, `dev` **1.20.0** (main to dev back-merge after v1.21.0 not yet done) | `Cargo.toml` on both branches |
+| HY11 | **not measured yet** — collected by #2774 from the next release | — |
+| HY12 | **not measured yet** — collected by #2774 from the next release | — |
 
 Not measured yet for pillar 3:
 
 - **HY6 automatically.** Today's value is the 23 Dec manual sweep.
+- **HY11 and HY12.** Both are defined over a release cycle; #2774 records them
+  from the next release on.
 - **DAST escapes other than the HY8 entries.** The `api-fuzz` job (Schemathesis
   over the HTTP routes) and `tls-scan` block a merge, so their failures do not
   reach `dev`. Defects they found and that were filed as issues are not
@@ -175,17 +181,19 @@ Implemented in PR #2774 (not merged yet).
   attaches the ledger to the GitHub release. Re-running it for an older tag
   must give the same hygiene values for that tag where the source is in git.
 - Pillar 1: reads `RELEASE-GATE.json` from the `release-gate` commit the tag
-  used (R1), the `instruction-counts` result of the release PR (R3), and the
-  envelope files of the latest full measurement for R4-R16, with their
-  release. If the full measurement is older than the release, the ledger says
-  so instead of carrying the old value as new.
-- R2 and R4-R16 are written as **not measured** for now. Their values are in
-  the benchmarks repository (`samyama-graph-competitor-benchmarks`:
-  `SCORECARD.json` and `CHANGEPOINTS.md`), which is on Gitea and which the
-  GitHub release workflow cannot read without a Gitea read token stored as a
-  repository secret. Until that token exists, the pillar 1 baseline above is
-  updated by hand from `SCORECARD.json`.
+  used (R1) and the `instruction-counts` result of the release PR (R3; only a
+  `success` conclusion is a pass, a skipped or unfinished check is
+  **not measured**). R2 and R4-R16 come from `RUNTIME-ENVELOPE.json`, which a
+  full measurement publishes on the same `release-gate` branch (`run_id`,
+  `engine_commit`, `host`, `measured_at`, and a value and unit per metric):
+  the newest one whose `engine_commit` is in the tag's history. If it measured
+  an older release, the ledger marks it **stale** instead of carrying the old
+  value as new; if there is none, the metric is **not measured**.
+- No token for another host is needed: the workflow does not read the Gitea
+  benchmarks repository. Until a full measurement publishes its envelope, the
+  pillar 1 baseline above is updated by hand from `SCORECARD.json`.
 - Pillar 3: HY1-HY5 from the GitHub API, HY7-HY8 from `git grep` at the tag,
-  HY9 from crates.io, PyPI, npm and GHCR, HY10 from both branches' `Cargo.toml`.
-  HY6 from the #2672 workflow's output once that merges.
+  HY9 from crates.io, PyPI, npm and GHCR, HY10 from both branches' `Cargo.toml`,
+  HY11 and HY12 from the Actions runs API and first-parent history over the
+  release cycle. HY6 from the #2672 workflow's output once that merges.
 - Pillar 2: Kalyan adds the build section to the same ledger.
