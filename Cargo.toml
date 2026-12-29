@@ -299,6 +299,9 @@ uuid = { version = "1.8", features = ["v4", "js"] }
 web-time = { version = "1.1", features = ["serde"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+# `block_in_place`, for a query that waits its turn for memory. A browser has one
+# thread, and tokio does not build this for it.
+tokio = { version = "1.35", features = ["rt-multi-thread"] }
 # Direct link to aws-lc-rs (already compiled in Cargo.lock via rustls above)
 # for SGSNAPENC v2 AES-256-GCM and hybrid X25519 + ML-KEM-768 KEK wrapping (#2458).
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
