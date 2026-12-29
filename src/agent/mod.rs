@@ -15,6 +15,7 @@ pub mod schema_induction;
 pub mod signature;
 pub mod smriti;
 pub mod context;
+pub mod ingest;
 pub mod tools;
 
 use crate::graph::GraphStore;

@@ -1277,6 +1277,106 @@ paths:
           description: The credential is bound to another tenant
         '415':
           description: The body is not JSON
+  /api/memory/messages:
+    post:
+      operationId: ingestMemoryMessages
+      summary: Extract memory from raw conversation turns and remember it
+      description: |
+        Zero-prep ingestion for an external agent (#2133, Smriti Phase 5). The
+        agent sends its raw turns; the tenant's NLQ model (or the environment's,
+        `NLQ_PROVIDER`) extracts entities and facts in one schema-checked call,
+        and the result is written with the same `agent.memory.remember` an
+        internal caller uses, so facts are scoped, superseded and persisted
+        alike. There is no Cypher form: the model call happens before the
+        write, outside the store's lock.
+
+        Needs the write role. A credential bound to another tenant is refused
+        with 403; a write that does not reach disk is refused with 503 and not
+        acknowledged. Synchronous only: no async queue or rate limit yet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - scope
+                - messages
+              properties:
+                graph:
+                  type: string
+                  description: The tenant to remember into (defaults to "default").
+                scope:
+                  type: object
+                  additionalProperties: false
+                  description: Who is writing; `session_id` is required.
+                  properties:
+                    agent_id:
+                      type: string
+                    session_id:
+                      type: string
+                    user_id:
+                      type: string
+                    namespace:
+                      type: string
+                messages:
+                  type: array
+                  maxItems: 200
+                  items:
+                    type: object
+                    required:
+                      - role
+                      - content
+                    properties:
+                      role:
+                        type: string
+                      content:
+                        type: string
+                      timestamp:
+                        type: integer
+                        description: Epoch milliseconds.
+                visibility:
+                  type: string
+                  enum: [private, session, user, shared]
+            examples:
+              turns:
+                summary: Two turns of one session
+                value:
+                  scope: {agent_id: "planner", session_id: "s1"}
+                  messages:
+                    - {role: "user", content: "I am working on Orion this quarter", timestamp: 10}
+                    - {role: "assistant", content: "Noted", timestamp: 20}
+      responses:
+        '200':
+          description: Remembered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  episode_id:
+                    type: integer
+                  extracted_entities:
+                    type: integer
+                  upserted_facts:
+                    type: array
+                    items:
+                      type: integer
+                  superseded_facts:
+                    type: array
+                    items:
+                      type: integer
+        '400':
+          description: No session, no messages, a bad visibility, no model configured, a graph this build does not serve, or a malformed body
+        '403':
+          description: The credential is bound to another tenant or lacks the write role
+        '415':
+          description: The body is not JSON
+        '502':
+          description: The model's answer could not be used
+        '503':
+          description: The memory did not reach disk
   /metrics:
     get:
       operationId: getMetrics

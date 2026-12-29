@@ -229,7 +229,9 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
             || path == "/api/enrich"
             || path == "/api/verify"
             || path == "/api/vector/indexes"
-            || path == "/api/queries/import")
+            || path == "/api/queries/import"
+            // Remembers what it extracts (#2133).
+            || path == "/api/memory/messages")
     {
         return Role::Write;
     }
@@ -1459,6 +1461,7 @@ impl HttpServer {
             .route("/api/memory", get(memory_handler))
             // The external agent memory gateway (#2133).
             .route("/api/memory/context", post(super::memory_gateway::context_handler))
+            .route("/api/memory/messages", post(super::memory_gateway::messages_handler))
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
