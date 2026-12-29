@@ -1,12 +1,13 @@
 //! Integration tests for ID-only late-materialization across MVCC version chains,
-//! lock-free `SnapshotEpochPin` GC protection, and 64-byte cache-aligned Arena
-//! Dual-CSR layout crossover (`PERF-09` / `PERF-10`, `#2590`).
+//! `SnapshotEpochPin` GC protection, and the four-layout adjacency benchmark
+//! (`PERF-09` / `PERF-10`, `#2590`).
 
 use std::sync::Arc;
 
 use samyama::graph::dual_csr::{
-    recommend_hot_tier_layout, run_four_layout_crossover_benchmark, AlignedNeighborLine,
-    HotTierLayoutChoice, InlinePropEdgeSlot,
+    generate_skewed_benchmark_edges, run_four_layout_crossover_benchmark, AlignedNeighborLine,
+    CacheAlignedArenaDualCsr, DualCsrInlineEdgeProps, ForwardCsrLayout, HotTierLayoutChoice,
+    InlinePropEdgeSlot, MutableAdjacencyList, RawBenchEdge,
 };
 use samyama::graph::{EdgeType, GraphStore, IsolationLevel, Label, PropertyValue};
 use samyama::query::executor::mvcc_pipeline::{
@@ -14,7 +15,7 @@ use samyama::query::executor::mvcc_pipeline::{
 };
 
 #[test]
-fn lock_free_snapshot_epoch_pin_protects_mvcc_undo_chains_from_gc_without_write_lock() {
+fn snapshot_epoch_pin_protects_mvcc_undo_chains_from_gc_without_write_lock() {
     let mut store = GraphStore::new();
     let alice = store.create_node("Person");
     let _ = store.set_node_property("default", alice, "name", "Alice_v1");
@@ -273,7 +274,7 @@ async fn concurrent_pinned_snapshot_readers_and_mvcc_writers_preserve_isolation(
 }
 
 #[test]
-fn cache_aligned_arena_dual_csr_verifies_64b_alignment_density_and_crossover_gate() {
+fn arena_dual_csr_is_aligned_and_smaller_than_the_other_bidirectional_layouts() {
     assert_eq!(std::mem::align_of::<AlignedNeighborLine>(), 64);
     assert_eq!(std::mem::size_of::<AlignedNeighborLine>(), 64);
     assert_eq!(std::mem::size_of::<InlinePropEdgeSlot>(), 32);
@@ -299,21 +300,103 @@ fn cache_aligned_arena_dual_csr_verifies_64b_alignment_density_and_crossover_gat
         dual.cache_lines_per_1k_expands,
         inl.cache_lines_per_1k_expands
     );
+}
 
-    assert_eq!(
-        recommend_hot_tier_layout(0.95, 0.20, true),
-        HotTierLayoutChoice::CacheAlignedArenaDualCsr
-    );
-    assert_eq!(
-        recommend_hot_tier_layout(0.80, 0.10, true),
-        HotTierLayoutChoice::CacheAlignedArenaDualCsr
-    );
-    assert_eq!(
-        recommend_hot_tier_layout(0.50, 0.10, true),
-        HotTierLayoutChoice::MutableAdjacencyList
-    );
-    assert_eq!(
-        recommend_hot_tier_layout(0.95, 0.90, false),
-        HotTierLayoutChoice::DualCsrInlineEdgeProps
-    );
+/// The footprints are comparable only if every layout can give back the same
+/// edges: neighbour, edge id, type and weight, in each direction it covers.
+#[test]
+fn every_layout_holds_the_same_edges_with_their_own_ids_types_and_weights() {
+    let n = 300usize;
+    let edges = generate_skewed_benchmark_edges(n, 5_000);
+    let want = |u: usize, reverse: bool| {
+        let mut v: Vec<(u64, u64, u16, i64)> = edges
+            .iter()
+            .filter(|e| u == if reverse { e.dst } else { e.src } as usize)
+            .map(|e| {
+                let nbr = if reverse { e.src } else { e.dst };
+                (u64::from(nbr), e.edge_id, e.edge_type, e.weight)
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let adj = MutableAdjacencyList::build(n, &edges);
+    let fwd = ForwardCsrLayout::build(n, &edges);
+    let dual = CacheAlignedArenaDualCsr::build(n, &edges);
+    let inl = DualCsrInlineEdgeProps::build(n, &edges);
+    let sorted = |mut v: Vec<(u64, u64, u16, i64)>| {
+        v.sort_unstable();
+        v
+    };
+    for u in 0..n {
+        let (out, inc) = (want(u, false), want(u, true));
+        assert_eq!(sorted(adj.out_lists[u].clone()), out, "adjacency out {u}");
+        assert_eq!(sorted(adj.in_lists[u].clone()), inc, "adjacency in {u}");
+        let r = fwd.offsets[u] as usize..fwd.offsets[u + 1] as usize;
+        let got = r.map(|i| (fwd.targets[i], fwd.edge_ids[i], fwd.edge_types[i], fwd.weights[i]));
+        assert_eq!(sorted(got.collect()), out, "forward CSR {u}");
+        for (half, expected) in [(&dual.out, &out), (&dual.inc, &inc)] {
+            let nbrs = half.neighbors(u);
+            let got = half
+                .range(u)
+                .zip(nbrs)
+                .map(|(i, &nb)| (nb, half.edge_ids[i], half.types[i], half.weights[i]));
+            assert_eq!(&sorted(got.collect()), expected, "dual CSR {u}");
+        }
+        for (slots, expected) in [(inl.out_slots(u), &out), (inl.in_slots(u), &inc)] {
+            let got = slots.iter().map(|s| (s.neighbor, s.edge_id, s.edge_type, s.weight));
+            assert_eq!(&sorted(got.collect()), expected, "inline CSR {u}");
+        }
+    }
+}
+
+/// A write must cost every bidirectional layout both directions.
+#[test]
+fn a_write_reaches_both_directions_of_every_bidirectional_layout() {
+    let edges = generate_skewed_benchmark_edges(10, 20);
+    let e = RawBenchEdge { src: 3, dst: 7, edge_id: 999, edge_type: 1, weight: 5, timestamp: 0 };
+    let mut dual = CacheAlignedArenaDualCsr::build(10, &edges);
+    dual.insert_edge(e);
+    let mut inl = DualCsrInlineEdgeProps::build(10, &edges);
+    inl.insert_edge(e);
+    for (out, inc) in [(&dual.out_delta, &dual.in_delta), (&inl.out_delta, &inl.in_delta)] {
+        assert_eq!(out[&3].iter().map(|s| (s.neighbor, s.edge_id)).collect::<Vec<_>>(), [(7, 999)]);
+        assert_eq!(inc[&7].iter().map(|s| (s.neighbor, s.edge_id)).collect::<Vec<_>>(), [(3, 999)]);
+    }
+}
+
+/// A node that has lost the label since the snapshot still had it then. The scan
+/// used to start from the current label index and miss it.
+#[test]
+fn a_label_scan_at_a_snapshot_finds_nodes_that_lost_the_label_since() {
+    let mut store = GraphStore::new();
+    let ids: Vec<_> = (0..4i64)
+        .map(|i| {
+            let n = store.create_node(if i == 3 { "Q" } else { "P" });
+            store.set_node_property("default", n, "i", i).unwrap();
+            n
+        })
+        .collect();
+    let pin = store.pin_snapshot_epoch();
+    let snap = pin.version();
+    let tx = store.begin_transaction(IsolationLevel::SnapshotIsolation);
+    store.txn_set_node_property(tx, ids[1], "i", 10i64).unwrap();
+    store.commit_transaction(tx).unwrap();
+    let p = Label::new("P");
+    store.remove_label_from_node(ids[0], &p).unwrap();
+    store.add_label_to_node("default", ids[3], p.clone()).unwrap();
+
+    let brute: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|&id| store.get_node_at_version(id, snap).is_some_and(|n| n.has_label(&p)))
+        .collect();
+    assert_eq!(brute, ids[..3], "the store's own snapshot read");
+    let stages = [MvccPipelineStage::ScanLabel { label: p }];
+    let projections = [(0, "i".to_string())];
+    let want: Vec<_> = (0..3i64).map(|i| vec![Some(PropertyValue::Integer(i))]).collect();
+    let (late, _) = execute_id_late_pipeline(&store, &stages, &projections, Some(snap));
+    assert_eq!(late, want);
+    let (eager, _) = execute_eager_mvcc_baseline(&store, &stages, &projections, Some(snap));
+    assert_eq!(eager, want);
 }
