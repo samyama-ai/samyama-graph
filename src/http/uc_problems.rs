@@ -13,7 +13,7 @@ use samyama_optimization::common::MultiObjectiveProblem;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-/// UC2 — Drug-combination dosing. Mirrors `examples/uc2_combo_dosing.rs`:
+/// UC2 — Drug-combination dosing. Mirrors `crates/samyama-examples/examples/uc2_combo_dosing.rs`:
 /// 6 drugs, 7 genes, 4 pathways, 1 disease, 7 INTERACTS_WITH edges
 /// including a contraindicated pair (D3+D4, severity 1.0). Fitness runs
 /// two Cypher queries per candidate and composes a 3-vector of
@@ -97,17 +97,18 @@ impl UC2DosingProblem {
         let _ = store.set_node_property("default", dz, "did", UC2_DISEASE);
 
         for (d, g) in UC2_TARGETS {
-            store.create_edge(drug_id[d], gene_id[g], "TARGETS").unwrap();
+            let _ = store.create_edge(drug_id[d], gene_id[g], "TARGETS");
         }
         for (g, p) in UC2_PART_OF {
-            store.create_edge(gene_id[g], pathway_id[p], "PART_OF").unwrap();
+            let _ = store.create_edge(gene_id[g], pathway_id[p], "PART_OF");
         }
         for (p, _) in UC2_IMPLICATED {
-            store.create_edge(pathway_id[p], dz, "IMPLICATED_IN").unwrap();
+            let _ = store.create_edge(pathway_id[p], dz, "IMPLICATED_IN");
         }
         for (a, b, sev) in UC2_INTERACTIONS {
-            let eid = store.create_edge(drug_id[a], drug_id[b], "INTERACTS_WITH").unwrap();
-            store.set_edge_property(eid, "severity_score", *sev).unwrap();
+            if let Ok(eid) = store.create_edge(drug_id[a], drug_id[b], "INTERACTS_WITH") {
+                let _ = store.set_edge_property(eid, "severity_score", *sev);
+            }
         }
 
         let mut problem = Self {
@@ -142,8 +143,17 @@ impl UC2DosingProblem {
     }
 
     fn run(&self, q: &str) -> crate::query::RecordBatch {
-        let s = self.store.read().unwrap();
-        self.engine.execute(q, &*s).unwrap_or_else(|e| panic!("uc2 cypher: {e}\n{q}"))
+        let s = self.store.read().unwrap_or_else(|p| p.into_inner());
+        self.engine
+            .execute(q, &*s)
+            .unwrap_or_else(|e| {
+                tracing::error!("uc2 cypher evaluation failed: {e}\n{q}");
+                crate::query::RecordBatch {
+                    records: Vec::new(),
+                    columns: Vec::new(),
+                    plan_hash: None,
+                }
+            })
     }
 }
 
