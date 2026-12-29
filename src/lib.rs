@@ -200,7 +200,7 @@ pub use persistence::{
     PersistentStorage, StorageError, StorageResult,
     Tenant, TenantManager, ResourceQuotas, ResourceUsage, TenantError, TenantResult,
     Wal, WalEntry, WalError, WalResult,
-    AutoEmbedConfig, NLQConfig, LLMProvider,
+    AutoEmbedConfig, NLQConfig, LLMProvider, AiBudget, AiSpend,
 };
 
 pub use embed::{

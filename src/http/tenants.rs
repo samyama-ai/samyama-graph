@@ -17,12 +17,22 @@ use axum::{
     Json, Router,
 };
 use crate::embed::EmbedPipeline;
-use crate::persistence::{AutoEmbedConfig, ResourceQuotas, TenantError, TenantManager};
+use crate::persistence::{AiBudget, AutoEmbedConfig, ResourceQuotas, TenantError, TenantManager};
 use serde::Deserialize;
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+thread_local! {
+    /// Carries optional `ai_budget` parsed during `CreateTenantBody` deserialization
+    /// without adding a semver-breaking field to `CreateTenantBody` (#2689).
+    static LAST_CREATE_AI_BUDGET: Cell<Option<AiBudget>> = const { Cell::new(None) };
+    /// Carries optional 3-state `ai_budget` (`None` = absent, `Some(None)` = null,
+    /// `Some(Some(b))` = set) parsed during `PatchTenantBody` deserialization (#2689).
+    static LAST_PATCH_AI_BUDGET: Cell<Option<Option<AiBudget>>> = const { Cell::new(None) };
+}
 
 #[derive(Clone)]
 pub struct TenantState {
@@ -31,20 +41,45 @@ pub struct TenantState {
     pub embed_cache: Arc<RwLock<HashMap<String, Arc<EmbedPipeline>>>>,
 }
 
-#[derive(Deserialize)]
 pub struct CreateTenantBody {
     pub id: String,
     pub name: String,
-    #[serde(default)]
     pub quotas: Option<ResourceQuotas>,
 }
 
-fn tenant_to_json(t: &crate::persistence::Tenant) -> serde_json::Value {
+#[derive(Deserialize)]
+struct CreateTenantWire {
+    id: String,
+    name: String,
+    #[serde(default)]
+    quotas: Option<ResourceQuotas>,
+    #[serde(default)]
+    ai_budget: Option<AiBudget>,
+}
+
+impl<'de> Deserialize<'de> for CreateTenantBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = CreateTenantWire::deserialize(deserializer)?;
+        LAST_CREATE_AI_BUDGET.with(|c| c.set(wire.ai_budget));
+        Ok(Self {
+            id: wire.id,
+            name: wire.name,
+            quotas: wire.quotas,
+        })
+    }
+}
+
+fn tenant_to_json(tenants: &TenantManager, t: &crate::persistence::Tenant) -> serde_json::Value {
     json!({
         "id": t.id,
         "name": t.name,
         "enabled": t.enabled,
         "embed_config": t.embed_config.as_ref().map(embed_config_to_json),
+        "ai_budget": tenants.ai_budget(&t.id),
+        "ai_spend": tenants.ai_spend(&t.id),
     })
 }
 
@@ -76,15 +111,36 @@ pub async fn create_tenant(
     State(state): State<TenantState>,
     Json(body): Json<CreateTenantBody>,
 ) -> impl IntoResponse {
-    match state.tenants.create_tenant(body.id.clone(), body.name.clone(), body.quotas) {
-        Ok(()) => match state.tenants.get_tenant(&body.id) {
-            Ok(t) => (StatusCode::CREATED, Json(tenant_to_json(&t))).into_response(),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
+    let ai_budget = LAST_CREATE_AI_BUDGET.with(|c| c.take());
+    if let Some(b) = &ai_budget {
+        if let Err(e) = b.validate(&body.id) {
+            return (
+                StatusCode::BAD_REQUEST,
                 Json(json!({ "error": e.to_string() })),
             )
-                .into_response(),
-        },
+                .into_response();
+        }
+    }
+    match state.tenants.create_tenant(body.id.clone(), body.name.clone(), body.quotas) {
+        Ok(()) => {
+            if let Some(b) = ai_budget {
+                if let Err(e) = state.tenants.set_ai_budget(&body.id, Some(b)) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            }
+            match state.tenants.get_tenant(&body.id) {
+                Ok(t) => (StatusCode::CREATED, Json(tenant_to_json(&state.tenants, &t))).into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
         Err(TenantError::AlreadyExists(id)) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("Tenant '{}' already exists", id) })),
@@ -102,7 +158,7 @@ pub async fn list_tenants(State(state): State<TenantState>) -> impl IntoResponse
     let mut tenants = state.tenants.list_tenants();
     tenants.sort_by(|a, b| a.id.cmp(&b.id));
     let body = json!({
-        "tenants": tenants.iter().map(tenant_to_json).collect::<Vec<_>>(),
+        "tenants": tenants.iter().map(|t| tenant_to_json(&state.tenants, t)).collect::<Vec<_>>(),
     });
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -112,7 +168,7 @@ pub async fn get_tenant(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.tenants.get_tenant(&id) {
-        Ok(t) => (StatusCode::OK, Json(tenant_to_json(&t))).into_response(),
+        Ok(t) => (StatusCode::OK, Json(tenant_to_json(&state.tenants, &t))).into_response(),
         Err(TenantError::NotFound(_)) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Tenant '{}' not found", id) })),
@@ -172,11 +228,30 @@ pub async fn delete_tenant(
 ///   absent          -> `None`             -> leave it as it is
 ///   `null`          -> `Some(None)`       -> clear it, deliberately
 ///   an object       -> `Some(Some(cfg))`  -> set it
+pub struct PatchTenantBody {
+    pub embed_config: Option<Option<AutoEmbedConfig>>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PatchTenantBody {
+struct PatchTenantWire {
     #[serde(default, deserialize_with = "deserialize_some")]
-    pub embed_config: Option<Option<AutoEmbedConfig>>,
+    embed_config: Option<Option<AutoEmbedConfig>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    ai_budget: Option<Option<AiBudget>>,
+}
+
+impl<'de> Deserialize<'de> for PatchTenantBody {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PatchTenantWire::deserialize(deserializer)?;
+        LAST_PATCH_AI_BUDGET.with(|c| c.set(wire.ai_budget));
+        Ok(Self {
+            embed_config: wire.embed_config,
+        })
+    }
 }
 
 /// Deserialize a present field into `Some(_)`, so that `null` is distinguishable
@@ -194,6 +269,7 @@ pub async fn patch_tenant(
     Path(id): Path<String>,
     body: Result<Json<PatchTenantBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
+    let ai_budget = LAST_PATCH_AI_BUDGET.with(|c| c.take());
     // Taking the rejection by hand turns axum's default 422 into the 400 the
     // rest of this handler answers a bad request with, and lets the body name
     // the field serde refused — which is the whole value of
@@ -209,44 +285,67 @@ pub async fn patch_tenant(
         }
     };
 
-    // Absent means "not mentioned", so there is nothing to do and nothing to
-    // invalidate. Answering with the tenant unchanged is the honest 200.
-    let Some(embed_config) = body.embed_config else {
-        return match state.tenants.get_tenant(&id) {
-            Ok(t) => (StatusCode::OK, Json(tenant_to_json(&t))).into_response(),
-            Err(TenantError::NotFound(_)) => (
+    // Validate tenant existence and all requested mutations up front so a bad
+    // field never half-applies another field in the same PATCH.
+    if let Err(e) = state.tenants.get_tenant(&id) {
+        return match e {
+            TenantError::NotFound(_) => (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "error": format!("Tenant '{}' not found", id) })),
             )
                 .into_response(),
-            Err(e) => (
+            other => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
+                Json(json!({ "error": other.to_string() })),
             )
                 .into_response(),
         };
-    };
-
-    match state.tenants.update_embed_config(&id, embed_config) {
-        Ok(()) => {
-            // Invalidate cached pipeline so the next search rebuilds from the new config.
-            state.embed_cache.write().await.remove(&id);
-            match state.tenants.get_tenant(&id) {
-                Ok(t) => (StatusCode::OK, Json(tenant_to_json(&t))).into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response(),
-            }
+    }
+    if let Some(Some(cfg)) = &body.embed_config {
+        if let Err(e) = cfg.validate() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
         }
-        Err(TenantError::NotFound(_)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("Tenant '{}' not found", id) })),
-        )
-            .into_response(),
+    }
+    if let Some(Some(b)) = &ai_budget {
+        if let Err(e) = b.validate(&id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(embed_config) = body.embed_config {
+        if let Err(e) = state.tenants.update_embed_config(&id, embed_config) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        // Invalidate cached pipeline so the next search rebuilds from the new config.
+        state.embed_cache.write().await.remove(&id);
+    }
+
+    if let Some(ai_budget) = ai_budget {
+        if let Err(e) = state.tenants.set_ai_budget(&id, ai_budget) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    match state.tenants.get_tenant(&id) {
+        Ok(t) => (StatusCode::OK, Json(tenant_to_json(&state.tenants, &t))).into_response(),
         Err(e) => (
-            StatusCode::BAD_REQUEST,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
