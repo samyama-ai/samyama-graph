@@ -301,7 +301,7 @@ impl QueryEngine {
 
     /// Create a new query engine with a specific cache capacity
     pub fn with_capacity(capacity: usize) -> Self {
-        let cap = NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::new(1).unwrap());
+        let cap = NonZeroUsize::new(capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
         Self {
             ast_cache: Mutex::new(LruCache::new(cap)),
             stats: CacheStats::new(),
@@ -458,7 +458,7 @@ impl QueryEngine {
 
     /// Return the current number of entries in the cache.
     pub fn cache_len(&self) -> usize {
-        self.ast_cache.lock().unwrap().len()
+        self.ast_cache.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Parse with caching — normalizes whitespace for cache hits.
@@ -474,7 +474,12 @@ impl QueryEngine {
         let normalized = query_str.split_whitespace().collect::<Vec<_>>().join(" ");
 
         // Check cache (LruCache::get promotes to most-recently-used)
-        let hit = self.ast_cache.lock().unwrap().get(&normalized).cloned();
+        let hit = self
+            .ast_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&normalized)
+            .cloned();
         span.record("cache_hit", hit.is_some());
         if let Some(cached) = hit {
             self.stats.record_hit();
@@ -490,7 +495,7 @@ impl QueryEngine {
         // on execution alone missed exactly those. `pest`'s own grammar errors
         // already carry a caret and are left alone.
         let query = Arc::new(parse_query(query_str).map_err(|e| with_span(Box::new(e), query_str))?);
-        self.ast_cache.lock().unwrap().put(normalized, Arc::clone(&query));
+        self.ast_cache.lock().unwrap_or_else(|p| p.into_inner()).put(normalized, Arc::clone(&query));
         Ok(query)
     }
 
@@ -868,7 +873,7 @@ impl QueryEngine {
 
     /// Entries currently held in the result cache.
     pub fn result_cache_len(&self) -> usize {
-        self.result_cache.lock().unwrap().len()
+        self.result_cache.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Execute a read-only query, serving it from the result cache when the
@@ -933,7 +938,7 @@ impl QueryEngine {
         };
 
         {
-            let mut cache = self.result_cache.lock().unwrap();
+            let mut cache = self.result_cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(hit) = cache.get(&key) {
                 self.result_stats.record_hit();
                 // A hit is a query answered, and it returned before anything
@@ -967,7 +972,10 @@ impl QueryEngine {
 
     /// Bytes the result cache currently holds.
     pub fn result_cache_bytes(&self) -> usize {
-        *self.result_cache_bytes.lock().unwrap()
+        *self
+            .result_cache_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     /// The byte ceiling in force for this engine.
@@ -999,8 +1007,11 @@ impl QueryEngine {
             return;
         }
 
-        let mut cache = self.result_cache.lock().unwrap();
-        let mut held = self.result_cache_bytes.lock().unwrap();
+        let mut cache = self.result_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut held = self
+            .result_cache_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
 
         // Replacing an existing key returns what it displaced; charge the
         // difference rather than the new entry, or the total drifts up forever.
@@ -1048,8 +1059,11 @@ impl QueryEngine {
     /// Drop every cached result. For tests and for an operator who wants the
     /// memory back; correctness never depends on calling this.
     pub fn clear_result_cache(&self) {
-        self.result_cache.lock().unwrap().clear();
-        *self.result_cache_bytes.lock().unwrap() = 0;
+        self.result_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        *self
+            .result_cache_bytes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = 0;
     }
 
     /// Parse and execute a write Cypher query (CREATE, DELETE, SET, etc.)
