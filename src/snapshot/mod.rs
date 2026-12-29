@@ -1366,19 +1366,19 @@ pub fn relink_queries(
 }
 
 /// Validate that an embedded [`verify::QueryCatalog`] fits within
-/// [`crate::http::queries::MAX_CATALOG_BYTES`] and passes the same shape and
+/// [`verify::MAX_CATALOG_BYTES`] and passes the same shape and
 /// read-only checks as `POST /api/queries/import` (#2680).
 pub fn check_embedded_catalog_limits(
     catalog: &verify::QueryCatalog,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let bytes = verify::embedded_catalog_bytes(catalog)?;
-    crate::http::queries::parse_catalog(&bytes)?;
+    verify::parse_catalog(&bytes)?;
     Ok(bytes)
 }
 
 /// Validate that `header` does not carry both an embedded `catalog` and a
 /// linked `queries` sidecar (#2680), and that any embedded catalog fits within
-/// [`crate::http::queries::MAX_CATALOG_BYTES`].
+/// [`verify::MAX_CATALOG_BYTES`].
 pub(crate) fn validate_header_catalog_fields(
     header: &SnapshotHeader,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1390,7 +1390,7 @@ pub(crate) fn validate_header_catalog_fields(
         );
     }
     if let Some(cat) = &header.catalog {
-        crate::http::queries::check_catalog_size(cat)?;
+        verify::check_catalog_size(cat)?;
     }
     Ok(())
 }
@@ -1497,7 +1497,7 @@ mod header_key_order {
 /// catalog when `None` (#2680).
 ///
 /// Refuses an encrypted snapshot, a catalog past
-/// [`crate::http::queries::MAX_CATALOG_BYTES`], a catalog with writing or
+/// [`verify::MAX_CATALOG_BYTES`], a catalog with writing or
 /// non-parameterized entries, and a header that already links a sidecar via
 /// `queries`.
 pub fn embed_catalog(

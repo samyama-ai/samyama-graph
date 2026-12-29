@@ -87,7 +87,7 @@ pest_derive = "2.7"
 # Async runtime
 # `server` adds "full". These are what the engine itself uses: locks, channels
 # and background tasks, and a child process for the CLI-backed LLM providers.
-tokio = { version = "1.35", features = ["macros", "process", "rt", "sync", "time"] }
+tokio = { version = "1.35", features = ["macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 bytes = "1.5"
 
 # Logging
