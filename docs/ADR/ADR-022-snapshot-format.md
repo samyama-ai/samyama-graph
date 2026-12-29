@@ -34,13 +34,36 @@ when there was something to lose, so an empty graph produces an empty list: a
 standing list of everything the format *could* drop is a disclaimer, and nobody
 reads those. The field is additive and the format version does not move.
 
-**The header can name its query catalog** (`queries: {file, sha256}`, added
-2026-09-30 for #1154). The `.sgqueries` catalog — the executable form of KG-08
-and DX-08 — ships *beside* the snapshot, not inside it: templates are edited far
-more often than the data changes, and regenerating a multi-GB artifact to fix a
-Cypher string is not a good trade. The header records the catalog's bare file
-name (resolved against the snapshot's directory) and the SHA-256 of its bytes as
-published, so `sha256sum` on the release asset gives the same string.
+**The header can name or embed its query catalog** (`queries: {file, sha256}`,
+added 2026-09-30 for #1154; `catalog: {format: "samyama.queries/1", ...}`,
+added 2026-12-25 for #2680). A snapshot carries one or the other, never both:
+
+- **Embedded (`catalog`, #2680).** Holds the full `samyama.queries/1` document
+  inside line 0, just as `icons` (#2029) holds the node style, capped at
+  `MAX_CATALOG_BYTES` (8 MiB, measured as compact JSON, as every loaded catalog
+  is, so a catalog that was accepted can always be exported). A knowledge graph ships as one `.sgsnap` file
+  carrying data, icons and queries together.
+  - Set at build time with `samyama catalog-build <snap> --queries q.json --out c.sgqueries --embed [--release]`,
+    or edited offline with `samyama snapshot-catalog <snap> --from c.sgqueries`
+    and `samyama snapshot-catalog <snap> --clear` (which restores a file
+    byte-identical to the snapshot before embedding).
+  - `samyama verify <snap>` and `samyama catalog-gate [--kg08] --snapshot <snap>`
+    read the embedded catalog directly when no catalog file is given.
+  - `POST /api/snapshot/import` with only the `.sgsnap` validates and loads the
+    embedded catalog (`queries: {embedded: true, loaded: true, sha256}`); if a
+    `queries` multipart part is also sent and differs, it refuses with 409
+    `catalog_mismatch` and writes nothing. `POST /api/queries/import` still
+    replaces a live graph's catalog without reloading the snapshot, and
+    `POST /api/snapshot/export` writes the graph's loaded catalog back into
+    `header.catalog`.
+  - As with `--link`, embed before encrypting (`edit_header` refuses an
+    encrypted snapshot).
+- **Linked sidecar (`queries: {file, sha256}`, #1154).** Kept as an option for
+  multi-GB snapshots where templates are edited far more often than the data
+  changes, and streaming a multi-GB artifact through `edit_header` to fix a
+  Cypher string is not a good trade. The header records the catalog's bare file
+  name (resolved against the snapshot's directory) and the SHA-256 of its bytes
+  as published, so `sha256sum` on the release asset gives the same string.
 
 - **Set after export, by `samyama catalog-build … --link`.** The catalog is
   built by running queries against the snapshot, so it cannot exist when the
@@ -92,7 +115,7 @@ asset with `catalog-build ... --link`; until then `verify` takes `--queries`.
 - `GET /api/queries/:id` adds the entry's Cypher and its work ceiling.
 - `POST /api/queries/:id/run` with `{params}` runs the entry through `run_template_in` in `RunMode::Api`. Over HTTP an omitted parameter is refused (`param_missing`) instead of taking its sample, as the CLI does. Refusals carry a `code` (`param_missing`, `param_unknown`, `param_type`, `param_not_allowed`, `work_ceiling`, `no_catalog`, `query_not_found`) and the fields that name the input at fault.
 - `POST /api/snapshot/import` takes an optional `queries` part. It is checked against the header's `queries.sha256` before anything is written, and a mismatch is a 409 `catalog_mismatch`. Every import drops the graph's previous catalog. The response's `queries: {linked, expected_file, sha256, loaded}` tells a client whether to ask for the file.
-- Catalogs are held in memory, so a restart drops them.
+- On persistent (non-`--ephemeral`) servers, loaded catalogs are saved per graph in RocksDB (preserving the exact uploaded bytes and SHA-256), restored and re-validated at start-up, and deleted when a snapshot import drops the graph's catalog (#2679).
 
 **A read-only snapshot may carry materialized results** (`read_only`,
 `results: {file, sha256}`, added 2026-10-01 for #1158). A second sidecar,
