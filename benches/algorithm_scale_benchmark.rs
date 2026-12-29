@@ -31,7 +31,6 @@ use samyama_graph_algorithms::{
 mod bench_setup;
 
 #[path = "vector_scale_common/mod.rs"]
-#[allow(dead_code)]
 mod vector_scale_common;
 use vector_scale_common::{available_bytes, gib, memory_fit, Fit};
 

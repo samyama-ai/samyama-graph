@@ -2,6 +2,9 @@
 //! it runs on, the budget each run is held to, and the checks a result has to
 //! pass (ALGO-07, #1685). Tested on small graphs by `tests/algorithm_scale.rs`.
 
+// The benchmark uses all of it; the test only part.
+#![allow(dead_code)]
+
 use rayon::prelude::*;
 use samyama_graph_algorithms::common::{GraphView, NodeId};
 use std::collections::HashMap;
