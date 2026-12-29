@@ -2540,6 +2540,10 @@ NodeDeleted { id, .. } => {
     /// (n:Node)` matched nodes nobody labelled (#625). Callers that know the
     /// whole label set should use this.
     pub fn create_node_with_labels(&mut self, labels: impl IntoIterator<Item = Label>) -> NodeId {
+        let labels: Vec<Label> = labels.into_iter().collect();
+        let _bt = self.bitemporal.scoped_write(|| {
+            super::bitemporal::WriteScope { labels: labels.clone(), ..Default::default() }
+        });
         let node_id = self.allocate_node_id();
         self.insert_node_with_labels(node_id, labels.into_iter().collect());
         node_id
@@ -2685,6 +2689,9 @@ NodeDeleted { id, .. } => {
         labels: Vec<Label>,
         properties: PropertyMap,
     ) -> NodeId {
+        let _bt = self.bitemporal.scoped_write(|| {
+            super::bitemporal::WriteScope { labels: labels.clone(), ..Default::default() }
+        });
         self.invalidate_statistics_cache();
         let node_id_u64 = if let Some(id) = self.checkpoints.reuse(&mut self.free_node_ids) {
             id
@@ -3189,6 +3196,7 @@ NodeDeleted { id, .. } => {
     fn bump_epoch_mut(&mut self) {
         *self.epoch.get_mut() += 1;
         *self.data_changes.get_mut() += 1;
+        self.bitemporal.invalidate_all();
     }
 
     /// Fast bulk stub-edge insertion using a pre-interned `type_id` from
@@ -3304,8 +3312,13 @@ NodeDeleted { id, .. } => {
         key: impl Into<String>,
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
-        self.invalidate_statistics_cache();
         let key_str = key.into();
+        // Only a temporal key moves the node in its labels' indexes.
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            labels: if super::bitemporal::is_temporal_key(&key_str) { self.bitemporal_labels_of(node_id) } else { Vec::new() },
+            ..Default::default()
+        });
+        self.invalidate_statistics_cache();
         let val = value.into();
         // Setting a property to null **removes** it. Cypher has no stored
         // null: `CREATE ({missing: null})` creates a node with no `missing`
@@ -3484,6 +3497,10 @@ NodeDeleted { id, .. } => {
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
         let key_str = key.into();
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            edge_types: if super::bitemporal::is_temporal_key(&key_str) { self.bitemporal_type_of(edge_id) } else { Vec::new() },
+            ..Default::default()
+        });
         let val = value.into();
         if !property_is_storable(&val) {
             return Err(GraphError::ConstraintViolation(format!(
@@ -3514,6 +3531,18 @@ NodeDeleted { id, .. } => {
         tenant_id: &str,
         id: NodeId
     ) -> GraphResult<Node> {
+        // The node leaves its labels' indexes, and its edges their types'.
+        let _bt = self.bitemporal.scoped_write(|| {
+            let mut edge_types: Vec<EdgeType> = self
+                .get_outgoing_edges(id)
+                .into_iter()
+                .chain(self.get_incoming_edges(id))
+                .map(|e| e.edge_type)
+                .collect();
+            edge_types.sort();
+            edge_types.dedup();
+            super::bitemporal::WriteScope { labels: self.bitemporal_labels_of(id), edge_types }
+        });
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
         let latest_node = self.get_node(id).ok_or(GraphError::NodeNotFound(id))?.clone();
@@ -3684,6 +3713,9 @@ NodeDeleted { id, .. } => {
         node_id: NodeId,
         label: &Label,
     ) -> GraphResult<bool> {
+        let _bt = self.bitemporal.scoped_write(|| {
+            super::bitemporal::WriteScope { labels: vec![label.clone()], ..Default::default() }
+        });
         self.invalidate_statistics_cache();
         let idx = node_id.as_u64() as usize;
 
@@ -3759,7 +3791,11 @@ NodeDeleted { id, .. } => {
         node_id: NodeId,
         label: impl Into<Label>
     ) -> GraphResult<()> {
-        self.add_label_to_node_inner(tenant_id, node_id, label.into(), true)
+        let label = label.into();
+        let _bt = self.bitemporal.scoped_write(|| {
+            super::bitemporal::WriteScope { labels: vec![label.clone()], ..Default::default() }
+        });
+        self.add_label_to_node_inner(tenant_id, node_id, label, true)
     }
 
     /// `add_label_to_node`, with the unique-constraint check optional.
@@ -3920,6 +3956,11 @@ NodeDeleted { id, .. } => {
         target: NodeId,
         edge_type: impl Into<EdgeType>,
     ) -> GraphResult<EdgeId> {
+        let edge_type: EdgeType = edge_type.into();
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            edge_types: vec![edge_type.clone()],
+            ..Default::default()
+        });
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
@@ -3932,7 +3973,6 @@ NodeDeleted { id, .. } => {
         };
         let edge_id = EdgeId::new(edge_id_u64);
         let idx = edge_id_u64 as usize;
-        let edge_type = edge_type.into();
         self.invalidate_hierarchies_for_edge_type(&edge_type);
 
         // Unsorted append — O(1) per edge. Sorted at compact_adjacency().
@@ -3973,6 +4013,11 @@ NodeDeleted { id, .. } => {
         target: NodeId,
         edge_type: impl Into<EdgeType>,
     ) -> GraphResult<EdgeId> {
+        let edge_type: EdgeType = edge_type.into();
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            edge_types: vec![edge_type.clone()],
+            ..Default::default()
+        });
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
@@ -3994,7 +4039,6 @@ NodeDeleted { id, .. } => {
         let edge_id = EdgeId::new(edge_id_u64);
         let idx = edge_id_u64 as usize;
 
-        let edge_type = edge_type.into();
         // No `Edge` is built: endpoints, type id and properties each live in
         // their own array since DS-07c. One was built here anyway -- cloning
         // the type string and reading the clock -- and dropped unread (#491).
@@ -4069,6 +4113,11 @@ NodeDeleted { id, .. } => {
         edge_type: impl Into<EdgeType>,
         properties: PropertyMap,
     ) -> GraphResult<EdgeId> {
+        let edge_type: EdgeType = edge_type.into();
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            edge_types: vec![edge_type.clone()],
+            ..Default::default()
+        });
         // Before the edge exists, not after it is persisted (#1483).
         self.admit_edge()?;
         self.invalidate_statistics_cache();
@@ -4095,7 +4144,6 @@ NodeDeleted { id, .. } => {
             self.edge_columns.set_property(idx, key, value.clone());
         }
 
-        let edge_type = edge_type.into();
         // Update adjacency lists (sorted insert by target/source NodeId)
         self.outgoing.insert_sorted(source.as_u64() as usize, (target, edge_id));
         self.buffer_edge_count += 1;
@@ -4342,8 +4390,12 @@ NodeDeleted { id, .. } => {
 
     /// DS-07c: Set a property on an edge via sparse map
     pub fn set_edge_property_sparse(&mut self, edge_id: EdgeId, key: impl Into<String>, value: impl Into<PropertyValue>) {
-        self.invalidate_statistics_cache();
         let key = key.into();
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            edge_types: if super::bitemporal::is_temporal_key(&key) { self.bitemporal_type_of(edge_id) } else { Vec::new() },
+            ..Default::default()
+        });
+        self.invalidate_statistics_cache();
         let value = value.into();
         // Null removes, as on the other two property setters (#952). This is
         // the one CREATE and MERGE use for relationships, so without it
@@ -4408,6 +4460,9 @@ NodeDeleted { id, .. } => {
 
     /// Delete an edge
     pub fn delete_edge(&mut self, id: EdgeId) -> GraphResult<Edge> {
+        let _bt = self.bitemporal.scoped_write(|| {
+            super::bitemporal::WriteScope { edge_types: self.bitemporal_type_of(id), ..Default::default() }
+        });
         self.invalidate_statistics_cache();
         let idx = id.as_u64() as usize;
 
@@ -4957,6 +5012,10 @@ NodeDeleted { id, .. } => {
     /// leaves the value readable, which is what `REMOVE n.prop` was doing
     /// (#594). Anything that removes a property has to go through here.
     pub fn remove_node_property(&mut self, node_id: NodeId, key: &str) {
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            labels: if super::bitemporal::is_temporal_key(key) { self.bitemporal_labels_of(node_id) } else { Vec::new() },
+            ..Default::default()
+        });
         // A removed key frees its value under every unique constraint the node
         // is in, or the next node to take it is refused as a duplicate (#542).
         if self.property_index.has_any_unique_constraints() {
@@ -5009,6 +5068,10 @@ NodeDeleted { id, .. } => {
     /// Remove one property of an edge from both stores. See
     /// `remove_node_property`.
     pub fn remove_edge_property(&mut self, edge_id: EdgeId, key: &str) {
+        let _bt = self.bitemporal.scoped_write(|| super::bitemporal::WriteScope {
+            edge_types: if super::bitemporal::is_temporal_key(key) { self.bitemporal_type_of(edge_id) } else { Vec::new() },
+            ..Default::default()
+        });
         // One key's history, not the whole map `get_edge_properties_mut` would
         // record for a caller that does not say which key it changes (#1200).
         self.bump_epoch();
@@ -5807,6 +5870,20 @@ NodeDeleted { id, .. } => {
     pub fn bump_epoch(&self) {
         self.epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.data_changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Data changed, and from here nothing says which: every bi-temporal
+        // index goes. The writes that do know open a scoped write first, and
+        // drop only the label or type they touch (#2777).
+        self.bitemporal.invalidate_all();
+    }
+
+    /// The labels of `id` now, for a scoped write to drop.
+    fn bitemporal_labels_of(&self, id: NodeId) -> Vec<Label> {
+        self.get_node(id).map(|n| n.labels.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The type of `id` now, for a scoped write to drop.
+    fn bitemporal_type_of(&self, id: EdgeId) -> Vec<EdgeType> {
+        self.get_edge(id).map(|e| vec![e.edge_type]).unwrap_or_default()
     }
 
     /// Move the epoch for housekeeping that changes no data. See
