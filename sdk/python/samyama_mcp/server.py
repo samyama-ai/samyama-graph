@@ -68,6 +68,7 @@ class SamyamaMCPServer:
             GenericToolGenerator,
             NodeToolGenerator,
             VectorToolGenerator,
+            MemoryToolGenerator,
         )
 
         cfg = self.config
@@ -114,6 +115,12 @@ class SamyamaMCPServer:
 
         if cfg.include_vector_tools:
             gen = VectorToolGenerator(self.client, self.graph, schema)
+            self.tool_names.extend(gen.register(self.mcp))
+
+        if cfg.include_memory_tools:
+            gen = MemoryToolGenerator(self.client, self.graph, schema,
+                                      writes=cfg.include_memory_write_tools,
+                                      http_url=cfg.memory_http_url)
             self.tool_names.extend(gen.register(self.mcp))
 
         # Custom tools from config
