@@ -1470,7 +1470,8 @@ jobs:
             tests/test_samyama_mcp_launcher.py \
             tests/test_arrow_helper.py \
             tests/test_integrations_cypher.py \
-            tests/test_integrations_wiring.py
+            tests/test_integrations_wiring.py \
+            tests/test_samyama_graphiti.py
 
       - name: SDKS -- every step above ran, and every one of them passed
         # The only step that fails this job. See the comment on the job.
