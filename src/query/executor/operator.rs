@@ -143,7 +143,7 @@ pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
 /// /api/algorithms/running/{id}/cancel`, #1693): every loop that already
 /// checks the deadline then honours a cancel too, with no second check to
 /// forget. Outside an algorithm call nothing is ever cancelled.
-fn check_deadline() -> ExecutionResult<()> {
+pub(crate) fn check_deadline() -> ExecutionResult<()> {
     if crate::query::running::cancelled() {
         return Err(ExecutionError::RuntimeError(CANCELLED.to_string()));
     }
@@ -194,6 +194,12 @@ fn stop_reason() -> &'static str {
     } else {
         "Query timed out"
     }
+}
+
+/// The error for a procedure whose loop was told to stop: `Query timed out` or
+/// `Query cancelled`, as everywhere else.
+pub(crate) fn stopped_error() -> ExecutionError {
+    ExecutionError::RuntimeError(stop_reason().to_string())
 }
 
 /// The error for an algorithm the deadline or a cancel stopped: `Query timed
@@ -637,6 +643,35 @@ fn edge_ref(store: &GraphStore, id: crate::graph::EdgeId) -> Option<Value> {
     Some(Value::EdgeRef(id, source, target, edge_type))
 }
 
+/// A read an operator makes against the store each time it is pulled, so one
+/// that can see what a write above it did for an earlier row (#2640).
+#[derive(Debug)]
+pub enum LiveRead<'a> {
+    /// Rows from elsewhere (`UNWIND`, `LOAD CSV`): the reads beside this one
+    /// are repeated per row.
+    Rows,
+    /// Nodes with `label` whose `property` equals `key`, from the index.
+    Lookup {
+        /// The indexed label.
+        label: &'a Label,
+        /// The indexed property.
+        property: &'a str,
+        /// The value looked up, evaluated per row.
+        key: &'a Expression,
+    },
+    /// A walk along relationships, with what it tests at the far end.
+    Edges {
+        /// The types followed; empty means any.
+        types: &'a [String],
+        /// Labels the far node must have.
+        labels: &'a [Label],
+        /// Properties compared during the walk.
+        properties: Vec<&'a str>,
+    },
+    /// Everything below ran to completion before the first row came out.
+    Drained,
+}
+
 pub trait PhysicalOperator: Send {
     /// Get the next record from this operator (read-only operations)
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>>;
@@ -757,6 +792,12 @@ pub trait PhysicalOperator: Send {
         None
     }
 
+    /// What this operator reads from the store per pull, if the planner has to
+    /// know it to keep a later write out of the answer. See [`LiveRead`].
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        None
+    }
+
     /// Ask this operator to keep the value of `variable.property` it reads
     /// while deciding each row, so the consumer does not read it again (#593).
     ///
@@ -841,6 +882,14 @@ pub trait PhysicalOperator: Send {
     /// neither add nor drop rows opt in with [`pass_through_estimate`].
     fn estimate_rows(&self, _store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
         None
+    }
+
+    /// Exclusive work cost of this operator in normalized row-work units (`ALGO-16`, `#2585`).
+    /// Defaults to `own_rows` so ordinary scan/filter/expand operators keep identical costs,
+    /// while path and `CALL algo.*` kernels report asymptotic traversal work even when
+    /// returning a single path or summary row.
+    fn estimate_self_work(&self, _store: &GraphStore, _children: &[Option<f64>], own_rows: f64) -> f64 {
+        own_rows
     }
 
     /// Returns true if this operator mutates the graph store

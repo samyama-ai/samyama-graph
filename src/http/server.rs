@@ -21,8 +21,8 @@ use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
-    set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
-    nlq_handler, algorithm_catalog_handler,
+    set_enrich_policy_handler, tenant_enrich_handler, verify_handler, retract_handler,
+    tenant_nlq_handler, algorithm_catalog_handler,
 };
 use super::vector::{list_indexes_handler, create_index_handler, search_handler};
 use super::structure::{
@@ -244,6 +244,15 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     Role::Read
 }
 
+/// The connection slot a request holds; given back when the last copy drops.
+#[derive(Clone)]
+pub(crate) struct HeldConnectionSlot(#[allow(dead_code)] Arc<crate::persistence::ConnectionSlot>);
+
+/// The origins `with_allowed_origins` was given, for the routes CORS does not
+/// cover.
+#[derive(Clone)]
+pub(crate) struct AllowedOrigins(pub(crate) Arc<Vec<String>>);
+
 /// Count a request against the tenant's `max_connections` for as long as it
 /// is in flight, or refuse it with 429 at the limit (#1594).
 ///
@@ -253,14 +262,17 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
 /// the same one RESP connections take, so the quota bounds the tenant's
 /// concurrent clients across both. A streamed response holds its slot until
 /// the body is finished, which is when the work it stands for is.
+///
+/// A WebSocket outlives its response, so the slot also travels with the request
+/// for the handler to keep.
 async fn hold_connection_slot(
     tenants: Arc<TenantManager>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::body::HttpBody;
     let slot = match tenants.admit_connection("default") {
-        Ok(slot) => slot,
+        Ok(slot) => HeldConnectionSlot(Arc::new(slot)),
         Err(e) => {
             return (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -269,6 +281,7 @@ async fn hold_connection_slot(
                 .into_response();
         }
     };
+    req.extensions_mut().insert(slot.clone());
     let res = next.run(req).await;
     if res.body().size_hint().exact().is_some() {
         return res;
@@ -766,7 +779,7 @@ async fn audit(
 ///
 /// Used for the warning on start-up, so it errs towards warning: anything that
 /// does not parse as a loopback IP is treated as routable.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
         || host.eq_ignore_ascii_case("localhost")
 }
@@ -820,7 +833,88 @@ pub async fn request_context(
     res
 }
 
+/// The largest `/api/query` body read-only serving reads to classify the
+/// statement: axum's default body limit, which that route has.
+const READ_ONLY_QUERY_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Refuse what would change a server that serves read-only (#1679).
+///
+/// Three kinds of request are refused, with 403 and `WRITE_IN_READ`:
+///
+/// - a route that changes state: any method but GET, HEAD and OPTIONS on a
+///   route [`required_role`] puts above Read. That table is the one the
+///   credential check uses, and `every_mutating_route_needs_more_than_read`
+///   fails until a new mutating route is added to it, so this cannot fall
+///   behind it. GETs it puts above Read (`/api/tenants`, `/api/slowlog`) are
+///   reads and still need their credential, not this;
+/// - a transaction (`/api/tx/...`), which exists to write;
+/// - `POST /api/query` whose statement writes, as the engine's own parser
+///   classifies it, or that names a transaction.
+///
+/// Everything else runs as it would anywhere: a read is served, including the
+/// Read-role POSTs that only compute (`/api/vector-search`, `/api/sample`).
+async fn refuse_writes(
+    what: Arc<str>,
+    engine: Arc<QueryEngine>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    let refuse = |action: &str| {
+        (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": format!(
+                    "this server serves {what} read-only (--serve-snapshot): {action} would \
+                     change it, so it was not run"
+                ),
+                "code": crate::query::error_code::WRITE_IN_READ,
+            })),
+        )
+            .into_response()
+    };
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let reads = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    if path.starts_with("/api/tx/")
+        || (!reads && required_role(&method, &path) != crate::auth::Role::Read)
+    {
+        return refuse(&format!("{method} {path}"));
+    }
+    if method == Method::POST && path == "/api/query" {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, READ_ONLY_QUERY_BODY_LIMIT).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    axum::Json(serde_json::json!({ "error": "request body too large" })),
+                )
+                    .into_response()
+            }
+        };
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if v.get("tx").is_some_and(|t| !t.is_null()) {
+                return refuse("a statement inside a transaction");
+            }
+            // A statement that does not parse is passed on, and fails there
+            // with its parse error, as it would on any server.
+            if let Some(q) = v.get("query").and_then(|q| q.as_str()) {
+                if engine.statement_is_write(q).unwrap_or(false) {
+                    return refuse("this statement");
+                }
+            }
+        }
+        return next
+            .run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
+            .await;
+    }
+    next.run(req).await
+}
+
 fn cors_layer(origins: &[String]) -> CorsLayer {
+    use axum::http::{header, HeaderName};
+
     if origins.is_empty() {
         return CorsLayer::new();
     }
@@ -834,15 +928,34 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
             }
         })
         .collect();
+    // WHATWG Fetch §3.2.2 excludes `Authorization` from a wildcard (`*`)
+    // `Access-Control-Allow-Headers` response, causing spec-strict browsers
+    // (Firefox, Safari) to reject authenticated preflights (#2610). List
+    // permitted request headers explicitly instead.
+    let allowed_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+        HeaderName::from_static(crate::idempotency::HEADER),
+        HeaderName::from_static("traceparent"),
+        HeaderName::from_static("tracestate"),
+        HeaderName::from_static("mcp-session-id"),
+        HeaderName::from_static("last-event-id"),
+    ];
     CorsLayer::new()
         .allow_origin(parsed)
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(allowed_headers)
         // A browser hides response headers from script unless they are
         // exposed; the request id is for the caller to read (#2076).
-        .expose_headers([axum::http::HeaderName::from_static(
-            crate::logging::REQUEST_ID_HEADER,
-        )])
+        // ...and an MCP client in a browser must read the session id
+        // `initialize` answers with, to send it back (#2215).
+        .expose_headers([
+            HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+            HeaderName::from_static(crate::idempotency::REPLAYED_HEADER),
+            HeaderName::from_static(super::mcp::SESSION_HEADER),
+        ])
 }
 
 /// The largest plain-text error body `json_error_body` reads. A framework
@@ -923,8 +1036,8 @@ pub struct AppState {
     pub snapshot_key: Option<Arc<[u8; crate::snapshot::encryption::KEY_BYTES]>>,
     /// Open HTTP transactions, each holding the writer's lock (#1200 step 6b).
     pub transactions: super::transactions::TxnSessions,
-    /// Each graph's loaded query catalog (#2026). In memory: a restart drops
-    /// them, and a snapshot import drops the graph's.
+    /// Each graph's loaded query catalog (#2026). Persisted in RocksDB per
+    /// tenant on non-`--ephemeral` servers and restored at start-up (#2679).
     pub query_catalogs: super::queries::Catalogs,
 }
 
@@ -999,6 +1112,21 @@ impl AppState {
         graph: &str,
         body: impl FnOnce(&mut GraphStore) -> T,
     ) -> T {
+        match self.try_mutate(graph, body).await {
+            Ok(out) | Err((out, _)) => out,
+        }
+    }
+
+    /// Run `body` under the store write lock and persist its mutations before
+    /// returning (`#1655`, `#2208`). Returns `Err((out, err))` when persistence
+    /// fails (`ENOSPC`, `EIO`), after marking persistence degraded so subsequent
+    /// writes are refused and the current handler can refuse to acknowledge the
+    /// unpersisted write.
+    pub async fn try_mutate<T>(
+        &self,
+        graph: &str,
+        body: impl FnOnce(&mut GraphStore) -> T,
+    ) -> Result<T, (T, crate::persistence::PersistenceError)> {
         use tracing::Instrument;
         // Stages of the request's trace (#2077): the wait for the writer's
         // lock is where contention shows.
@@ -1028,17 +1156,16 @@ impl AppState {
                     tracing::debug!("persisted {n} entities from {} mutations", mutations.len())
                 }
                 Err(e) => {
-                    // `mutate` returns the body's own value and has no channel
-                    // for an error, so the handler cannot be told here. What it
-                    // can do is refuse the *next* write, which is what
-                    // `is_degraded` below is for — and the handler that calls
-                    // this checks it before running (#1274).
                     tracing::warn!("failed to persist {} mutations: {e}", mutations.len());
                     crate::persistence::health::mark_degraded(e.to_string());
+                    // Under this same lock, so no retry can be answered with
+                    // the success this write is about to be refused (#2176).
+                    store.idempotency_mut().forget(&keys);
+                    return Err((out, e));
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1068,6 +1195,10 @@ pub struct HttpServer {
     snapshot_key: Option<Arc<[u8; crate::snapshot::encryption::KEY_BYTES]>>,
     /// Largest request body the CSV, JSON and Parquet import routes accept.
     import_body_limit: usize,
+    /// What this server serves read-only, when it does (`--serve-snapshot`,
+    /// HW-04, #1679): every request that would change the graph or the
+    /// server's state is refused. `None` serves reads and writes as before.
+    read_only: Option<Arc<str>>,
 }
 
 /// The import routes' body limit unless the operator sets one (#336).
@@ -1110,7 +1241,16 @@ impl HttpServer {
             audit: None,
             snapshot_key: None,
             import_body_limit: DEFAULT_IMPORT_BODY_LIMIT,
+            read_only: None,
         }
+    }
+
+    /// Serve read-only (HW-04, #1679): refuse every request that would change
+    /// the graph or the server's state, naming `what` in the refusal. See
+    /// [`refuse_writes`] for what counts.
+    pub fn with_read_only(mut self, what: impl Into<String>) -> Self {
+        self.read_only = Some(Arc::from(what.into()));
+        self
     }
 
     /// Address to listen on. Anything other than a loopback address publishes
@@ -1271,6 +1411,11 @@ impl HttpServer {
         let embed_cache: Arc<RwLock<HashMap<String, Arc<EmbedPipeline>>>> =
             Arc::new(RwLock::new(HashMap::new()));
 
+        let query_catalogs: super::queries::Catalogs = Default::default();
+        if let Some(pm) = &self.persistence {
+            super::queries::restore_persisted_catalogs(&query_catalogs, pm);
+        }
+
         let state = AppState {
             store: Arc::clone(&self.store),
             engine: Arc::new(QueryEngine::new().with_plan_hash(true)),
@@ -1281,7 +1426,7 @@ impl HttpServer {
             persistence: self.persistence.clone(),
             snapshot_key: self.snapshot_key.clone(),
             transactions: Default::default(),
-            query_catalogs: Default::default(),
+            query_catalogs,
         };
 
         let optimize_state = Arc::new(super::optimize::OptimizeState::default());
@@ -1299,14 +1444,14 @@ impl HttpServer {
                 post(import_parquet_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
             )
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
-            .route("/api/enrich", post(enrich_handler))
+            .route("/api/enrich", post(tenant_enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
             .route("/api/agent/schema/proposals/:id/apply", post(super::handler::apply_agent_schema_proposal_handler))
-            .route("/api/nlq", post(nlq_handler))
+            .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
             .route("/api/changes", get(changes_handler))
@@ -1315,6 +1460,11 @@ impl HttpServer {
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
+            .route(
+                "/api/subscribe",
+                get(super::subscribe::subscribe_get_handler)
+                    .post(super::subscribe::subscribe_post_handler),
+            )
             .route(
                 "/api/subgraphs",
                 get(super::subgraphs::list_subgraphs_handler)
@@ -1326,6 +1476,20 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            .route("/api/planner/diagram", post(super::plan_diagram::plan_diagram_handler))
+            // MCP over Streamable HTTP (#2215): read-only tools, so the
+            // default Read role.
+            .route("/mcp", {
+                // DNS rebinding: a page from another origin must not reach the
+                // tools through the user's own browser (Streamable HTTP's MUST).
+                let origins = Arc::new(self.allowed_origins.clone());
+                post(super::mcp::mcp_handler)
+                    .delete(super::mcp::mcp_delete_handler)
+                    .route_layer(axum::middleware::from_fn(move |req, next| {
+                        let origins = Arc::clone(&origins);
+                        async move { super::mcp::require_allowed_origin(origins, req, next).await }
+                    }))
+            })
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))
@@ -1380,6 +1544,19 @@ impl HttpServer {
         // it sees every route's answer, the merged routers' included.
         app = app.layer(axum::middleware::map_response(json_error_body));
 
+        // Read-only serving (#1679). Added after the error-body layer and
+        // before authentication, so it is inside authentication: a caller with
+        // no credential is told so (401) before being told the server is
+        // read-only.
+        if let Some(what) = self.read_only.clone() {
+            let engine = Arc::new(QueryEngine::new());
+            app = app.layer(axum::middleware::from_fn(move |req, next| {
+                let what = Arc::clone(&what);
+                let engine = Arc::clone(&engine);
+                async move { refuse_writes(what, engine, req, next).await }
+            }));
+        }
+
         // Authentication goes on *before* CORS, which makes it the inner layer:
         // layers apply outermost-last, so the last `.layer()` call runs first.
         // A preflight has to reach the CORS layer to be answered, and it carries
@@ -1408,6 +1585,7 @@ impl HttpServer {
 
         let cors = cors_layer(&self.allowed_origins);
         let origins = Arc::new(self.allowed_origins.clone());
+        app = app.layer(axum::Extension(AllowedOrigins(Arc::clone(&origins))));
         app = app.layer(cors).layer(axum::middleware::from_fn(
             move |req, next| {
                 let origins = Arc::clone(&origins);
