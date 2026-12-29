@@ -33,10 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
          face: [toFloat(i % 7), toFloat(i % 11), toFloat(i % 13 + 1)]})",
         // 2,000 + 4 * 2,000 = 10,000 edges.
         "MATCH (p:Person), (c:City) WHERE c.id = p.id * 7 % 20 CREATE (p)-[:LIVES_IN]->(c)",
-        "UNWIND [1, 13, 101, 977] AS step MATCH (p:Person), (q:Person) \
-         WHERE q.id = (p.id * 3 + step) % 2000 CREATE (p)-[:KNOWS]->(q)",
     ] {
         engine.execute_mut(statement, &mut store, "default").map_err(|e| format!("{statement}: {e}"))?;
+    }
+    // One statement a step: each tries 4 million pairs, and all four in one
+    // can pass the engine's 120 s limit in a debug build on a busy machine.
+    for step in [1, 13, 101, 977] {
+        let statement = format!(
+            "MATCH (p:Person), (q:Person) WHERE q.id = (p.id * 3 + {step}) % 2000 CREATE (p)-[:KNOWS]->(q)"
+        );
+        engine.execute_mut(&statement, &mut store, "default").map_err(|e| format!("{statement}: {e}"))?;
     }
     assert_eq!(store.edge_count(), 10_000);
 
