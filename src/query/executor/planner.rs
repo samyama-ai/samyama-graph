@@ -331,6 +331,21 @@ impl QueryPlanner {
         &self.config
     }
 
+    /// The advisory cross-paradigm costs EXPLAIN adds when the cost planner is
+    /// asked for, by the query or by configuration (#2586). It never affects
+    /// which plan runs.
+    pub(crate) fn cross_paradigm_section(&self, query: &Query, store: &GraphStore) -> Option<String> {
+        use crate::query::ast::PlannerChoice;
+        let options = &query.plan_options;
+        let cost_based = match options.planner {
+            Some(choice) => choice == PlannerChoice::Cost,
+            None => options.plan.is_some() || self.config.graph_native,
+        };
+        (cost_based && self.subgraph.is_none())
+            .then(|| super::cross_paradigm::explain_section(query, store))
+            .flatten()
+    }
+
     /// Confine every plan this planner makes to a named subgraph (#337).
     ///
     /// The scope is enforced by the operators, not by rewriting the query:
@@ -855,7 +870,25 @@ impl QueryPlanner {
         }
         *self.nearest.lock().unwrap() = outer;
         *self.forcing.lock().unwrap() = Forcing::default();
-        plan
+        let plan = plan?;
+        let calls = query.call_clause.is_some() || query.clauses.iter().any(|c| matches!(c, Clause::Call(_)));
+        if calls && FORCEABLE_PLANS.with(|f| f.get()).is_none() {
+            // A MATCH that expands from a procedure's rows never reaches the
+            // enumerator, so `plan=N` was read by nobody and every N ran the
+            // same plan. There is one plan: number it, and refuse the rest.
+            match options.plan {
+                Some(n) if n != 1 => {
+                    return Err(ExecutionError::PlanningError(format!(
+                        "cannot honour CYPHER plan={n}: this query has one plan, because the \
+                         cost-based enumerator does not plan a MATCH that starts from a CALL"
+                    )));
+                }
+                Some(_) => note_forceable_plans(1),
+                None if options.planner == Some(PlannerChoice::Cost) => note_forceable_plans(1),
+                None => {}
+            }
+        }
+        Ok(plan)
     }
 
     fn plan_with_hints(&self, query: &Query, store: &GraphStore) -> ExecutionResult<ExecutionPlan> {
@@ -1041,30 +1074,6 @@ impl QueryPlanner {
             query
         };
         Self::reject_unevaluated_property_exprs(query)?;
-        let cross_paradigm_diag = {
-            let (graph_native, forced) = {
-                let f = self.forcing.lock().unwrap();
-                (f.graph_native.unwrap_or(self.config.graph_native), f.plan)
-            };
-            if graph_native && self.subgraph.is_none() {
-                if let Some(spec) =
-                    crate::query::executor::cross_paradigm::extract_from_cypher_query(query, store)
-                {
-                    let (diag, count) =
-                        crate::query::executor::cross_paradigm::build_cross_paradigm_diagnostics(
-                            &spec, store, forced,
-                        )?;
-                    Some((diag, count, forced))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if cross_paradigm_diag.is_some() {
-            self.forcing.lock().unwrap().plan = None;
-        }
         let mut plan = if query.needs_clause_pipeline {
             self.plan_clause_pipeline(query, store)?
         } else {
@@ -1074,14 +1083,6 @@ impl QueryPlanner {
             // `RETURN DISTINCT p.city LIMIT 3` returned one row (#522).
             self.plan_inner(query, store)?
         };
-        if let Some((diag, count, saved_forced)) = cross_paradigm_diag {
-            self.forcing.lock().unwrap().plan = saved_forced;
-            plan.candidates_evaluated = diag.candidates_evaluated;
-            plan.chosen_plan_cost = diag.chosen_plan_cost;
-            plan.candidate_costs = diag.candidate_costs.clone();
-            PLAN_DIAGNOSTICS.with(|d| *d.borrow_mut() = Some(diag));
-            FORCEABLE_PLANS.with(|f| f.set(Some(count)));
-        }
         // Last, on the finished tree: every rewrite above may still be looking
         // for a `Filter` over a scan (#1615).
         crate::query::executor::operator::fuse_scan_filters(&mut plan.root);
@@ -1135,6 +1136,7 @@ impl Default for QueryPlanner {
 // re-exported, so every item keeps its `planner::` path; the rest are
 // `impl QueryPlanner` blocks.
 mod aggregate;
+mod isolation;
 mod anchor;
 mod call;
 mod clauses;
@@ -1906,6 +1908,8 @@ mod tests {
             create_fulltext_index_clause: None,
             drop_fulltext_index_clause: None,
             point_index_ddl: None,
+            exclusive_temporal_ddl: None,
+            bitemporal_matches: Vec::new(),
             create_index_clause: None,
             drop_index_clause: None,
             create_constraint_clause: None,
