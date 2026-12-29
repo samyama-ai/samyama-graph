@@ -260,8 +260,10 @@ jobs:
           # stop registering and this job would stay green.
           # langchain-core and llama-index-core: the LangChain and LlamaIndex
           # adapters' engine suite (#1285), installed for the same reason.
-          # langgraph: SamyamaStore's suite (#2134), which runs a real graph.
-          .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core langgraph
+          # graphiti-core: pinned, because its suite runs the statements that
+          # release writes (#2657). langgraph: SamyamaStore's suite (#2134),
+          # which runs a real graph.
+          .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core graphiti-core==1.0.1 langgraph
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
       - name: Tests that need the compiled binding
@@ -276,6 +278,7 @@ jobs:
             tests/test_nlq_embedded.py \
             tests/test_env.py \
             tests/test_integrations_embedded.py \
+            tests/test_graphiti_core_embedded.py \
             tests/test_integrations_langgraph_store.py \
             | tee /tmp/pytest.out
           if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
