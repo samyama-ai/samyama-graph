@@ -1620,7 +1620,21 @@ impl Query {
             || self.calls_a_writing_feature_procedure()
             || self.calls_a_writing_retention_procedure()
             || self.calls_a_writing_memory_procedure()
+            || self.calls_a_writing_routing_procedure()
             || self.calls_a_writing_optimizer_procedure()
+    }
+
+    /// `opt.rerouteFlow` with `{mode: 'write'}` (#2649), which materializes
+    /// `:REROUTE_CANDIDATE` relationships.
+    fn calls_a_writing_routing_procedure(&self) -> bool {
+        use crate::query::executor::routing_call::call_writes;
+        self.call_clause
+            .as_ref()
+            .is_some_and(|c| call_writes(&c.procedure_name, &c.arguments))
+            || self.clauses.iter().any(|c| match c {
+                Clause::Call(call) => call_writes(&call.procedure_name, &call.arguments),
+                _ => false,
+            })
     }
 
     /// `db.retention.set` / `db.retention.drop` (#2217), which change what

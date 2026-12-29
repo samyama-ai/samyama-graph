@@ -21,8 +21,8 @@ use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
-    set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
-    nlq_handler, algorithm_catalog_handler,
+    set_enrich_policy_handler, tenant_enrich_handler, verify_handler, retract_handler,
+    tenant_nlq_handler, algorithm_catalog_handler,
 };
 use super::vector::{list_indexes_handler, create_index_handler, search_handler};
 use super::structure::{
@@ -244,6 +244,15 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     Role::Read
 }
 
+/// The connection slot a request holds; given back when the last copy drops.
+#[derive(Clone)]
+pub(crate) struct HeldConnectionSlot(#[allow(dead_code)] Arc<crate::persistence::ConnectionSlot>);
+
+/// The origins `with_allowed_origins` was given, for the routes CORS does not
+/// cover.
+#[derive(Clone)]
+pub(crate) struct AllowedOrigins(pub(crate) Arc<Vec<String>>);
+
 /// Count a request against the tenant's `max_connections` for as long as it
 /// is in flight, or refuse it with 429 at the limit (#1594).
 ///
@@ -253,14 +262,17 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
 /// the same one RESP connections take, so the quota bounds the tenant's
 /// concurrent clients across both. A streamed response holds its slot until
 /// the body is finished, which is when the work it stands for is.
+///
+/// A WebSocket outlives its response, so the slot also travels with the request
+/// for the handler to keep.
 async fn hold_connection_slot(
     tenants: Arc<TenantManager>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::body::HttpBody;
     let slot = match tenants.admit_connection("default") {
-        Ok(slot) => slot,
+        Ok(slot) => HeldConnectionSlot(Arc::new(slot)),
         Err(e) => {
             return (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -269,6 +281,7 @@ async fn hold_connection_slot(
                 .into_response();
         }
     };
+    req.extensions_mut().insert(slot.clone());
     let res = next.run(req).await;
     if res.body().size_hint().exact().is_some() {
         return res;
@@ -1417,14 +1430,14 @@ impl HttpServer {
                 post(import_parquet_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
             )
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
-            .route("/api/enrich", post(enrich_handler))
+            .route("/api/enrich", post(tenant_enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
             .route("/api/agent/schema/proposals/:id/apply", post(super::handler::apply_agent_schema_proposal_handler))
-            .route("/api/nlq", post(nlq_handler))
+            .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
             .route("/api/changes", get(changes_handler))
@@ -1433,6 +1446,11 @@ impl HttpServer {
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
+            .route(
+                "/api/subscribe",
+                get(super::subscribe::subscribe_get_handler)
+                    .post(super::subscribe::subscribe_post_handler),
+            )
             .route(
                 "/api/subgraphs",
                 get(super::subgraphs::list_subgraphs_handler)
@@ -1444,6 +1462,7 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            .route("/api/planner/diagram", post(super::plan_diagram::plan_diagram_handler))
             // MCP over Streamable HTTP (#2215): read-only tools, so the
             // default Read role.
             .route("/mcp", {
@@ -1552,6 +1571,7 @@ impl HttpServer {
 
         let cors = cors_layer(&self.allowed_origins);
         let origins = Arc::new(self.allowed_origins.clone());
+        app = app.layer(axum::Extension(AllowedOrigins(Arc::clone(&origins))));
         app = app.layer(cors).layer(axum::middleware::from_fn(
             move |req, next| {
                 let origins = Arc::clone(&origins);
