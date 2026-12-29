@@ -1,4 +1,4 @@
-//! Reproducible MVCC ID-only late-materialization & 4-layout Dual-CSR crossover
+//! Reproducible MVCC ID-only late-materialization & four-layout adjacency
 //! benchmark (`PERF-09` / `PERF-10`, `#2590`).
 //!
 //! Default scale (`200_000` edges) finishes in `<2s` for `scripts/verify-sweep.sh`;
@@ -119,7 +119,7 @@ fn main() {
     let num_nodes = (num_edges / 10).max(1_000);
     let report = run_four_layout_crossover_benchmark(num_nodes, num_edges, 8_000);
     println!(
-        "\nFour-Layout Crossover (V={}, E={}, checksum={}):",
+        "\nFour-Layout Benchmark (V={}, E={}, checksum={}):",
         report.num_nodes, report.num_edges, report.checksum
     );
     for row in &report.rows {

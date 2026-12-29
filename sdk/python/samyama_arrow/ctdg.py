@@ -2,8 +2,14 @@
 
 Streams time-causal $k$-hop past-cone neighborhoods and point-in-time node/signal
 features directly from Samyama's Rust engine (`CALL algo.ctdg.sample`) as Apache
-Arrow `RecordBatch`es into PyTorch / PyG / NumPy tensors with guaranteed zero
-future-timestamp lookahead.
+Arrow `RecordBatch`es, and copies them into Python lists and PyTorch tensors.
+
+Every sampled interaction is earlier than its query time. A feature that has no
+history in the graph is refused by the engine unless ``static_features`` names it,
+which is the caller stating that its value has not changed since.
+
+Every minibatch is one ``CALL algo.ctdg.sample``, which reads and sorts all the
+interactions again, so its cost follows the size of the graph.
 """
 
 from __future__ import annotations
@@ -91,6 +97,7 @@ class CtdgArrowDataLoader:
         timestamp_property: str = "timestamp",
         node_features: Sequence[str] = (),
         edge_features: Sequence[str] = (),
+        static_features: Sequence[str] = (),
         signal_property: Optional[str] = None,
         window_ms: Optional[int] = None,
         seed: int = 42,
@@ -109,6 +116,7 @@ class CtdgArrowDataLoader:
         self._timestamp_prop = timestamp_property
         self._node_features = list(node_features)
         self._edge_features = list(edge_features)
+        self._static_features = list(static_features)
         self._signal_prop = signal_property
         self._window_ms = window_ms
         self._seed = int(seed)
@@ -134,6 +142,8 @@ class CtdgArrowDataLoader:
             cfg_parts.append(f"nodeFeatures: {_cypher_list_str(self._node_features)}")
         if self._edge_features:
             cfg_parts.append(f"edgeFeatures: {_cypher_list_str(self._edge_features)}")
+        if self._static_features:
+            cfg_parts.append(f"staticFeatures: {_cypher_list_str(self._static_features)}")
         if self._signal_prop:
             cfg_parts.append(f"signalProperty: '{self._signal_prop}'")
         if self._window_ms is not None:
