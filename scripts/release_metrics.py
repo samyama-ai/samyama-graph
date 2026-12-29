@@ -37,9 +37,11 @@ Where each value comes from:
             mean to publish there at the tag's version
   HY10      `version` in Cargo.toml on origin/main and origin/dev
   HY11      dev red time over the release cycle (previous release tag's commit
-            to this tag's commit): minutes during which the latest push-event
-            ci.yml run on dev was not `success`, and the first-parent dev
-            commit whose run turned it red, each time it did (GitHub API)
+            to this tag's commit): minutes during which the latest concluded
+            push-event ci.yml run on dev did not succeed, and the first-parent
+            dev commit whose run turned it red, each time it did (GitHub API).
+            Cancelled, skipped and unfinished runs are ignored: the previous
+            state carries forward
   HY12      unguarded merges in the cycle: first-parent commits on dev with no
             merge_group ci.yml run whose `ci-ok` job succeeded for that SHA,
             and first-parent commits on main whose pull request head is not
@@ -115,6 +117,8 @@ CI_OK_JOB = "ci-ok"
 MAIN_HEADS = re.compile(r"(promote|release|hotfix)/.+")
 RUNS_PAGE_LIMIT = 10          # the runs API serves at most 1,000 results per query
 STATUSES = ("ok", "stale", "not_measured", "error", "skipped")
+# HY11: conclusions that are neither red nor green (superseded, skipped, running).
+NO_VERDICT = ("cancelled", "skipped", None)
 # R3: the check's conclusions that mean it ran and found a problem.
 CHECK_FAILED = ("failure", "timed_out")
 VALUED = ("ok", "stale")
@@ -187,7 +191,8 @@ HYGIENE = [
     _d("HY8", "Fuzz / fault-injection escapes", "HY7 entries filed under #2206 or #2208", "0", "reports"),
     _d("HY9", "Registry release parity", "packages published at the release version", "all", "reports"),
     _d("HY10", "main / dev version drift", "Cargo.toml version", "equal after each back-merge", "reports"),
-    _d("HY11", "dev red time", "minutes per release cycle the latest push ci.yml run on dev is not success",
+    _d("HY11", "dev red time", "minutes per release cycle the latest concluded push ci.yml run on dev failed "
+       "(cancelled, skipped and unfinished runs ignored)",
        "0", "reports"),
     _d("HY12", "Unguarded merges", "dev commits without a green merge_group ci-ok; main commits not from "
        "promote/*, release/* or hotfix/*", "0", "reports"),
@@ -586,27 +591,35 @@ def hy11(gh: GitHub, git: Git, commit: str) -> dict:
         if cycle is None:
             return metric(d, "not_measured", source=src, reason="no earlier release tag bounds the cycle")
         prev, start, end = cycle
+        # A cancelled run (a newer push superseded it), a skipped one, or one
+        # still running (conclusion null) says nothing about dev: it is
+        # neither red nor green, and the previous state carries forward. The
+        # seed is the newest run before the cycle that did conclude.
         before = gh.get(f"repos/{gh.repo}/actions/workflows/{CI_WORKFLOW}/runs?branch=dev&event=push"
-                        f"&created={_q('<' + _iso(start))}&per_page=1")
-        runs = list((before or {}).get("workflow_runs") or [])[:1]
-        runs += workflow_runs(gh, f"branch=dev&event=push&created={_q(_iso(start) + '..' + _iso(end))}")
-        runs.sort(key=lambda r: (r["created_at"], r.get("id", 0)))
-        red_s, breaks, green = 0.0, [], True
-        for i, run in enumerate(runs):
-            t0 = max(_when(run["created_at"]).timestamp(), start)
-            t1 = _when(runs[i + 1]["created_at"]).timestamp() if i + 1 < len(runs) else end
-            t1 = min(t1, end)
+                        f"&created={_q('<' + _iso(start))}&per_page=20")
+        seed = next((r for r in (before or {}).get("workflow_runs") or []
+                     if r.get("conclusion") not in NO_VERDICT), None)
+        inside = workflow_runs(gh, f"branch=dev&event=push&created={_q(_iso(start) + '..' + _iso(end))}")
+        runs = sorted((r for r in inside if r.get("conclusion") not in NO_VERDICT),
+                      key=lambda r: (r["created_at"], r.get("id", 0)))
+        green = seed is None or seed.get("conclusion") == "success"
+        red_s, breaks, t = 0.0, [], float(start)
+        for run in runs:
+            at = min(max(_when(run["created_at"]).timestamp(), start), end)
+            if not green:
+                red_s += at - t
             ok = run.get("conclusion") == "success"
-            if not ok and t1 > t0:
-                red_s += t1 - t0
-            if not ok and green and _when(run["created_at"]).timestamp() >= start:
+            if green and not ok:
                 breaks.append({"commit": run.get("head_sha"), "at": run["created_at"], "run": run.get("id"),
                                "conclusion": run.get("conclusion")})
-            green = ok
+            green, t = ok, at
+        if not green:
+            red_s += end - t
         value = {"cycle_minutes": round((end - start) / 60), "red_minutes": round(red_s / 60),
                  "times_broken": len(breaks)}
         return metric(d, "ok", value, src, detail={"since": prev, "from": _iso(start), "to": _iso(end),
-                                                   "runs": len(runs), "broken_by": breaks})
+                                                   "runs": len(runs), "ignored_runs": len(inside) - len(runs),
+                                                   "seed_run": (seed or {}).get("id"), "broken_by": breaks})
     return guarded(d, src, read)
 
 

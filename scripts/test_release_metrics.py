@@ -195,9 +195,11 @@ def routes(released: str, r_: dict | None = None, **more):
     x = r_ or {}
     ci = f"{api}/actions/workflows/ci.yml/runs?"
     r = {
-        # HY11: green before the cycle; red 5 Dec 00:00 - 6 Dec 00:00 (two runs),
-        # and 15 Dec 00:00 - 01:00 (a cancelled run is not success).
+        # HY11: green before the cycle (the newest seed was cancelled: it is
+        # skipped); red 5 Dec 00:00 - 6 Dec 00:00 (two runs). The cancelled run
+        # on 15 Dec is neither red nor green.
         f"{ci}branch=dev&event=push&created=%3C": j({"workflow_runs": [
+            run_of(99, "2026-11-30T06:00:00Z", "cancelled"),
             run_of(100, "2026-11-30T00:00:00Z", "success")]}),
         f"{ci}branch=dev&event=push&created=2": j({"workflow_runs": [
             run_of(102, "2026-12-05T06:00:00Z", "failure", x.get("dev1", "")),
@@ -476,10 +478,28 @@ class Online(Base):
     def test_hy11_counts_the_minutes_dev_was_red_and_who_broke_it(self):
         h = by_id(self.ledger(fetch=Fake(routes(self.r["released"], self.r))))["HY11"]
         self.assertEqual(h["status"], "ok")
-        # 1 Dec to 20 Dec; red for 24 h from 5 Dec and 1 h from 15 Dec.
-        self.assertEqual(h["value"], {"cycle_minutes": 19 * 24 * 60, "red_minutes": 25 * 60, "times_broken": 2})
-        self.assertEqual([b["commit"] for b in h["detail"]["broken_by"]], [self.r["dev1"], self.r["dev2"]])
+        # 1 Dec to 20 Dec; red for 24 h from 5 Dec. The cancelled run is ignored.
+        self.assertEqual(h["value"], {"cycle_minutes": 19 * 24 * 60, "red_minutes": 1440, "times_broken": 1})
+        self.assertEqual([b["commit"] for b in h["detail"]["broken_by"]], [self.r["dev1"]])
+        self.assertEqual((h["detail"]["ignored_runs"], h["detail"]["seed_run"]), (1, 100))
         self.assertEqual(h["detail"]["since"], "v1.1.0")
+
+    def test_hy11_a_run_still_in_progress_carries_the_previous_state(self):
+        api = f"https://api.github.com/repos/{REPO}"
+        ci = f"{api}/actions/workflows/ci.yml/runs?"
+        # Red from 18 Dec; the last run (19 Dec) has not concluded, so dev is
+        # still red until the end of the cycle (20 Dec): 48 h, one break.
+        fake = Fake(routes(self.r["released"], self.r, **{f"{ci}branch=dev&event=push&created=2": j(
+            {"workflow_runs": [run_of(201, "2026-12-18T00:00:00Z", "failure", self.r["dev2"]),
+                               run_of(202, "2026-12-19T00:00:00Z", None)]})}))
+        h = by_id(self.ledger(fetch=fake))["HY11"]
+        self.assertEqual(h["value"], {"cycle_minutes": 19 * 24 * 60, "red_minutes": 48 * 60, "times_broken": 1})
+        self.assertEqual(h["detail"]["ignored_runs"], 1)
+        # And a green dev whose last run is unfinished stays green.
+        fake = Fake(routes(self.r["released"], self.r, **{f"{ci}branch=dev&event=push&created=2": j(
+            {"workflow_runs": [run_of(203, "2026-12-19T00:00:00Z", None)]})}))
+        h = by_id(self.ledger(fetch=fake))["HY11"]
+        self.assertEqual((h["value"]["red_minutes"], h["value"]["times_broken"]), (0, 0))
 
     def test_hy12_finds_merges_that_skipped_the_queue_or_the_promote_branch(self):
         h = by_id(self.ledger(fetch=Fake(routes(self.r["released"], self.r))))["HY12"]
