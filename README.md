@@ -5,7 +5,7 @@
     <strong>99.9% of the openCypher TCK's evaluated scenarios pass · LDBC SNB Interactive 21/21 and BI 20/20, no timeouts · 1B edges on one machine</strong>
   </p>
   <p align="center">
-    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.20.0-blue" alt="Version"></a>
+    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.21.0-blue" alt="Version"></a>
     <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
@@ -32,7 +32,7 @@ below are the short version of why.
 ### Docker
 
 The image is public on GitHub Container Registry and needs no registry account.
-`latest` is the newest release; pin a version such as `:1.20.0` for a
+`latest` is the newest release; pin a version such as `:1.21.0` for a
 reproducible setup.
 
 **1 — Write `docker-compose.yml`** in an empty folder:
@@ -158,7 +158,7 @@ GRAPH.QUERY mydb "MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name"
 |----------|---------|---------|
 | Python | `pip install samyama` | `SamyamaClient.connect("http://localhost:8080")`, or `SamyamaClient.embedded()` to run the engine in-process |
 | TypeScript | `npm install samyama-sdk` | `SamyamaClient.connectHttp("http://localhost:8080")` (ESM, Node 18+) |
-| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.20.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
+| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.21.0" }` — crates.io has `samyama-sdk` only up to 1.14.0, so take it from the tag | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
 
 Any Redis client also works over RESP on port 6379. Details:
 [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
@@ -172,12 +172,12 @@ Any Redis client also works over RESP on port 6379. Details:
 
 ### Verify what you downloaded
 
-From v1.20.0, every release tarball, `.deb`, `.rpm` and Docker image carries a
+From v1.21.0, every release tarball, `.deb`, `.rpm` and Docker image carries a
 signed build provenance: which workflow in this repository built it, from which
 commit. Check it with the [GitHub CLI](https://cli.github.com/) before you run it:
 
 ```bash
-V=1.20.0
+V=1.21.0
 COMMIT=$(gh api repos/samyama-ai/samyama-graph/commits/v$V --jq .sha)
 
 # a tarball, .deb or .rpm from the GitHub Release
@@ -299,8 +299,11 @@ RETURN node.name, score ORDER BY score DESC LIMIT 10
 
 **Natural language and AI agents** — `NLQ "Who are Alice's friends of friends
 that work at Google?"` translates English to Cypher through an LLM. For agents,
-MCP servers are generated from your graph schema: `pip install samyama[mcp]`,
-then `samyama-mcp-serve --demo cricket`.
+the engine is its own MCP server, with no Python: `samyama mcp --snapshot
+my-graph.sgsnap` serves a snapshot over stdio, and the HTTP server answers MCP at
+`POST /mcp` under its own credentials ([docs/MCP.md](docs/MCP.md)). Both are in
+the `samyama` binary from the first release after v1.21.0; until then, build
+from source.
 
 **Operational basics** — `BEGIN` / `COMMIT` / `ROLLBACK` over RESP and HTTP with
 a published isolation table ([docs/ACID-GUARANTEES.md](docs/ACID-GUARANTEES.md));
@@ -334,9 +337,14 @@ fault injection on one page: **[docs/QUALITY.md](docs/QUALITY.md)**.
 
 ## Knowledge graphs
 
-Twenty-six public knowledge graphs are built for Samyama, each in its own
+Thirty-five public knowledge graphs are built for Samyama, each in its own
 repository with its loader and source-data notes. They are what the demos above
-and the research below are measured on.
+and the research below are measured on. Twenty-six are in the catalogue below;
+nine are newer and not catalogued yet: `ai-eval-kg`, `amr-kg`, `bio-curie-kg`,
+`cell-kg`, `crime-justice-kg`, `cybersec-kg`, `exposome-tox-kg`,
+`food-nutrient-kg` and `freight-audit-kg`.
+
+For the twenty-six in the catalogue:
 
 | How to get one | Count |
 |---|---|
@@ -347,10 +355,11 @@ and the research below are measured on.
 The biomedical set — `pubmed-kg` (66M nodes / 1.04B edges), `clinicaltrials-kg`,
 `pathways-kg`, `druginteractions-kg`, `surveillance-kg`,
 `health-determinants-kg`, `health-systems-kg` and more — is what the federation
-demo composes. Beyond biomedicine there are security and IT-ops graphs
-(`mitre-attack-kg`, `nvd-cve-kg`, `d3fend-kg`), industrial and financial ones
-(`assetops-kg`, `bank-model-risk-kg`, `powergrid-kg`, `telecom-kg`), and demo
-graphs (`cricket-kg`, `imdb-kg`, `football-kg`).
+demo composes. Beyond biomedicine there is a security graph
+(`cybersec-kg`: NVD, CISA KEV, EPSS and MITRE CWE, CAPEC, ATT&CK and D3FEND),
+industrial and financial ones (`assetops-kg`, `bank-model-risk-kg`,
+`finance-kg`, `supplychain-logistics-kg`), and demo graphs (`cricket-kg`,
+`imdb-kg`, `football-kg`).
 
 **[docs/KG-CATALOG.md](docs/KG-CATALOG.md)** has every graph with its scale, data
 licence, download link and a query to start with. Each figure there is taken from
@@ -359,10 +368,10 @@ checked on the date the page records.
 
 ## Papers
 
-Samyama's design and results are written up in eighteen arXiv preprints —
-fourteen `cs.DB`, two `cs.CL`, one `cs.LG` — under one
-[author listing](https://arxiv.org/a/mandarapu_m_1.html). Four describe the
-system and its applications directly:
+Samyama's design and results are written up in arXiv preprints under one
+[author listing](https://arxiv.org/a/mandarapu_m_1.html): twenty-six as of
+2026-12-28 — twenty `cs.DB`, three `cs.CL`, and one each in `cs.LG`, `cs.NI`
+and `math.PR`. Four describe the system and its applications directly:
 
 | Paper | arXiv |
 |---|---|
@@ -396,8 +405,8 @@ This repository is the engine. Around it:
 |---|---|
 | **The Book** | [graph.samyama.cloud/book](https://graph.samyama.cloud/book/) — the long-form documentation, benchmarks, KG catalog and papers |
 | **Visualizer** | [graph.samyama.cloud](https://graph.samyama.cloud/) — hosted browser UI; point it at your own server |
-| **Knowledge graphs** | 26 repositories, one per graph — [catalog](docs/KG-CATALOG.md) |
-| **[graphrag-rs](https://github.com/samyama-ai/graphrag-rs)** | Ingests a folder of docs, extracts entities and relationships with an LLM, then serves the result as an MCP server. **Builds** a graph, where `samyama[mcp]` **serves** one that exists |
+| **Knowledge graphs** | 35 repositories, one per graph — [catalog](docs/KG-CATALOG.md) (26 catalogued so far) |
+| **[graphrag-rs](https://github.com/samyama-ai/graphrag-rs)** | Ingests a folder of docs, extracts entities and relationships with an LLM, then serves the result as an MCP server. **Builds** a graph, where `samyama mcp` **serves** one that exists |
 | **[biomedqa](https://github.com/samyama-ai/biomedqa)** | The 40-question pharmacology benchmark above, across three KGs |
 | **[optimization_algorithms](https://github.com/samyama-ai/optimization_algorithms)** | Rao-family metaheuristics, on PyPI as `rao-algorithms` — the optimizers behind `algo.or.solve` |
 | **Samyama Enterprise** | [samyama.dev](https://samyama.dev) — see below |

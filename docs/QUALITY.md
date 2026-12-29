@@ -6,8 +6,9 @@ conformance and benchmarks. Each figure names the release and commit it was
 measured on. A figure without a date is not on this page.
 
 **Last full measurement: v1.18.0** (`fb00fac1`, measured 2026-12-04 to
-2026-12-06). v1.19.0 has passed its release gate (below). Its full measurement
-has not been made yet, and this page will be updated when it is.
+2026-12-06). v1.19.0, v1.20.0 and v1.21.0 have each passed their release gate
+([below](#release-gate-by-release)). None of them has had a full measurement
+yet, and this page will be updated when one is made.
 
 ## At a glance
 
@@ -22,7 +23,7 @@ has not been made yet, and this page will be updated when it is.
 | Fuzzing | **0** server deaths and **0** silent wrong answers over 2,000 generated queries and 18 hostile inputs | v1.18.0 | |
 | Determinism | the same answers at 1, 8 and 32 threads, over the TCK corpus | v1.18.0 | |
 | Snapshot compatibility | **8 / 8** snapshots written by older releases load | v1.18.0 | |
-| Performance regression gate | **pass**: 62 tracked queries, none slower than 1.1× and +5 ms of the stored baseline | v1.19.0 (`1498eb3c`), 2026-12-07 | [`RELEASE-GATE.json`](https://github.com/samyama-ai/samyama-graph/blob/release-gate/RELEASE-GATE.json) |
+| Performance regression gate | **pass** on v1.19.0, v1.20.0 and v1.21.0 ([by release](#release-gate-by-release)); at v1.19.0, 62 tracked queries, none slower than 1.1× and +5 ms of the stored baseline | v1.21.0 (`f8388f6a`), 2026-12-22 | [`RELEASE-GATE.json`](https://github.com/samyama-ai/samyama-graph/blob/release-gate/RELEASE-GATE.json) |
 | Memory | **200.5** resident bytes per edge on LDBC SNB SF10 (176.6M edges), against a 256 B/edge target | v1.18.0 | `cargo bench --bench memory_footprint` |
 
 ## Coverage by crate (v1.18.0)
@@ -42,6 +43,39 @@ fallbacks run. `samyama-convert` has no row because its code lives in
 `src/convert` and is counted under `samyama`. These figures cover Rust only.
 The Python and TypeScript SDKs' tests run in CI, but their coverage is not
 measured.
+
+## Release gate by release
+
+The tag workflow reads the CH-REGRESS verdict on the `release-gate` branch and
+refuses a stale or failing one. That branch moves with every nightly, so each
+verdict is named here by its commit there.
+
+| Release | Verdict | Commit measured | Measured | Host | `release-gate` commit |
+|---|---|---|---|---|---|
+| v1.21.0 | **pass** | `f8388f6a`, the tag's parent | 2026-12-22 | `aws-r6a.4xlarge-spot` | `10bb7b7e` |
+| v1.20.0 | **pass** | `d9160eff`, two commits before the tag (the one between, #2562, changes only `prepare-release.yml`) | 2026-12-14 | `aws-r6a.4xlarge-spot` | `b7b88d7b` |
+| v1.19.0 | **pass**: all 62 LDBC queries within threshold, none regressed | `1498eb3c`, the tag's parent | 2026-12-07 | `aws-r6a.4xlarge-spot` | `08434780` |
+
+Read these for what they measure. Each verdict's scope is **`PERF-18` alone**
+and its envelope status is **`partial`**: a pass on that envelope, not a full
+regression sweep. The per-query count is recorded for v1.19.0 only; the
+v1.20.0 and v1.21.0 verdicts and release notes do not state one. For v1.21.0,
+PERF-18 was also gated on the release pull request itself, where
+`instruction-counts (hot loops under Valgrind)` is a required check and passed.
+
+Two caveats from the release notes apply to all three:
+
+- **Three CH-REGRESS benches have been 18-24% slower since October and the
+  gate still passes (#2563).** RW-1 +18.0%, RW-2 +24.3% and RW-3 +23.9% since
+  `68599b0`. They are sub-4 ms queries sharing a shift of about 0.7 ms; the
+  10% threshold passing over them means the stored baseline may have moved
+  after they landed, and #2563 is open to find out.
+- **The changepoint series is stale.** `CHANGEPOINTS.md` covers 16 runs ending
+  2026-11-16, so it includes none of these three verdicts.
+
+Sources: `RELEASE-GATE.json` at each `release-gate` commit above, and
+[1.19.0](./release-notes/1.19.0.md), [1.20.0](./release-notes/1.20.0.md) and
+[1.21.0](./release-notes/1.21.0.md) release notes.
 
 ## What every change has to pass
 
