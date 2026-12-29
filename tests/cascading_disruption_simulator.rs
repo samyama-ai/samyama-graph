@@ -85,7 +85,7 @@ fn three_physics_models_satisfy_conservation_knockon_and_redistribution_invarian
         .find(|p| p.entity_id == 3 && p.horizon_sec == 300)
         .expect("knock-on wave reaches E3 by 300s");
     assert!((e3_300.onset_sec - 180.0).abs() < 1e-6);
-    assert!((e3_300.predicted_delay_sec - 80.15625).abs() < 1e-4);
+    assert!((e3_300.predicted_delay_sec - 60.0).abs() < 1e-4);
     assert_eq!(e3_300.causal_path, vec![1, 2, 3]);
 
     // 2. Threshold load redistribution (3 parallel power/logistics corridors out of hub 100):

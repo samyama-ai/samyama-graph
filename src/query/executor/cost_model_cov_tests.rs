@@ -104,14 +104,28 @@ fn an_all_nodes_scan_sums_every_label() {
 }
 
 #[test]
-fn an_untyped_expand_uses_the_default_multiplier() {
+fn an_untyped_expand_sums_catalog_triples_and_falls_back_to_default_only_when_unseen() {
+    // Person has 4 LIVES_IN edges across 4 sources (avg_out_degree = 1.0), so
+    // untyped Expand([]) uses catalog sum 4 * 1.0 = 4.0 rather than fixed 2.0 (#2583).
     let plan = expand(
         scan("a", Some("Person")),
         "a",
         &[],
         ExpandDirection::Forward,
     );
-    assert_eq!(estimate_plan_cost(&plan, &catalog()), 8.0);
+    assert_eq!(estimate_plan_cost(&plan, &catalog()), 4.0);
+
+    // An isolated label with no triples in the catalog falls back to 2.0.
+    let mut c = catalog();
+    c.on_label_added(&Label::new("Isolated"));
+    c.on_label_added(&Label::new("Isolated"));
+    let fallback_plan = expand(
+        scan("a", Some("Isolated")),
+        "a",
+        &[],
+        ExpandDirection::Forward,
+    );
+    assert_eq!(estimate_plan_cost(&fallback_plan, &c), 4.0);
 }
 
 #[test]

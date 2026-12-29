@@ -8,22 +8,58 @@
 //! Every `YIELD` column of `algo.ctdg.sample` has a homogeneous numeric or
 //! `List<Float64>` type so `samyama::export::to_ipc` (`POST /api/query/export` with
 //! `Accept: application/vnd.apache.arrow.stream` and SDK `ExportFormat::Arrow`)
-//! streams it directly as typed zero-copy Apache Arrow `RecordBatch`es into PyTorch / PyG / JAX.
+//! gives it typed Arrow columns.
+//!
+//! Each call reads every matching relationship and sorts it by time before sampling,
+//! so its cost follows the graph and not only the seeds: ask for many seeds per call.
+//!
+//! **Features and time.** A sample for a past `t_query` may only show what was known
+//! then. A node's `feature_history` says when each value held, and is read as of
+//! `t_query`. Any other property holds only its present value, so naming one in
+//! `nodeFeatures` or `edgeFeatures` is an error, unless `staticFeatures` names it too:
+//! that is the caller stating it has not changed since.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use samyama_graph_algorithms::ctdg_sampler::{
-    audit_temporal_split_and_samples, generate_temporal_purge_split, sample_ctdg_past_cone,
-    CtdgDirection, CtdgGraph, CtdgInputEdge, CtdgSampleConfig, CtdgSamplingStrategy,
+    audit_temporal_split_and_samples, generate_temporal_purge_split, sample_ctdg_past_cone_until,
+    CtdgDirection, CtdgGraph, CtdgInputEdge, CtdgSampleConfig, CtdgSampleOutput, CtdgSamplingStrategy,
     TemporalNodeFeatureSnapshot, TemporalSignalPoint, TemporalSplitBucket, TemporalSplitConfig,
 };
 
 use crate::graph::{EdgeId, EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::query::ast::{Expression, YieldItem};
 
-use super::operator::{OperatorDescription, PhysicalOperator};
+use super::operator::{check_deadline, OperatorDescription, PhysicalOperator};
 use super::record::{Record, Value};
 use super::{ExecutionError, ExecutionResult};
+
+/// The most rows one `algo.ctdg.sample` call returns: each carries its feature vectors.
+const MAX_ROWS: usize = 2_000_000;
+
+/// How many nodes are read from the store between two looks at the query deadline.
+const CHECK_EVERY: usize = 4_096;
+
+/// Sample, within the query deadline and [`MAX_ROWS`].
+fn sample(
+    graph: &CtdgGraph,
+    seeds: &[(u64, i64)],
+    config: &CtdgSampleConfig,
+    who: &str,
+) -> ExecutionResult<CtdgSampleOutput> {
+    let out = sample_ctdg_past_cone_until(graph, seeds, config, &|rows| {
+        rows > MAX_ROWS || check_deadline().is_err()
+    });
+    match out {
+        Some(out) => Ok(out),
+        None => {
+            check_deadline()?;
+            Err(ExecutionError::RuntimeError(format!(
+                "`{who}`: more than {MAX_ROWS} rows; pass fewer seeds or smaller `fanouts`"
+            )))
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtdgProcedure {
@@ -131,7 +167,9 @@ const SAMPLE_COLUMNS: [&str; 14] = [
     "edge_features",
 ];
 
-const VERIFY_COLUMNS: [&str; 11] = [
+/// `future_edge_leaks` and `causal_chain_inversions` check this engine's own sampler on
+/// up to 64 seeds taken from the graph; they say nothing about the split.
+const VERIFY_COLUMNS: [&str; 13] = [
     "passed",
     "train_count",
     "val_count",
@@ -143,6 +181,8 @@ const VERIFY_COLUMNS: [&str; 11] = [
     "future_edge_leaks",
     "causal_chain_inversions",
     "window_overlap_leaks",
+    "boundary_leaks",
+    "unlabelled_count",
 ];
 
 pub struct CtdgSampleCallOperator {
@@ -153,6 +193,8 @@ pub struct CtdgSampleCallOperator {
     timestamp_prop: String,
     node_feature_props: Vec<String>,
     edge_feature_props: Vec<String>,
+    /// Features the caller states have not changed since the times asked about.
+    static_props: HashSet<String>,
     signal_prop: Option<String>,
     yields: Vec<(String, String)>,
     rows: Option<std::vec::IntoIter<Record>>,
@@ -310,13 +352,29 @@ impl CtdgSampleCallOperator {
             timestamp_prop: opt_str("timestampProperty").unwrap_or_else(|| "timestamp".to_string()),
             node_feature_props: str_list("nodeFeatures"),
             edge_feature_props: str_list("edgeFeatures"),
+            static_props: str_list("staticFeatures").into_iter().collect(),
             signal_prop: opt_str("signalProperty"),
             yields,
             rows: None,
         })
     }
 
-    fn build_ctdg_from_store(&self, store: &GraphStore) -> CtdgGraph {
+    /// `key`'s present value as a feature, `0.0` where it is not set.
+    fn present_value(&self, key: &str, value: Option<PropertyValue>, on: &str) -> ExecutionResult<f64> {
+        let Some(value) = value.filter(|v| !matches!(v, PropertyValue::Null)) else {
+            return Ok(0.0);
+        };
+        if !self.static_props.contains(key) {
+            return Err(ExecutionError::RuntimeError(format!(
+                "algo.ctdg.sample: `{key}` on {on} has only its present value, which may not be \
+                 the value it had at the time asked about; list it in `staticFeatures` if it \
+                 never changes, or keep a node's past values in `feature_history`"
+            )));
+        }
+        Ok(pv_as_f64(&value).unwrap_or(0.0))
+    }
+
+    fn build_ctdg_from_store(&self, store: &GraphStore) -> ExecutionResult<CtdgGraph> {
         let nodes_raw: Vec<u64> = match &self.label {
             Some(lbl) => store
                 .get_nodes_by_label(&Label::new(lbl))
@@ -327,20 +385,19 @@ impl CtdgSampleCallOperator {
         };
         let wanted_et = self.edge_type.as_ref().map(EdgeType::new);
 
-        let extract_edge_feats = |eid: EdgeId| -> Vec<f64> {
-            let mut v = Vec::with_capacity(self.edge_feature_props.len());
-            for key in &self.edge_feature_props {
-                let val = store
-                    .edge_property(eid, key)
-                    .and_then(|pv| pv_as_f64(&pv))
-                    .unwrap_or(0.0);
-                v.push(val);
-            }
-            v
+        let extract_edge_feats = |eid: EdgeId| -> ExecutionResult<Vec<f64>> {
+            let on = format!("relationship {}", eid.as_u64());
+            self.edge_feature_props
+                .iter()
+                .map(|key| self.present_value(key, store.edge_property(eid, key), &on))
+                .collect()
         };
 
         let mut edges = Vec::new();
-        for &nid_raw in &nodes_raw {
+        for (done, &nid_raw) in nodes_raw.iter().enumerate() {
+            if done % CHECK_EVERY == 0 {
+                check_deadline()?;
+            }
             let uid = NodeId::new(nid_raw);
             for e in store.get_outgoing_edges(uid) {
                 if let Some(ref et) = wanted_et {
@@ -361,19 +418,21 @@ impl CtdgSampleCallOperator {
                     src: uid.as_u64(),
                     dst: e.target.as_u64(),
                     timestamp_ms: ts,
-                    features: extract_edge_feats(eid),
+                    features: extract_edge_feats(eid)?,
                 });
             }
         }
 
         // Extract point-in-time node snapshots:
         // Supports either explicit historical array `feature_history: [[valid_from, valid_to, f1, f2...], ...]`
-        // or node `valid_from` / `valid_to` + `nodeFeatures` properties (defaulting `valid_from = i64::MIN`
-        // for static baseline attributes).
+        // or `nodeFeatures` the caller declared static.
         let mut snapshots = Vec::new();
         let mut signals: HashMap<u64, Vec<TemporalSignalPoint>> = HashMap::new();
 
-        for &nid_raw in &nodes_raw {
+        for (done, &nid_raw) in nodes_raw.iter().enumerate() {
+            if done % CHECK_EVERY == 0 {
+                check_deadline()?;
+            }
             let nid = NodeId::new(nid_raw);
             if let Some(PropertyValue::Array(hist_entries)) =
                 store.node_property(nid, "feature_history")
@@ -381,8 +440,18 @@ impl CtdgSampleCallOperator {
                 for entry in hist_entries {
                     if let PropertyValue::Array(vals) = entry {
                         if vals.len() >= 3 {
-                            let vf = pv_as_epoch_ms(&vals[0]).unwrap_or(i64::MIN);
-                            let vt = pv_as_epoch_ms(&vals[1]).unwrap_or(i64::MAX);
+                            let until = match &vals[1] {
+                                PropertyValue::Null => Some(i64::MAX),
+                                other => pv_as_epoch_ms(other),
+                            };
+                            // An unreadable start must not become "always": the value
+                            // would show at times before it was known.
+                            let (Some(vf), Some(vt)) = (pv_as_epoch_ms(&vals[0]), until) else {
+                                return Err(ExecutionError::RuntimeError(format!(
+                                    "algo.ctdg.sample: `feature_history` on node {nid_raw} has an \
+                                     interval whose ends are not epoch ms or datetimes"
+                                )));
+                            };
                             let feats: Vec<f64> = vals[2..]
                                 .iter()
                                 .map(|pv| pv_as_f64(pv).unwrap_or(0.0))
@@ -397,26 +466,16 @@ impl CtdgSampleCallOperator {
                     }
                 }
             } else if !self.node_feature_props.is_empty() {
-                let vf = store
-                    .node_property(nid, "valid_from")
-                    .and_then(|pv| pv_as_epoch_ms(&pv))
-                    .unwrap_or(i64::MIN);
-                let vt = store
-                    .node_property(nid, "valid_to")
-                    .and_then(|pv| pv_as_epoch_ms(&pv))
-                    .unwrap_or(i64::MAX);
-                let mut feats = Vec::with_capacity(self.node_feature_props.len());
-                for key in &self.node_feature_props {
-                    let val = store
-                        .node_property(nid, key)
-                        .and_then(|pv| pv_as_f64(&pv))
-                        .unwrap_or(0.0);
-                    feats.push(val);
-                }
+                let on = format!("node {nid_raw}");
+                let feats = self
+                    .node_feature_props
+                    .iter()
+                    .map(|key| self.present_value(key, store.node_property(nid, key), &on))
+                    .collect::<ExecutionResult<Vec<f64>>>()?;
                 snapshots.push(TemporalNodeFeatureSnapshot {
                     node_id: nid_raw,
-                    valid_from_ms: vf,
-                    valid_to_ms: vt,
+                    valid_from_ms: i64::MIN,
+                    valid_to_ms: i64::MAX,
                     features: feats,
                 });
             }
@@ -445,15 +504,20 @@ impl CtdgSampleCallOperator {
             }
         }
 
-        CtdgGraph::build(&nodes_raw, edges, snapshots, signals)
+        Ok(CtdgGraph::build(&nodes_raw, edges, snapshots, signals))
     }
 }
 
 impl PhysicalOperator for CtdgSampleCallOperator {
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
         if self.rows.is_none() {
-            let g = self.build_ctdg_from_store(store);
-            let out = sample_ctdg_past_cone(&g, &self.seeds, &self.sample_cfg);
+            let g = self.build_ctdg_from_store(store)?;
+            if let Some((unknown, _)) = self.seeds.iter().find(|(n, _)| !g.node_to_idx.contains_key(n)) {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "algo.ctdg.sample: seed node {unknown} is not in the sampled graph"
+                )));
+            }
+            let out = sample(&g, &self.seeds, &self.sample_cfg, "algo.ctdg.sample")?;
             let mut records = Vec::with_capacity(out.rows.len());
             for r in out.rows {
                 let mut rec = Record::new();
@@ -622,7 +686,11 @@ impl PhysicalOperator for CtdgVerifySplitCallOperator {
         let mut ctdg_edges: Vec<CtdgInputEdge> = Vec::new();
         let mut eval_seeds: Vec<(u64, i64)> = Vec::new();
 
-        for node in store.all_nodes() {
+        let mut unlabelled = 0usize;
+        for (done, node) in store.all_nodes().into_iter().enumerate() {
+            if done % CHECK_EVERY == 0 {
+                check_deadline()?;
+            }
             for e in store.get_outgoing_edges(node.id) {
                 if let Some(ref et) = wanted_et {
                     if &e.edge_type != et {
@@ -648,34 +716,54 @@ impl PhysicalOperator for CtdgVerifySplitCallOperator {
                     eval_seeds.push((node.id.as_u64(), ts));
                 }
                 if let Some(ref sp) = self.split_prop {
-                    if let Some(PropertyValue::String(s)) = store.edge_property(e.id, sp) {
-                        let b = match s.to_ascii_lowercase().as_str() {
-                            "train" => TemporalSplitBucket::Train,
-                            "val" | "valid" | "validation" => TemporalSplitBucket::Val,
-                            "test" => TemporalSplitBucket::Test,
-                            _ => TemporalSplitBucket::PurgedEmbargo,
-                        };
-                        explicit_assignments.push((e.id.as_u64(), ts, b));
-                    }
+                    let label = match store.edge_property(e.id, sp) {
+                        None | Some(PropertyValue::Null) => {
+                            unlabelled += 1;
+                            continue;
+                        }
+                        Some(PropertyValue::String(s)) => s,
+                        Some(other) => format!("{other:?}"),
+                    };
+                    let b = match label.to_ascii_lowercase().as_str() {
+                        "train" => TemporalSplitBucket::Train,
+                        "val" | "valid" | "validation" => TemporalSplitBucket::Val,
+                        "test" => TemporalSplitBucket::Test,
+                        "purged" | "purge" | "embargo" => TemporalSplitBucket::PurgedEmbargo,
+                        _ => {
+                            return Err(ExecutionError::RuntimeError(format!(
+                                "algo.ctdg.verifySplit: `{sp}` on relationship {} is {label}, not \
+                                 train, val, test or purged",
+                                e.id.as_u64()
+                            )))
+                        }
+                    };
+                    explicit_assignments.push((e.id.as_u64(), ts, b));
                 }
             }
         }
 
-        let assignments = if self.split_prop.is_some() && !explicit_assignments.is_empty() {
-            explicit_assignments
-        } else {
-            generate_temporal_purge_split(&events, &self.split_cfg)
+        let assignments = match &self.split_prop {
+            // Auditing a split of our own instead would pass a split nobody looked at.
+            Some(sp) if explicit_assignments.is_empty() => {
+                return Err(ExecutionError::RuntimeError(format!(
+                    "algo.ctdg.verifySplit: no timestamped relationship has `{sp}`, so there is no \
+                     split to verify"
+                )))
+            }
+            Some(_) => explicit_assignments,
+            None => generate_temporal_purge_split(&events, &self.split_cfg),
         };
 
         let g = CtdgGraph::build(&[], ctdg_edges, Vec::new(), HashMap::new());
-        let sample_out = sample_ctdg_past_cone(
+        let sample_out = sample(
             &g,
             &eval_seeds,
             &CtdgSampleConfig {
                 fanouts: self.fanouts.clone(),
                 ..CtdgSampleConfig::default()
             },
-        );
+            "algo.ctdg.verifySplit",
+        )?;
         let report =
             audit_temporal_split_and_samples(&assignments, &sample_out.rows, &self.split_cfg, true);
 
@@ -712,6 +800,10 @@ impl PhysicalOperator for CtdgVerifySplitCallOperator {
                 "window_overlap_leaks" => {
                     Value::Property(PropertyValue::Integer(report.window_overlap_leaks as i64))
                 }
+                "boundary_leaks" => {
+                    Value::Property(PropertyValue::Integer(report.boundary_leaks as i64))
+                }
+                "unlabelled_count" => Value::Property(PropertyValue::Integer(unlabelled as i64)),
                 _ => Value::Null,
             };
             rec.bind(alias.clone(), v);
