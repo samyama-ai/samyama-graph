@@ -209,6 +209,15 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
+        ("POST", "/api/memory/context") => vec![
+            json("a context", "/api/memory/context", r#"{"scope": {"agent_id": "a"}, "query_text": "tea", "token_budget": 200}"#),
+            json("no scope keys", "/api/memory/context", r#"{"scope": {}, "token_budget": 200}"#),
+            json("an unknown scope key", "/api/memory/context", r#"{"scope": {"team": "x"}, "token_budget": 200}"#),
+            json("no budget", "/api/memory/context", r#"{"scope": {"agent_id": "a"}}"#),
+            json("another graph", "/api/memory/context", r#"{"graph": "other", "scope": {"agent_id": "a"}, "token_budget": 200}"#),
+            json("broken JSON", "/api/memory/context", BROKEN),
+            raw("not JSON", "/api/memory/context", "text/plain", "tea"),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),

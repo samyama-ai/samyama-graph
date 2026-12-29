@@ -16,6 +16,7 @@ pub mod subgraphs;
 pub mod sparql;
 pub mod subscribe;
 pub mod mcp;
+pub mod memory_gateway;
 pub mod icons;
 
 pub use server::HttpServer;

@@ -1190,6 +1190,93 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/memory/context:
+    post:
+      operationId: compileMemoryContext
+      summary: Compile an agent's memory into a prompt context within a token budget
+      description: |
+        The HTTP form of `CALL agent.memory.compile_context` (#2133, Smriti Phase 5),
+        for an external agent that speaks HTTP rather than Cypher. Packs, in this
+        order, the active facts, the procedural rules and the recent turns of the
+        session that `scope` can see, until `token_budget` (estimated at four
+        characters to a token) is spent, and names the memory nodes it used.
+
+        `scope` is who is asking (`agent_id`, `session_id`, `user_id`,
+        `namespace`); at least one key must be set, since an unscoped context
+        would hand any caller everyone's memory. The scope is asserted by the
+        caller, as in the Cypher procedure. A credential bound to another tenant
+        is refused with 403, and a `graph` this build does not serve with 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - scope
+                - token_budget
+              properties:
+                graph:
+                  type: string
+                  description: The tenant whose memory to read (defaults to "default").
+                scope:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    agent_id:
+                      type: string
+                    session_id:
+                      type: string
+                    user_id:
+                      type: string
+                    namespace:
+                      type: string
+                query_text:
+                  type: string
+                  description: What the agent is about to do; ranks the facts and rules.
+                token_budget:
+                  type: integer
+                  minimum: 0
+            examples:
+              context:
+                summary: The context for one agent in one session
+                value:
+                  scope: {agent_id: "planner", session_id: "s1"}
+                  query_text: "what does the user work on"
+                  token_budget: 400
+      responses:
+        '200':
+          description: The compiled context
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  context_markdown:
+                    type: string
+                  facts_used:
+                    type: array
+                    items:
+                      type: integer
+                  procedural_rules_used:
+                    type: array
+                    items:
+                      type: integer
+                  episodes_used:
+                    type: array
+                    items:
+                      type: integer
+                  token_count:
+                    type: integer
+                  provenance_envelope:
+                    type: object
+        '400':
+          description: No scope key, an unknown key, a graph this build does not serve, or a malformed body
+        '403':
+          description: The credential is bound to another tenant
+        '415':
+          description: The body is not JSON
   /metrics:
     get:
       operationId: getMetrics
