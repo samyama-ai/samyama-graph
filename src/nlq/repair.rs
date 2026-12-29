@@ -2,13 +2,12 @@
 //!
 //! Static parse/validation repair handles queries that fail to compile. When a
 //! syntactically and schema-valid query executes and returns `0` rows (or trips
-//! a row-budget ceiling), naive temperature retries repeat the same mistake
-//! because the model cannot see *which* physical operator collapsed the stream
-//! from `N > 0` to `0`.
+//! a row-budget ceiling), a plain retry does not tell the model *which* physical
+//! operator collapsed the stream from `N > 0` to `0`.
 //!
-//! This module feeds [`RepairWitness`] diagnostics back into regeneration while
-//! preserving `correct_empty` answers (`EmptyClassification::CorrectEmpty`)
-//! without hallucinating broadened queries.
+//! This module feeds [`RepairWitness`] diagnostics back into regeneration. An
+//! empty answer classified [`EmptyClassification::CorrectEmpty`] is returned as
+//! it is, without a model call. How much this helps a real model is unmeasured.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -218,6 +217,13 @@ pub fn candidate_violates_witness(query: &Query, witness: &RepairWitness) -> Opt
         if let Some(wc) = &query.where_clause {
             collect_var_joins(&wc.predicate, &mut join_pairs);
         }
+        if query.needs_clause_pipeline {
+            for c in &query.clauses {
+                if let Clause::Where(wc) = c {
+                    collect_var_joins(&wc.predicate, &mut join_pairs);
+                }
+            }
+        }
 
         let mut merged = components;
         loop {
@@ -381,7 +387,7 @@ impl NLQPipeline {
         question: &str,
         schema_summary: &str,
         engine: &QueryEngine,
-        store: &GraphStore,
+        store: &tokio::sync::RwLock<GraphStore>,
         config: &TraceRepairConfig,
     ) -> NLQResult<TraceRepairOutcome> {
         let initial = self.translate(question, schema_summary).await?;
@@ -403,13 +409,16 @@ impl NLQPipeline {
     /// Execute `initial_cypher` against `store` with [`RepairWitness`] extraction
     /// and perform up to `config.max_repair_attempts` feedback-constrained repairs
     /// if and only if the witness is classified as [`EmptyClassification::RecoverableFormulation`].
+    ///
+    /// Takes the lock, not a store reference: it is read-locked for each
+    /// execution and free during model calls, so attempts may see different data.
     pub async fn repair_executed_query(
         &self,
         question: &str,
         schema_summary: &str,
         initial_cypher: &str,
         engine: &QueryEngine,
-        store: &GraphStore,
+        store: &tokio::sync::RwLock<GraphStore>,
         config: &TraceRepairConfig,
     ) -> NLQResult<TraceRepairOutcome> {
         if !self.is_safe_query(initial_cypher) {
@@ -433,15 +442,19 @@ impl NLQPipeline {
         let mut prior_violation: Option<String> = None;
 
         for attempt in 1..=max_execs {
-            let (row_count, err_msg, witness) =
-                match engine.execute_with_repair_witness(&current_cypher, store) {
+            // The guard lives only for the execution: the model call below can
+            // take as long as the client timeout, and writers must not wait on it.
+            let (row_count, err_msg, witness) = {
+                let guard = crate::store_lock::read(store).await;
+                match engine.execute_with_repair_witness(&current_cypher, &guard) {
                     Ok((batch, witness)) => {
                         let n = batch.records.len();
                         last_batch = batch;
                         (Some(n), None, witness)
                     }
                     Err((err, witness)) => (None, Some(err.to_string()), witness),
-                };
+                }
+            };
 
             if attempt == 1 {
                 initial_classification = witness.as_ref().map(|w| w.classification);
@@ -473,7 +486,7 @@ impl NLQPipeline {
             }
 
             // Decide whether to repair:
-            // - On `CorrectEmpty`, stop immediately so we never hallucinate rows on true empty answers.
+            // - On `CorrectEmpty`, keep the empty answer and do not call the model.
             // - If we exhausted `max_repair_attempts`, stop.
             let Some(ref w) = witness else {
                 break;

@@ -440,7 +440,11 @@ fn opening_keywords(rule: Rule) -> Option<&'static [&'static [&'static str]]> {
         Rule::on_create_set => &[&["ON", "CREATE", "SET"]],
         Rule::on_match_set => &[&["ON", "MATCH", "SET"]],
         Rule::sgi_group_by => &[&["GROUP", "BY"]],
-        Rule::as_of_clause => &[&["AS", "OF"]],
+        Rule::as_of_clause => &[&["VALID", "BETWEEN"], &["AS", "OF"]],
+        Rule::exclusive_temporal_stmt => &[
+            &["CREATE", "EXCLUSIVE", "TEMPORAL"],
+            &["EXCLUSIVE", "TEMPORAL"],
+        ],
         Rule::comparison_op => &[&["STARTS", "WITH"], &["ENDS", "WITH"], &["CONTAINS"]],
         Rule::load_csv_clause => &[&["LOAD", "CSV"]],
         Rule::load_parquet_clause => &[&["LOAD", "PARQUET"]],
@@ -533,8 +537,8 @@ fn parse_clause_pipeline(input: &str) -> ParseResult<Query> {
                                         query.hints.push(parse_using_hint(p)?);
                                     }
                                 }
-                                if let (Some(at), Some(Clause::Match(m))) = (as_of, query.clauses.last()) {
-                                    let predicate = as_of_predicate(&m.pattern, &at)?;
+                                if let (Some(bt), Some(Clause::Match(m))) = (as_of, query.clauses.last()) {
+                                    let predicate = bt.predicate(&m.pattern)?;
                                     query.clauses.push(Clause::Where(WhereClause { predicate }));
                                 }
                             }
@@ -1165,6 +1169,9 @@ fn parse_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -> Pars
             }
             Rule::show_constraints_stmt => {
                 query.show_constraints = true;
+            }
+            Rule::exclusive_temporal_stmt => {
+                query.exclusive_temporal_ddl = Some(parse_exclusive_temporal_statement(inner)?);
             }
             Rule::drop_index_stmt => {
                 parse_drop_index_statement(inner, query)?;
@@ -2266,12 +2273,23 @@ fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -
                         query.hints.push(parse_using_hint(mc_inner)?);
                     }
                 }
+                let match_idx = query.match_clauses.len().saturating_sub(1);
                 let pattern = query.match_clauses.last().map(|m| m.pattern.clone());
-                if let (Some(at), Some(pattern)) = (as_of, pattern.as_ref()) {
+                if let (Some(bt), Some(pattern)) = (as_of, pattern.as_ref()) {
                     // Exactly as if the user had written the WHERE: an
                     // OPTIONAL MATCH keeps its row and nulls what fails.
-                    let predicate = as_of_predicate(pattern, &at)?;
+                    let predicate = bt.predicate(pattern)?;
                     merge_where(query, WhereClause { predicate }, optional.then(|| pattern.clone()));
+                    // The WHERE decides; an index may only narrow what it is
+                    // asked about.
+                    if let AsOf::BiTemporal(spec) = bt {
+                        if !optional
+                            && query.with_clause.is_none()
+                            && crate::query::executor::bitemporal_ops::can_index_scan_pattern(pattern)
+                        {
+                            query.bitemporal_matches.push((match_idx, spec));
+                        }
+                    }
                 }
                 if optional {
                     after_optional = pattern;
@@ -2289,12 +2307,11 @@ fn parse_match_statement(pair: pest::iterators::Pair<Rule>, query: &mut Query) -
                 merge_where(query, parsed, after_optional.take());
             }
             Rule::with_clause => {
-                if query.with_clause.is_some() {
+                if let Some(prev_with) = query.with_clause.take() {
                     // Additional WITH clause — save current post-WITH state as an extra stage
                     let split = query.with_split_index.unwrap_or(query.match_clauses.len());
                     let post_matches: Vec<_> = query.match_clauses.drain(split..).collect();
                     let post_where = query.post_with_where_clause.take();
-                    let prev_with = query.with_clause.take().unwrap();
                     // The UNWIND that belongs to the stage being closed is the
                     // one written *after* its WITH. The query's leading UNWIND
                     // belongs at the head and stays in `unwind_clause`.
@@ -3311,12 +3328,224 @@ fn parse_value(pair: pest::iterators::Pair<Rule>) -> ParseResult<PropertyValue> 
 pub const VALID_FROM: &str = "valid_from";
 /// The property that closes an entity's valid-time period, read by `AS OF`.
 pub const VALID_TO: &str = "valid_to";
+pub const SYSTEM_FROM: &str = "system_from";
+pub const SYSTEM_TO: &str = "system_to";
 
-fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
-    match pair.into_inner().find(|p| p.as_rule() == Rule::expression) {
-        Some(e) => parse_expression(e),
-        None => Err(ParseError::SemanticError("AS OF needs a point in time".to_string())),
+fn parse_bt_instant_expr(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
+    let mut inner = pair.into_inner();
+    let first = inner
+        .next()
+        .ok_or_else(|| ParseError::SemanticError("missing temporal expression".to_string()))?;
+    let mut expr = match first.as_rule() {
+        Rule::term => parse_term(first)?,
+        Rule::expression => parse_expression(first)?,
+        _ => parse_term(first)?,
+    };
+    while let Some(op_pair) = inner.next() {
+        let rhs_pair = inner.next().ok_or_else(|| {
+            ParseError::SemanticError("incomplete arithmetic expression in temporal bound".to_string())
+        })?;
+        let op = match op_pair.as_str().trim() {
+            "+" => BinaryOp::Add,
+            "-" => BinaryOp::Sub,
+            other => {
+                return Err(ParseError::SemanticError(format!(
+                    "unexpected operator `{other}` in temporal bound"
+                )))
+            }
+        };
+        let rhs = parse_term(rhs_pair)?;
+        expr = Expression::Binary {
+            left: Box::new(expr),
+            op,
+            right: Box::new(rhs),
+        };
     }
+    Ok(expr)
+}
+
+fn parse_exclusive_temporal_statement(
+    pair: pest::iterators::Pair<Rule>,
+) -> ParseResult<ExclusiveTemporalDdl> {
+    let mut strict = false;
+    let mut source_label = None;
+    let mut edge_type = None;
+    let mut target_label = None;
+    for inner in pair.into_inner() {
+        match inner.as_rule() {
+            Rule::bt_exclusivity_mode => {
+                strict = inner.as_str().trim().eq_ignore_ascii_case("strict");
+            }
+            Rule::bt_src_label => {
+                if let Some(l) = inner.into_inner().next() {
+                    source_label = Some(Label::new(unescape_name(l.as_str())));
+                }
+            }
+            Rule::bt_rel_type => {
+                if let Some(l) = inner.into_inner().next() {
+                    edge_type = Some(unescape_name(l.as_str()));
+                }
+            }
+            Rule::bt_dst_label => {
+                if let Some(l) = inner.into_inner().next() {
+                    target_label = Some(Label::new(unescape_name(l.as_str())));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ExclusiveTemporalDdl {
+        source_label,
+        edge_type: edge_type.ok_or_else(|| {
+            ParseError::SemanticError(
+                "EXCLUSIVE TEMPORAL requires a relationship type".to_string(),
+            )
+        })?,
+        target_label,
+        strict,
+    })
+}
+
+/// What follows a pattern to place it in time.
+enum AsOf {
+    /// `AS OF <time>`: valid time alone, and nothing said about system time.
+    Valid(Expression),
+    /// `AS OF VALID/SYSTEM ...` and `VALID BETWEEN ...` (#2653).
+    BiTemporal(BiTemporalClause),
+}
+
+impl AsOf {
+    fn predicate(&self, pattern: &Pattern) -> ParseResult<Expression> {
+        match self {
+            Self::Valid(at) => as_of_predicate(pattern, at),
+            Self::BiTemporal(bt) => bitemporal_predicate(pattern, bt),
+        }
+    }
+}
+
+fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<AsOf> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| ParseError::SemanticError("AS OF needs a point in time".to_string()))?;
+    let mut valid = None;
+    let mut system = None;
+    match inner.as_rule() {
+        Rule::bt_valid_between => {
+            let mut v_start = None;
+            let mut v_end = None;
+            for part in inner.into_inner() {
+                match part.as_rule() {
+                    Rule::bt_valid_start => {
+                        if let Some(e) = part.into_inner().next() {
+                            v_start = Some(parse_bt_instant_expr(e)?);
+                        }
+                    }
+                    Rule::bt_valid_end => {
+                        if let Some(e) = part.into_inner().next() {
+                            v_end = Some(parse_bt_instant_expr(e)?);
+                        }
+                    }
+                    Rule::bt_system_at => {
+                        if let Some(e) = part.into_inner().next() {
+                            system = Some(parse_bt_instant_expr(e)?);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            valid = Some(BiTemporalValidBound::Between {
+                start: v_start.ok_or_else(|| {
+                    ParseError::SemanticError("VALID BETWEEN requires start time".to_string())
+                })?,
+                end: v_end.ok_or_else(|| {
+                    ParseError::SemanticError("VALID BETWEEN requires end time".to_string())
+                })?,
+            });
+        }
+        Rule::bt_as_of => {
+            for part in inner.into_inner() {
+                match part.as_rule() {
+                    Rule::bt_valid_at => {
+                        if let Some(e) = part.into_inner().next() {
+                            valid = Some(BiTemporalValidBound::Point(parse_bt_instant_expr(e)?));
+                        }
+                    }
+                    Rule::bt_system_at => {
+                        if let Some(e) = part.into_inner().next() {
+                            system = Some(parse_bt_instant_expr(e)?);
+                        }
+                    }
+                    Rule::bt_legacy_at => {
+                        if let Some(e) = part.into_inner().next() {
+                            return Ok(AsOf::Valid(parse_expression(e)?));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if valid.is_none() && system.is_none() {
+        return Err(ParseError::SemanticError(
+            "AS OF needs a VALID or SYSTEM time".to_string(),
+        ));
+    }
+    Ok(AsOf::BiTemporal(BiTemporalClause { valid, system }))
+}
+
+/// The nodes and relationships `pattern` names, each with whether it is a
+/// relationship. A variable-length relationship binds a list, not one
+/// relationship, so it is not here; the nodes either side of it are. Anonymous
+/// elements have no name to filter on, so a pattern naming nothing is refused
+/// rather than running as though the time were not there.
+fn named_elements(pattern: &Pattern) -> ParseResult<Vec<(&str, bool)>> {
+    let mut names: Vec<(&str, bool)> = Vec::new();
+    fn add<'a>(names: &mut Vec<(&'a str, bool)>, v: &'a Option<String>, edge: bool) {
+        if let Some(v) = v {
+            if !names.iter().any(|(n, _)| *n == v.as_str()) {
+                names.push((v.as_str(), edge));
+            }
+        }
+    }
+    for path in &pattern.paths {
+        add(&mut names, &path.start.variable, false);
+        for seg in &path.segments {
+            if seg.edge.length.is_none() {
+                add(&mut names, &seg.edge.variable, true);
+            }
+            add(&mut names, &seg.node.variable, false);
+        }
+    }
+    if names.is_empty() {
+        return Err(ParseError::SemanticError(
+            "AS OF filters the nodes and relationships the pattern names; \
+             this pattern names none -- give one a variable, e.g. `MATCH (n:N) AS OF ...`"
+                .to_string(),
+        ));
+    }
+    Ok(names)
+}
+
+fn binary(l: Expression, op: BinaryOp, r: Expression) -> Expression {
+    Expression::Binary { left: Box::new(l), op, right: Box::new(r) }
+}
+
+/// Fold with `AND`; `None` when there is nothing to fold.
+fn all_of(conjuncts: impl IntoIterator<Item = Expression>) -> Option<Expression> {
+    conjuncts.into_iter().reduce(|l, r| binary(l, BinaryOp::And, r))
+}
+
+fn property_is_null(v: &str, p: &str) -> Expression {
+    let prop = Expression::Property { variable: v.to_string(), property: p.to_string() };
+    Expression::Unary { op: UnaryOp::IsNull, expr: Box::new(prop) }
+}
+
+/// `v.p IS NULL OR v.p <op> bound`: a missing bound is open.
+fn open_or(v: &str, p: &str, op: BinaryOp, bound: &Expression) -> Expression {
+    let prop = Expression::Property { variable: v.to_string(), property: p.to_string() };
+    binary(property_is_null(v, p), BinaryOp::Or, binary(prop, op, bound.clone()))
 }
 
 /// `MATCH <pattern> AS OF <at>` as a predicate (NDS-03, #1663).
@@ -3327,56 +3556,69 @@ fn parse_as_of_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expressi
 /// with neither property is valid at every time -- data written before
 /// anyone thought about time does not vanish from an `AS OF` query.
 ///
-/// This is valid time (when a fact holds in the world), which is spec 04's H1
-/// for NDS-03. Transaction time -- the graph as the database held it at a past
-/// moment -- is H2/H3 and is not what this reads.
-///
-/// A variable-length relationship binds a list, not one relationship, so it
-/// is not filtered; the nodes either side of it are. Anonymous elements have
-/// no name to filter on, so a pattern naming nothing is refused rather than
-/// running as though `AS OF` were not there.
+/// This is valid time (when a fact holds in the world). The forms that also
+/// read system time are [`bitemporal_predicate`].
 fn as_of_predicate(pattern: &Pattern, at: &Expression) -> ParseResult<Expression> {
-    let mut names: Vec<&str> = Vec::new();
-    fn add<'a>(names: &mut Vec<&'a str>, v: &'a Option<String>) {
-        if let Some(v) = v {
-            if !names.contains(&v.as_str()) {
-                names.push(v.as_str());
+    let conjuncts = named_elements(pattern)?.into_iter().flat_map(|(v, _)| {
+        [open_or(v, VALID_FROM, BinaryOp::Le, at), open_or(v, VALID_TO, BinaryOp::Gt, at)]
+    });
+    all_of(conjuncts)
+        .ok_or_else(|| ParseError::SemanticError("AS OF needs a point in time".to_string()))
+}
+
+/// `AS OF [VALID ..] [SYSTEM ..]` and `VALID BETWEEN .. AND .. [SYSTEM ..]` as
+/// a predicate (#2653).
+///
+/// Without `SYSTEM` an element counts if it is believed now, so one with a
+/// `system_to` does not. With it, one counts if it was believed then, and a
+/// relationship also counts by what it said before a correction, which only the
+/// store's history has: `bitemporal.heldBefore`.
+fn bitemporal_predicate(pattern: &Pattern, bt: &BiTemporalClause) -> ParseResult<Expression> {
+    let mut conjuncts = Vec::new();
+    let mut past_args = Vec::new();
+    if let Some(sys) = &bt.system {
+        past_args.push(sys.clone());
+    }
+    let valid = match &bt.valid {
+        Some(BiTemporalValidBound::Point(at)) => Some((at, at)),
+        Some(BiTemporalValidBound::Between { start, end }) => {
+            // A window written backwards holds nothing.
+            conjuncts.push(binary(start.clone(), BinaryOp::Le, end.clone()));
+            Some((start, end))
+        }
+        None => None,
+    };
+    if let Some((from, to)) = valid {
+        past_args.extend([from.clone(), to.clone()]);
+    }
+    for (v, is_edge) in named_elements(pattern)? {
+        let mut now = Vec::new();
+        if let Some((from, to)) = valid {
+            now.push(open_or(v, VALID_FROM, BinaryOp::Le, to));
+            now.push(open_or(v, VALID_TO, BinaryOp::Gt, from));
+        }
+        match &bt.system {
+            None => now.push(property_is_null(v, SYSTEM_TO)),
+            Some(at) => {
+                now.push(open_or(v, SYSTEM_FROM, BinaryOp::Le, at));
+                now.push(open_or(v, SYSTEM_TO, BinaryOp::Gt, at));
             }
         }
-    }
-    for path in &pattern.paths {
-        add(&mut names, &path.start.variable);
-        for seg in &path.segments {
-            if seg.edge.length.is_none() {
-                add(&mut names, &seg.edge.variable);
-            }
-            add(&mut names, &seg.node.variable);
+        if is_edge && bt.system.is_some() {
+            let mut args = vec![Expression::Variable(v.to_string())];
+            args.extend(past_args.iter().cloned());
+            let before = Expression::Function {
+                name: "bitemporal.heldBefore".to_string(),
+                args,
+                distinct: false,
+            };
+            conjuncts.extend(all_of(now).map(|now| binary(now, BinaryOp::Or, before)));
+        } else {
+            conjuncts.extend(now);
         }
     }
-    let prop = |v: &str, p: &str| Expression::Property { variable: v.to_string(), property: p.to_string() };
-    let bin = |l: Expression, op: BinaryOp, r: Expression| Expression::Binary {
-        left: Box::new(l),
-        op,
-        right: Box::new(r),
-    };
-    let open_or = |v: &str, p: &str, op: BinaryOp| {
-        bin(
-            Expression::Unary { op: UnaryOp::IsNull, expr: Box::new(prop(v, p)) },
-            BinaryOp::Or,
-            bin(prop(v, p), op, at.clone()),
-        )
-    };
-    names
-        .into_iter()
-        .flat_map(|v| [open_or(v, VALID_FROM, BinaryOp::Le), open_or(v, VALID_TO, BinaryOp::Gt)])
-        .reduce(|l, r| bin(l, BinaryOp::And, r))
-        .ok_or_else(|| {
-            ParseError::SemanticError(
-                "AS OF filters the nodes and relationships the pattern names; \
-                 this pattern names none -- give one a variable, e.g. `MATCH (n:N) AS OF ...`"
-                    .to_string(),
-            )
-        })
+    all_of(conjuncts)
+        .ok_or_else(|| ParseError::SemanticError("AS OF needs a temporal bound".to_string()))
 }
 
 fn parse_where_clause(pair: pest::iterators::Pair<Rule>) -> ParseResult<WhereClause> {
@@ -3666,7 +3908,10 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                 }
             }
 
-            let mut expr = parse_primary(primary_pair.unwrap())?;
+            let primary = primary_pair.ok_or_else(|| {
+                ParseError::SemanticError("postfix expression missing primary operand".to_string())
+            })?;
+            let mut expr = parse_primary(primary)?;
 
             // Apply each index/slice suffix in source order, so chained
             // subscripts like m["a"]["b"] and xs[0][1] compose left to right.
@@ -3697,11 +3942,15 @@ fn parse_term(pair: pest::iterators::Pair<Rule>) -> ParseResult<Expression> {
                         for slice_inner in idx_inner.into_inner() {
                             match slice_inner.as_rule() {
                                 Rule::slice_start => {
-                                    let expr_inner = slice_inner.into_inner().next().unwrap();
+                                    let expr_inner = slice_inner.into_inner().next().ok_or_else(|| {
+                                        ParseError::SemanticError("slice start missing expression".to_string())
+                                    })?;
                                     start_expr = Some(Box::new(parse_expression(expr_inner)?));
                                 }
                                 Rule::slice_end => {
-                                    let expr_inner = slice_inner.into_inner().next().unwrap();
+                                    let expr_inner = slice_inner.into_inner().next().ok_or_else(|| {
+                                        ParseError::SemanticError("slice end missing expression".to_string())
+                                    })?;
                                     end_expr = Some(Box::new(parse_expression(expr_inner)?));
                                 }
                                 _ => {}
