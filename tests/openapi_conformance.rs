@@ -140,6 +140,12 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("DELETE", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("GET", "/api/algorithms/catalog") => vec![bare("catalog", "/api/algorithms/catalog")],
+        ("POST", "/api/planner/diagram") => vec![
+            json("default json diagram", "/api/planner/diagram", r#"{"grid_size": 8}"#),
+            json("svg diagram", "/api/planner/diagram", r#"{"grid_size": 8, "format": "svg"}"#),
+            json("invalid grid size", "/api/planner/diagram", r#"{"grid_size": 1}"#),
+            json("broken JSON", "/api/planner/diagram", BROKEN),
+        ],
         ("POST", "/api/import/csv") => vec![
             raw("not multipart", "/api/import/csv", "application/json", "{}"),
             raw(
@@ -238,6 +244,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/changes") => vec![
             bare("no token", "/api/changes"),
             bare("a token that does not parse", "/api/changes?since=nope"),
+        ],
+        ("GET", "/api/subscribe") => vec![
+            bare("bounded subgraph snapshot", "/api/subscribe?node_ids=1&max_frames=1"),
+            bare("empty watch_subgraph", "/api/subscribe"),
+            bare("interval out of range", "/api/subscribe?node_ids=1&frame_interval_ms=5"),
+        ],
+        ("POST", "/api/subscribe") => vec![
+            json(
+                "bounded query snapshot",
+                "/api/subscribe",
+                r#"{"mode": "watch_query", "query": "MATCH (n) RETURN n LIMIT 1", "max_frames": 1}"#,
+            ),
+            json(
+                "write query refused",
+                "/api/subscribe",
+                r#"{"mode": "watch_query", "query": "CREATE (:Hack)"}"#,
+            ),
+            json("broken JSON", "/api/subscribe", BROKEN),
         ],
         ("GET", "/api/cdc/events") => vec![
             bare("no data directory", "/api/cdc/events"),
@@ -346,6 +370,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/retract") => vec![
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
+        ],
+        ("POST", "/api/evidence/query") => vec![
+            json("read query", "/api/evidence/query", r#"{"query": "MATCH (n) RETURN n LIMIT 1"}"#),
+            json("write refused", "/api/evidence/query", r#"{"query": "CREATE (:X)"}"#),
+            json("broken JSON", "/api/evidence/query", BROKEN),
+        ],
+        ("GET", "/api/evidence/compliance") => vec![
+            bare("default mode", "/api/evidence/compliance"),
+            bare("commercial mode", "/api/evidence/compliance?mode=commercial_saas"),
+            bare("invalid mode", "/api/evidence/compliance?mode=nope"),
+        ],
+        ("POST", "/api/evidence/sync") => vec![
+            json(
+                "empty sync batch",
+                "/api/evidence/sync",
+                r#"{"source_system":"clinicaltrials.gov","source_version":"2026-06","license":"Public-Domain-NLM","redistributable":true,"synced_at":"2026-06-01T00:00:00Z"}"#,
+            ),
+            json("broken JSON", "/api/evidence/sync", BROKEN),
         ],
         // #1716. The router these probes run against has no credentials and no
         // audit log, which is the state each of these routes refuses in: the

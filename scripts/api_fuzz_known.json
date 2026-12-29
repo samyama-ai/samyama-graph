@@ -28,6 +28,12 @@
   "POST /api/enrich/policy": [
     "ST201"
   ],
+  "POST /api/evidence/query": [
+    "ST202"
+  ],
+  "POST /api/evidence/sync": [
+    "ST202"
+  ],
   "POST /api/hierarchies/{name}/cues": [
     "ST202"
   ],

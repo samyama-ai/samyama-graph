@@ -74,6 +74,7 @@ eight of eighteen documents (#1450).
 - **[DATA-HANDLING.md](./DATA-HANDLING.md)** — what leaves the machine and when; the authentication, TLS, audit and at-rest-encryption surfaces.
 - **[CRYPTOGRAPHY.md](./CRYPTOGRAPHY.md)** — the primitives in use (TLS 1.3 with hybrid X25519MLKEM768, ChaCha20-Poly1305 snapshots, Argon2id, SHA-256, Ed25519), the test behind each, and what is not claimed.
 - **[DATA-PROVENANCE.md](./DATA-PROVENANCE.md)** — how model-generated and ingested data are kept apart.
+- **[BIOMEDICAL-EVIDENCE-COMPLIANCE.md](./BIOMEDICAL-EVIDENCE-COMPLIANCE.md)** — default dataset licensing assumptions (CC0, CC-BY, NC-restricted isolation), stated as defaults to review and not as legal advice; edge-level citation provenance; incremental sync discipline (#1280, #1286).
 - **[SUPPLY-CHAIN.md](./SUPPLY-CHAIN.md)** — verifying a downloaded release: which artifacts carry signed build provenance and SBOMs, the `gh attestation verify` command and policy for each, and what provenance does not prove.
 - **[REPRODUCIBLE-DATASETS.md](./REPRODUCIBLE-DATASETS.md)** — exports addressable by (snapshot hash, query, seed), and rebuilding them byte for byte.
 - **[pii-waivers.json](./pii-waivers.json)** — findings from the published-snapshot PII scan that have been reviewed and accepted, each with its reason.
@@ -127,4 +128,4 @@ Retired 2026-10-14 because it no longer described anything in the repository (#1
 
 - **[benchmarks/](./benchmarks/)** — vector benchmark protocols (including the VectorDBBench-case scale protocol and its NDS-05 line), filtered-search strategy costs, graph + vector hybrid queries, recall under churn, checkpoint methodology and the [biomedical-scale protocol](./benchmarks/biomedical-vectors.md) (#1281); documents distinguish implemented scope from measurements still required.
 - **[benchmarks/retrieval-quality.md](./benchmarks/retrieval-quality.md)** — retrieval quality on BEIR / MS MARCO (nDCG@10, recall@100, latency) for BM25, dense and client-side RRF, and the competitor script for Elasticsearch, OpenSearch, Weaviate and Qdrant.
-- **[DUAL-CSR-CROSSOVER-REPORT.md](./DUAL-CSR-CROSSOVER-REPORT.md)** — memory-footprint, expand, and WCOJ throughput crossover across four adjacency layouts up to `10^8` edges (#2590).
+- **[DUAL-CSR-CROSSOVER-REPORT.md](./DUAL-CSR-CROSSOVER-REPORT.md)** — ID-only reads at an MVCC snapshot, and bytes per edge of four adjacency layouts; what is implemented and what is not measured (#2590).

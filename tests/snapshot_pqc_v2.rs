@@ -318,3 +318,93 @@ fn cli_snapshot_keygen_encrypt_pubkey_and_decrypt_key_workflow() {
     let decrypted_bytes = std::fs::read(&dec_path).unwrap();
     assert_eq!(decrypted_bytes, original_bytes);
 }
+
+fn samyama(args: &[&std::path::Path]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_samyama")).args(args).output().unwrap()
+}
+
+/// Neither command may destroy its input, or a file already at its output path.
+#[test]
+fn cli_encrypt_and_decrypt_never_destroy_an_existing_file() {
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let (snap, key, wrong) = (
+        dir.path().join("g.sgsnap"),
+        dir.path().join("k"),
+        dir.path().join("wrong"),
+    );
+    samyama::snapshot::write_file(&build_graph(), &snap, &WriteOptions::default()).unwrap();
+    std::fs::write(&key, [7u8; KEY_BYTES]).unwrap();
+    std::fs::write(&wrong, [8u8; KEY_BYTES]).unwrap();
+    let plain = std::fs::read(&snap).unwrap();
+
+    // In place, spelled two ways.
+    let dotted = dir.path().join(".").join("g.sgsnap");
+    for out_path in [&snap, &dotted] {
+        let out = samyama(&[Path::new("snapshot-encrypt"), &snap, out_path, Path::new("--key"), &key]);
+        assert_eq!(std::fs::read(&snap).unwrap(), plain, "the only copy was destroyed");
+        assert_ne!(out.status.code(), Some(0), "an in-place encrypt must be refused");
+    }
+
+    let enc = dir.path().join("g.enc");
+    let out = samyama(&[Path::new("snapshot-encrypt"), &snap, &enc, Path::new("--key"), &key]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sealed = std::fs::read(&enc).unwrap();
+    let out = samyama(&[Path::new("snapshot-decrypt"), &enc, &enc, Path::new("--decrypt-key"), &key]);
+    assert_ne!(out.status.code(), Some(0));
+    assert_eq!(std::fs::read(&enc).unwrap(), sealed);
+
+    // A wrong key leaves what was at the output path, and no temporary file.
+    let kept = dir.path().join("kept.sgsnap");
+    std::fs::write(&kept, b"keep me").unwrap();
+    let out = samyama(&[Path::new("snapshot-decrypt"), &enc, &kept, Path::new("--decrypt-key"), &wrong]);
+    assert_ne!(out.status.code(), Some(0));
+    assert_eq!(std::fs::read(&kept).ok().as_deref(), Some(&b"keep me"[..]));
+    let left = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(left, 0, "temporary files left behind");
+}
+
+/// A private key is readable by its owner only, and is never replaced.
+#[test]
+fn cli_keygen_writes_an_owner_only_key_and_refuses_to_replace_one() {
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let (public, private) = (dir.path().join("a.pub"), dir.path().join("a.key"));
+    let keygen = |p: &Path| {
+        samyama(&[
+            Path::new("snapshot-keygen"),
+            Path::new("--hybrid-pqc"),
+            Path::new("--out-public"),
+            p,
+            Path::new("--out-private"),
+            &private,
+        ])
+    };
+    assert_eq!(keygen(&public).status.code(), Some(0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private key mode is {mode:o}");
+    }
+    let first = std::fs::read(&private).unwrap();
+    assert_ne!(keygen(&dir.path().join("b.pub")).status.code(), Some(0));
+    assert_eq!(std::fs::read(&private).unwrap(), first, "the private key was replaced");
+
+    // A public key that cannot be created leaves no orphan private key.
+    std::fs::remove_file(&private).unwrap();
+    assert_ne!(keygen(&public).status.code(), Some(0));
+    assert!(!private.exists());
+}
+
+/// A key file of non-ASCII text is an error, not a panic on a char boundary.
+#[test]
+fn a_non_ascii_key_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k");
+    std::fs::write(&path, format!("a{}bcd", "\u{20ac}".repeat(20))).unwrap();
+    assert!(samyama::snapshot::encryption::read_key(&path).is_err());
+}

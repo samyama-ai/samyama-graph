@@ -21,8 +21,8 @@ use super::handler::{
     query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
-    set_enrich_policy_handler, enrich_handler, verify_handler, retract_handler,
-    nlq_handler, algorithm_catalog_handler,
+    set_enrich_policy_handler, tenant_enrich_handler, verify_handler, retract_handler,
+    tenant_nlq_handler, algorithm_catalog_handler,
 };
 use super::vector::{list_indexes_handler, create_index_handler, search_handler};
 use super::structure::{
@@ -228,6 +228,7 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         && (path.starts_with("/api/import/")
             || path == "/api/enrich"
             || path == "/api/verify"
+            || path == "/api/evidence/sync"
             || path == "/api/vector/indexes"
             || path == "/api/queries/import")
     {
@@ -244,6 +245,15 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     Role::Read
 }
 
+/// The connection slot a request holds; given back when the last copy drops.
+#[derive(Clone)]
+pub(crate) struct HeldConnectionSlot(#[allow(dead_code)] Arc<crate::persistence::ConnectionSlot>);
+
+/// The origins `with_allowed_origins` was given, for the routes CORS does not
+/// cover.
+#[derive(Clone)]
+pub(crate) struct AllowedOrigins(pub(crate) Arc<Vec<String>>);
+
 /// Count a request against the tenant's `max_connections` for as long as it
 /// is in flight, or refuse it with 429 at the limit (#1594).
 ///
@@ -253,14 +263,17 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
 /// the same one RESP connections take, so the quota bounds the tenant's
 /// concurrent clients across both. A streamed response holds its slot until
 /// the body is finished, which is when the work it stands for is.
+///
+/// A WebSocket outlives its response, so the slot also travels with the request
+/// for the handler to keep.
 async fn hold_connection_slot(
     tenants: Arc<TenantManager>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::body::HttpBody;
     let slot = match tenants.admit_connection("default") {
-        Ok(slot) => slot,
+        Ok(slot) => HeldConnectionSlot(Arc::new(slot)),
         Err(e) => {
             return (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -269,6 +282,7 @@ async fn hold_connection_slot(
                 .into_response();
         }
     };
+    req.extensions_mut().insert(slot.clone());
     let res = next.run(req).await;
     if res.body().size_hint().exact().is_some() {
         return res;
@@ -900,6 +914,8 @@ async fn refuse_writes(
 }
 
 fn cors_layer(origins: &[String]) -> CorsLayer {
+    use axum::http::{header, HeaderName};
+
     if origins.is_empty() {
         return CorsLayer::new();
     }
@@ -913,17 +929,33 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
             }
         })
         .collect();
+    // WHATWG Fetch §3.2.2 excludes `Authorization` from a wildcard (`*`)
+    // `Access-Control-Allow-Headers` response, causing spec-strict browsers
+    // (Firefox, Safari) to reject authenticated preflights (#2610). List
+    // permitted request headers explicitly instead.
+    let allowed_headers = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+        HeaderName::from_static(crate::idempotency::HEADER),
+        HeaderName::from_static("traceparent"),
+        HeaderName::from_static("tracestate"),
+        HeaderName::from_static("mcp-session-id"),
+        HeaderName::from_static("last-event-id"),
+    ];
     CorsLayer::new()
         .allow_origin(parsed)
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(allowed_headers)
         // A browser hides response headers from script unless they are
         // exposed; the request id is for the caller to read (#2076).
         // ...and an MCP client in a browser must read the session id
         // `initialize` answers with, to send it back (#2215).
         .expose_headers([
-            axum::http::HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
-            axum::http::HeaderName::from_static(super::mcp::SESSION_HEADER),
+            HeaderName::from_static(crate::logging::REQUEST_ID_HEADER),
+            HeaderName::from_static(crate::idempotency::REPLAYED_HEADER),
+            HeaderName::from_static(super::mcp::SESSION_HEADER),
         ])
 }
 
@@ -1081,6 +1113,21 @@ impl AppState {
         graph: &str,
         body: impl FnOnce(&mut GraphStore) -> T,
     ) -> T {
+        match self.try_mutate(graph, body).await {
+            Ok(out) | Err((out, _)) => out,
+        }
+    }
+
+    /// Run `body` under the store write lock and persist its mutations before
+    /// returning (`#1655`, `#2208`). Returns `Err((out, err))` when persistence
+    /// fails (`ENOSPC`, `EIO`), after marking persistence degraded so subsequent
+    /// writes are refused and the current handler can refuse to acknowledge the
+    /// unpersisted write.
+    pub async fn try_mutate<T>(
+        &self,
+        graph: &str,
+        body: impl FnOnce(&mut GraphStore) -> T,
+    ) -> Result<T, (T, crate::persistence::PersistenceError)> {
         use tracing::Instrument;
         // Stages of the request's trace (#2077): the wait for the writer's
         // lock is where contention shows.
@@ -1110,17 +1157,16 @@ impl AppState {
                     tracing::debug!("persisted {n} entities from {} mutations", mutations.len())
                 }
                 Err(e) => {
-                    // `mutate` returns the body's own value and has no channel
-                    // for an error, so the handler cannot be told here. What it
-                    // can do is refuse the *next* write, which is what
-                    // `is_degraded` below is for — and the handler that calls
-                    // this checks it before running (#1274).
                     tracing::warn!("failed to persist {} mutations: {e}", mutations.len());
                     crate::persistence::health::mark_degraded(e.to_string());
+                    // Under this same lock, so no retry can be answered with
+                    // the success this write is about to be refused (#2176).
+                    store.idempotency_mut().forget(&keys);
+                    return Err((out, e));
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1399,14 +1445,17 @@ impl HttpServer {
                 post(import_parquet_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
             )
             .route("/api/enrich/policy", post(set_enrich_policy_handler))
-            .route("/api/enrich", post(enrich_handler))
+            .route("/api/enrich", post(tenant_enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
+            .route("/api/evidence/query", post(super::evidence::evidence_query_handler))
+            .route("/api/evidence/compliance", get(super::evidence::evidence_compliance_handler))
+            .route("/api/evidence/sync", post(super::evidence::evidence_sync_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
             .route("/api/agent/schema/proposals/:id/apply", post(super::handler::apply_agent_schema_proposal_handler))
-            .route("/api/nlq", post(nlq_handler))
+            .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
             .route("/api/sql", post(super::sql::sql_handler))
@@ -1416,6 +1465,11 @@ impl HttpServer {
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
+            .route(
+                "/api/subscribe",
+                get(super::subscribe::subscribe_get_handler)
+                    .post(super::subscribe::subscribe_post_handler),
+            )
             .route(
                 "/api/subgraphs",
                 get(super::subgraphs::list_subgraphs_handler)
@@ -1427,6 +1481,7 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
+            .route("/api/planner/diagram", post(super::plan_diagram::plan_diagram_handler))
             // MCP over Streamable HTTP (#2215): read-only tools, so the
             // default Read role.
             .route("/mcp", {
@@ -1535,6 +1590,7 @@ impl HttpServer {
 
         let cors = cors_layer(&self.allowed_origins);
         let origins = Arc::new(self.allowed_origins.clone());
+        app = app.layer(axum::Extension(AllowedOrigins(Arc::clone(&origins))));
         app = app.layer(cors).layer(axum::middleware::from_fn(
             move |req, next| {
                 let origins = Arc::clone(&origins);
