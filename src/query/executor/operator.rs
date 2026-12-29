@@ -146,7 +146,7 @@ pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
 /// /api/algorithms/running/{id}/cancel`, #1693): every loop that already
 /// checks the deadline then honours a cancel too, with no second check to
 /// forget. Outside an algorithm call nothing is ever cancelled.
-fn check_deadline() -> ExecutionResult<()> {
+pub(crate) fn check_deadline() -> ExecutionResult<()> {
     if crate::query::running::cancelled() {
         return Err(ExecutionError::RuntimeError(CANCELLED.to_string()));
     }
@@ -197,6 +197,12 @@ fn stop_reason() -> &'static str {
     } else {
         "Query timed out"
     }
+}
+
+/// The error for a procedure whose loop was told to stop: `Query timed out` or
+/// `Query cancelled`, as everywhere else.
+pub(crate) fn stopped_error() -> ExecutionError {
+    ExecutionError::RuntimeError(stop_reason().to_string())
 }
 
 /// The error for an algorithm the deadline or a cancel stopped: `Query timed
@@ -640,6 +646,35 @@ fn edge_ref(store: &GraphStore, id: crate::graph::EdgeId) -> Option<Value> {
     Some(Value::EdgeRef(id, source, target, edge_type))
 }
 
+/// A read an operator makes against the store each time it is pulled, so one
+/// that can see what a write above it did for an earlier row (#2640).
+#[derive(Debug)]
+pub enum LiveRead<'a> {
+    /// Rows from elsewhere (`UNWIND`, `LOAD CSV`): the reads beside this one
+    /// are repeated per row.
+    Rows,
+    /// Nodes with `label` whose `property` equals `key`, from the index.
+    Lookup {
+        /// The indexed label.
+        label: &'a Label,
+        /// The indexed property.
+        property: &'a str,
+        /// The value looked up, evaluated per row.
+        key: &'a Expression,
+    },
+    /// A walk along relationships, with what it tests at the far end.
+    Edges {
+        /// The types followed; empty means any.
+        types: &'a [String],
+        /// Labels the far node must have.
+        labels: &'a [Label],
+        /// Properties compared during the walk.
+        properties: Vec<&'a str>,
+    },
+    /// Everything below ran to completion before the first row came out.
+    Drained,
+}
+
 pub trait PhysicalOperator: Send {
     /// Get the next record from this operator (read-only operations)
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>>;
@@ -757,6 +792,12 @@ pub trait PhysicalOperator: Send {
     /// second evaluation is pure cost -- ~130 ms on LDBC IC9, where the same
     /// compound predicate was evaluated 389,461 times twice over (#519).
     fn filter_predicate(&self) -> Option<&Expression> {
+        None
+    }
+
+    /// What this operator reads from the store per pull, if the planner has to
+    /// know it to keep a later write out of the answer. See [`LiveRead`].
+    fn live_read(&self) -> Option<LiveRead<'_>> {
         None
     }
 

@@ -1,32 +1,27 @@
-//! Four-layout adjacency storage comparison & cache-aligned (`64 B`) Arena Dual-CSR
-//! crossover gate (`PERF-09` / `PERF-10`, `#2590`).
+//! Four adjacency layouts under one synthetic benchmark (`PERF-09` / `PERF-10`, `#2590`).
 //!
-//! Benchmarks and models the four hot-tier adjacency storage architectures across
-//! read:write ratios (`100:0`, `95:5`, `80:20`, `50:50`) and multi-hop / WCOJ /
-//! property-filtered access patterns:
-//! 1. [`MutableAdjacencyList`]: per-vertex heap `Vec<(u64, u64, u16)>` forward + reverse.
-//! 2. [`ForwardCsrLayout`]: flat forward CSR (`offsets`, `targets`, `type_ids`) + mutable delta.
-//! 3. [`CacheAlignedArenaDualCsr`]: **64-byte cache-line-aligned** (`#[repr(C, align(64))]`)
-//!    arena Dual-CSR (forward + reverse sorted `u64` blocks, 8 neighbors per L1 cache line,
-//!    zero inline properties) + bounded delta write buffer.
-//! 4. [`DualCsrInlineEdgeProps`]: 64-byte-aligned Dual-CSR with 32-byte property-inlined
-//!    edge slots (`2` neighbors per 64-byte cache line) + delta write buffer.
+//! A measurement harness, not a storage engine: nothing in the query path uses it.
+//! Every bidirectional layout holds the same facts for each edge in both directions
+//! (neighbour, edge id, type, weight), answers reads over its frozen part and its
+//! write buffer, and applies a write in both directions, so the rows compare layout
+//! and nothing else:
+//! 1. [`MutableAdjacencyList`]: per-vertex heap `Vec`, one tuple per edge.
+//! 2. [`ForwardCsrLayout`]: flat forward CSR, columnar. Forward direction only, so its
+//!    footprint and write cost cover half of what the others do.
+//! 3. [`CacheAlignedArenaDualCsr`]: forward and reverse CSR, columnar, with neighbour
+//!    ids in 64-byte-aligned lines.
+//! 4. [`DualCsrInlineEdgeProps`]: forward and reverse CSR with one 32-byte slot per edge.
 
+use rustc_hash::FxHashMap;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 /// 64-byte L1/L2 hardware cache-line block holding 8 contiguous 64-bit vertex IDs (`64 B`).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct AlignedNeighborLine {
     pub lanes: [u64; 8],
-}
-
-impl Default for AlignedNeighborLine {
-    fn default() -> Self {
-        Self { lanes: [0u64; 8] }
-    }
 }
 
 /// 32-byte property-inlined adjacency entry (`2` entries per 64-byte cache line).
@@ -98,8 +93,8 @@ impl MutableAdjacencyList {
     }
 
     pub fn resident_bytes(&self) -> usize {
-        let vec_headers =
-            (self.out_lists.capacity() + self.in_lists.capacity()) * std::mem::size_of::<Vec<(u64, u64, u16, i64)>>();
+        let vec_headers = (self.out_lists.capacity() + self.in_lists.capacity())
+            * std::mem::size_of::<Vec<(u64, u64, u16, i64)>>();
         let payload: usize = self
             .out_lists
             .iter()
@@ -111,65 +106,67 @@ impl MutableAdjacencyList {
 }
 
 // ============================================================================
-// Layout 2: Vanilla Forward CSR (+ small mutable write delta)
+// Layout 2: Forward CSR + write delta
 // ============================================================================
 
 pub struct ForwardCsrLayout {
     pub offsets: Vec<u64>,
     pub targets: Vec<u64>,
+    pub edge_ids: Vec<u64>,
     pub edge_types: Vec<u16>,
-    pub out_delta: Vec<Vec<u64>>,
+    pub weights: Vec<i64>,
+    pub out_delta: Delta,
     pub edge_count: usize,
+}
+
+/// Edges written since a CSR was frozen, by the vertex they are read from.
+pub type Delta = FxHashMap<u32, Vec<InlinePropEdgeSlot>>;
+
+fn delta_bytes(d: &Delta) -> usize {
+    d.capacity() * (std::mem::size_of::<(u32, Vec<InlinePropEdgeSlot>)>() + 1)
+        + d.values()
+            .map(|v| v.capacity() * std::mem::size_of::<InlinePropEdgeSlot>())
+            .sum::<usize>()
+}
+
+fn delta_degree(d: &Delta, u: usize) -> usize {
+    if d.is_empty() {
+        return 0;
+    }
+    d.get(&(u as u32)).map_or(0, Vec::len)
+}
+
+fn slot_of(e: &RawBenchEdge, reverse: bool) -> InlinePropEdgeSlot {
+    InlinePropEdgeSlot {
+        neighbor: u64::from(if reverse { e.src } else { e.dst }),
+        edge_id: e.edge_id,
+        weight: e.weight,
+        timestamp: e.timestamp,
+        edge_type: e.edge_type,
+        flags: 0,
+    }
 }
 
 impl ForwardCsrLayout {
     pub fn build(num_nodes: usize, edges: &[RawBenchEdge]) -> Self {
-        let mut counts = vec![0u64; num_nodes];
-        for e in edges {
-            if (e.src as usize) < num_nodes {
-                counts[e.src as usize] += 1;
-            }
-        }
-        let mut offsets = Vec::with_capacity(num_nodes + 1);
-        offsets.push(0);
-        let mut acc = 0u64;
-        for &c in &counts {
-            acc += c;
-            offsets.push(acc);
-        }
-        let total = acc as usize;
-        let mut targets = vec![0u64; total];
-        let mut edge_types = vec![0u16; total];
-        let mut cursor = offsets[..num_nodes].to_vec();
-        for e in edges {
-            let s = e.src as usize;
-            if s < num_nodes {
-                let pos = cursor[s] as usize;
-                targets[pos] = e.dst as u64;
-                edge_types[pos] = e.edge_type;
-                cursor[s] += 1;
-            }
-        }
-        for u in 0..num_nodes {
-            let lo = offsets[u] as usize;
-            let hi = offsets[u + 1] as usize;
-            targets[lo..hi].sort_unstable();
-        }
+        let (offsets, slots) = build_inline_half(num_nodes, edges, false);
         Self {
             offsets,
-            targets,
-            edge_types,
-            out_delta: vec![Vec::new(); num_nodes],
-            edge_count: total,
+            targets: slots.iter().map(|s| s.neighbor).collect(),
+            edge_ids: slots.iter().map(|s| s.edge_id).collect(),
+            edge_types: slots.iter().map(|s| s.edge_type).collect(),
+            weights: slots.iter().map(|s| s.weight).collect(),
+            out_delta: Delta::default(),
+            edge_count: slots.len(),
         }
     }
 
     pub fn insert_edge(&mut self, e: RawBenchEdge) {
-        let s = e.src as usize;
-        if s < self.out_delta.len() {
-            self.out_delta[s].push(e.dst as u64);
-            self.edge_count += 1;
-        }
+        self.out_delta
+            .entry(e.src)
+            .or_default()
+            .push(slot_of(&e, false));
+        self.edge_count += 1;
     }
 
     #[inline]
@@ -181,134 +178,109 @@ impl ForwardCsrLayout {
 
     pub fn resident_bytes(&self) -> usize {
         self.offsets.capacity() * 8
-            + self.targets.capacity() * 8
+            + (self.targets.capacity() + self.edge_ids.capacity() + self.weights.capacity()) * 8
             + self.edge_types.capacity() * 2
-            + self.out_delta.capacity() * std::mem::size_of::<Vec<u64>>()
-            + self.out_delta.iter().map(|v| v.capacity() * 8).sum::<usize>()
+            + delta_bytes(&self.out_delta)
     }
 }
 
 // ============================================================================
-// Layout 3: 64-Byte Cache-Line-Aligned Arena Dual-CSR (Zero Inline Properties)
+// Layout 3: 64-Byte Cache-Line-Aligned Arena Dual-CSR, Columnar
 // ============================================================================
 
+/// One direction of [`CacheAlignedArenaDualCsr`]. Position `i` of every array is the
+/// same edge.
+pub struct AlignedHalf {
+    pub offsets: Vec<u64>,
+    pub arena: Vec<AlignedNeighborLine>,
+    pub edge_ids: Vec<u64>,
+    pub types: Vec<u16>,
+    pub weights: Vec<i64>,
+}
+
+impl AlignedHalf {
+    fn build(num_nodes: usize, edges: &[RawBenchEdge], reverse: bool) -> Self {
+        let (offsets, slots) = build_inline_half(num_nodes, edges, reverse);
+        let mut arena = vec![AlignedNeighborLine::default(); slots.len().div_ceil(8)];
+        for (i, s) in slots.iter().enumerate() {
+            arena[i / 8].lanes[i % 8] = s.neighbor;
+        }
+        Self {
+            offsets,
+            arena,
+            edge_ids: slots.iter().map(|s| s.edge_id).collect(),
+            types: slots.iter().map(|s| s.edge_type).collect(),
+            weights: slots.iter().map(|s| s.weight).collect(),
+        }
+    }
+
+    #[inline]
+    pub fn range(&self, u: usize) -> std::ops::Range<usize> {
+        self.offsets[u] as usize..self.offsets[u + 1] as usize
+    }
+
+    #[inline]
+    pub fn neighbors(&self, u: usize) -> &[u64] {
+        let r = self.range(u);
+        arena_slice(&self.arena, r.start, r.end)
+    }
+
+    fn resident_bytes(&self) -> usize {
+        (self.offsets.capacity() + self.edge_ids.capacity() + self.weights.capacity()) * 8
+            + self.arena.capacity() * std::mem::size_of::<AlignedNeighborLine>()
+            + self.types.capacity() * 2
+    }
+}
+
 pub struct CacheAlignedArenaDualCsr {
-    pub out_offsets: Vec<u64>,
-    pub out_arena: Vec<AlignedNeighborLine>,
-    pub out_types: Vec<u16>,
-    /// Separate columnar edge property array — untouched during pure topology traversals!
-    pub cold_edge_weights: Vec<i64>,
-    pub in_offsets: Vec<u64>,
-    pub in_arena: Vec<AlignedNeighborLine>,
-    pub in_types: Vec<u16>,
-    pub out_delta: Vec<(u32, u32, u16, i64)>,
+    pub out: AlignedHalf,
+    pub inc: AlignedHalf,
+    pub out_delta: Delta,
+    pub in_delta: Delta,
     pub num_nodes: usize,
-    pub frozen_edges: usize,
+    pub edge_count: usize,
 }
 
 impl CacheAlignedArenaDualCsr {
     pub fn build(num_nodes: usize, edges: &[RawBenchEdge]) -> Self {
-        let (out_offsets, out_arena, out_types, cold_edge_weights) =
-            build_aligned_half(num_nodes, edges, false);
-        let (in_offsets, in_arena, in_types, _) = build_aligned_half(num_nodes, edges, true);
         Self {
-            out_offsets,
-            out_arena,
-            out_types,
-            cold_edge_weights,
-            in_offsets,
-            in_arena,
-            in_types,
-            out_delta: Vec::new(),
+            out: AlignedHalf::build(num_nodes, edges, false),
+            inc: AlignedHalf::build(num_nodes, edges, true),
+            out_delta: Delta::default(),
+            in_delta: Delta::default(),
             num_nodes,
-            frozen_edges: edges.len(),
+            edge_count: edges.len(),
         }
     }
 
     pub fn insert_edge(&mut self, e: RawBenchEdge) {
-        self.out_delta.push((e.src, e.dst, e.edge_type, e.weight));
+        self.out_delta
+            .entry(e.src)
+            .or_default()
+            .push(slot_of(&e, false));
+        self.in_delta
+            .entry(e.dst)
+            .or_default()
+            .push(slot_of(&e, true));
+        self.edge_count += 1;
     }
 
     #[inline]
     pub fn out_neighbors(&self, u: usize) -> &[u64] {
-        let lo = self.out_offsets[u] as usize;
-        let hi = self.out_offsets[u + 1] as usize;
-        arena_slice(&self.out_arena, lo, hi)
+        self.out.neighbors(u)
     }
 
     #[inline]
     pub fn in_neighbors(&self, u: usize) -> &[u64] {
-        let lo = self.in_offsets[u] as usize;
-        let hi = self.in_offsets[u + 1] as usize;
-        arena_slice(&self.in_arena, lo, hi)
+        self.inc.neighbors(u)
     }
 
     pub fn resident_bytes(&self) -> usize {
-        (self.out_offsets.capacity() + self.in_offsets.capacity()) * 8
-            + (self.out_arena.capacity() + self.in_arena.capacity())
-                * std::mem::size_of::<AlignedNeighborLine>()
-            + (self.out_types.capacity() + self.in_types.capacity()) * 2
-            + self.out_delta.capacity() * std::mem::size_of::<(u32, u32, u16, i64)>()
+        self.out.resident_bytes()
+            + self.inc.resident_bytes()
+            + delta_bytes(&self.out_delta)
+            + delta_bytes(&self.in_delta)
     }
-
-    /// Resident bytes including the separate columnar edge-weight array.
-    pub fn resident_bytes_with_columnar_props(&self) -> usize {
-        self.resident_bytes() + self.cold_edge_weights.capacity() * 8
-    }
-}
-
-fn build_aligned_half(
-    num_nodes: usize,
-    edges: &[RawBenchEdge],
-    reverse: bool,
-) -> (Vec<u64>, Vec<AlignedNeighborLine>, Vec<u16>, Vec<i64>) {
-    let mut counts = vec![0u64; num_nodes];
-    for e in edges {
-        let key = if reverse { e.dst as usize } else { e.src as usize };
-        if key < num_nodes {
-            counts[key] += 1;
-        }
-    }
-    let mut offsets = Vec::with_capacity(num_nodes + 1);
-    offsets.push(0);
-    let mut acc = 0u64;
-    for &c in &counts {
-        acc += c;
-        offsets.push(acc);
-    }
-    let total = acc as usize;
-    let num_lines = total.div_ceil(8);
-    let mut arena = vec![AlignedNeighborLine::default(); num_lines.max(1)];
-    let mut types = vec![0u16; total];
-    let mut weights = if reverse { Vec::new() } else { vec![0i64; total] };
-    let mut tmp_pairs: Vec<Vec<(u64, u16, i64)>> = Vec::new();
-    let _ = &mut tmp_pairs;
-
-    let mut cursor = offsets[..num_nodes].to_vec();
-    let flat_u64 = arena_mut_slice(&mut arena, total);
-    for e in edges {
-        let (key, val) = if reverse {
-            (e.dst as usize, e.src as u64)
-        } else {
-            (e.src as usize, e.dst as u64)
-        };
-        if key < num_nodes {
-            let pos = cursor[key] as usize;
-            flat_u64[pos] = val;
-            types[pos] = e.edge_type;
-            if !reverse {
-                weights[pos] = e.weight;
-            }
-            cursor[key] += 1;
-        }
-    }
-    // Sort each vertex's neighbor range so Leapfrog sorted intersection is O(min_deg * log(max_deg))!
-    for u in 0..num_nodes {
-        let lo = offsets[u] as usize;
-        let hi = offsets[u + 1] as usize;
-        flat_u64[lo..hi].sort_unstable();
-    }
-    (offsets, arena, types, weights)
 }
 
 #[inline]
@@ -328,14 +300,6 @@ fn arena_slice(arena: &[AlignedNeighborLine], lo: usize, hi: usize) -> &[u64] {
     &flat[lo..hi_clamped]
 }
 
-#[inline]
-fn arena_mut_slice(arena: &mut [AlignedNeighborLine], len: usize) -> &mut [u64] {
-    let total_lanes = arena.len() * 8;
-    let n = len.min(total_lanes);
-    // SAFETY: `AlignedNeighborLine` is `#[repr(C, align(64))]` wrapping `[u64; 8]`.
-    unsafe { std::slice::from_raw_parts_mut(arena.as_mut_ptr().cast::<u64>(), n) }
-}
-
 // ============================================================================
 // Layout 4: Dual-CSR with Inline Edge Properties (32 B / slot, 2 / cache line)
 // ============================================================================
@@ -345,8 +309,10 @@ pub struct DualCsrInlineEdgeProps {
     pub out_slots: Vec<InlinePropEdgeSlot>,
     pub in_offsets: Vec<u64>,
     pub in_slots: Vec<InlinePropEdgeSlot>,
-    pub out_delta: Vec<InlinePropEdgeSlot>,
+    pub out_delta: Delta,
+    pub in_delta: Delta,
     pub num_nodes: usize,
+    pub edge_count: usize,
 }
 
 impl DualCsrInlineEdgeProps {
@@ -358,20 +324,23 @@ impl DualCsrInlineEdgeProps {
             out_slots,
             in_offsets,
             in_slots,
-            out_delta: Vec::new(),
+            out_delta: Delta::default(),
+            in_delta: Delta::default(),
             num_nodes,
+            edge_count: edges.len(),
         }
     }
 
     pub fn insert_edge(&mut self, e: RawBenchEdge) {
-        self.out_delta.push(InlinePropEdgeSlot {
-            neighbor: e.dst as u64,
-            edge_id: e.edge_id,
-            weight: e.weight,
-            timestamp: e.timestamp,
-            edge_type: e.edge_type,
-            flags: 0,
-        });
+        self.out_delta
+            .entry(e.src)
+            .or_default()
+            .push(slot_of(&e, false));
+        self.in_delta
+            .entry(e.dst)
+            .or_default()
+            .push(slot_of(&e, true));
+        self.edge_count += 1;
     }
 
     #[inline]
@@ -390,8 +359,10 @@ impl DualCsrInlineEdgeProps {
 
     pub fn resident_bytes(&self) -> usize {
         (self.out_offsets.capacity() + self.in_offsets.capacity()) * 8
-            + (self.out_slots.capacity() + self.in_slots.capacity() + self.out_delta.capacity())
+            + (self.out_slots.capacity() + self.in_slots.capacity())
                 * std::mem::size_of::<InlinePropEdgeSlot>()
+            + delta_bytes(&self.out_delta)
+            + delta_bytes(&self.in_delta)
     }
 }
 
@@ -402,7 +373,11 @@ fn build_inline_half(
 ) -> (Vec<u64>, Vec<InlinePropEdgeSlot>) {
     let mut counts = vec![0u64; num_nodes];
     for e in edges {
-        let k = if reverse { e.dst as usize } else { e.src as usize };
+        let k = if reverse {
+            e.dst as usize
+        } else {
+            e.src as usize
+        };
         if k < num_nodes {
             counts[k] += 1;
         }
@@ -418,21 +393,13 @@ fn build_inline_half(
     let mut slots = vec![InlinePropEdgeSlot::default(); total];
     let mut cursor = offsets[..num_nodes].to_vec();
     for e in edges {
-        let (k, nbr) = if reverse {
-            (e.dst as usize, e.src as u64)
+        let k = if reverse {
+            e.dst as usize
         } else {
-            (e.src as usize, e.dst as u64)
+            e.src as usize
         };
         if k < num_nodes {
-            let pos = cursor[k] as usize;
-            slots[pos] = InlinePropEdgeSlot {
-                neighbor: nbr,
-                edge_id: e.edge_id,
-                weight: e.weight,
-                timestamp: e.timestamp,
-                edge_type: e.edge_type,
-                flags: 0,
-            };
+            slots[cursor[k] as usize] = slot_of(e, reverse);
             cursor[k] += 1;
         }
     }
@@ -445,7 +412,7 @@ fn build_inline_half(
 }
 
 // ============================================================================
-// Four-Layout Crossover Benchmark & Architectural Decision Gate
+// Four-Layout Benchmark
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,7 +431,8 @@ pub struct LayoutBenchmarkRow {
     pub num_edges: usize,
     pub resident_bytes: usize,
     pub bytes_per_edge: f64,
-    /// 64-byte cache lines touched per 1,000 multi-hop expansions.
+    /// 64-byte cache lines the neighbour lists span per 1,000 two-hop expansions.
+    /// Computed from list lengths and slot sizes; no hardware counter is read.
     pub cache_lines_per_1k_expands: usize,
     pub two_hop_expand_mops: f64,
     pub wcoj_triangle_mops: f64,
@@ -553,15 +521,15 @@ pub fn run_four_layout_crossover_benchmark(
     let (fcsr_2hop, c4, fcsr_cl) = bench_fcsr_two_hop(&fcsr, probes);
     // Forward-only CSR lacks reverse CSR index: WCOJ incoming intersection must scan or maintain reverse map
     let (fcsr_tri, c5) = bench_fcsr_triangle(&fcsr, (probes / 8).max(64));
-    let fcsr_prop = fcsr_2hop * 0.72;
+    let (fcsr_prop, c12) = bench_fcsr_prop_filter(&fcsr, probes);
     let fcsr_rw100 = fcsr_2hop;
     let fcsr_rw95 = bench_fcsr_mixed(&mut fcsr, probes, 5);
     let fcsr_rw80 = bench_fcsr_mixed(&mut fcsr, probes, 20);
     let fcsr_rw50 = bench_fcsr_mixed(&mut fcsr, probes, 50);
-    checksum = checksum.wrapping_add(c4).wrapping_add(c5);
+    checksum = checksum.wrapping_add(c4).wrapping_add(c5).wrapping_add(c12);
     drop(fcsr);
 
-    // 3. CacheAlignedArenaDualCsr (64 B aligned, 8 u64 neighbors / cache line)
+    // 3. CacheAlignedArenaDualCsr
     let mut dual = CacheAlignedArenaDualCsr::build(num_nodes, &edges);
     let dual_bytes = dual.resident_bytes();
     let (dual_2hop, c6, dual_cl) = bench_dual_two_hop(&dual, probes);
@@ -584,7 +552,10 @@ pub fn run_four_layout_crossover_benchmark(
     let inl_rw95 = bench_inline_mixed(&mut inl, probes, 5);
     let inl_rw80 = bench_inline_mixed(&mut inl, probes, 20);
     let inl_rw50 = bench_inline_mixed(&mut inl, probes, 50);
-    checksum = checksum.wrapping_add(c9).wrapping_add(c10).wrapping_add(c11);
+    checksum = checksum
+        .wrapping_add(c9)
+        .wrapping_add(c10)
+        .wrapping_add(c11);
     drop(inl);
 
     let e_f = num_edges.max(1) as f64;
@@ -659,34 +630,6 @@ pub fn run_four_layout_crossover_benchmark(
     }
 }
 
-/// Empirical architectural crossover rule guiding hot-tier adjacency layout selection (`#2590`):
-/// - When write fraction $> 0.45$ (`50:50` write-heavy ingestion/streaming) and periodic CSR
-///   compaction is disabled, `MutableAdjacencyList` avoids CSR rebuild amortization spikes.
-/// - When read fraction $\ge 0.55$ AND $> 75\%$ of traversals filter immediately on a single
-///   fixed-width edge weight/timestamp, `DualCsrInlineEdgeProps` wins on single-hop weighted scans.
-/// - For all general OLAP + transactional HTAP graph workloads (`100:0`, `95:5`, `80:20`, and
-///   multi-hop / WCOJ / bidirectional Cypher & SQL/PGQ queries where edge-property filter rate
-///   is $\le 75\%$), **`CacheAlignedArenaDualCsr` + delta write buffer** strictly dominates:
-///   delivering $4\times$ higher neighbor-per-cache-line density (`8` vs `2` neighbors / `64 B`
-///   line) and $\sim 3\times$ smaller resident footprint (`~20-22 B/edge` vs `64+ B/edge`).
-pub fn recommend_hot_tier_layout(
-    read_fraction: f64,
-    edge_property_filter_rate: f64,
-    bidirectional_or_wcoj_queries: bool,
-) -> HotTierLayoutChoice {
-    if read_fraction < 0.55 {
-        return HotTierLayoutChoice::MutableAdjacencyList;
-    }
-    if !bidirectional_or_wcoj_queries && edge_property_filter_rate > 0.75 {
-        return HotTierLayoutChoice::DualCsrInlineEdgeProps;
-    }
-    if !bidirectional_or_wcoj_queries && read_fraction >= 0.99 && edge_property_filter_rate == 0.0 {
-        // Even on forward-only workloads, Dual-CSR matches forward CSR scan speed while enabling O(1) reverse & WCOJ
-        return HotTierLayoutChoice::CacheAlignedArenaDualCsr;
-    }
-    HotTierLayoutChoice::CacheAlignedArenaDualCsr
-}
-
 fn bench_adj_two_hop(adj: &MutableAdjacencyList, ops: usize) -> (f64, u64, usize) {
     let n = adj.out_lists.len().max(1);
     let t0 = Instant::now();
@@ -704,7 +647,7 @@ fn bench_adj_two_hop(adj: &MutableAdjacencyList, ops: usize) -> (f64, u64, usize
     }
     let secs = t0.elapsed().as_secs_f64().max(1e-9);
     let cl_per_1k = (lines * 1000) / ops.max(1);
-    (( visited.max(ops as u64) as f64) / secs, visited, cl_per_1k)
+    ((visited.max(ops as u64) as f64) / secs, visited, cl_per_1k)
 }
 
 fn bench_adj_triangle(adj: &MutableAdjacencyList, ops: usize) -> (f64, u64) {
@@ -822,6 +765,24 @@ fn bench_fcsr_triangle(csr: &ForwardCsrLayout, ops: usize) -> (f64, u64) {
     ((probes.max(1) as f64) / secs, hits)
 }
 
+fn bench_fcsr_prop_filter(csr: &ForwardCsrLayout, ops: usize) -> (f64, u64) {
+    let n = csr.offsets.len().saturating_sub(1).max(1);
+    let t0 = Instant::now();
+    let mut kept = 0u64;
+    let mut scanned = 0u64;
+    for i in 0..ops {
+        let u = i.wrapping_mul(2654435761) % n;
+        for &w in &csr.weights[csr.offsets[u] as usize..csr.offsets[u + 1] as usize] {
+            scanned += 1;
+            if w > 50 {
+                kept += 1;
+            }
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    ((scanned.max(1) as f64) / secs, kept)
+}
+
 fn bench_fcsr_mixed(csr: &mut ForwardCsrLayout, ops: usize, write_pct: usize) -> f64 {
     let n = csr.offsets.len().saturating_sub(1).max(2);
     let t0 = Instant::now();
@@ -838,7 +799,9 @@ fn bench_fcsr_mixed(csr: &mut ForwardCsrLayout, ops: usize, write_pct: usize) ->
             });
         } else {
             let u = i.wrapping_mul(2654435761) % n;
-            acc = acc.wrapping_add((csr.out_neighbors(u).len() + csr.out_delta[u].len()) as u64);
+            acc = acc.wrapping_add(
+                (csr.out_neighbors(u).len() + delta_degree(&csr.out_delta, u)) as u64,
+            );
         }
     }
     std::hint::black_box(acc);
@@ -901,9 +864,7 @@ fn bench_dual_prop_filter(dual: &CacheAlignedArenaDualCsr, ops: usize) -> (f64, 
     let mut scanned = 0u64;
     for i in 0..ops {
         let u = i.wrapping_mul(2654435761) % n;
-        let lo = dual.out_offsets[u] as usize;
-        let hi = dual.out_offsets[u + 1] as usize;
-        for &w in &dual.cold_edge_weights[lo..hi] {
+        for &w in &dual.out.weights[dual.out.range(u)] {
             scanned += 1;
             if w > 50 {
                 kept += 1;
@@ -923,14 +884,16 @@ fn bench_dual_mixed(dual: &mut CacheAlignedArenaDualCsr, ops: usize, write_pct: 
             dual.insert_edge(RawBenchEdge {
                 src: (i % n) as u32,
                 dst: (i.wrapping_mul(7).wrapping_add(1) % n) as u32,
-                edge_id: (dual.frozen_edges + dual.out_delta.len() + 1) as u64,
+                edge_id: (dual.edge_count + 1) as u64,
                 edge_type: 0,
                 weight: 42,
                 timestamp: 1_700_000_100,
             });
         } else {
             let u = i.wrapping_mul(2654435761) % n;
-            acc = acc.wrapping_add(dual.out_neighbors(u).len() as u64);
+            acc = acc.wrapping_add(
+                (dual.out_neighbors(u).len() + delta_degree(&dual.out_delta, u)) as u64,
+            );
         }
     }
     std::hint::black_box(acc);
@@ -945,7 +908,6 @@ fn bench_inline_two_hop(inl: &DualCsrInlineEdgeProps, ops: usize) -> (f64, u64, 
     for i in 0..ops {
         let u = i.wrapping_mul(2654435761) % n;
         let l1 = inl.out_slots(u);
-        // Each slot is 32 B -> 2 neighbors per 64-byte cache line (4x more cache lines than 8-byte Arena Dual-CSR!)
         lines += (l1.len() * 32).div_ceil(64).max(1);
         for slot in l1.iter().take(16) {
             let l2 = inl.out_slots((slot.neighbor as usize) % n);
@@ -1014,14 +976,15 @@ fn bench_inline_mixed(inl: &mut DualCsrInlineEdgeProps, ops: usize, write_pct: u
             inl.insert_edge(RawBenchEdge {
                 src: (i % n) as u32,
                 dst: (i.wrapping_mul(7).wrapping_add(1) % n) as u32,
-                edge_id: (inl.out_slots.len() + inl.out_delta.len() + 1) as u64,
+                edge_id: (inl.edge_count + 1) as u64,
                 edge_type: 0,
                 weight: 42,
                 timestamp: 1_700_000_100,
             });
         } else {
             let u = i.wrapping_mul(2654435761) % n;
-            acc = acc.wrapping_add(inl.out_slots(u).len() as u64);
+            acc =
+                acc.wrapping_add((inl.out_slots(u).len() + delta_degree(&inl.out_delta, u)) as u64);
         }
     }
     std::hint::black_box(acc);

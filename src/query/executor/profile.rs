@@ -567,9 +567,9 @@ pub enum EmptyClassification {
     /// edge type, 2-hop bridge, case/substring/CURIE property near-match, near
     /// label match, or unjoined cartesian blowup.
     RecoverableFormulation,
-    /// Every label, edge orientation `(L_src)-[:T]->(L_tgt)` and property key in
-    /// the query is valid in the store schema, and no near-matching entity or
-    /// reversed edge orientation exists: the right answer is 0 rows.
+    /// No evidence of a formulation defect was found, so the empty answer is
+    /// kept. Property near-matches are looked for in a bounded sample of nodes,
+    /// so this is not proof that nothing similar is stored.
     CorrectEmpty,
 }
 
@@ -633,6 +633,25 @@ impl RepairWitness {
     }
 }
 
+/// Shortest value, in characters, that may count as contained in another.
+const MIN_CONTAINED_CHARS: usize = 3;
+
+/// Whether `needle` occurs in `haystack` as whole words. Both are lowercase.
+///
+/// Whole words, because a plain substring test makes "ann" a match for "joanna",
+/// and an empty stored value a match for everything.
+fn contains_words(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.chars().filter(|c| c.is_alphanumeric()).count() < MIN_CONTAINED_CHARS {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(at, found)| {
+        let before = haystack[..at].chars().next_back();
+        let after = haystack[at + found.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
 fn direct_children_of(nodes: &[ProfileNode], parent_idx: usize) -> Vec<usize> {
     nodes
         .iter()
@@ -648,8 +667,8 @@ fn direct_children_of(nodes: &[ProfileNode], parent_idx: usize) -> Vec<usize> {
 /// When `nodes[0].rows() == 0`, walks downward into the first child with
 /// `0` rows until reaching a node `i` with `nodes[i].rows() == 0` whose direct
 /// children **all** produced `> 0` rows (vacuously true at a `0`-row leaf).
-/// By finite-tree induction this terminates and uniquely identifies a `0`-row
-/// collapsing operator on 100% of `0`-row `PROFILE` trees.
+/// The tree is finite, so this always ends at an operator. An operator that was
+/// never pulled (under `LIMIT 0`, say) also shows `0` rows and can be the one named.
 pub fn find_first_zero_row_cliff(nodes: &[ProfileNode]) -> Option<usize> {
     let root = nodes.first()?;
     if root.rows() > 0 {
@@ -1129,8 +1148,9 @@ fn enrich_witness_from_store(
                     let a_norm = normalize_alnum(&actual);
                     let is_near = actual != *queried_val
                         && (a_low == q_low
-                            || (q_low.len() >= 3 && (a_low.contains(&q_low) || q_low.contains(&a_low)))
-                            || (q_norm.len() >= 4 && (a_norm == q_norm || a_norm.contains(&q_norm))));
+                            || contains_words(&a_low, &q_low)
+                            || contains_words(&q_low, &a_low)
+                            || (!q_norm.is_empty() && a_norm == q_norm));
                     if is_near {
                         near_matches.insert(actual);
                     }
@@ -1142,7 +1162,7 @@ fn enrich_witness_from_store(
                     match store.node_property(nid, alt_key) {
                         Some(PropertyValue::String(alt_val)) => {
                             let alt_low = alt_val.to_lowercase();
-                            if alt_low == q_low || (q_low.len() >= 4 && alt_low.contains(&q_low)) {
+                            if alt_low == q_low || contains_words(&alt_low, &q_low) {
                                 if let Some(PropertyValue::String(primary)) = store.node_property(nid, prop) {
                                     near_matches.insert(format!("{primary} (matched via {alt_key}='{alt_val}')"));
                                 } else {
@@ -1153,8 +1173,8 @@ fn enrich_witness_from_store(
                         Some(PropertyValue::Array(items)) => {
                             for item in items {
                                 if let PropertyValue::String(s) = item {
-                                    if s.to_lowercase() == q_low
-                                        || (q_low.len() >= 4 && s.to_lowercase().contains(&q_low))
+                                    let s_low = s.to_lowercase();
+                                    if s_low == q_low || contains_words(&s_low, &q_low)
                                     {
                                         if let Some(PropertyValue::String(primary)) =
                                             store.node_property(nid, prop)
