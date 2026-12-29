@@ -7,10 +7,386 @@
 //! - ExpandInto → ExpandIntoOperator
 //! - Filter → FilterOperator
 
+use crate::graph::{GraphStore, Label, PropertyValue};
 use crate::query::ast::{Direction, Expression};
+use super::cost_model::{estimate_plan_cost_with_diagnostics, CostModelContext};
 use super::logical_plan::{LogicalPlanNode, ExpandDirection};
 use super::operator::*;
 use super::leapfrog::{TrieJoinOperator, PhysicalTrieConstraint};
+use super::{ExecutionResult, Record, RecordBatch};
+
+/// Transparent physical wrapper attaching the cost model's cardinality estimate
+/// to an operator built by `CYPHER planner=cost` (#2583), without altering
+/// `describe()`, `children_mut()`, or execution semantics.
+struct CostEstimatedOperator {
+    inner: OperatorBox,
+    estimated: f64,
+}
+
+impl PhysicalOperator for CostEstimatedOperator {
+    fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
+        self.inner.next(store)
+    }
+
+    fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
+        self.inner.next_mut(store, tenant_id)
+    }
+
+    fn next_batch(&mut self, store: &GraphStore, batch_size: usize) -> ExecutionResult<Option<RecordBatch>> {
+        self.inner.next_batch(store, batch_size)
+    }
+
+    fn next_batch_mut(
+        &mut self,
+        store: &mut GraphStore,
+        tenant_id: &str,
+        batch_size: usize,
+    ) -> ExecutionResult<Option<RecordBatch>> {
+        self.inner.next_batch_mut(store, tenant_id, batch_size)
+    }
+
+    fn try_push_limit(&mut self, n: usize) -> bool {
+        self.inner.try_push_limit(n)
+    }
+
+    fn hint_early_stop(&mut self, n: usize) -> bool {
+        self.inner.hint_early_stop(n)
+    }
+
+    fn retain_property_reads(&mut self, variable: &str, property: &str) -> bool {
+        self.inner.retain_property_reads(variable, property)
+    }
+
+    fn take_retained_reads(&mut self) -> Option<Vec<Option<PropertyValue>>> {
+        self.inner.take_retained_reads()
+    }
+
+    fn take_internal_rows(&mut self) -> usize {
+        self.inner.take_internal_rows()
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset()
+    }
+
+    fn is_mutating(&self) -> bool {
+        self.inner.is_mutating()
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    fn amplifies_rows(&self) -> bool {
+        self.inner.amplifies_rows()
+    }
+
+    fn can_absorb_filter(&self) -> bool {
+        self.inner.can_absorb_filter()
+    }
+
+    fn absorb_filter(&mut self, filter: FilterOperator) {
+        self.inner.absorb_filter(filter);
+    }
+
+    fn filter_predicate(&self) -> Option<&Expression> {
+        self.inner.filter_predicate()
+    }
+
+    fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
+        self.inner.restrict_to_subgraph(scope)
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
+        self.inner.children_mut()
+    }
+
+    fn describe(&self) -> OperatorDescription {
+        self.inner.describe()
+    }
+
+    fn estimate_rows(&self, _store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
+        Some(self.estimated)
+    }
+
+    fn track_memory(&mut self) {
+        self.inner.track_memory();
+    }
+
+    fn memory_bytes(&self) -> Option<usize> {
+        self.inner.memory_bytes()
+    }
+
+    fn work(&self) -> Vec<(&'static str, u64)> {
+        self.inner.work()
+    }
+}
+
+fn extract_has_labels_filter(expr: &Expression) -> Option<(&str, Vec<Label>)> {
+    if let Expression::Function { name, args, .. } = expr {
+        if name == "hasLabels" && args.len() == 2 {
+            if let (
+                Expression::Variable(var),
+                Expression::Literal(PropertyValue::Array(items)),
+            ) = (&args[0], &args[1])
+            {
+                let mut labels = Vec::with_capacity(items.len());
+                for item in items {
+                    if let PropertyValue::String(s) = item {
+                        labels.push(Label::new(s.as_str()));
+                    }
+                }
+                if !labels.is_empty() {
+                    return Some((var.as_str(), labels));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Convert a logical plan tree into a physical operator tree, fusing
+/// `hasLabels` filters into `ExpandOperator::with_target_labels` / redundant
+/// `LabelScan`/`IndexLookup` checks, fusing predicates into `FilteredNodeScan`,
+/// and attaching `cost_model` row estimates for `EXPLAIN`/`PROFILE` (#2583).
+pub fn logical_to_physical_with_estimates(
+    plan: &LogicalPlanNode,
+    ctx: &CostModelContext<'_>,
+) -> OperatorBox {
+    let (est, _) = estimate_plan_cost_with_diagnostics(plan, ctx);
+    let wrap = |inner: OperatorBox, estimated: f64| -> OperatorBox {
+        Box::new(CostEstimatedOperator { inner, estimated })
+    };
+
+    match plan {
+        // Fuse `Filter(hasLabels(var, labels))` directly into:
+        // (a) `LabelScan(var, Some(l))` or `IndexLookup(var, l)` when `labels == [l]` (drop redundant Filter!),
+        // (b) `Expand(..., target_var == var)` via `ExpandOperator::with_target_labels(labels)`
+        //     (O(1) bitset test before allocating a Record!).
+        LogicalPlanNode::Filter { input, predicate } => {
+            if let Some((fvar, flabels)) = extract_has_labels_filter(predicate) {
+                match input.as_ref() {
+                    LogicalPlanNode::LabelScan {
+                        variable,
+                        label: Some(l),
+                    } if variable == fvar && flabels.len() == 1 && &flabels[0] == l => {
+                        return logical_to_physical_with_estimates(input, ctx);
+                    }
+                    LogicalPlanNode::IndexLookup {
+                        variable, label, ..
+                    } if variable == fvar && flabels.len() == 1 && &flabels[0] == label => {
+                        return logical_to_physical_with_estimates(input, ctx);
+                    }
+                    LogicalPlanNode::Expand {
+                        input: exp_input,
+                        source_var,
+                        target_var,
+                        edge_var,
+                        edge_types,
+                        direction,
+                    } if target_var == fvar => {
+                        let physical_input = logical_to_physical_with_estimates(exp_input, ctx);
+                        let physical_direction = match direction {
+                            ExpandDirection::Forward => Direction::Outgoing,
+                            ExpandDirection::Reverse => Direction::Incoming,
+                        };
+                        let et_strings: Vec<String> =
+                            edge_types.iter().map(|et| et.as_str().to_string()).collect();
+                        let expand_op = ExpandOperator::new(
+                            physical_input,
+                            source_var.clone(),
+                            target_var.clone(),
+                            edge_var.clone(),
+                            et_strings,
+                            physical_direction,
+                        )
+                        .with_target_labels(flabels);
+                        return wrap(Box::new(expand_op), est);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut physical_input = logical_to_physical_with_estimates(input, ctx);
+            if physical_input.can_absorb_filter() {
+                physical_input.absorb_filter(FilterOperator::new(
+                    Box::new(MaterializedOperator::new(Vec::new())),
+                    predicate.clone(),
+                ));
+                return wrap(physical_input, est);
+            }
+            wrap(
+                Box::new(FilterOperator::new(physical_input, predicate.clone())),
+                est,
+            )
+        }
+
+        LogicalPlanNode::LabelScan { variable, label } => {
+            let labels = match label {
+                Some(l) => vec![l.clone()],
+                None => vec![],
+            };
+            wrap(
+                Box::new(NodeScanOperator::new(variable.clone(), labels)),
+                est,
+            )
+        }
+
+        LogicalPlanNode::IndexLookup {
+            variable,
+            label,
+            property,
+            op,
+            value,
+        } => {
+            let inner: OperatorBox = match value {
+                Expression::Literal(val) => Box::new(IndexScanOperator::new(
+                    variable.clone(),
+                    label.clone(),
+                    property.clone(),
+                    op.clone(),
+                    val.clone(),
+                )),
+                _ => Box::new(NodeScanOperator::new(variable.clone(), vec![label.clone()])),
+            };
+            wrap(inner, est)
+        }
+
+        LogicalPlanNode::Expand {
+            input,
+            source_var,
+            target_var,
+            edge_var,
+            edge_types,
+            direction,
+        } => {
+            let physical_input = logical_to_physical_with_estimates(input, ctx);
+            let physical_direction = match direction {
+                ExpandDirection::Forward => Direction::Outgoing,
+                ExpandDirection::Reverse => Direction::Incoming,
+            };
+            let et_strings: Vec<String> =
+                edge_types.iter().map(|et| et.as_str().to_string()).collect();
+            wrap(
+                Box::new(ExpandOperator::new(
+                    physical_input,
+                    source_var.clone(),
+                    target_var.clone(),
+                    edge_var.clone(),
+                    et_strings,
+                    physical_direction,
+                )),
+                est,
+            )
+        }
+
+        LogicalPlanNode::ExpandInto {
+            input,
+            source_var,
+            target_var,
+            edge_types,
+            edge_var,
+        } => {
+            let physical_input = logical_to_physical_with_estimates(input, ctx);
+            let et = if edge_types.len() == 1 {
+                Some(edge_types[0].as_str().to_string())
+            } else {
+                None
+            };
+            wrap(
+                Box::new(ExpandIntoOperator::new(
+                    physical_input,
+                    source_var.clone(),
+                    target_var.clone(),
+                    et,
+                    edge_var.clone(),
+                )),
+                est,
+            )
+        }
+
+        LogicalPlanNode::TrieJoin {
+            input,
+            target_var,
+            constraints,
+        } => {
+            let physical_input = logical_to_physical_with_estimates(input, ctx);
+            let physical_constraints: Vec<PhysicalTrieConstraint> = constraints
+                .iter()
+                .map(|c| {
+                    let direction = match c.direction {
+                        ExpandDirection::Forward => Direction::Outgoing,
+                        ExpandDirection::Reverse => Direction::Incoming,
+                    };
+                    let et_strings: Vec<String> =
+                        c.edge_types.iter().map(|et| et.as_str().to_string()).collect();
+                    PhysicalTrieConstraint {
+                        bound_var: c.bound_var.clone(),
+                        direction,
+                        edge_types: et_strings,
+                        edge_var: c.edge_var.clone(),
+                    }
+                })
+                .collect();
+            wrap(
+                Box::new(TrieJoinOperator::new(
+                    physical_input,
+                    target_var.clone(),
+                    physical_constraints,
+                )),
+                est,
+            )
+        }
+
+        LogicalPlanNode::Join {
+            left,
+            right,
+            join_keys,
+        } => {
+            let physical_left = logical_to_physical_with_estimates(left, ctx);
+            let physical_right = logical_to_physical_with_estimates(right, ctx);
+            let join_var = join_keys.first().cloned().unwrap_or_default();
+            wrap(
+                Box::new(JoinOperator::new(physical_left, physical_right, vec![join_var])),
+                est,
+            )
+        }
+
+        LogicalPlanNode::CartesianProduct { left, right } => {
+            let physical_left = logical_to_physical_with_estimates(left, ctx);
+            let physical_right = logical_to_physical_with_estimates(right, ctx);
+            wrap(
+                Box::new(CartesianProductOperator::new(physical_left, physical_right)),
+                est,
+            )
+        }
+
+        LogicalPlanNode::AdjacencyCountAggregate {
+            input,
+            grouped_var,
+            edge_type,
+            direction,
+            count_alias,
+            ..
+        } => {
+            let physical_input = logical_to_physical_with_estimates(input, ctx);
+            let physical_direction = match direction {
+                ExpandDirection::Forward => Direction::Outgoing,
+                ExpandDirection::Reverse => Direction::Incoming,
+            };
+            wrap(
+                Box::new(AdjacencyCountAggregateOperator::new(
+                    physical_input,
+                    grouped_var.clone(),
+                    count_alias.clone(),
+                    edge_type.clone(),
+                    physical_direction,
+                )),
+                est,
+            )
+        }
+    }
+}
 
 /// Convert a logical plan tree into a physical operator tree
 pub fn logical_to_physical(plan: &LogicalPlanNode) -> OperatorBox {
