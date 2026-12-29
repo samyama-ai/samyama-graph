@@ -259,7 +259,6 @@ fn a_fault_mid_statement_is_a_typed_error_and_the_restart_is_whole() {
 /// panic while it is held poisons it, and every later write would then panic
 /// at the lock instead of returning an error.
 #[test]
-#[ignore = "known bug: wal::lock() unwraps the WAL mutex, so one panic under it poisons the WAL and every later write panics with PoisonError (#2208)"]
 fn a_panic_during_a_wal_append_leaves_later_writes_working() {
     let _f = faults();
     let dir = tempfile::tempdir().unwrap();
@@ -291,7 +290,6 @@ fn a_panic_during_a_wal_append_leaves_later_writes_working() {
 /// but it is what audit and CDC readers replay, and a torn record in the
 /// middle of the file makes every record after it unreadable to them.
 #[test]
-#[ignore = "known bug: a failed append leaves a partial record in the WAL file and the next record is written after it, so replay stops with Corruption and every later record is unreadable (#2208)"]
 fn a_short_wal_write_does_not_hide_the_records_after_it() {
     let _f = faults();
     let dir = tempfile::tempdir().unwrap();
@@ -322,6 +320,44 @@ fn a_short_wal_write_does_not_hide_the_records_after_it() {
         2,
         "both acknowledged creates are in the WAL: {created:?}"
     );
+}
+
+/// A failed append closes the segment, and the segment's size and path go with
+/// it: rotation and pruning (#2506) read both. Records already appended but
+/// still buffered survive it whole.
+#[test]
+fn a_failed_append_keeps_buffered_records_and_the_segment_size_right() {
+    use samyama::persistence::{Wal, WalEntry};
+    let _f = faults();
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |sequence| WalEntry::Checkpoint { sequence, timestamp: 0 };
+    let mut wal = Wal::new(dir.path()).unwrap();
+    for i in 1..=3 {
+        wal.append_unsynced(entry(i)).unwrap();
+    }
+    fail::cfg(fp::WAL_APPEND, "return(short-enospc)").unwrap();
+    wal.append_unsynced(entry(99)).unwrap_err();
+    fail::remove(fp::WAL_APPEND);
+    let on_disk = || -> u64 {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    assert_eq!(wal.total_disk_bytes().unwrap(), on_disk(), "after the failure");
+    wal.append_unsynced(entry(4)).unwrap();
+    wal.flush().unwrap();
+    assert_eq!(wal.total_disk_bytes().unwrap(), on_disk(), "after the next append");
+
+    let mut seen = Vec::new();
+    wal.replay(0, |e| {
+        if let WalEntry::Checkpoint { sequence, .. } = e {
+            seen.push(*sequence);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, vec![1, 2, 3, 4]);
 }
 
 // ---------------------------------------------------------------- snapshots
@@ -534,7 +570,6 @@ fn is_success(status: u16) -> bool {
 /// success must survive the restart, and the server must refuse writes
 /// afterwards rather than let memory run further ahead of the disk.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "known bug: AppState::mutate logs a persist failure and marks the store degraded but still returns the result, so query_handler answers 200 to a write that is not on disk (#2208)"]
 async fn a_write_the_server_acknowledges_survives_a_disk_fault() {
     let _f = faults();
     let dir = tempfile::tempdir().unwrap();
@@ -568,6 +603,36 @@ async fn a_write_the_server_acknowledges_survives_a_disk_fault() {
         );
     }
     invariants::assert_whole(&store, "HTTP write under a disk fault");
+}
+
+/// The same promise for a write sent with an `Idempotency-Key` (#2176): it is
+/// refused, and a retry is not answered with the success it never had.
+#[tokio::test(flavor = "current_thread")]
+async fn a_keyed_write_that_misses_the_disk_is_refused_and_so_is_its_retry() {
+    let _f = faults();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot(dir.path());
+    let send = || async {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route("/api/query", axum::routing::post(samyama::http::handler::query_handler))
+            .with_state(server.state.clone());
+        let body = serde_json::json!({ "query": "CREATE (:Op {k: 7})" }).to_string();
+        let req = axum::http::Request::post("/api/query")
+            .header("content-type", "application/json")
+            .header("idempotency-key", "k7")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status().as_u16()
+    };
+    fail::cfg(fp::STORAGE_COMMIT, "return(enospc)").unwrap();
+    let first = send().await;
+    fail::remove(fp::STORAGE_COMMIT);
+    let retry = send().await;
+    stop(server);
+    let found = ops(&recovered(dir.path()));
+    assert_eq!(found.get(&7), None, "the write never reached disk");
+    assert_eq!((first, retry), (500, 503));
 }
 
 /// An import whose persist fails is refused, and the restart has none of it.
@@ -649,7 +714,6 @@ async fn an_import_that_fails_mid_body_leaves_nothing_in_memory_or_on_disk() {
 /// import had created stays in memory, and its journal is still in the log for
 /// the next write to persist.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "known bug: restore_snapshot_handler does not catch a panic mid-import; it escapes the handler and the partial import stays in memory (#2208)"]
 async fn a_panic_mid_import_leaves_nothing_in_memory_or_on_disk() {
     let _f = faults();
     let dir = tempfile::tempdir().unwrap();

@@ -4,6 +4,14 @@
 
 use super::*;
 
+/// Whether `v = v` is true in Cypher. It is not for NaN, nor for a list or map
+/// holding a null or a NaN, so an equality on such a value matches nothing. The
+/// index keys values by total order, where each of these does equal itself, and
+/// an operator that reports the equality as answered must not return those.
+fn equals_itself(v: &PropertyValue) -> bool {
+    v.cypher_eq(v) == Some(true)
+}
+
 /// Index scan operator: MATCH (n:Person) WHERE n.id = 1
 /// A batch lookup: for each input row, evaluate `key`, look it up in the
 /// `label.property` index, and emit the row once per node found with
@@ -20,12 +28,18 @@ pub struct CorrelatedIndexLookupOperator {
     label: Label,
     property: String,
     key: Expression,
+    satisfied: Option<Expression>,
     pending: Option<(Record, Vec<NodeId>, usize)>,
 }
 
 impl CorrelatedIndexLookupOperator {
     pub fn new(input: OperatorBox, variable: String, label: Label, property: String, key: Expression) -> Self {
-        Self { input, variable, label, property, key, pending: None }
+        Self { input, variable, label, property, key, satisfied: None, pending: None }
+    }
+
+    pub fn with_satisfied(mut self, predicate: Expression) -> Self {
+        self.satisfied = Some(predicate);
+        self
     }
 
     /// The next output row from the pending input row, if it has one left.
@@ -47,6 +61,7 @@ impl CorrelatedIndexLookupOperator {
     fn probe(&self, row: &Record, store: &GraphStore) -> ExecutionResult<Vec<NodeId>> {
         Ok(match eval_expression(&self.key, row, store)? {
             Value::Property(PropertyValue::Null) | Value::Null => Vec::new(),
+            Value::Property(v) if !equals_itself(&v) => Vec::new(),
             Value::Property(v) => match store.property_index.get_index(&self.label, &self.property) {
                 Some(index) => index.read().unwrap().get(&v),
                 None => Vec::new(),
@@ -59,6 +74,14 @@ impl CorrelatedIndexLookupOperator {
 }
 
 impl PhysicalOperator for CorrelatedIndexLookupOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Lookup { label: &self.label, property: &self.property, key: &self.key })
+    }
+
+    fn filter_predicate(&self) -> Option<&Expression> {
+        self.satisfied.as_ref()
+    }
+
     fn children_mut(&mut self) -> Vec<&mut OperatorBox> {
         vec![&mut self.input]
     }
@@ -241,7 +264,8 @@ impl IndexScanOperator {
             };
             let (lower, upper) = match (&self.op, &self.other_end) {
                 (BinaryOp::Eq, _) => {
-                    self.node_ids = index.get(&self.value);
+                    self.node_ids =
+                        if equals_itself(&self.value) { index.get(&self.value) } else { Vec::new() };
                     return;
                 }
                 (BinaryOp::Gt, Some(OtherEnd::AtMost(hi))) => (own_low(Excluded(v)), Included(hi.clone())),
@@ -654,6 +678,19 @@ impl PhysicalOperator for VectorSearchOperator {
 
     fn reset(&mut self) {
         self.current = 0;
+    }
+
+    fn estimate_rows(&self, store: &GraphStore, _children: &[Option<f64>]) -> Option<f64> {
+        let indexed = store
+            .vector_index
+            .get_index(&self.label, &self.property_key)
+            .and_then(|idx| idx.read().ok().map(|g| g.len()))
+            .unwrap_or_else(|| store.label_node_count(&Label::new(self.label.as_str())));
+        let surviving = match &self.plan {
+            Some(p) => ((indexed as f64 * p.selectivity).ceil() as usize).min(self.k),
+            None => self.k.min(indexed),
+        };
+        Some(surviving as f64)
     }
 
     fn work(&self) -> Vec<(&'static str, u64)> {

@@ -96,6 +96,13 @@ struct StoredNode {
     updated_at: i64,
 }
 
+/// Persisted `.sgqueries` bytes and their uploaded SHA-256 (#2679).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredQueryCatalog {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Serialized edge for storage
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredEdge {
@@ -214,7 +221,8 @@ impl PersistentStorage {
         path: impl AsRef<Path>,
         budget: &StorageBudgetConfig,
     ) -> StorageResult<Self> {
-        let path_str = path.as_ref().to_str().unwrap().to_string();
+        let path_ref = path.as_ref();
+        let path_str = path_ref.to_string_lossy().into_owned();
 
         info!("Opening persistent storage at: {}", path_str);
 
@@ -256,7 +264,7 @@ impl PersistentStorage {
         ];
 
         // Open database
-        let db = DB::open_cf_descriptors(&opts, &path_str, cf_descriptors)?;
+        let db = DB::open_cf_descriptors(&opts, path_ref, cf_descriptors)?;
 
         info!("Persistent storage opened successfully");
 
@@ -892,6 +900,103 @@ impl PersistentStorage {
         }
     }
 
+    /// Persist a tenant's uploaded `.sgqueries` catalog bytes and SHA-256 (#2679).
+    ///
+    /// Stored verbatim (exact uploaded bytes) in the `indices` column family
+    /// under `query_catalog:<tenant>` with `self.write_opts`, so `sha256` is
+    /// unchanged after a restart and honours `SAMYAMA_FSYNC`.
+    pub fn put_query_catalog(
+        &self,
+        tenant: &str,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> StorageResult<()> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let key = format!("query_catalog:{tenant}");
+        let record = StoredQueryCatalog {
+            sha256: sha256.to_string(),
+            bytes: bytes.to_vec(),
+        };
+        let value = bincode::serialize(&record)?;
+        self.db
+            .put_cf_opt(&cf, key.as_bytes(), value, &self.write_opts)?;
+        debug!(
+            "Wrote query catalog ({} bytes, sha256 {}) for {}",
+            bytes.len(),
+            sha256,
+            tenant
+        );
+        Ok(())
+    }
+
+    /// Read one tenant's persisted `.sgqueries` catalog, if present (#2679).
+    pub fn get_query_catalog(
+        &self,
+        tenant: &str,
+    ) -> StorageResult<Option<StoredQueryCatalog>> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let key = format!("query_catalog:{tenant}");
+        match self.db.get_cf(&cf, key.as_bytes())? {
+            Some(bytes) => Ok(Some(bincode::deserialize(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete one tenant's persisted `.sgqueries` catalog (#2679).
+    pub fn delete_query_catalog(&self, tenant: &str) -> StorageResult<()> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let key = format!("query_catalog:{tenant}");
+        self.db
+            .delete_cf_opt(&cf, key.as_bytes(), &self.write_opts)?;
+        debug!("Deleted query catalog for {}", tenant);
+        Ok(())
+    }
+
+    /// Scan every tenant's persisted `.sgqueries` catalog (#2679).
+    ///
+    /// A corrupt entry is logged and skipped so it cannot block other tenants
+    /// or stop the server from starting.
+    pub fn scan_query_catalogs(&self) -> StorageResult<Vec<(String, StoredQueryCatalog)>> {
+        let cf = self
+            .db
+            .cf_handle("indices")
+            .ok_or_else(|| StorageError::ColumnFamily("indices".to_string()))?;
+        let prefix = b"query_catalog:";
+        let iter = self.db.iterator_cf(
+            &cf,
+            rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
+        );
+        let mut out = Vec::new();
+        for item in iter {
+            let (key, value) = item?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            let Ok(tenant) = std::str::from_utf8(&key[prefix.len()..]) else {
+                tracing::warn!("Skipping query catalog entry with non-UTF-8 tenant key");
+                continue;
+            };
+            match bincode::deserialize::<StoredQueryCatalog>(&value) {
+                Ok(stored) => out.push((tenant.to_string(), stored)),
+                Err(e) => tracing::warn!(
+                    "Skipping unreadable persisted query catalog for '{}': {}",
+                    tenant,
+                    e
+                ),
+            }
+        }
+        Ok(out)
+    }
+
     /// Get all nodes for a tenant (for recovery)
     pub fn scan_nodes(&self, tenant: &str) -> StorageResult<Vec<Node>> {
         let cf = self.db.cf_handle("nodes")
@@ -1051,8 +1156,11 @@ impl PersistentStorage {
         // Absent on every database written before #1477, so a missing column
         // family is not an error here.
         if let Some(cf) = self.db.cf_handle("indices") {
-            let key = format!("catalog:{}", tenant);
-            self.db.delete_cf_opt(&cf, key.as_bytes(), &self.write_opts)?;
+            // Its declarations, and the questions asked of it (#2679): a tenant
+            // created again under this name must not answer the old ones.
+            for key in [format!("catalog:{tenant}"), format!("query_catalog:{tenant}")] {
+                self.db.delete_cf_opt(&cf, key.as_bytes(), &self.write_opts)?;
+            }
         }
 
         debug!("Dropped every node, edge and index declaration for tenant {}", tenant);
@@ -1068,7 +1176,9 @@ impl PersistentStorage {
     fn row_range(tenant: &str, kind: char) -> (Vec<u8>, Vec<u8>) {
         let from = format!("{}:{}:", tenant, kind).into_bytes();
         let mut to = from.clone();
-        *to.last_mut().expect("the prefix always ends in ':'") += 1;
+        if let Some(last) = to.last_mut() {
+            *last += 1;
+        }
         (from, to)
     }
 
@@ -1178,7 +1288,11 @@ mod tests {
 
         // And dropping one must leave the other whole. A range delete over
         // ["acme:n:", "acme:n;") covers every key `acme:n` owns.
+        storage.put_query_catalog("acme", "00", b"{}").unwrap();
+        storage.put_query_catalog("acme:n", "00", b"{}").unwrap();
         storage.delete_graph("acme").unwrap();
+        let left: Vec<_> = storage.scan_query_catalogs().unwrap().into_iter().map(|c| c.0).collect();
+        assert_eq!(left, vec!["acme:n"], "only acme's query catalog goes with it");
         assert!(storage.scan_nodes("acme").unwrap().is_empty(), "acme is gone");
         assert_eq!(
             owners(&storage.scan_nodes("acme:n").unwrap()),
