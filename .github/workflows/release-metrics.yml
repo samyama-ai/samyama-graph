@@ -18,7 +18,8 @@ name: Release Metrics
 #
 # **It never fails a release.** A metric source that is down is written as
 # `status: error` in the ledger, not as a red run; the collect and attach steps
-# are continue-on-error so that even a broken script leaves the release alone.
+# and the ledger's own tests are continue-on-error, so that even a broken script
+# leaves the release alone.
 #
 # The script runs from this workflow's own checkout, not from the tag: an older
 # tag predates the script. It reads everything about the release from git
@@ -59,6 +60,10 @@ jobs:
           persist-credentials: false
 
       - name: The ledger's rules
+        # The same tests gate every merge in ci.yml; here they only warn. A
+        # broken rule must not fail a release that is already out: the
+        # --check below still refuses to call a malformed ledger well-formed.
+        continue-on-error: true
         run: python3 scripts/test_release_metrics.py
 
       - name: Collect

@@ -65,11 +65,31 @@ def write(root: Path, path: str, text: str) -> None:
     p.write_text(text)
 
 
+def at(day: int, hour: int = 0) -> dict:
+    """Author and committer date: day `day` of December 2026, UTC."""
+    d = f"2026-12-{day:02d}T{hour:02d}:00:00Z"
+    return {"GIT_AUTHOR_DATE": d, "GIT_COMMITTER_DATE": d}
+
+
+def envelope(engine, metrics, run_id="full-1"):
+    return {"run_id": run_id, "engine_commit": engine, "host": "bench-1",
+            "measured_at": "2026-12-12T00:00:00Z", "metrics": metrics}
+
+
 def make_repo(td: str) -> dict:
-    """A repo with a v1.2.0 tag, main/dev remotes and a release-gate branch."""
+    """A repo with v1.1.0 and v1.2.0 tags, main/dev remotes and a release-gate branch.
+
+    The release cycle runs from v1.1.0 (1 Dec) to v1.2.0 (20 Dec). `gate-env`
+    is release-gate plus runtime envelopes; origin/release-gate has none.
+    """
     root = Path(td) / "repo"
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
+    write(root, "Cargo.toml", '[workspace.package]\nversion = "1.1.0"\n')
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "release: v1.1.0", env=at(1))
+    base = git(root, "rev-parse", "HEAD")
+    git(root, "tag", "v1.1.0")
     write(root, "Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n[workspace.package]\nversion = "1.2.0"\n'
                               '[package]\nname = "widget"\nversion.workspace = true\n')
     write(root, "crates/widget-core/Cargo.toml", '[package]\nname = "widget-core"\nversion = "1.2.0"\n')
@@ -79,11 +99,11 @@ def make_repo(td: str) -> dict:
     write(root, "sdk/typescript/package.json", json.dumps({"name": "@acme/widget", "version": "1.2.0"}))
     write(root, "tests/known.rs", TEST_RS)
     git(root, "add", "-A")
-    git(root, "commit", "-qm", "engine")
+    git(root, "commit", "-qm", "engine", env=at(10))
     measured = git(root, "rev-parse", "HEAD")
     write(root, "README.md", "release\n")
     git(root, "add", "-A")
-    git(root, "commit", "-qm", "release: v1.2.0")
+    git(root, "commit", "-qm", "release: v1.2.0", env=at(20))
     released = git(root, "rev-parse", "HEAD")
     git(root, "tag", "v1.2.0")
     # Something only on another line of development, measured by a newer verdict.
@@ -98,7 +118,12 @@ def make_repo(td: str) -> dict:
     git(root, "rm", "-rqf", ".")
     write(root, "Cargo.toml", '[workspace.package]\nversion = "1.1.0"\n')
     git(root, "add", "-A")
-    git(root, "commit", "-qm", "dev")
+    git(root, "commit", "-qm", "dev 1", env=at(5))
+    dev1 = git(root, "rev-parse", "HEAD")
+    write(root, "dev.txt", "2\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "dev 2", env=at(15))
+    dev2 = git(root, "rev-parse", "HEAD")
     git(root, "update-ref", "refs/remotes/origin/dev", "HEAD")
     # release-gate: an older verdict for the released build, a newer one for `elsewhere`.
     git(root, "checkout", "-q", "--orphan", "gate")
@@ -113,8 +138,17 @@ def make_repo(td: str) -> dict:
         git(root, "commit", "-qm", f"verdict {name}")
         gates[name] = git(root, "rev-parse", "HEAD")
     git(root, "update-ref", "refs/remotes/origin/release-gate", "HEAD")
+    # Runtime envelopes: one that measured the release's history, then a newer
+    # one that measured `elsewhere` and says nothing about this release.
+    for engine, value in ((measured, 200.5), (unreleased, 999.0)):
+        write(root, "RUNTIME-ENVELOPE.json", json.dumps(envelope(engine, {
+            "R2": {"value": 1.5, "unit": "%"}, "R6": {"value": value, "unit": "resident bytes / edge"}})))
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "envelope")
+    git(root, "branch", "gate-env")
     git(root, "checkout", "-q", "main")
-    return {"root": root, "released": released, "measured": measured, "gates": gates}
+    return {"root": root, "released": released, "measured": measured, "gates": gates, "base": base,
+            "dev1": dev1, "dev2": dev2}
 
 
 def j(obj, status=200):
@@ -152,9 +186,34 @@ def pr(n, ref, state, merged, repo=REPO, merge_sha=None, head_sha="h" * 40):
             "merge_commit_sha": merge_sha, "head": {"ref": ref, "sha": head_sha, "repo": {"full_name": repo}}}
 
 
-def routes(released: str, **more):
+def run_of(rid, created, conclusion, sha="0" * 40):
+    return {"id": rid, "created_at": created, "conclusion": conclusion, "head_sha": sha}
+
+
+def routes(released: str, r_: dict | None = None, **more):
     api = f"https://api.github.com/repos/{REPO}"
+    x = r_ or {}
+    ci = f"{api}/actions/workflows/ci.yml/runs?"
     r = {
+        # HY11: green before the cycle; red 5 Dec 00:00 - 6 Dec 00:00 (two runs),
+        # and 15 Dec 00:00 - 01:00 (a cancelled run is not success).
+        f"{ci}branch=dev&event=push&created=%3C": j({"workflow_runs": [
+            run_of(100, "2026-11-30T00:00:00Z", "success")]}),
+        f"{ci}branch=dev&event=push&created=2": j({"workflow_runs": [
+            run_of(102, "2026-12-05T06:00:00Z", "failure", x.get("dev1", "")),
+            run_of(101, "2026-12-05T00:00:00Z", "failure", x.get("dev1", "")),
+            run_of(103, "2026-12-06T00:00:00Z", "success"),
+            run_of(104, "2026-12-15T00:00:00Z", "cancelled", x.get("dev2", "")),
+            run_of(105, "2026-12-15T01:00:00Z", "success")]}),
+        # HY12: dev 1 went through the queue green; dev 2's only queue run failed ci-ok.
+        f"{ci}event=merge_group": j({"workflow_runs": [
+            run_of(501, "2026-12-04T23:00:00Z", "success", x.get("dev1", "")),
+            run_of(502, "2026-12-14T23:00:00Z", "failure", x.get("dev2", "")),
+            run_of(503, "2026-12-14T22:00:00Z", "success", "9" * 40)]}),
+        f"{api}/actions/runs/501/jobs": j({"jobs": [{"name": "ci-ok", "conclusion": "success"}]}),
+        f"{api}/actions/runs/502/jobs": j({"jobs": [{"name": "ci-ok", "conclusion": "failure"},
+                                                     {"name": "test", "conclusion": "success"}]}),
+        f"{api}/commits/{x.get('measured', 'none')}/pulls": j([]),     # pushed to main directly
         f"{api}/branches": j([{"name": n} for n in ("main", "dev", "release-gate", "feat/open",
                                                      "feat/merged", "feat/closed", "feat/orphan",
                                                      "fork-same-name")]),
@@ -164,7 +223,7 @@ def routes(released: str, **more):
             pr(3, "feat/merged", "closed", True),
             pr(4, "feat/closed", "closed", False),
             pr(5, "fork-same-name", "open", False, repo="someone/fork"),   # not this repo's branch
-            pr(6, "release", "closed", True, merge_sha=released, head_sha="a" * 40),
+            pr(6, "release/v1.2.0", "closed", True, merge_sha=released, head_sha="a" * 40),
         ]),
         f"{api}/issues?state=open": j([
             issue(10, "2026-12-20T00:00:00Z", "2026-12-27T00:00:00Z", ["me"], ["bug"]),
@@ -172,7 +231,7 @@ def routes(released: str, **more):
             issue(12, "2026-09-01T00:00:00Z", "2026-12-01T00:00:00Z", labels=["x"]),  # 118 d
             issue(13, "2026-12-27T00:00:00Z", "2026-12-27T00:00:00Z", pr=True),  # a PR: excluded
         ]),
-        f"{api}/commits/{released}/pulls": j([pr(6, "release", "closed", True, merge_sha=released,
+        f"{api}/commits/{released}/pulls": j([pr(6, "release/v1.2.0", "closed", True, merge_sha=released,
                                                   head_sha="a" * 40)]),
         f"{api}/commits/{'a' * 40}/check-runs": j({"check_runs": [
             {"id": 1, "conclusion": "failure", "completed_at": "2026-12-01T00:00:00Z", "html_url": "u1"},
@@ -241,7 +300,7 @@ class Offline(Base):
         m = by_id(led)
         self.assertEqual(led["commit"], self.r["released"])
         self.assertEqual(led["collected_at"], "2026-12-28T12:00:00Z")
-        for mid in ("R3", "HY1", "HY2", "HY3", "HY4", "HY5", "HY9"):
+        for mid in ("R3", "HY1", "HY2", "HY3", "HY4", "HY5", "HY9", "HY11", "HY12"):
             self.assertEqual(m[mid]["status"], "skipped", mid)
             self.assertIsNone(m[mid]["value"], mid)
         self.assertEqual(m["HY10"]["value"], {"main": "1.2.0", "dev": "1.1.0", "equal": False})
@@ -282,6 +341,8 @@ class Offline(Base):
             self.assertEqual(m[mid]["status"], "not_measured", mid)
             self.assertIsNone(m[mid]["value"], mid)
             self.assertTrue(m[mid]["reason"], mid)
+        for mid in ["R2"] + [f"R{i}" for i in range(4, 17)]:
+            self.assertEqual(m[mid]["reason"], "no runtime envelope on release-gate", mid)
         for i in range(1, 13):
             b = m[f"B{i}"]
             self.assertEqual((b["status"], b["value"], b["owner"]), ("not_measured", None, "Kalyan"))
@@ -293,31 +354,40 @@ class Offline(Base):
 
 
 class Envelope(Base):
-    def envelope(self, release, metrics):
-        td = tempfile.mkdtemp()
-        p = Path(td) / "full.json"
-        p.write_text(json.dumps({"release": release, "commit": "f" * 40, "measured_at": "2026-12-05",
-                                 "metrics": metrics}))
+    def file(self, env):
+        p = Path(tempfile.mkdtemp()) / "RUNTIME-ENVELOPE.json"
+        p.write_text(json.dumps(env))
         return p
 
-    def test_a_measurement_of_this_release_is_ok(self):
-        p = self.envelope("v1.2.0", {"R6": {"value": 200.5, "note": "SF10"}})
-        m = by_id(self.ledger("--offline", "--runtime-envelope", str(p)))
+    def test_the_newest_envelope_in_the_release_history_is_read_from_release_gate(self):
+        m = by_id(self.ledger("--offline", "--gate-ref", "gate-env"))
+        # The newer envelope measured `elsewhere` (999.0): not this release's.
         self.assertEqual((m["R6"]["status"], m["R6"]["value"]), ("ok", 200.5))
-        self.assertEqual(m["R6"]["detail"]["note"], "SF10")
+        self.assertEqual(m["R6"]["detail"]["engine_commit"], self.r["measured"])
+        self.assertEqual(m["R6"]["detail"]["unit"], "resident bytes / edge")
+        self.assertEqual((m["R6"]["detail"]["run_id"], m["R6"]["detail"]["host"]), ("full-1", "bench-1"))
+        self.assertEqual(m["R6"]["detail"]["commits_behind_release"], 1)
+        self.assertEqual((m["R2"]["status"], m["R2"]["value"]), ("ok", 1.5))
         self.assertEqual(m["R7"]["status"], "not_measured")   # absent from the envelope
+        self.assertIn("no value", m["R7"]["reason"])
+        self.assertEqual(m["R1"]["value"], "pass")             # R1 still finds its verdict
 
-    def test_an_older_measurement_is_stale_and_says_which_release(self):
-        p = self.envelope("v1.0.0", {"R9": {"value": 8.1}})
+    def test_a_measurement_of_the_previous_release_is_stale(self):
+        p = self.file(envelope(self.r["base"], {"R9": {"value": 8.1, "unit": "s"}}))
         r9 = by_id(self.ledger("--offline", "--runtime-envelope", str(p)))["R9"]
         self.assertEqual((r9["status"], r9["value"]), ("stale", 8.1))
-        self.assertEqual(r9["detail"]["measured_release"], "v1.0.0")
-        self.assertIn("not at v1.2.0", r9["reason"])
+        self.assertIn("v1.1.0", r9["reason"])
+        self.assertIn("not of v1.2.0", r9["reason"])
+
+    def test_an_envelope_outside_the_release_history_is_an_error(self):
+        p = self.file(envelope("e" * 40, {"R9": {"value": 8.1}}))
+        r9 = by_id(self.ledger("--offline", "--runtime-envelope", str(p)))["R9"]
+        self.assertEqual((r9["status"], r9["value"]), ("error", None))
 
 
 class Online(Base):
     def test_every_live_source_is_read_as_defined(self):
-        fake = Fake(routes(self.r["released"]))
+        fake = Fake(routes(self.r["released"], self.r))
         m = by_id(self.ledger(fetch=fake, env={"GITHUB_TOKEN": "tok"}))
         self.assertEqual(m["HY1"]["value"], {"total": 8, "long_lived": 3, "open_pr": 1, "merged_pr": 1,
                                              "closed_pr": 1, "no_pr": 2})
@@ -339,18 +409,18 @@ class Online(Base):
         self.assertTrue(rows[("ghcr.io", "acme/widget")]["published"])
 
     def test_the_token_goes_to_github_only(self):
-        fake = Fake(routes(self.r["released"]))
+        fake = Fake(routes(self.r["released"], self.r))
         self.ledger(fetch=fake, env={"GITHUB_TOKEN": "tok"})
         for url, headers in fake.calls:
             sent = headers.get("Authorization") == "Bearer tok"
             self.assertEqual(sent, url.startswith("https://api.github.com/"), url)
 
     def test_a_source_that_is_down_is_an_error_and_the_rest_is_written(self):
-        fake = Fake(routes(self.r["released"],
+        fake = Fake(routes(self.r["released"], self.r,
                            **{"https://api.github.com/": Unavailable("could not reach api.github.com")}))
         led = self.ledger(fetch=fake)
         m = by_id(led)
-        for mid in ("R3", "HY1", "HY2", "HY3", "HY4", "HY5"):
+        for mid in ("R3", "HY1", "HY2", "HY3", "HY4", "HY5", "HY11", "HY12"):
             self.assertEqual(m[mid]["status"], "error", mid)
             self.assertIsNone(m[mid]["value"], mid)
             self.assertIn("could not reach", m[mid]["reason"])
@@ -359,7 +429,7 @@ class Online(Base):
         self.assertEqual(rm.problems(led), [])
 
     def test_one_registry_down_makes_hy9_an_error_with_the_rows_it_did_read(self):
-        fake = Fake(routes(self.r["released"], **{"https://pypi.org/": (503, b"")}))
+        fake = Fake(routes(self.r["released"], self.r, **{"https://pypi.org/": (503, b"")}))
         h = by_id(self.ledger(fetch=fake))["HY9"]
         self.assertEqual(h["status"], "error")
         self.assertIsNone(h["value"])
@@ -368,15 +438,63 @@ class Online(Base):
 
     def test_a_failed_triage_run_is_not_reported_as_zero_missed(self):
         api = f"https://api.github.com/repos/{REPO}"
-        fake = Fake(routes(self.r["released"], **{f"{api}/actions/workflows/triage-sla.yml/runs": j(
+        fake = Fake(routes(self.r["released"], self.r, **{f"{api}/actions/workflows/triage-sla.yml/runs": j(
             {"workflow_runs": [{"id": 9, "conclusion": "failure", "html_url": "x"}]})}))
         h = by_id(self.ledger(fetch=fake))["HY5"]
         self.assertEqual((h["status"], h["value"]), ("error", None))
 
     def test_no_release_pr_makes_r3_an_error(self):
         api = f"https://api.github.com/repos/{REPO}"
-        fake = Fake(routes(self.r["released"], **{f"{api}/commits/{self.r['released']}/pulls": j([])}))
+        fake = Fake(routes(self.r["released"], self.r, **{f"{api}/commits/{self.r['released']}/pulls": j([])}))
         self.assertEqual(by_id(self.ledger(fetch=fake))["R3"]["status"], "error")
+
+    def r3_with(self, run):
+        api = f"https://api.github.com/repos/{REPO}"
+        fake = Fake(routes(self.r["released"], self.r,
+                           **{f"{api}/commits/{'a' * 40}/check-runs": j({"check_runs": [run]})}))
+        return by_id(self.ledger(fetch=fake))["R3"]
+
+    def test_r3_only_a_successful_check_is_ok(self):
+        r3 = self.r3_with({"id": 1, "status": "completed", "conclusion": "success", "completed_at": "x"})
+        self.assertEqual((r3["status"], r3["value"]), ("ok", "success"))
+
+    def test_r3_a_failed_check_is_an_error_with_its_conclusion(self):
+        for conclusion in ("failure", "timed_out"):
+            r3 = self.r3_with({"id": 1, "status": "completed", "conclusion": conclusion, "completed_at": "x"})
+            self.assertEqual((r3["status"], r3["value"]), ("error", None), conclusion)
+            self.assertEqual(r3["detail"]["conclusion"], conclusion)
+
+    def test_r3_a_skipped_or_unfinished_check_measured_nothing(self):
+        for run in ({"id": 1, "status": "completed", "conclusion": "skipped"},
+                    {"id": 1, "status": "completed", "conclusion": "cancelled"},
+                    {"id": 1, "status": "completed", "conclusion": "neutral"},
+                    {"id": 1, "status": "in_progress", "conclusion": None}):
+            r3 = self.r3_with(run)
+            self.assertEqual((r3["status"], r3["value"]), ("not_measured", None), run)
+            self.assertTrue(r3["reason"])
+
+    def test_hy11_counts_the_minutes_dev_was_red_and_who_broke_it(self):
+        h = by_id(self.ledger(fetch=Fake(routes(self.r["released"], self.r))))["HY11"]
+        self.assertEqual(h["status"], "ok")
+        # 1 Dec to 20 Dec; red for 24 h from 5 Dec and 1 h from 15 Dec.
+        self.assertEqual(h["value"], {"cycle_minutes": 19 * 24 * 60, "red_minutes": 25 * 60, "times_broken": 2})
+        self.assertEqual([b["commit"] for b in h["detail"]["broken_by"]], [self.r["dev1"], self.r["dev2"]])
+        self.assertEqual(h["detail"]["since"], "v1.1.0")
+
+    def test_hy12_finds_merges_that_skipped_the_queue_or_the_promote_branch(self):
+        h = by_id(self.ledger(fetch=Fake(routes(self.r["released"], self.r))))["HY12"]
+        self.assertEqual(h["status"], "ok")
+        self.assertEqual(h["value"], {"dev_unguarded": 1, "dev_first_parent": 2,
+                                      "main_unguarded": 1, "main_first_parent": 2})
+        self.assertEqual(h["detail"]["dev_unguarded"], [self.r["dev2"]])
+        self.assertEqual([c["commit"] for c in h["detail"]["main_unguarded"]], [self.r["measured"]])
+
+    def test_hy11_and_hy12_are_errors_when_the_api_is_down(self):
+        fake = Fake(routes(self.r["released"], self.r,
+                           **{"https://api.github.com/": Unavailable("could not reach api.github.com")}))
+        m = by_id(self.ledger(fetch=fake))
+        for mid in ("HY11", "HY12"):
+            self.assertEqual((m[mid]["status"], m[mid]["value"]), ("error", None), mid)
 
     def test_pages_are_followed_until_a_short_page(self):
         api = f"https://api.github.com/repos/{REPO}"
@@ -385,7 +503,7 @@ class Online(Base):
             page = int(url.rsplit("page=", 1)[1])
             n = 100 if page == 1 else 7
             return j([{"name": f"b{page}-{i}"} for i in range(n)])
-        fake = Fake(routes(self.r["released"], **{f"{api}/branches": branches}))
+        fake = Fake(routes(self.r["released"], self.r, **{f"{api}/branches": branches}))
         self.assertEqual(by_id(self.ledger(fetch=fake))["HY1"]["value"]["total"], 107)
 
 
@@ -455,6 +573,13 @@ class Check(unittest.TestCase):
         self.assertIn("section hygiene has ids", found)
         self.assertIn("R1: status 'fine'", found)
         self.assertIn("B1: status not_measured without a reason", found)
+
+    def test_r3_ok_must_be_success(self):
+        led = self.good()
+        led["sections"]["runtime"]["metrics"][2].update(status="ok", value="failure")
+        self.assertTrue(any(p.startswith("R3: status ok but value 'failure'") for p in rm.problems(led)))
+        led["sections"]["runtime"]["metrics"][2].update(value="success")
+        self.assertEqual(rm.problems(led), [])
 
     def test_ok_without_a_value_is_caught(self):
         led = self.good()

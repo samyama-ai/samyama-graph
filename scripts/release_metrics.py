@@ -2,7 +2,7 @@
 """Write one release's quality-metrics ledger entry (#2669, item 6).
 
 docs/QUALITY-METRICS-TRIFECTA.md defines three pillars of release quality --
-Runtime (R1-R16), Build/CI/SAST (B1-B12) and Hygiene (HY1-HY10) -- and plans
+Runtime (R1-R16), Build/CI/SAST (B1-B12) and Hygiene (HY1-HY12) -- and plans
 their per-release collection. This is that collection for Runtime and Hygiene.
 Build/CI/SAST has its own owner and is written as an explicit stub (every value
 null, status not_measured) for that owner to fill in.
@@ -12,12 +12,18 @@ Where each value comes from:
   R1        RELEASE-GATE.json on the `release-gate` branch: the verdict the
             tag job checked (--gate-verdict/--gate-commit), or, re-run later,
             the newest verdict whose engine_commit is in the tag's history
-  R3        the `instruction-counts` check run on the release PR's head
-  R4-R16    the envelope of a full measurement (--runtime-envelope), if one is
-            given; a measurement of an older release is written as `stale`
-            with the release it measured, never as this release's value
-  R2        not measured here: the changepoint series is kept in the
-            benchmarks repository, which this workflow cannot read
+  R3        the `instruction-counts` check run on the release PR's head. Only
+            the conclusion `success` is `ok`. `failure` or `timed_out` is
+            `error`, with the conclusion in `detail`. Skipped, neutral,
+            cancelled or unfinished means the check measured nothing:
+            `not_measured`, with a reason
+  R2,       RUNTIME-ENVELOPE.json on the `release-gate` branch, found the way
+  R4-R16    R1's verdict is: the newest one whose engine_commit is in the
+            tag's history (or the file given with --runtime-envelope). A
+            measurement whose engine_commit is also in the previous release's
+            history measured that older release: it is written as `stale`,
+            never as this release's value. No envelope: `not_measured`, reason
+            "no runtime envelope on release-gate"
   HY1-HY4   GitHub API (branches, pull requests, open issues), as of
             collected_at
   HY5       the latest completed run of triage-sla.yml
@@ -30,6 +36,29 @@ Where each value comes from:
   HY9       crates.io, PyPI, npm and GHCR: is each package the tag's manifests
             mean to publish there at the tag's version
   HY10      `version` in Cargo.toml on origin/main and origin/dev
+  HY11      dev red time over the release cycle (previous release tag's commit
+            to this tag's commit): minutes during which the latest push-event
+            ci.yml run on dev was not `success`, and the first-parent dev
+            commit whose run turned it red, each time it did (GitHub API)
+  HY12      unguarded merges in the cycle: first-parent commits on dev with no
+            merge_group ci.yml run whose `ci-ok` job succeeded for that SHA,
+            and first-parent commits on main whose pull request head is not
+            promote/*, release/* or hotfix/* (or that came from no PR)
+
+The runtime envelope, RUNTIME-ENVELOPE.json, is published on `release-gate`
+next to RELEASE-GATE.json by whatever ran the full measurement. Nothing here
+needs a token for another host: the script only reads that branch.
+
+    {
+      "run_id": "full-2026-12-20",            # names the measurement run
+      "engine_commit": "<40-hex sha>",        # the engine build measured
+      "host": "bench-1",                      # where it ran
+      "measured_at": "2026-12-20T00:00:00Z",
+      "metrics": {                            # any of R2, R4..R16; absent is not_measured
+        "R6": {"value": 212.0, "unit": "resident bytes / edge"},
+        ...
+      }
+    }
 
 **Nothing is invented.** A value that was not read is `null`, with a status
 saying why: `not_measured` (no source exists yet), `error` (the source could not
@@ -79,7 +108,15 @@ TRIAGE_WORKFLOW = "triage-sla.yml"
 # HY8: the tracking issues the fuzz/Miri/TLP-NoREC (#2206) and the failpoint /
 # network-simulation (#2208) suites file their known defects under.
 ESCAPE_ISSUES = {"#2206": "fuzz", "#2208": "fault_injection"}
+ENVELOPE_FILE = "RUNTIME-ENVELOPE.json"
+CI_WORKFLOW = "ci.yml"
+CI_OK_JOB = "ci-ok"
+# HY12: a pull request into main must come from one of these branches.
+MAIN_HEADS = re.compile(r"(promote|release|hotfix)/.+")
+RUNS_PAGE_LIMIT = 10          # the runs API serves at most 1,000 results per query
 STATUSES = ("ok", "stale", "not_measured", "error", "skipped")
+# R3: the check's conclusions that mean it ran and found a problem.
+CHECK_FAILED = ("failure", "timed_out")
 VALUED = ("ok", "stale")
 TAG_OK = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 SHA_OK = re.compile(r"[0-9a-f]{40}")
@@ -150,6 +187,10 @@ HYGIENE = [
     _d("HY8", "Fuzz / fault-injection escapes", "HY7 entries filed under #2206 or #2208", "0", "reports"),
     _d("HY9", "Registry release parity", "packages published at the release version", "all", "reports"),
     _d("HY10", "main / dev version drift", "Cargo.toml version", "equal after each back-merge", "reports"),
+    _d("HY11", "dev red time", "minutes per release cycle the latest push ci.yml run on dev is not success",
+       "0", "reports"),
+    _d("HY12", "Unguarded merges", "dev commits without a green merge_group ci-ok; main commits not from "
+       "promote/*, release/* or hotfix/*", "0", "reports"),
 ]
 
 
@@ -194,11 +235,12 @@ class Git:
 
 # --- runtime ---------------------------------------------------------------
 
-def find_gate(git: Git, commit: str, gate_ref: str) -> tuple[str, dict] | None:
-    """The newest release-gate commit whose verdict measured `commit` or an ancestor."""
-    for h in git.run("log", "--format=%H", f"-n{GATE_SCAN_LIMIT}", gate_ref).split():
+def find_gate(git: Git, commit: str, gate_ref: str,
+              name: str = "RELEASE-GATE.json") -> tuple[str, dict] | None:
+    """The newest release-gate commit whose `name` measured `commit` or an ancestor."""
+    for h in git.run("log", "--format=%H", f"-n{GATE_SCAN_LIMIT}", gate_ref, "--", name).split():
         try:
-            verdict = json.loads(git.show(h, "RELEASE-GATE.json"))
+            verdict = json.loads(git.show(h, name))
         except (RuntimeError, ValueError):
             continue
         engine = verdict.get("engine_commit") if isinstance(verdict, dict) else None
@@ -239,36 +281,71 @@ def r1(git: Git, commit: str, verdict_path: Path | None, gate_commit: str | None
     return metric(d, "ok", verdict["status"], source, detail=detail)
 
 
-def r2() -> dict:
-    return metric(RUNTIME[1], "not_measured", source="CHANGEPOINTS.md (CH-REGRESS series)",
-                  reason="the changepoint series is kept in samyama-graph-competitor-benchmarks, which "
-                         "this workflow cannot read; see the release notes' 'Known at release'")
+def previous_release(git: Git, commit: str) -> str | None:
+    """The newest vX.Y.Z tag in the history of `commit`'s parents, or None."""
+    p = subprocess.run(["git", "-C", str(git.root), "describe", "--tags", "--abbrev=0",
+                        "--match", "v[0-9]*.[0-9]*.[0-9]*", f"{commit}^"], capture_output=True, text=True)
+    tag = p.stdout.strip()
+    return tag if p.returncode == 0 and TAG_OK.fullmatch(tag) else None
 
 
-def r4_r16(release: str, envelope: dict | None, envelope_name: str | None) -> list[dict]:
+def find_envelope(git: Git, commit: str, envelope_path: Path | None,
+                  gate_ref: str | None) -> tuple[dict | None, str, str | None]:
+    """(envelope, source, reason it is missing). Raises on an unreadable file."""
+    if envelope_path:
+        env = json.loads(envelope_path.read_text(encoding="utf-8"))
+        if not isinstance(env, dict):
+            raise ValueError(f"{envelope_path}: not a JSON object")
+        return env, f"{envelope_path.name} (given with --runtime-envelope)", None
+    ref = gate_ref or git.first_ref("origin/release-gate", "release-gate")
+    src = f"{ENVELOPE_FILE} on release-gate"
+    if not ref:
+        return None, src, "no runtime envelope on release-gate (no release-gate ref in this checkout)"
+    hit = find_gate(git, commit, ref, ENVELOPE_FILE)
+    if not hit:
+        return None, f"{ENVELOPE_FILE} on {ref}", "no runtime envelope on release-gate"
+    at, env = hit
+    return env, f"{ENVELOPE_FILE} @ {ref} {at[:12]}", None
+
+
+def runtime_from_envelope(git: Git, release: str, commit: str, envelope_path: Path | None,
+                          gate_ref: str | None) -> list[dict]:
+    """R2 and R4-R16, from the newest runtime envelope that measured the release's history."""
+    defs = [RUNTIME[1]] + RUNTIME[3:]
+    try:
+        env, src, missing = find_envelope(git, commit, envelope_path, gate_ref)
+    except (OSError, ValueError, RuntimeError) as e:
+        return [metric(d, "error", source=ENVELOPE_FILE, reason=f"unreadable: {e}") for d in defs]
+    if env is None:
+        return [metric(d, "not_measured", source=src, reason=missing) for d in defs]
+    engine = env.get("engine_commit")
+    if not isinstance(engine, str) or not SHA_OK.fullmatch(engine) \
+            or not git.ok("cat-file", "-e", f"{engine}^{{commit}}"):
+        return [metric(d, "error", source=src, reason=f"engine_commit {engine!r} is not a commit in this checkout")
+                for d in defs]
+    if not git.ok("merge-base", "--is-ancestor", engine, commit):
+        return [metric(d, "error", source=src, reason=f"engine_commit {engine[:12]} is not in {release}'s history")
+                for d in defs]
+    prev = previous_release(git, commit)
+    stale = prev is not None and git.ok("merge-base", "--is-ancestor", engine, prev)
+    behind = int(git.run("rev-list", "--count", f"{engine}..{commit}").strip() or 0)
+    base = {"run_id": env.get("run_id"), "engine_commit": engine, "host": env.get("host"),
+            "measured_at": env.get("measured_at"), "commits_behind_release": behind}
     out = []
-    for d in RUNTIME[3:]:
-        if envelope is None:
-            out.append(metric(d, "not_measured", source="envelope of a full measurement",
-                              reason="no full-measurement envelope was given for this run; the last full "
-                                     "measurement (docs/QUALITY.md) is not carried forward as this "
-                                     "release's value"))
-            continue
-        entry = (envelope.get("metrics") or {}).get(d["id"])
-        measured = str(envelope.get("release", ""))
-        src = f"{envelope_name} (full measurement of {measured or 'an unnamed release'})"
+    metrics = env.get("metrics") if isinstance(env.get("metrics"), dict) else {}
+    for d in defs:
+        entry = metrics.get(d["id"])
         if not isinstance(entry, dict) or entry.get("value") is None:
-            out.append(metric(d, "not_measured", source=src, reason="the envelope has no value for it"))
+            out.append(metric(d, "not_measured", source=src, reason="the runtime envelope has no value for it"))
             continue
-        detail = {"measured_release": measured or None,
-                  "measured_commit": envelope.get("commit"), "measured_at": envelope.get("measured_at")}
-        detail.update({k: v for k, v in entry.items() if k not in ("value",)})
-        if measured.lstrip("v") == release.lstrip("v"):
-            out.append(metric(d, "ok", entry["value"], src, detail=detail))
+        detail = dict(base)
+        detail.update({k: v for k, v in entry.items() if k != "value"})
+        if stale:
+            out.append(metric(d, "stale", entry["value"], src, detail=detail,
+                              reason=f"measured {engine[:12]}, which is already in {prev}: a measurement "
+                                     f"of an older release, not of {release}"))
         else:
-            out.append(metric(d, "stale", entry["value"], src,
-                              reason=f"measured at {measured or 'an unnamed release'}, not at {release}",
-                              detail=detail))
+            out.append(metric(d, "ok", entry["value"], src, detail=detail))
     return out
 
 
@@ -337,8 +414,23 @@ def r3(gh: GitHub, commit: str) -> dict:
         if not runs:
             return metric(d, "error", source=src, reason=f"no such check run on #{pr['number']} head {head[:12]}")
         latest = max(runs, key=lambda r: (r.get("completed_at") or "", r.get("id", 0)))
-        return metric(d, "ok", latest.get("conclusion"), f"{src} (#{pr['number']})",
-                      detail={"pull_request": pr["number"], "head": head, "url": latest.get("html_url")})
+        conclusion = latest.get("conclusion")
+        where = f"{src} (#{pr['number']})"
+        detail = {"pull_request": pr["number"], "head": head, "url": latest.get("html_url"),
+                  "conclusion": conclusion}
+        # Only success is a pass. A check that failed is not a measurement to
+        # report as fine, and one that was skipped or never finished measured
+        # nothing at all.
+        if latest.get("status") not in (None, "completed") or conclusion is None:
+            return metric(d, "not_measured", source=where, detail=detail,
+                          reason=f"the check had not finished (status {latest.get('status')!r})")
+        if conclusion == "success":
+            return metric(d, "ok", "success", where, detail=detail)
+        if conclusion in CHECK_FAILED:
+            return metric(d, "error", source=where, detail=detail,
+                          reason=f"the check concluded {conclusion!r}: the hot loops did not pass")
+        return metric(d, "not_measured", source=where, detail=detail,
+                      reason=f"the check concluded {conclusion!r}: it measured nothing")
     return guarded(d, src, read)
 
 
@@ -439,6 +531,126 @@ def hy5(gh: GitHub) -> dict:
 def hy6() -> dict:
     return metric(HYGIENE[5], "not_measured", source="the #2672 workflow",
                   reason="no script counts it yet; it comes from the #2672 workflow once that merges")
+
+
+# --- the release cycle: HY11, HY12 ------------------------------------------------
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _q(v: str) -> str:
+    return urllib.parse.quote(v, safe=":.-")
+
+
+def release_cycle(git: Git, commit: str) -> tuple[str, int, int] | None:
+    """(previous tag, its commit time, this commit's time), or None for a first release."""
+    prev = previous_release(git, commit)
+    if prev is None:
+        return None
+    start = int(git.run("log", "-1", "--format=%ct", f"{prev}^{{commit}}").strip())
+    end = int(git.run("log", "-1", "--format=%ct", commit).strip())
+    return prev, start, end
+
+
+def workflow_runs(gh: GitHub, query: str) -> list:
+    """Every run a ci.yml runs query answers, following pages."""
+    out: list = []
+    for page in range(1, RUNS_PAGE_LIMIT + 1):
+        got = gh.get(f"repos/{gh.repo}/actions/workflows/{CI_WORKFLOW}/runs?{query}&per_page=100&page={page}")
+        runs = got.get("workflow_runs") if isinstance(got, dict) else None
+        if not isinstance(runs, list):
+            raise Unavailable(f"{CI_WORKFLOW} runs did not answer with a list")
+        out.extend(runs)
+        if len(runs) < 100:
+            return out
+    raise Unavailable(f"{CI_WORKFLOW} runs: more than {RUNS_PAGE_LIMIT * 100} runs in the cycle")
+
+
+def first_parents(git: Git, ref: str, start: int, end: int) -> list[str]:
+    """First-parent commits of `ref` committed in (start, end], oldest first."""
+    out = []
+    for line in git.run("log", "--first-parent", "--format=%H %ct", ref).splitlines():
+        sha, ct = line.split()
+        if start < int(ct) <= end:
+            out.append(sha)
+    return out[::-1]
+
+
+def hy11(gh: GitHub, git: Git, commit: str) -> dict:
+    d = HYGIENE[10]
+    src = f"GitHub API {CI_WORKFLOW} runs (branch dev, event push) over the release cycle"
+
+    def read():
+        cycle = release_cycle(git, commit)
+        if cycle is None:
+            return metric(d, "not_measured", source=src, reason="no earlier release tag bounds the cycle")
+        prev, start, end = cycle
+        before = gh.get(f"repos/{gh.repo}/actions/workflows/{CI_WORKFLOW}/runs?branch=dev&event=push"
+                        f"&created={_q('<' + _iso(start))}&per_page=1")
+        runs = list((before or {}).get("workflow_runs") or [])[:1]
+        runs += workflow_runs(gh, f"branch=dev&event=push&created={_q(_iso(start) + '..' + _iso(end))}")
+        runs.sort(key=lambda r: (r["created_at"], r.get("id", 0)))
+        red_s, breaks, green = 0.0, [], True
+        for i, run in enumerate(runs):
+            t0 = max(_when(run["created_at"]).timestamp(), start)
+            t1 = _when(runs[i + 1]["created_at"]).timestamp() if i + 1 < len(runs) else end
+            t1 = min(t1, end)
+            ok = run.get("conclusion") == "success"
+            if not ok and t1 > t0:
+                red_s += t1 - t0
+            if not ok and green and _when(run["created_at"]).timestamp() >= start:
+                breaks.append({"commit": run.get("head_sha"), "at": run["created_at"], "run": run.get("id"),
+                               "conclusion": run.get("conclusion")})
+            green = ok
+        value = {"cycle_minutes": round((end - start) / 60), "red_minutes": round(red_s / 60),
+                 "times_broken": len(breaks)}
+        return metric(d, "ok", value, src, detail={"since": prev, "from": _iso(start), "to": _iso(end),
+                                                   "runs": len(runs), "broken_by": breaks})
+    return guarded(d, src, read)
+
+
+def hy12(gh: GitHub, git: Git, commit: str) -> dict:
+    d = HYGIENE[11]
+    src = (f"first-parent commits on origin/dev and origin/main over the release cycle; GitHub API "
+           f"{CI_WORKFLOW} merge_group runs and their {CI_OK_JOB} job, and each main commit's pull request")
+
+    def read():
+        cycle = release_cycle(git, commit)
+        if cycle is None:
+            return metric(d, "not_measured", source=src, reason="no earlier release tag bounds the cycle")
+        prev, start, end = cycle
+        dev = git.first_ref("origin/dev", "dev")
+        main = git.first_ref("origin/main", "main")
+        if not dev or not main:
+            return metric(d, "error", source=src, reason="no dev or main branch in this checkout")
+        dev_commits = first_parents(git, dev, start, end)
+        wanted = set(dev_commits)
+        # A merge group is tested before it lands: look a day before the cycle too.
+        runs = workflow_runs(gh, f"event=merge_group&created={_q(_iso(start - 86400) + '..' + _iso(end))}")
+        guarded_shas: set[str] = set()
+        for run in runs:
+            sha = run.get("head_sha")
+            if sha not in wanted or sha in guarded_shas:
+                continue
+            jobs = gh.get(f"repos/{gh.repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")
+            if any(j.get("name") == CI_OK_JOB and j.get("conclusion") == "success"
+                   for j in (jobs or {}).get("jobs", [])):
+                guarded_shas.add(sha)
+        dev_unguarded = [c for c in dev_commits if c not in guarded_shas]
+        main_unguarded = []
+        main_commits = first_parents(git, main, start, end)
+        for c in main_commits:
+            prs = gh.get(f"repos/{gh.repo}/commits/{c}/pulls")
+            pr = next((p for p in prs if p.get("merge_commit_sha") == c and p.get("merged_at")), None)
+            head = ((pr or {}).get("head") or {}).get("ref")
+            if pr is None or not MAIN_HEADS.fullmatch(head or ""):
+                main_unguarded.append({"commit": c, "pull_request": (pr or {}).get("number"), "head": head})
+        value = {"dev_unguarded": len(dev_unguarded), "dev_first_parent": len(dev_commits),
+                 "main_unguarded": len(main_unguarded), "main_first_parent": len(main_commits)}
+        return metric(d, "ok", value, src, detail={"since": prev, "dev_unguarded": dev_unguarded,
+                                                   "main_unguarded": main_unguarded})
+    return guarded(d, src, read)
 
 
 # --- git-based hygiene ---------------------------------------------------------
@@ -608,11 +820,6 @@ def collect(*, tag: str, repo: str, root: Path, fetch: Fetch | None, token: str 
             gate_ref: str | None = None, envelope_path: Path | None = None, pause=time.sleep) -> dict:
     git = Git(root)
     commit = git.commit_of(tag)
-    envelope = None
-    if envelope_path:
-        envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
-        if not isinstance(envelope, dict):
-            raise ValueError(f"{envelope_path}: not a JSON object")
 
     offline = fetch is None
     gh = None if offline else GitHub(repo, fetch, token)
@@ -622,12 +829,13 @@ def collect(*, tag: str, repo: str, root: Path, fetch: Fetch | None, token: str 
             return metric(d, "skipped", source=source, reason="offline run: no network sources read")
         return read()
 
+    from_envelope = runtime_from_envelope(git, tag, commit, envelope_path, gate_ref)
     runtime = [
         r1(git, commit, gate_verdict, gate_commit, gate_ref),
-        r2(),
+        from_envelope[0],
         online(RUNTIME[2], f"check run '{INSTRUCTION_COUNTS_CHECK}' on the release PR head",
                lambda: r3(gh, commit)),
-        *r4_r16(tag, envelope, envelope_path.name if envelope_path else None),
+        *from_envelope[1:],
     ]
     build = [dict(metric(d, "not_measured", source="owner: Kalyan",
                          reason="Pillar 2 (Build/CI/SAST) is not collected by this script yet; "
@@ -643,6 +851,8 @@ def collect(*, tag: str, repo: str, root: Path, fetch: Fetch | None, token: str 
         *hy7_hy8(git, tag),
         online(HYGIENE[8], "crates.io, PyPI, npm and GHCR", lambda: hy9(git, tag, fetch, repo, pause)),
         hy10(git),
+        online(HYGIENE[10], f"GitHub API {CI_WORKFLOW} runs", lambda: hy11(gh, git, commit)),
+        online(HYGIENE[11], f"GitHub API {CI_WORKFLOW} runs", lambda: hy12(gh, git, commit)),
     ]
     return {
         "schema": SCHEMA,
@@ -691,6 +901,8 @@ def problems(ledger: dict) -> list[str]:
                 out.append(f"{mid}: status {m['status']} but a value: values are never invented")
             if m["status"] not in ("ok",) and not m.get("reason"):
                 out.append(f"{mid}: status {m['status']} without a reason")
+            if mid == "R3" and m["status"] == "ok" and m.get("value") != "success":
+                out.append(f"R3: status ok but value {m.get('value')!r}: only a successful check is a pass")
             for k in ("unit", "value", "status", "source"):
                 if k not in m:
                     out.append(f"{mid}: no {k!r}")
@@ -771,7 +983,8 @@ def main(argv: list[str] | None = None, *, fetch: Fetch = adoption_report.http_g
     ap.add_argument("--gate-verdict", type=Path, help="the RELEASE-GATE.json the tag job checked")
     ap.add_argument("--gate-commit", help="the release-gate commit that verdict came from")
     ap.add_argument("--gate-ref", help="where to look for verdicts otherwise (default origin/release-gate)")
-    ap.add_argument("--runtime-envelope", type=Path, help="JSON envelope of a full measurement (R4-R16)")
+    ap.add_argument("--runtime-envelope", type=Path,
+                    help=f"a {ENVELOPE_FILE} to use instead of the newest one on release-gate (R2, R4-R16)")
     ap.add_argument("--offline", action="store_true", help="read no network source; git-based metrics only")
     ap.add_argument("--format", choices=("yaml", "json"), default="yaml")
     ap.add_argument("--out", type=Path, help="write the ledger here (default stdout)")
