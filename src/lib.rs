@@ -157,6 +157,7 @@ pub mod compat;
 pub mod pii;
 pub mod schema_doc;
 pub mod provenance;
+pub mod biomedical_evidence;
 pub mod crosswalk;
 pub mod idempotency;
 pub mod rdf;
@@ -198,7 +199,7 @@ pub use persistence::{
     PersistentStorage, StorageError, StorageResult,
     Tenant, TenantManager, ResourceQuotas, ResourceUsage, TenantError, TenantResult,
     Wal, WalEntry, WalError, WalResult,
-    AutoEmbedConfig, NLQConfig, LLMProvider,
+    AutoEmbedConfig, NLQConfig, LLMProvider, AiBudget, AiSpend,
 };
 
 pub use embed::{

@@ -442,6 +442,7 @@ async fn every_mutating_route_needs_more_than_read() {
         "/api/snapshot/import",
         "/api/enrich",
         "/api/enrich/policy",
+        "/api/evidence/sync",
         "/api/vector/indexes",
         "/api/tenants",
         "/api/subgraphs",
