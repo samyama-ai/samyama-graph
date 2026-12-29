@@ -1476,7 +1476,6 @@ impl HttpServer {
                     .delete(super::subgraphs::delete_subgraph_handler),
             )
             .route("/api/algorithms/catalog", get(algorithm_catalog_handler))
-            .route("/api/planner/diagram", post(super::plan_diagram::plan_diagram_handler))
             // MCP over Streamable HTTP (#2215): read-only tools, so the
             // default Read role.
             .route("/mcp", {
