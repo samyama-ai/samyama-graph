@@ -1675,7 +1675,7 @@ impl CommandHandler {
                 Err(e) => RespValue::Error(format!("ERR {e}")),
             }
         } else {
-            if (args.len() - 5) % 2 != 0 {
+            if !(args.len() - 5).is_multiple_of(2) {
                 return RespValue::Error(
                     "ERR GRAPH.SIGNAL.ADD signal ticks must come in `<timestamp_ms> <value>` pairs"
                         .to_string(),

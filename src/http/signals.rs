@@ -33,6 +33,7 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
+#[allow(clippy::result_large_err)]
 fn check_graph_and_auth(
     graph: &str,
     subject: &Option<Extension<Subject>>,
