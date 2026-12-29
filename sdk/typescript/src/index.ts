@@ -33,3 +33,10 @@ export type {
   IconReport,
   PutIconsResult,
 } from "./types.js";
+export { subscribeGraphDeltas } from "./subscribe.js";
+export type {
+  StreamedGraphNode,
+  StreamedGraphEdge,
+  GraphDeltaFrame,
+  SubscribeGraphOptions,
+} from "./subscribe.js";
