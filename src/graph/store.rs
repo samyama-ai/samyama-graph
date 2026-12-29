@@ -1251,7 +1251,8 @@ impl NodeUndo {
     }
 }
 
-/// Lock-free registry of active read-only MVCC snapshot epoch pins (`#2590`).
+/// Registry of active read-only MVCC snapshot epoch pins (`#2590`), behind a
+/// mutex held only to add, drop or read a count.
 ///
 /// Allows ID-vector late-materialization pipelines holding `&GraphStore` to
 /// pin their `snapshot_version` against `gc_versions` / `gc_auto` without
@@ -1460,6 +1461,12 @@ struct SessionTxn {
     freed_node_ids: Vec<u64>,
     /// Relationship ids it freed, held back for the same reason.
     freed_edge_ids: Vec<u64>,
+    /// Relationships it recorded a superseded belief for, one entry each, so
+    /// ROLLBACK can take them back (#2653).
+    superseded: Vec<EdgeId>,
+    /// Relationships it deleted that had superseded beliefs. Dropped on COMMIT,
+    /// when their ids can be reused.
+    deleted_beliefs: Vec<EdgeId>,
 }
 
 #[derive(Debug)]
@@ -1537,7 +1544,7 @@ pub struct GraphStore {
     /// checkpoint is held.
     checkpoints: checkpoint::Checkpoints,
 
-    /// Lock-free read-only MVCC snapshot epoch pins (#2590).
+    /// Read-only MVCC snapshot epoch pins (#2590).
     snapshot_pins: Arc<SnapshotPinRegistry>,
 
     /// Free node IDs for reuse
@@ -1667,6 +1674,10 @@ pub struct GraphStore {
     /// Declarative feature definitions and their latest values (ML-07).
     /// In memory only; see `crate::graph::feature`.
     pub features: Arc<crate::graph::feature::FeatureRegistry>,
+
+    /// Native 2D bi-temporal (`Valid Time x System Time`) interval index,
+    /// historical superseded belief column, and `EXCLUSIVE TEMPORAL` rules (#2653).
+    pub bitemporal: Arc<super::bitemporal::BiTemporalStore>,
 
     /// Per-label retention rules (#2217). Persisted through the index
     /// catalog; see [`crate::graph::retention`].
@@ -1835,6 +1846,7 @@ impl GraphStore {
             icon_style_source: "none",
             graph_projections: Arc::new(crate::graph::projection::GraphProjections::new()),
             features: Arc::new(crate::graph::feature::FeatureRegistry::new()),
+            bitemporal: Arc::new(super::bitemporal::BiTemporalStore::new()),
             retention: Default::default(),
             subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
@@ -2831,7 +2843,7 @@ NodeDeleted { id, .. } => {
         Some(node)
     }
 
-    /// Acquire a shared, lock-free pin on the store's current MVCC version
+    /// Acquire a shared pin on the store's current MVCC version
     /// (`self.current_version`) so `gc_auto` / `gc_versions` retains undo deltas
     /// newer than this snapshot until the returned [`SnapshotEpochPin`] drops,
     /// without acquiring `&mut self` or blocking writers (`#2590`).
@@ -2839,7 +2851,7 @@ NodeDeleted { id, .. } => {
         self.pin_snapshot_version(self.current_version)
     }
 
-    /// Acquire a shared, lock-free pin on an explicit MVCC `version` (`#2590`).
+    /// Acquire a shared pin on an explicit MVCC `version` (`#2590`).
     pub fn pin_snapshot_version(&self, version: u64) -> SnapshotEpochPin {
         self.snapshot_pins.acquire(version)
     }
@@ -2875,6 +2887,34 @@ NodeDeleted { id, .. } => {
             .and_then(|h| h.born)
             .unwrap_or(1);
         version >= born
+    }
+
+    /// Nodes that carried `label` at MVCC `version`, in ascending id (`#2590`), and
+    /// the undo entries walked to find out.
+    ///
+    /// The label index holds current members only, so nodes that have lost the
+    /// label since are found through the histories that record a label change.
+    pub fn node_ids_by_label_at_version(
+        &self,
+        label: &Label,
+        version: u64,
+    ) -> (Vec<NodeId>, usize) {
+        let mut candidates = self.node_ids_by_label(label, None);
+        candidates.extend(
+            self.node_history
+                .iter()
+                .filter(|(_, h)| h.has_label_undo)
+                .map(|(id, _)| *id),
+        );
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut walked = 0;
+        candidates.retain(|&id| {
+            let (had, steps) = self.node_has_label_at_version(id, label, version);
+            walked += steps;
+            had
+        });
+        (candidates, walked)
     }
 
     /// Resolve a single node label membership `(id, label)` at MVCC `version`
@@ -4215,6 +4255,9 @@ NodeDeleted { id, .. } => {
     /// Record the value a write to `key` is about to replace (#1200 step 5).
     /// Every setter calls this before it writes.
     fn log_edge_write(&mut self, edge_id: EdgeId, key: &str) {
+        if self.bitemporal.is_recording() && super::bitemporal::is_temporal_key(key) {
+            self.bitemporal.note_changed(edge_id, || super::bitemporal::edge_bounds(self, edge_id));
+        }
         if !self.edge_undo_needed(edge_id, Some(key)) {
             return;
         }
@@ -4228,6 +4271,9 @@ NodeDeleted { id, .. } => {
     /// Record the whole map before `get_edge_properties_mut` hands it out,
     /// since it does not say which key will change.
     fn log_edge_map(&mut self, edge_id: EdgeId) {
+        if self.bitemporal.is_recording() {
+            self.bitemporal.note_changed(edge_id, || super::bitemporal::edge_bounds(self, edge_id));
+        }
         if !self.edge_undo_needed(edge_id, None) {
             return;
         }
@@ -4240,6 +4286,9 @@ NodeDeleted { id, .. } => {
     /// An edge created after the first version did not exist at earlier ones.
     /// Also drops whatever history a reused id still carried.
     fn note_edge_created(&mut self, edge_id: EdgeId) {
+        if self.bitemporal.is_recording() {
+            self.bitemporal.note_created(edge_id);
+        }
         self.admission_births.1 += 1;
         let current = self.current_version;
         self.checkpoints.touch_edge(current, edge_id);
@@ -4383,6 +4432,13 @@ NodeDeleted { id, .. } => {
             // Below the watermark every id is in a frozen segment: ids that
             // low are never handed out again until a merge releases them.
             self.frozen_dead_edges += 1;
+        }
+        // The id is reused; the next edge must not inherit this one's past.
+        if self.bitemporal.has_history(id) {
+            match &mut self.session_txn {
+                Some(txn) => txn.deleted_beliefs.push(id),
+                None => self.bitemporal.forget_edge(id),
+            }
         }
 
         // Remove from edge type index
@@ -6347,6 +6403,50 @@ NodeDeleted { id, .. } => {
         self.edge_type_index.get(edge_type).map(|s| s.len()).unwrap_or(0)
     }
 
+    /// Return all live `EdgeId`s carrying `edge_type` (for lazy bi-temporal indexing, #2653).
+    pub fn edge_ids_of_type(&self, edge_type: &EdgeType) -> Vec<EdgeId> {
+        self.edge_type_index
+            .get(edge_type)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Register a declarative `EXCLUSIVE TEMPORAL` rule (#2653).
+    pub fn register_exclusive_temporal_rule(
+        &mut self,
+        rule: super::bitemporal::ExclusiveTemporalRule,
+    ) {
+        self.invalidate_statistics_cache();
+        self.bitemporal.register_exclusive_rule(rule);
+    }
+
+    /// Apply the `EXCLUSIVE TEMPORAL` rules to every relationship the statement
+    /// wrote (#2653). An error leaves the statement half applied, for
+    /// [`Self::atomically`] to undo.
+    pub fn enforce_temporal_rules(&mut self) -> GraphResult<()> {
+        let written = self.bitemporal.take_statement_writes();
+        if written.is_empty() {
+            return Ok(());
+        }
+        self.invalidate_statistics_cache();
+        for (edge_id, before) in written {
+            super::bitemporal::enforce_exclusive_temporal_on_store_edge(self, edge_id, before)?;
+        }
+        Ok(())
+    }
+
+    /// Remember what `edge_id` said until now, for `AS OF ... SYSTEM ...`.
+    pub(crate) fn record_superseded(
+        &mut self,
+        assertion: super::bitemporal::HistoricalEdgeAssertion,
+    ) {
+        self.bump_epoch();
+        if let Some(txn) = &mut self.session_txn {
+            txn.superseded.push(assertion.edge_id);
+        }
+        self.bitemporal.record_superseded_edge(assertion);
+    }
+
     /// Get all label names in the graph
     pub fn all_labels(&self) -> Vec<&Label> {
         self.label_index.keys().collect()
@@ -6742,6 +6842,9 @@ NodeDeleted { id, .. } => {
         // The ids it freed stay free now that nothing can put them back.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        for id in txn.deleted_beliefs {
+            self.bitemporal.forget_edge(id);
+        }
         Ok(txn.version)
     }
 
@@ -6798,6 +6901,9 @@ NodeDeleted { id, .. } => {
         // transaction both created and deleted.
         self.free_node_ids.extend(txn.freed_node_ids);
         self.free_edge_ids.extend(txn.freed_edge_ids);
+        for id in txn.superseded.iter().rev() {
+            self.bitemporal.drop_last_belief(*id);
+        }
 
         for (node, properties) in txn.deleted_nodes {
             let id = node.id;
@@ -7254,7 +7360,7 @@ NodeDeleted { id, .. } => {
         // Old versions are invisible to every reader left, so dropping them
         // changes no data a query can see.
         self.bump_epoch_for_housekeeping();
-        // Never past a pinned checkpoint or an active lock-free SnapshotEpochPin (#2093, #2590).
+        // Never past a pinned checkpoint or an active SnapshotEpochPin (#2093, #2590).
         let min_version = match self.checkpoints.oldest() {
             Some(pinned) => min_version.min(pinned),
             None => min_version,
@@ -7367,6 +7473,9 @@ NodeDeleted { id, .. } => {
         self.graph_projections = Arc::new(crate::graph::projection::GraphProjections::new());
         // Materialized feature values name nodes `clear` just removed.
         self.features = Arc::new(crate::graph::feature::FeatureRegistry::new());
+        // Rules go with the constraints, and beliefs name relationships that
+        // are gone.
+        self.bitemporal = Arc::new(super::bitemporal::BiTemporalStore::new());
         self.retention.clear();
         self.subgraphs.clear();
         self.node_columns = ColumnStore::new();

@@ -1569,6 +1569,41 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             };
             Ok(answer.map_or(Value::Null, |b| Value::Property(PropertyValue::Boolean(b))))
         }
+        // `bitemporal.heldBefore(r, system[, from, to])`: whether `r` said
+        // something valid in `[from, to]`, believed at `system`, that a later
+        // write has since replaced (#2653). `AS OF ... SYSTEM ...` calls it.
+        "bitemporal.heldbefore" => {
+            let store = store.ok_or_else(|| {
+                ExecutionError::RuntimeError(
+                    "bitemporal.heldBefore() requires graph context".to_string(),
+                )
+            })?;
+            let id = match &args[0] {
+                Value::Edge(id, _) | Value::EdgeRef(id, ..) => *id,
+                Value::Null | Value::Property(PropertyValue::Null) => return Ok(Value::Null),
+                _ => {
+                    return Err(ExecutionError::TypeError(
+                        "bitemporal.heldBefore() requires a relationship".to_string(),
+                    ))
+                }
+            };
+            let mut at = Vec::with_capacity(3);
+            for v in &args[1..] {
+                match v {
+                    Value::Property(pv) => at.push(crate::graph::bitemporal::property_to_instant_ns(pv)),
+                    _ => at.push(None),
+                }
+            }
+            let held = match at.as_slice() {
+                [Some(sys)] => store.bitemporal.held_before(id, None, *sys),
+                [Some(sys), Some(from), Some(to)] => {
+                    store.bitemporal.held_before(id, Some((*from, *to)), *sys)
+                }
+                // A time that is no instant is not a time anything held at.
+                _ => false,
+            };
+            Ok(Value::Property(PropertyValue::Boolean(held)))
+        }
         "point.withinbbox" => {
             let p = as_point(&args[0], "point.withinBBox")?;
             let ll = as_point(&args[1], "point.withinBBox")?;

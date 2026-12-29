@@ -372,6 +372,18 @@ impl QueryPlanner {
             )?));
         }
 
+        // In-Engine Graph Signal Processing (NDS-03b, #2655).
+        if let Some(gsp_proc) =
+            crate::query::executor::gsp_call::GspProcedure::from_name(&call_clause.procedure_name)
+        {
+            return Ok(Box::new(
+                crate::query::executor::gsp_call::GspCallOperator::from_call(
+                    gsp_proc,
+                    &call_clause.arguments,
+                    &call_clause.yield_items,
+                )?,
+            ));
+        }
         // The teleprompter's outcomes and tool statistics (#2131).
         if let Some(procedure) = crate::query::executor::optimizer_ops::OptimizerProcedure::from_name(&call_clause.procedure_name) {
             let yields: Vec<(String, Option<String>)> = call_clause
@@ -858,6 +870,16 @@ impl QueryPlanner {
                 .with_gds_mutate_summary()
                 .with_aliases(&call_clause.yield_items),
             ))
+        } else if let Some(routing_proc) =
+            crate::query::executor::routing_call::RoutingProcedure::from_name(
+                &call_clause.procedure_name,
+            )
+        {
+            crate::query::executor::routing_call::plan_routing_call(
+                routing_proc,
+                &call_clause.arguments,
+                &call_clause.yield_items,
+            )
         } else if call_clause.procedure_name.eq_ignore_ascii_case("rdf.sparql") {
             // SPARQL over the graph from Cypher (#2100, part 3b). The query and
             // the optional base are string literals, as the full-text
