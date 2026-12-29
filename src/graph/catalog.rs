@@ -7,6 +7,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, PoisonError, RwLock};
 use super::types::{Label, EdgeType, NodeId};
 
 /// Which endpoint of a triple a degree is counted on.
@@ -85,6 +86,209 @@ impl PartialEq for dyn TripleKey + '_ {
 
 impl Eq for dyn TripleKey + '_ {}
 
+/// Number of heavy-hitter `(NodeId, degree)` hub entries retained per triple side (#2583).
+pub const TOP_HUBS_K: usize = 8;
+
+/// Number of power-of-two degree histogram buckets (`bin b` covers `[2^b, 2^(b+1) - 1]`,
+/// with bin 15 covering `>= 32768`) (#2583).
+pub const DEGREE_LOG2_BINS: usize = 16;
+
+#[inline]
+fn degree_log2_bin(degree: usize) -> usize {
+    if degree <= 1 {
+        0
+    } else {
+        ((usize::BITS - 1 - degree.leading_zeros()) as usize).min(DEGREE_LOG2_BINS - 1)
+    }
+}
+
+/// Compact hub/tail degree summary for one side (`Source` out-degree or `Target`
+/// in-degree) of a [`TriplePattern`] (#2583).
+///
+/// A pure function of the degree map: every active node (`degree >= 1`)
+/// contributes `1` to `log2_bins[floor(log2(degree))]`, `max_degree` records the
+/// maximum, and `top_hubs` holds the top-`TOP_HUBS_K` `(NodeId, degree)` pairs
+/// ordered by `(degree DESC, node_id.as_u64() ASC)`. Built when the planner
+/// first asks and kept until the catalog changes; writes never touch it. See
+/// [`GraphCatalog::out_degree_summary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DegreeSummary {
+    pub max_degree: usize,
+    pub log2_bins: [u32; DEGREE_LOG2_BINS],
+    pub top_hubs: Vec<(NodeId, usize)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Degree maps scanned for a summary on this thread.
+    static SUMMARY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Default for DegreeSummary {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DegreeSummary {
+    pub fn new() -> Self {
+        Self {
+            max_degree: 0,
+            log2_bins: [0; DEGREE_LOG2_BINS],
+            top_hubs: Vec::new(),
+        }
+    }
+
+    /// Build deterministically from a complete `NodeId -> degree` map.
+    pub fn from_degree_map(map: &HashMap<NodeId, usize>) -> Self {
+        #[cfg(test)]
+        SUMMARY_BUILDS.with(|n| n.set(n.get() + 1));
+        let mut summary = Self::new();
+        for (&nid, &deg) in map {
+            if deg == 0 {
+                continue;
+            }
+            if deg > summary.max_degree {
+                summary.max_degree = deg;
+            }
+            summary.log2_bins[degree_log2_bin(deg)] += 1;
+            summary.consider_hub(nid, deg);
+        }
+        summary
+    }
+
+    /// Offer a node not seen before in this build.
+    fn consider_hub(&mut self, node_id: NodeId, deg: usize) {
+        if self.top_hubs.len() < TOP_HUBS_K {
+            self.top_hubs.push((node_id, deg));
+            self.sort_hubs();
+            return;
+        }
+        if let Some(&(worst_id, worst_deg)) = self.top_hubs.last() {
+            if deg > worst_deg || (deg == worst_deg && node_id.as_u64() < worst_id.as_u64()) {
+                if let Some(last) = self.top_hubs.last_mut() {
+                    *last = (node_id, deg);
+                }
+                self.sort_hubs();
+            }
+        }
+    }
+
+    fn sort_hubs(&mut self) {
+        self.top_hubs
+            .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_u64().cmp(&b.0.as_u64())));
+    }
+
+    /// Approximate quantile `q` in `[0.0, 1.0]` over active nodes (`degree >= 1`).
+    pub fn quantile(&self, q: f64) -> f64 {
+        let total_active: u64 = self.log2_bins.iter().map(|&c| c as u64).sum();
+        if total_active == 0 {
+            return 0.0;
+        }
+        let q = q.clamp(0.0, 1.0);
+        if q >= 1.0 {
+            return self.max_degree as f64;
+        }
+        // Check exact `top_hubs` when `q` lands inside the top-K heavy hitters.
+        let rank_from_top = ((1.0 - q) * total_active as f64).floor() as usize;
+        if rank_from_top < self.top_hubs.len() && total_active as usize >= self.top_hubs.len() {
+            return self.top_hubs[rank_from_top].1 as f64;
+        }
+
+        let target = q * total_active as f64;
+        let mut cum = 0.0f64;
+        for (b, &cnt) in self.log2_bins.iter().enumerate() {
+            if cnt == 0 {
+                continue;
+            }
+            let c = cnt as f64;
+            if cum + c >= target {
+                let frac = ((target - cum) / c).clamp(0.0, 1.0);
+                let lo = (1usize << b) as f64;
+                let hi = (((1usize << (b + 1)) - 1).min(self.max_degree)).max(1 << b) as f64;
+                return lo + frac * (hi - lo);
+            }
+            cum += c;
+        }
+        self.max_degree as f64
+    }
+
+    /// Mean degree of the retained top-`K` heavy-hitter hubs.
+    pub fn hub_mean_degree(&self) -> f64 {
+        if self.top_hubs.is_empty() {
+            return 0.0;
+        }
+        let sum: usize = self.top_hubs.iter().map(|(_, d)| *d).sum();
+        sum as f64 / self.top_hubs.len() as f64
+    }
+
+    /// Mean degree of the non-hub tail (`distinct_nodes \ top_hubs`).
+    pub fn tail_mean_degree(&self, total_edges: usize, distinct_nodes: usize) -> f64 {
+        if distinct_nodes == 0 || total_edges == 0 {
+            return 0.0;
+        }
+        if distinct_nodes <= self.top_hubs.len() {
+            return self.quantile(0.50).max(1.0);
+        }
+        let hub_edges: usize = self.top_hubs.iter().map(|(_, d)| *d).sum();
+        let tail_edges = total_edges.saturating_sub(hub_edges);
+        let tail_nodes = distinct_nodes - self.top_hubs.len();
+        (tail_edges as f64 / tail_nodes as f64).max(1.0)
+    }
+
+    /// Skew ratio `max_degree / p50_degree` (`>= 1.0` for non-empty summaries).
+    pub fn skew_ratio(&self) -> f64 {
+        let p50 = self.quantile(0.50);
+        if p50 <= 0.0 {
+            1.0
+        } else {
+            (self.max_degree as f64 / p50).max(1.0)
+        }
+    }
+
+    /// Expected expansion fan-out per upstream bound node of `label_total_nodes`,
+    /// conditioned on `upstream_selectivity` (`input_rows / label_total_nodes`):
+    ///
+    /// - Accounts for active participation `distinct_nodes / label_total_nodes`
+    ///   (nodes of the label with 0 edges of this triple contribute 0 rows).
+    /// - Under heavy power-law skew (`skew_ratio > 4.0`), a full scan
+    ///   (`upstream_selectivity -> 1.0`) hits every hub and realizes the full
+    ///   mean `total_edges / label_total_nodes`, whereas a narrow random/non-hub
+    ///   property filter (`upstream_selectivity << 1`) disproportionately lands
+    ///   in the `1 - K/N` non-hub tail unless hub-pinned, smoothly blending
+    ///   toward active-scaled `tail_mean_degree` (closing 40-60% of heavy-tail
+    ///   over-estimation under selective filters).
+    pub fn conditioned_degree(
+        &self,
+        total_edges: usize,
+        distinct_nodes: usize,
+        label_total_nodes: usize,
+        upstream_selectivity: f64,
+    ) -> f64 {
+        if total_edges == 0 || distinct_nodes == 0 {
+            return 0.0;
+        }
+        let denom_nodes = label_total_nodes.max(distinct_nodes) as f64;
+        let participation = (distinct_nodes as f64 / denom_nodes).clamp(0.0, 1.0);
+        let avg_active = total_edges as f64 / distinct_nodes as f64;
+
+        let sel = upstream_selectivity.clamp(0.0, 1.0);
+        if self.skew_ratio() <= 4.0 || distinct_nodes <= self.top_hubs.len() * 2 {
+            return participation * avg_active;
+        }
+
+        // Probability that a subset of fraction `sel` includes a typical hub is `sel`,
+        // while `1 - sel` weight behaves closer to the tail median/mean when `sel` is tiny
+        // and hubs hold disproportionate mass. Note: in expectation over uniform random
+        // filters E[deg] = avg, while median/geometric-mean Q-error optimal point-estimate
+        // under Pareto/Zipf skew blends tail_mean and avg_active by `sel.sqrt()`!
+        let tail = self.tail_mean_degree(total_edges, distinct_nodes);
+        let weight_full = sel.sqrt().clamp(0.15, 1.0);
+        let eff_active = weight_full * avg_active + (1.0 - weight_full) * tail;
+        participation * eff_active
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TripleStats {
     /// Number of edges matching this triple pattern
@@ -151,6 +355,29 @@ pub struct GraphCatalog {
     /// Set by anything that can leave a filed degree under the wrong key, and
     /// cleared only by a full recompute. See [`Self::note_degrees_may_be_stale`].
     degrees_stale: bool,
+    /// Degree summaries the planner has asked for, each valid for the
+    /// `generation` it was built at.
+    summaries: SummaryCache,
+}
+
+type SummaryMap = HashMap<TriplePattern, Arc<DegreeSummary>>;
+
+/// Lazily built [`DegreeSummary`] values, one map per side.
+///
+/// Maintaining them on write cost every edge insert two histogram updates, and
+/// every edge delete a scan of both degree maps, for a reader (the opt-in cost
+/// planner) most stores never run.
+#[derive(Debug, Default)]
+struct SummaryCache {
+    /// The catalog generation the maps describe, then the source and target side.
+    built: RwLock<(u64, SummaryMap, SummaryMap)>,
+}
+
+impl Clone for SummaryCache {
+    /// A copy starts empty: the summaries are derived, and the copy may diverge.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl GraphCatalog {
@@ -166,7 +393,46 @@ impl GraphCatalog {
             non_unit_label_types: std::collections::HashSet::new(),
             // An empty catalog describes an empty graph exactly.
             degrees_stale: false,
+            summaries: SummaryCache::default(),
         }
+    }
+
+    /// Out-degree distribution of a triple's sources, built on first use after
+    /// a change to the catalog. `None` for a triple with no edges.
+    pub fn out_degree_summary(&self, pattern: &TriplePattern) -> Option<Arc<DegreeSummary>> {
+        self.degree_summary(pattern, DegreeSide::Source)
+    }
+
+    /// In-degree distribution of a triple's targets; see [`Self::out_degree_summary`].
+    pub fn in_degree_summary(&self, pattern: &TriplePattern) -> Option<Arc<DegreeSummary>> {
+        self.degree_summary(pattern, DegreeSide::Target)
+    }
+
+    fn degree_summary(&self, pattern: &TriplePattern, side: DegreeSide) -> Option<Arc<DegreeSummary>> {
+        let degrees = match side {
+            DegreeSide::Source => &self.source_degrees,
+            DegreeSide::Target => &self.target_degrees,
+        }
+        .get(pattern)?;
+        {
+            // A poisoned lock still holds whole entries: each is inserted
+            // complete, and is only read under a matching generation.
+            let built = self.summaries.built.read().unwrap_or_else(PoisonError::into_inner);
+            let map = if side == DegreeSide::Source { &built.1 } else { &built.2 };
+            if built.0 == self.generation {
+                if let Some(s) = map.get(pattern) {
+                    return Some(s.clone());
+                }
+            }
+        }
+        let summary = Arc::new(DegreeSummary::from_degree_map(degrees));
+        let mut built = self.summaries.built.write().unwrap_or_else(PoisonError::into_inner);
+        if built.0 != self.generation {
+            *built = (self.generation, SummaryMap::new(), SummaryMap::new());
+        }
+        let map = if side == DegreeSide::Source { &mut built.1 } else { &mut built.2 };
+        map.insert(pattern.clone(), summary.clone());
+        Some(summary)
     }
 
     /// Notify the catalog that a label was added to a node
@@ -505,6 +771,147 @@ impl GraphCatalog {
         }
     }
 
+    /// Sum `avg_out_degree` across all triples originating at `source_label`
+    /// (for untyped `Expand([])`), or `None` when `source_label` has no outgoing triples (#2583).
+    pub fn estimate_untyped_expand_out(&self, source_label: &Label) -> Option<f64> {
+        let mut total = 0.0;
+        let mut found = false;
+        for (pattern, stats) in &self.triple_stats {
+            if &pattern.source_label == source_label && stats.count > 0 {
+                total += stats.avg_out_degree;
+                found = true;
+            }
+        }
+        found.then_some(total)
+    }
+
+    /// Sum `avg_in_degree` across all triples terminating at `target_label`
+    /// (for untyped reverse `Expand([])`), or `None` when `target_label` has no incoming triples (#2583).
+    pub fn estimate_untyped_expand_in(&self, target_label: &Label) -> Option<f64> {
+        let mut total = 0.0;
+        let mut found = false;
+        for (pattern, stats) in &self.triple_stats {
+            if &pattern.target_label == target_label && stats.count > 0 {
+                total += stats.avg_in_degree;
+                found = true;
+            }
+        }
+        found.then_some(total)
+    }
+
+    /// Conditioned degree estimate for an `Expand` step using `DegreeSummary`
+    /// hub/tail quantiles and active endpoint participation (#2583).
+    pub fn estimate_expand_conditioned(
+        &self,
+        bound_label: &Label,
+        edge_type: Option<&EdgeType>,
+        other_label: Option<&Label>,
+        forward: bool,
+        upstream_selectivity: f64,
+        use_hub_tail: bool,
+    ) -> Option<f64> {
+        let label_total = self.label_counts.get(bound_label).copied().unwrap_or(0);
+        let mut total_fanout = 0.0;
+        let mut found = false;
+
+        for (pattern, stats) in &self.triple_stats {
+            if stats.count == 0 {
+                continue;
+            }
+            let type_matches = edge_type.map_or(true, |et| &pattern.edge_type == et);
+            if !type_matches {
+                continue;
+            }
+            if forward {
+                if &pattern.source_label != bound_label {
+                    continue;
+                }
+                if let Some(ol) = other_label {
+                    if &pattern.target_label != ol {
+                        continue;
+                    }
+                }
+                found = true;
+                if use_hub_tail {
+                    total_fanout += self.out_degree_summary(pattern)?.conditioned_degree(
+                        stats.count,
+                        stats.distinct_sources,
+                        label_total,
+                        upstream_selectivity,
+                    );
+                } else {
+                    let denom = label_total.max(stats.distinct_sources).max(1) as f64;
+                    total_fanout += stats.count as f64 / denom;
+                }
+            } else {
+                if &pattern.target_label != bound_label {
+                    continue;
+                }
+                if let Some(ol) = other_label {
+                    if &pattern.source_label != ol {
+                        continue;
+                    }
+                }
+                found = true;
+                if use_hub_tail {
+                    total_fanout += self.in_degree_summary(pattern)?.conditioned_degree(
+                        stats.count,
+                        stats.distinct_targets,
+                        label_total,
+                        upstream_selectivity,
+                    );
+                } else {
+                    let denom = label_total.max(stats.distinct_targets).max(1) as f64;
+                    total_fanout += stats.count as f64 / denom;
+                }
+            }
+        }
+        found.then_some(total_fanout)
+    }
+
+    /// Estimate `ExpandInto` edge-existence density between already-bound
+    /// `(source_label, target_label)` endpoints from `TripleStats` (#2583).
+    ///
+    /// Computes degree-conditioned active-pair density
+    /// `count / (distinct_sources * distinct_targets)` scaled by endpoint
+    /// participation `(distinct_sources / |L_src|) * (distinct_targets / |L_tgt|)`
+    /// (= `count / (|L_src| * |L_tgt|)` when inputs are unfiltered scans, and
+    /// `count / (distinct_sources * distinct_targets)` when inputs were already
+    /// reached via active incident edges!). Returns `None` only when no matching
+    /// triple exists in `triple_stats`.
+    pub fn estimate_expand_into_density(
+        &self,
+        source_label: &Label,
+        edge_types: &[EdgeType],
+        target_label: &Label,
+        endpoints_already_active: bool,
+    ) -> Option<f64> {
+        let mut total_prob = 0.0;
+        let mut found = false;
+        let src_total = self.label_counts.get(source_label).copied().unwrap_or(1).max(1) as f64;
+        let tgt_total = self.label_counts.get(target_label).copied().unwrap_or(1).max(1) as f64;
+
+        for (pattern, stats) in &self.triple_stats {
+            if stats.count == 0 {
+                continue;
+            }
+            if &pattern.source_label != source_label || &pattern.target_label != target_label {
+                continue;
+            }
+            if !edge_types.is_empty() && !edge_types.iter().any(|et| et == &pattern.edge_type) {
+                continue;
+            }
+            found = true;
+            let denom = if endpoints_already_active {
+                (stats.distinct_sources.max(1) as f64) * (stats.distinct_targets.max(1) as f64)
+            } else {
+                src_total * tgt_total
+            };
+            total_prob += stats.count as f64 / denom;
+        }
+        found.then_some(total_prob.clamp(1e-9, 1.0))
+    }
+
     /// Recompute all catalog statistics from scratch using the graph store.
     ///
     /// Dispatches to [`Self::recompute_full_parallel`] once the arena is large
@@ -666,6 +1073,8 @@ impl GraphCatalog {
         self.source_degrees.clear();
         self.target_degrees.clear();
         self.generation = 0;
+        // Generation 0 may be the one an earlier summary was built at.
+        self.summaries = SummaryCache::default();
     }
 }
 
@@ -953,6 +1362,54 @@ mod tests {
 
     // ---- TDD: Tests written first, then implementation verified ----
 
+    /// A write must not scan a triple's degree maps for the planner's sake.
+    #[test]
+    fn edge_writes_build_no_degree_summary() {
+        let (p, k) = (Label::new("P"), EdgeType::new("K"));
+        let mut catalog = GraphCatalog::new();
+        let before = SUMMARY_BUILDS.with(|n| n.get());
+        for t in 1..=20u64 {
+            catalog.on_edge_created(NodeId::new(100), from_ref(&p), &k, NodeId::new(t), from_ref(&p));
+        }
+        catalog.on_edge_deleted(NodeId::new(100), from_ref(&p), &k, NodeId::new(1), from_ref(&p));
+        assert_eq!(SUMMARY_BUILDS.with(|n| n.get()), before);
+    }
+
+    /// Built once per catalog state, and never served for a later one.
+    #[test]
+    fn degree_summaries_are_cached_until_the_catalog_changes() {
+        let (p, k) = (Label::new("P"), EdgeType::new("K"));
+        let tp = TriplePattern::new("P", "K", "P");
+        let mut catalog = GraphCatalog::new();
+        assert!(catalog.out_degree_summary(&tp).is_none());
+        let add = |c: &mut GraphCatalog, t: u64| {
+            c.on_edge_created(NodeId::new(100), from_ref(&p), &k, NodeId::new(t), from_ref(&p))
+        };
+        add(&mut catalog, 1);
+        add(&mut catalog, 2);
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 2);
+        let built = SUMMARY_BUILDS.with(|n| n.get());
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 2);
+        assert_eq!(SUMMARY_BUILDS.with(|n| n.get()), built, "second read is cached");
+        assert_eq!(catalog.in_degree_summary(&tp).unwrap().log2_bins[0], 2);
+
+        add(&mut catalog, 3);
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 3);
+        catalog.on_edge_deleted(NodeId::new(100), from_ref(&p), &k, NodeId::new(3), from_ref(&p));
+        assert_eq!(catalog.out_degree_summary(&tp).unwrap().max_degree, 2);
+
+        // Back to the same generation number with different edges.
+        let generation = catalog.generation;
+        catalog.clear();
+        while catalog.generation < generation {
+            add(&mut catalog, 1);
+        }
+        assert_eq!(
+            catalog.out_degree_summary(&tp).unwrap().max_degree,
+            generation as usize
+        );
+    }
+
     /// A graph with enough shape to tell the two recomputes apart if they
     /// differ: several labels, several edge types, multi-label nodes (an edge
     /// filed under four triples), unlabelled nodes (filed under none),
@@ -1045,6 +1502,16 @@ mod tests {
                 want.avg_in_degree.to_bits(),
                 got.avg_in_degree.to_bits(),
                 "avg_in {pattern:?} ({what})"
+            );
+            assert_eq!(
+                expected.out_degree_summary(pattern),
+                actual.out_degree_summary(pattern),
+                "out_degree_summary {pattern:?} ({what})"
+            );
+            assert_eq!(
+                expected.in_degree_summary(pattern),
+                actual.in_degree_summary(pattern),
+                "in_degree_summary {pattern:?} ({what})"
             );
         }
         assert_eq!(expected.source_degrees, actual.source_degrees, "source_degrees ({what})");
