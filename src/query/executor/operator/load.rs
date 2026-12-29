@@ -85,6 +85,10 @@ impl LoadCsvOperator {
 }
 
 impl PhysicalOperator for LoadCsvOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Rows)
+    }
+
     fn next_mut(&mut self, store: &mut GraphStore, tenant_id: &str) -> ExecutionResult<Option<Record>> {
         drain_input_for_write(&mut self.input, store, tenant_id)?;
         self.next(store)
@@ -266,6 +270,10 @@ impl LoadParquetOperator {
 
 #[cfg(feature = "arrow")]
 impl PhysicalOperator for LoadParquetOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Rows)
+    }
+
     fn next_mut(
         &mut self,
         store: &mut GraphStore,
@@ -377,6 +385,10 @@ impl LoadParquetOperator {
 
 #[cfg(not(feature = "arrow"))]
 impl PhysicalOperator for LoadParquetOperator {
+    fn live_read(&self) -> Option<LiveRead<'_>> {
+        Some(LiveRead::Rows)
+    }
+
     fn next_mut(&mut self, store: &mut GraphStore, _tenant_id: &str) -> ExecutionResult<Option<Record>> {
         self.next(store)
     }

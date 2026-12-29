@@ -781,6 +781,7 @@ impl CommandHandler {
                         // client is told, and that nothing further is accepted.
                         warn!("Failed to persist write: {}", e);
                         crate::persistence::health::mark_degraded(e.to_string());
+                        store_guard.idempotency_mut().forget(&keys);
                         Some(e.to_string())
                     }
                 }

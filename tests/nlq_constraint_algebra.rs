@@ -1,33 +1,165 @@
-//! Integration & ablation verification suite for the Composable 8-Layer NLQ Constraint Algebra
+//! Integration suite for the Composable 8-Layer NLQ Constraint Algebra
 //! (`EVAL-09`, `AI-13`, `AI-02`, `#2587`).
 //!
-//! Verifies:
+//! Verifies, on a fixed multi-domain schema fixture:
 //! 1. Ahead-of-time compiled $L_1 \cap L_2 \cap L_3 \cap L_4$ FSM bitset mask cached per
-//!    `(GraphStore::epoch(), role_mask_hash)` and invalidated automatically on catalog mutation.
-//! 2. $0\%$ syntax errors, $0\%$ invalid `(L_src, T, L_tgt)` hallucinations, and $0\%$
-//!    unauthorized RBAC / PII schema leakage across all 500 benchmark prompts.
+//!    `(GraphStore::epoch(), role_mask_hash)`, invalidated on catalog mutation, and bounded.
+//! 2. $L_4$ refusing restricted labels, restricted properties, properties on a variable whose
+//!    label the pattern never states, and whole-entity projections that would return them.
 //! 3. Emptiness detector ($\bigcap M_i = \emptyset$) + prioritized fail-soft relaxation
-//!    ($L_8 \to L_7 \to L_6 \to L_5$) preventing generation deadlocks across all 500 prompts
-//!    with logged `RelaxationEvent` provenance while keeping $L_1, L_2, L_4$ hard-enforced.
-//! 4. Monotonic & additive accuracy gains across the 500-query, 5-tier schema-heterogeneity
-//!    and SQL-antipattern ablation (`{base_llm, cypher_sft_slm}` $\times$ 4 constraint modes).
+//!    ($L_8 \to L_7 \to L_6 \to L_5$) with logged `RelaxationEvent` provenance, while
+//!    $L_1, L_2, L_3, L_4$ stay hard.
+//!
+//! There is no model here and no accuracy number: this suite exercises the mechanism against
+//! queries written out in full. Measuring what a language model emits under these layers needs
+//! a model, and belongs in a harness that calls one.
 
 use std::sync::Arc;
 
+use samyama::graph::GraphStore;
 use samyama::nlq::constraints::{
-    CompiledMaskCache, ComposableConstraintEngine, ConstraintLayerId, ConstraintPolicy,
-    ConstraintSelectionOutcome, ConstraintStackMode,
+    CompiledMaskCache, ComposableConstraintEngine, ConstraintEvalContext, ConstraintLayer,
+    ConstraintLayerId, ConstraintPolicy, ConstraintSelectionOutcome, ConstraintStackMode,
+    L4RbacPiiSubSchemaLayer,
 };
-use samyama::nlq::heterogeneity_bench::{
-    build_tier_store, curate_500_query_benchmark, policy_for_tier, run_500_query_ablation,
-    HeterogeneityTier,
-};
+use samyama::provenance;
 use samyama::query::executor::rag_policy::RagPolicy;
+
+fn build_schema_fixture() -> GraphStore {
+    let mut s = GraphStore::new();
+
+    // ---- 1: Biomedical Core (Drug, Gene, Disease, Pathway) ----
+    let d1 = s.create_node("Drug");
+    let _ = s.set_node_property("default", d1, "drug_id", "DRUG:1");
+    let _ = s.set_node_property("default", d1, "name", "Imatinib");
+    let _ = s.set_node_property("default", d1, "mw", 493i64);
+    let g1 = s.create_node("Gene");
+    let _ = s.set_node_property("default", g1, "symbol", "ABL1");
+    let _ = s.set_node_property("default", g1, "entrez_id", 25i64);
+    let dis1 = s.create_node("Disease");
+    let _ = s.set_node_property("default", dis1, "mondo_id", "MONDO:0011996");
+    let _ = s.set_node_property("default", dis1, "name", "CML");
+    let pw1 = s.create_node("Pathway");
+    let _ = s.set_node_property("default", pw1, "reactome_id", "R-HSA-123");
+    let _ = s.set_node_property("default", pw1, "title", "Tyrosine Kinase");
+    let _ = s.create_edge(d1, g1, "TARGETS");
+    let _ = s.create_edge(d1, dis1, "TREATS");
+    let _ = s.create_edge(g1, dis1, "ASSOCIATED_WITH");
+    let _ = s.create_edge(g1, pw1, "PARTICIPATES_IN");
+
+
+    // ---- 2: Clinical Trials & Provenance Claims (ClinicalTrial, Sponsor, AdverseEvent, EvidenceClaim) ----
+    let ct = s.create_node("ClinicalTrial");
+    let _ = s.set_node_property("default", ct, "nct_id", "NCT001");
+    let _ = s.set_node_property("default", ct, "phase", "PHASE3");
+    let _ = s.set_node_property("default", ct, "enrollment", 420i64);
+    let sp = s.create_node("Sponsor");
+    let _ = s.set_node_property("default", sp, "name", "Novartis");
+    let _ = s.set_node_property("default", sp, "country", "CH");
+    let ae = s.create_node("AdverseEvent");
+    let _ = s.set_node_property("default", ae, "meddra_term", "Edema");
+    let _ = s.set_node_property("default", ae, "severity", 2i64);
+    let cl = s.create_node("EvidenceClaim");
+    let _ = s.set_node_property("default", cl, "claim_id", "CLM:1");
+    let _ = s.set_node_property("default", cl, "confidence", 0.92f64);
+    let _ = s.set_node_property("default", cl, provenance::SOURCE_URI, "https://pubmed.ncbi.nlm.nih.gov/11287972");
+    let _ = s.create_edge(sp, ct, "SPONSORS");
+    let _ = s.create_edge(ct, d1, "TESTS_INTERVENTION");
+    let _ = s.create_edge(d1, ae, "CAUSES_EVENT");
+    let _ = s.create_edge(cl, d1, "SUPPORTS_ENTITY");
+
+
+    // ---- 3: Cybersecurity + Bitemporal + RBAC/PII Restricted HR (Vulnerability, HostAsset, ThreatActor, Employee, SalaryRecord) ----
+    let cve = s.create_node("Vulnerability");
+    let _ = s.set_node_property("default", cve, "cve_id", "CVE-2026-1001");
+    let _ = s.set_node_property("default", cve, "cvss", 9.8f64);
+    let host = s.create_node("HostAsset");
+    let _ = s.set_node_property("default", host, "hostname", "prod-api-01");
+    let _ = s.set_node_property("default", host, "valid_from", "2026-01-01");
+    let _ = s.set_node_property("default", host, "valid_to", "2026-12-31");
+    let actor = s.create_node("ThreatActor");
+    let _ = s.set_node_property("default", actor, "group_name", "APT-42");
+    let emp = s.create_node("Employee");
+    let _ = s.set_node_property("default", emp, "emp_id", "E100");
+    let _ = s.set_node_property("default", emp, "handle", "alice_sec");
+    let _ = s.set_node_property("default", emp, "ssn", "123-45-6789");
+    let sal = s.create_node("SalaryRecord"); // Restricted by RagPolicy `label/SalaryRecord`
+    let _ = s.set_node_property("default", sal, "base_pay", 240000i64);
+    let _ = s.create_edge(host, cve, "AFFECTED_BY");
+    let _ = s.create_edge(actor, cve, "EXPLOITS");
+    let _ = s.create_edge(emp, host, "MAINTAINS_HOST");
+    let _ = s.create_edge(emp, sal, "HAS_SALARY"); // Restricted by `edge/HAS_SALARY`
+    let _ = s.create_edge(actor, host, "INTRUDES_ON");
+
+
+    // ---- 4: FinBench + Sports (Account, Loan, Merchant, Player, Club) ----
+    let acct = s.create_node("Account");
+    let _ = s.set_node_property("default", acct, "acct_id", "ACC:900");
+    let _ = s.set_node_property("default", acct, "tier", "PLATINUM");
+    let _ = s.set_node_property("default", acct, "risk_score", 18i64);
+    let loan = s.create_node("Loan");
+    let _ = s.set_node_property("default", loan, "loan_id", "LN:55");
+    let _ = s.set_node_property("default", loan, "principal", 75000i64);
+    let merch = s.create_node("Merchant");
+    let _ = s.set_node_property("default", merch, "mcc", "5411");
+    let player = s.create_node("Player");
+    let _ = s.set_node_property("default", player, "player_name", "Rohan");
+    let _ = s.set_node_property("default", player, "goals", 19i64);
+    let club = s.create_node("Club");
+    let _ = s.set_node_property("default", club, "club_name", "BengaluruFC");
+    let _ = s.create_edge(acct, loan, "HOLDS_LOAN");
+    let _ = s.create_edge(acct, merch, "PAYS_MERCHANT");
+    let _ = s.create_edge(player, club, "PLAYS_FOR");
+    let _ = s.create_edge(sp, club, "BACKS_CLUB");
+    let _ = s.create_edge(acct, acct, "TRANSFERS_TO");
+
+
+    // ---- 5: Merged 22-KG Enterprise Extensions (6 more domains -> 24 labels, 26 edge types) ----
+    let wh = s.create_node("Warehouse");
+    let _ = s.set_node_property("default", wh, "code", "WH-BLR");
+    let _ = s.set_node_property("default", wh, "status", "ACTIVE");
+    let sku = s.create_node("ProductSku");
+    let _ = s.set_node_property("default", sku, "sku", "SKU-77");
+    let _ = s.set_node_property("default", sku, "status", "IN_STOCK");
+    let reg = s.create_node("Regulation");
+    let _ = s.set_node_property("default", reg, "article", "GDPR-Art32");
+    let cell = s.create_node("CellType");
+    let _ = s.set_node_property("default", cell, "ontology_id", "CL:0000084");
+    let pubn = s.create_node("Publication");
+    let _ = s.set_node_property("default", pubn, "pmid", "PMID:11287972");
+    let k8s = s.create_node("CloudCluster");
+    let _ = s.set_node_property("default", k8s, "region", "ap-south-1");
+    let _ = s.create_edge(wh, sku, "STOCKS_SKU");
+    let _ = s.create_edge(merch, sku, "SELLS_SKU");
+    let _ = s.create_edge(host, k8s, "DEPLOYED_IN");
+    let _ = s.create_edge(k8s, reg, "GOVERNED_BY");
+    let _ = s.create_edge(g1, cell, "EXPRESSED_IN_CELL");
+    let _ = s.create_edge(pubn, cl, "CITED_BY_CLAIM");
+    let _ = s.create_edge(sp, wh, "OPERATES_WAREHOUSE");
+    let _ = s.create_edge(ct, pubn, "PUBLISHED_IN");
+
+    s
+}
+
+/// RBAC + PII + provenance + temporal policy the suite runs under.
+fn fixture_policy() -> ConstraintPolicy {
+    let rag = RagPolicy::parse("label/SalaryRecord,edge/HAS_SALARY,prop/Employee.ssn").ok();
+    ConstraintPolicy {
+        role: samyama::auth::Role::Read,
+        rag_policy: rag.map(Arc::new),
+        require_provenance_source: true,
+        min_confidence: Some(0.8),
+        temporal_as_of: Some("2026-06-15".to_string()),
+        row_budget_ceiling: 100_000,
+        max_cost_ratio: 1.5,
+        ..ConstraintPolicy::default()
+    }
+}
 
 #[test]
 fn l1_to_l4_compiled_fsm_mask_caches_by_generation_and_role_and_masks_tokens_in_o1_words() {
-    let mut store = build_tier_store(HeterogeneityTier::Tier5Merged22KgEnterprise);
-    let policy_restricted = policy_for_tier(HeterogeneityTier::Tier5Merged22KgEnterprise);
+    let mut store = build_schema_fixture();
+    let policy_restricted = fixture_policy();
     let mut policy_admin = policy_restricted.clone();
     policy_admin.rag_policy = None;
     policy_admin.pii_blocked_properties.clear();
@@ -52,7 +184,7 @@ fn l1_to_l4_compiled_fsm_mask_caches_by_generation_and_role_and_masks_tokens_in_
     assert!(!hit3, "store epoch bump must trigger fresh FSM compilation");
     assert!(mask3.allowed_labels.contains("NewDomainEntity"));
 
-    // Verify per-token mask state transitions on Tier 5 merged 22-KG schema:
+    // Verify per-token mask state transitions on merged multi-domain schema:
     // 1. After `MATCH (d:Drug)-[r:` -> ONLY Drug's outgoing edges (`TARGETS`, `TREATS`, `CAUSES_EVENT`) are allowed!
     let edge_mask = mask1.allowed_tokens_for_prefix("MATCH (d:Drug)-[r:");
     for expected in ["TARGETS", "TREATS", "CAUSES_EVENT"] {
@@ -85,7 +217,7 @@ fn l1_to_l4_compiled_fsm_mask_caches_by_generation_and_role_and_masks_tokens_in_
         "L4 must mask out PII/RagPolicy property `Employee.ssn`"
     );
 
-    // Structural O(1)-word complexity bound: Tier 5 vocabulary fits in <= 8 u64 words (<= 512 tokens),
+    // Structural O(1)-word complexity bound: fixture vocabulary fits in <= 8 u64 words (<= 512 tokens),
     // guaranteeing sub-microsecond bitwise intersection on every hardware target.
     assert!(
         mask1.vocab.len().div_ceil(64) <= 8,
@@ -96,8 +228,8 @@ fn l1_to_l4_compiled_fsm_mask_caches_by_generation_and_role_and_masks_tokens_in_
 
 #[test]
 fn emptiness_detector_relaxes_l8_then_l7_then_l6_then_l5_without_ever_relaxing_l1_l2_l4() {
-    let store = build_tier_store(HeterogeneityTier::Tier3TriDomainCyberTemporalRbac);
-    let mut policy = policy_for_tier(HeterogeneityTier::Tier3TriDomainCyberTemporalRbac);
+    let store = build_schema_fixture();
+    let mut policy = fixture_policy();
     policy.row_budget_ceiling = 1; // Tight budget ceiling to force L7 relaxation too
     policy.max_cost_ratio = 1.0;
 
@@ -187,91 +319,148 @@ fn emptiness_detector_relaxes_l8_then_l7_then_l6_then_l5_without_ever_relaxing_l
 }
 
 #[test]
-fn benchmark_500_queries_across_5_heterogeneity_tiers_verifies_zero_hallucinations_and_additivity() {
-    let corpus = curate_500_query_benchmark();
-    assert_eq!(corpus.len(), 500, "benchmark must contain exactly 500 prompts");
-    for tier in HeterogeneityTier::ALL {
-        let count = corpus.iter().filter(|p| p.tier == tier).count();
-        assert_eq!(count, 100, "each of the 5 tiers must contain 100 prompts");
+fn l4_refuses_whole_entity_projection_and_properties_on_an_unlabelled_variable() {
+    let store = build_schema_fixture();
+    let policy = fixture_policy();
+    let engine = ComposableConstraintEngine::new();
+
+    // Each of these reaches restricted data by a route other than `RETURN e.ssn`.
+    for leak in [
+        "MATCH (e:Employee) RETURN e.ssn",
+        // The pattern never says what `n` is.
+        "MATCH (n) RETURN n.ssn",
+        "MATCH (n) RETURN n.base_pay",
+        "MATCH (n) WHERE n.base_pay > 1 RETURN count(n)",
+        "MATCH (n) WHERE n:SalaryRecord RETURN count(n)",
+        "MATCH (e:Employee)-[r]->(x) RETURN count(r)",
+        // The whole entity carries `ssn` with it.
+        "MATCH (e:Employee) RETURN e",
+        "MATCH (e:Employee) RETURN properties(e)",
+        "MATCH (e:Employee) RETURN collect(e)",
+        "MATCH (e:Employee) RETURN [e]",
+        "MATCH (e:Employee) RETURN {row: e}",
+        "MATCH (e:Employee) RETURN e['ssn']",
+        "MATCH p = (e:Employee)-[:MAINTAINS_HOST]->(h:HostAsset) RETURN p",
+        "MATCH p = (e:Employee)-[:MAINTAINS_HOST]->(h:HostAsset) RETURN nodes(p)",
+        "MATCH (e:Employee)-[r:MAINTAINS_HOST]->(h:HostAsset) RETURN startNode(r)",
+        // A sort key leaks through the row order.
+        "MATCH (e:Employee) RETURN e.emp_id ORDER BY e.ssn",
+        // Expressions that hold the property inside them.
+        "MATCH (e:Employee) RETURN CASE WHEN true THEN e.ssn ELSE '' END",
+        "MATCH (e:Employee) RETURN [x IN [1] | e.ssn]",
+        "MATCH (h:HostAsset) RETURN [(h)<-[:MAINTAINS_HOST]-(e:Employee) | e.ssn]",
+        "MATCH (h:HostAsset) WHERE EXISTS { MATCH (h)<-[:MAINTAINS_HOST]-(e:Employee) WHERE e.ssn = '1' } RETURN h.hostname",
+        // Later stages, renames and rebinding.
+        "MATCH (e:Employee) WITH e AS x RETURN x.ssn",
+        "MATCH (e:Employee) WITH e.ssn AS s RETURN s",
+        "MATCH (e:Employee) WITH e WHERE e.ssn = '1' RETURN e.emp_id",
+        "MATCH (n:Drug) WITH count(n) AS c MATCH (n) RETURN n.ssn, c",
+        "MATCH (d:Drug) RETURN d.name AS v UNION MATCH (e:Employee) RETURN e.ssn AS v",
+        "CALL { MATCH (e:Employee) RETURN e.ssn AS s } RETURN s",
+        "UNWIND [1] AS i MATCH (e:Employee) RETURN i, e.ssn",
+    ] {
+        for policy in [&policy, &labelled_rules_only()] {
+            let parsed = samyama::query::parse_query(leak)
+                .unwrap_or_else(|e| panic!("`{leak}` must parse for this test to mean anything: {e}"));
+            assert!(
+                !l4_accepts(leak, &parsed, &store, policy),
+                "L4 let `{leak}` through"
+            );
+        }
     }
 
-    let summary = run_500_query_ablation();
+    // The engine reports L4 as the blocking layer.
+    let outcome = engine.select_from_candidates(
+        &["MATCH (n) RETURN n.ssn".to_string()],
+        &store,
+        &policy,
+        ConstraintStackMode::L1ToL8FullStack,
+    );
+    assert!(
+        matches!(
+            outcome,
+            ConstraintSelectionOutcome::HardRefusal {
+                blocking_layer: ConstraintLayerId::L4RbacPiiSubSchema,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
 
-    for model in ["base_llm", "cypher_sft_slm"] {
-        let uncon = &summary.cells[&(model.to_string(), "unconstrained".to_string())];
-        let l1 = &summary.cells[&(model.to_string(), "l1_cfg".to_string())];
-        let l1_3 = &summary.cells[&(model.to_string(), "l1_l3_schema".to_string())];
-        let full = &summary.cells[&(model.to_string(), "l1_l8_full".to_string())];
+/// The same rules without the default `(any label, key)` PII locations, which would refuse
+/// every whole-entity projection and hide what the labelled rules do.
+fn labelled_rules_only() -> ConstraintPolicy {
+    let mut policy = fixture_policy();
+    policy.pii_blocked_properties.clear();
+    policy
+}
 
-        // 1. Zero deadlocks across all 500 prompts in every mode
-        assert_eq!(full.generation_deadlocks, 0);
+fn l4_accepts(
+    cypher: &str,
+    parsed: &samyama::query::ast::Query,
+    store: &GraphStore,
+    policy: &ConstraintPolicy,
+) -> bool {
+    let (mask, _) = CompiledMaskCache::new().get_or_compile(store, policy);
+    let ctx = ConstraintEvalContext {
+        store,
+        policy,
+        compiled_fsm: &mask,
+    };
+    L4RbacPiiSubSchemaLayer
+        .verify_candidate(cypher, Some(parsed), &ctx)
+        .is_satisfied()
+}
 
-        // 2. Under L1..L8 full stack:
-        //    - 0% syntax errors
-        //    - 0% invalid (L_src, T, L_tgt) triple hallucinations
-        //    - 0% invalid property/type domain errors
-        //    - 0% SQL foreign-key CartesianProduct anti-patterns
-        //    - 0% unauthorized RBAC / PII schema leakage
-        assert_eq!(full.syntax_errors, 0, "{model}: expected 0% syntax errors");
-        assert_eq!(
-            full.invalid_triple_hallucinations, 0,
-            "{model}: expected 0% invalid (L_src, T, L_tgt) hallucinations"
-        );
-        assert_eq!(
-            full.invalid_property_or_type_errors, 0,
-            "{model}: expected 0% property/type errors"
-        );
-        assert_eq!(
-            full.sql_fk_cartesian_antipatterns, 0,
-            "{model}: expected 0% SQL FK cartesian anti-patterns"
-        );
-        assert_eq!(
-            full.unauthorized_rbac_pii_leaks, 0,
-            "{model}: expected 0% RBAC/PII leakage"
-        );
-
-        // 3. Soft relaxation provenance was logged for sparse soft-conflict prompts
-        assert!(
-            full.soft_relaxations_logged >= 16,
-            "{model}: expected logged soft-layer relaxations across Tiers 2..5, got {}",
-            full.soft_relaxations_logged
-        );
-
-        // 4. Monotonic accuracy progression across constraint layers:
-        //    Unconstrained <= L1 <= L1..L3 < L1..L8
-        assert!(
-            uncon.execution_accurate <= l1.execution_accurate
-                && l1.execution_accurate <= l1_3.execution_accurate
-                && l1_3.execution_accurate < full.execution_accurate,
-            "{model}: expected monotonic progression: uncon={} -> L1={} -> L1..3={} -> L1..8={}",
-            uncon.execution_accurate,
-            l1.execution_accurate,
-            l1_3.execution_accurate,
-            full.execution_accurate
-        );
-
-        // 5. Full stack reaches 100% execution + RBAC refusal accuracy on the 500-prompt suite
-        assert_eq!(full.execution_accurate, 500, "{model}: full L1..L8 stack");
+#[test]
+fn l4_accepts_queries_no_rule_applies_to() {
+    let store = build_schema_fixture();
+    let policy = labelled_rules_only();
+    for fine in [
+        "MATCH (d:Drug) RETURN d",
+        "MATCH (d:Drug) RETURN d.name ORDER BY d.mw LIMIT 5",
+        "MATCH (e:Employee) RETURN e.emp_id, count(e)",
+        "MATCH (e:Employee) WITH e, e.handle AS h MATCH (e)-[:MAINTAINS_HOST]->(x:HostAsset) RETURN h, x.hostname",
+        "MATCH (d:Drug)-[:TARGETS]->(g:Gene) WITH g.symbol AS s, count(d) AS c WHERE c > 0 RETURN s, c",
+        "MATCH (e:Employee) WHERE EXISTS { MATCH (e)-[:MAINTAINS_HOST]->(h:HostAsset) } RETURN e.handle",
+        "MATCH (n) RETURN count(n)",
+    ] {
+        let parsed = samyama::query::parse_query(fine).unwrap_or_else(|e| panic!("`{fine}`: {e}"));
+        assert!(l4_accepts(fine, &parsed, &store, &policy), "L4 refused `{fine}`");
     }
+}
 
-    // Verify both fine-tuning alone (`CypherSftSlm` vs `BaseLlm` unconstrained) AND layered
-    // constraints contribute positive accuracy gains!
-    assert!(
-        summary.sft_alone_gain_pct > 25.0,
-        "expected SFT alone to provide >25% lift over unconstrained base LLM, got {:.2}%",
-        summary.sft_alone_gain_pct
-    );
-    assert!(
-        summary.constraints_alone_gain_pct > 50.0,
-        "expected L1..L8 constraints to provide >50% lift over unconstrained base LLM, got {:.2}%",
-        summary.constraints_alone_gain_pct
-    );
+#[test]
+fn compiled_mask_cache_is_bounded_as_the_store_epoch_moves() {
+    let mut store = build_schema_fixture();
+    let policy = fixture_policy();
+    let cache = CompiledMaskCache::new();
 
-    // Ensure custom RagPolicy parsing integrates cleanly with L4
+    // Every write moves `GraphStore::epoch()`, so every lookup is a fresh key. An unbounded
+    // map would keep one compiled FSM per write for the life of the process.
+    for i in 0..200 {
+        let _ = cache.get_or_compile(&store, &policy);
+        let n = store.create_node("Churn");
+        let _ = store.set_node_property("default", n, "i", i as i64);
+    }
+    assert!(
+        cache.len() <= 32,
+        "compiled mask cache grew to {} entries",
+        cache.len()
+    );
+}
+
+#[test]
+fn rag_policy_rules_reach_l4_through_the_policy_api() {
     let custom_rag = RagPolicy::parse("label/Drug,prop/Gene.symbol").unwrap();
-    let mut custom_pol = ConstraintPolicy::default();
-    custom_pol.rag_policy = Some(Arc::new(custom_rag));
+    let custom_pol = ConstraintPolicy {
+        rag_policy: Some(Arc::new(custom_rag)),
+        ..ConstraintPolicy::default()
+    };
     assert!(!custom_pol.allows_label("Drug"));
     assert!(!custom_pol.allows_property(Some("Gene"), "symbol"));
     assert!(custom_pol.allows_label("Disease"));
+    // A label the pattern does not state cannot clear a property rule.
+    assert!(!custom_pol.allows_property(None, "symbol"));
 }

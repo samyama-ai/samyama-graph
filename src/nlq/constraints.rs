@@ -14,7 +14,8 @@ use crate::auth::Role;
 use crate::graph::{EdgeType, GraphStore, Label, PropertyValue};
 use crate::provenance;
 use crate::query::ast::{
-    BinaryOp, Clause, Direction, Expression, MatchClause, PathSelector, Query,
+    BinaryOp, Clause, Direction, Expression, MatchClause, NodePattern, OrderByClause, PathSelector,
+    Pattern, Query, ReturnItem, UnaryOp, WithClause,
 };
 use crate::query::executor::budget::DEFAULT_ROW_BUDGET;
 use crate::query::executor::logical_plan::{LogicalPlanNode, PatternGraph};
@@ -139,7 +140,7 @@ impl ConstraintPolicy {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.role.as_str().hash(&mut hasher);
         if let Some(rp) = &self.rag_policy {
-            format!("{rp:?}").hash(&mut hasher);
+            rp.fingerprint().hash(&mut hasher);
         }
         for (lbl, prop) in &self.pii_blocked_properties {
             lbl.hash(&mut hasher);
@@ -150,12 +151,53 @@ impl ConstraintPolicy {
 
     pub fn allows_label(&self, label: &str) -> bool {
         if let Some(rp) = &self.rag_policy {
-            let hidden = format!("{rp:?}");
-            if hidden.contains(&format!("Label({label:?})")) || rp.withholds_label_name(label) {
+            if rp.withholds_label_name(label) {
                 return false;
             }
         }
         true
+    }
+
+    /// Why returning a whole entity bound to `labels` would expose restricted data, if it would.
+    ///
+    /// A property rule guards `n.ssn`, and `RETURN n` hands back every property the node
+    /// has, `ssn` included. Checking only property *expressions* leaves that open, so a
+    /// projection of a bare variable is refused whenever a property rule could apply to it.
+    /// An unlabelled variable cannot be shown to be clean, so any property rule refuses it.
+    pub fn whole_entity_refusal(&self, var: &str, labels: Option<&[String]>) -> Option<String> {
+        let applies = |lbl: Option<&str>| -> bool {
+            if self
+                .pii_blocked_properties
+                .iter()
+                .any(|(l, _)| l.is_none() || lbl.is_none() || l.as_deref() == lbl)
+            {
+                return true;
+            }
+            match &self.rag_policy {
+                Some(rp) => rp.rules().any(|r| match r {
+                    RagRule::Property(None, _) => true,
+                    RagRule::Property(Some(l), _) => lbl.is_none_or(|q| q == l.as_str()),
+                    // An entity of unknown label may be one of the withheld nodes.
+                    RagRule::Label(_) => lbl.is_none(),
+                    _ => false,
+                }),
+                None => false,
+            }
+        };
+        match labels {
+            Some(ls) if !ls.is_empty() => ls.iter().find(|l| applies(Some(l.as_str()))).map(|l| {
+                format!(
+                    "projecting `{var}` returns every property of `:{l}`, including ones this \
+                     principal may not read"
+                )
+            }),
+            _ => applies(None).then(|| {
+                format!(
+                    "projecting `{var}`, whose label is not known from the pattern, would \
+                     return properties this principal may not read"
+                )
+            }),
+        }
     }
 
     pub fn allows_edge_type(&self, edge_type: &str) -> bool {
@@ -171,13 +213,13 @@ impl ConstraintPolicy {
         if self.pii_blocked_properties.contains(&(None, prop.to_string())) {
             return false;
         }
-        if let Some(l) = label {
-            if self
-                .pii_blocked_properties
-                .contains(&(Some(l.to_string()), prop.to_string()))
-            {
-                return false;
-            }
+        // `label: None` means the label is not known, so a location under any label applies.
+        if self
+            .pii_blocked_properties
+            .iter()
+            .any(|(l, p)| p == prop && l.as_deref().is_some_and(|l| label.is_none_or(|q| q == l)))
+        {
+            return false;
         }
         if let Some(rp) = &self.rag_policy {
             if rp.withholds_property_name(label, prop) {
@@ -197,82 +239,26 @@ trait RagPolicySchemaExt {
 
 impl RagPolicySchemaExt for RagPolicy {
     fn withholds_label_name(&self, label: &str) -> bool {
-        self.rules_Snapshot()
-            .into_iter()
-            .any(|r| matches!(r, RagRule::Label(l) if l == label))
+        self.rules()
+            .any(|r| matches!(r, RagRule::Label(l) if l.as_str() == label))
     }
 
     fn withholds_edge_name(&self, edge: &str) -> bool {
-        self.rules_Snapshot()
-            .into_iter()
-            .any(|r| matches!(r, RagRule::Edge(e) if e == edge))
+        self.rules()
+            .any(|r| matches!(r, RagRule::Edge(e) if e.as_str() == edge))
     }
 
+    /// `label: None` means the pattern did not say what the variable is, so a rule that
+    /// guards the property under *any* label withholds it: a gate cannot clear what it
+    /// cannot identify.
     fn withholds_property_name(&self, label: Option<&str>, prop: &str) -> bool {
-        self.rules_Snapshot().into_iter().any(|r| match r {
-            RagRule::Property(None, k) => k == prop,
-            RagRule::Property(Some(l), k) => k == prop && label.is_none_or(| q | q == l),
+        self.rules().any(|r| match r {
+            RagRule::Property(None, k) => k.as_str() == prop,
+            RagRule::Property(Some(l), k) => {
+                k.as_str() == prop && label.is_none_or(|q| q == l.as_str())
+            }
             _ => false,
         })
-    }
-}
-
-trait RagPolicyRulesExtract {
-    #[allow(non_snake_case)]
-    fn rules_Snapshot(&self) -> Vec<RagRule>;
-}
-
-impl RagPolicyRulesExtract for RagPolicy {
-    #[allow(non_snake_case)]
-    fn rules_Snapshot(&self) -> Vec<RagRule> {
-        // `RagPolicy` formats its debug/display via `Rule`; probe via a synthetic check or debug parse.
-        // Better yet: check `RagPolicy` public methods — let's parse its `Debug` rules deterministically
-        // or inspect `RagPolicy` directly.
-        let dbg = format!("{self:?}");
-        // Format: `RagPolicy { rules: {Label("Salary"), Edge("REPORTS_TO"), Property(None, "ssn"), Property(Some("Person"), "dob")} }`
-        let mut out = Vec::new();
-        let Some(inner) = dbg
-            .split_once("rules: {")
-            .and_then(|(_, rest)| rest.rsplit_once('}').map(|(a, _)| a))
-            .and_then(|s| s.strip_suffix('}').or(Some(s)))
-        else {
-            return out;
-        };
-        let mut rest = inner.trim();
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix("Label(\"") {
-                if let Some((name, tail)) = after.split_once("\")") {
-                    out.push(RagRule::Label(name.to_string()));
-                    rest = tail.trim_start_matches(',').trim();
-                    continue;
-                }
-            }
-            if let Some(after) = rest.strip_prefix("Edge(\"") {
-                if let Some((name, tail)) = after.split_once("\")") {
-                    out.push(RagRule::Edge(name.to_string()));
-                    rest = tail.trim_start_matches(',').trim();
-                    continue;
-                }
-            }
-            if let Some(after) = rest.strip_prefix("Property(None, \"") {
-                if let Some((key, tail)) = after.split_once("\")") {
-                    out.push(RagRule::Property(None, key.to_string()));
-                    rest = tail.trim_start_matches(',').trim();
-                    continue;
-                }
-            }
-            if let Some(after) = rest.strip_prefix("Property(Some(\"") {
-                if let Some((lbl, after_lbl)) = after.split_once("\"), \"") {
-                    if let Some((key, tail)) = after_lbl.split_once("\")") {
-                        out.push(RagRule::Property(Some(lbl.to_string()), key.to_string()));
-                        rest = tail.trim_start_matches(',').trim();
-                        continue;
-                    }
-                }
-            }
-            break;
-        }
-        out
     }
 }
 
@@ -973,16 +959,27 @@ fn find_incoming_step(
     }
 }
 
+/// Most compiled masks held at once. The key carries `GraphStore::epoch()`, which moves on
+/// every write, so an unbounded map would keep one compiled FSM per write for the life of
+/// the process. Insertion order is evicted first: the newest epoch is the one in use.
+const MASK_CACHE_CAPACITY: usize = 32;
+
+#[derive(Default)]
+struct MaskCacheState {
+    entries: HashMap<(u64, u64), Arc<CompiledFsmMask>>,
+    order: std::collections::VecDeque<(u64, u64)>,
+}
+
 /// Thread-safe ahead-of-time FSM mask cache keyed by `(catalog_generation, role_mask_hash)`.
 #[derive(Default)]
 pub struct CompiledMaskCache {
-    entries: Mutex<HashMap<(u64, u64), Arc<CompiledFsmMask>>>,
+    state: Mutex<MaskCacheState>,
 }
 
 impl CompiledMaskCache {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(MaskCacheState::default()),
         }
     }
 
@@ -992,20 +989,27 @@ impl CompiledMaskCache {
         policy: &ConstraintPolicy,
     ) -> (Arc<CompiledFsmMask>, bool) {
         let key = (store.epoch(), policy.role_mask_hash());
-        if let Ok(guard) = self.entries.lock() {
-            if let Some(existing) = guard.get(&key) {
+        if let Ok(guard) = self.state.lock() {
+            if let Some(existing) = guard.entries.get(&key) {
                 return (Arc::clone(existing), true);
             }
         }
         let compiled = Arc::new(CompiledFsmMask::compile(store, policy));
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.insert(key, Arc::clone(&compiled));
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.entries.insert(key, Arc::clone(&compiled)).is_none() {
+                guard.order.push_back(key);
+                while guard.order.len() > MASK_CACHE_CAPACITY {
+                    if let Some(old) = guard.order.pop_front() {
+                        guard.entries.remove(&old);
+                    }
+                }
+            }
         }
         (compiled, false)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+        self.state.lock().map(|g| g.entries.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1238,6 +1242,10 @@ impl ConstraintLayer for L3PropertyTypeDomainLayer {
 }
 
 /// $L_4$: Authorized Tenant / RBAC & PII Sub-Schema (`src/auth.rs`, `src/pii.rs`).
+///
+/// Checks the query text against the policy and refuses what it cannot analyse. It does not
+/// read the graph, so it does not see that a node matched as `:Person` also carries a
+/// withheld label: that needs enforcement at execution time.
 pub struct L4RbacPiiSubSchemaLayer;
 
 impl ConstraintLayer for L4RbacPiiSubSchemaLayer {
@@ -1262,90 +1270,11 @@ impl ConstraintLayer for L4RbacPiiSubSchemaLayer {
                 reason: "cannot verify L4 RBAC/PII on unparsed query".to_string(),
             };
         };
-        let var_labels = collect_query_var_labels(q);
-
-        for mc in all_match_clauses(q) {
-            for path in &mc.pattern.paths {
-                for l in &path.start.labels {
-                    if !ctx.policy.allows_label(l.as_str()) {
-                        return LayerVerdict::Violated {
-                            layer: self.layer_id(),
-                            reason: format!(
-                                "unauthorized RBAC access to restricted label `:{}`",
-                                l.as_str()
-                            ),
-                        };
-                    }
-                }
-                if let Some(props) = &path.start.properties {
-                    let lbl = path.start.labels.first().map(|l| l.as_str());
-                    for k in props.keys() {
-                        if !ctx.policy.allows_property(lbl, k) {
-                            return LayerVerdict::Violated {
-                                layer: self.layer_id(),
-                                reason: format!(
-                                    "unauthorized RBAC/PII access to restricted property `{k}`"
-                                ),
-                            };
-                        }
-                    }
-                }
-                for seg in &path.segments {
-                    for et in &seg.edge.types {
-                        if !ctx.policy.allows_edge_type(et.as_str()) {
-                            return LayerVerdict::Violated {
-                                layer: self.layer_id(),
-                                reason: format!(
-                                    "unauthorized RBAC access to restricted relationship `:{}`",
-                                    et.as_str()
-                                ),
-                            };
-                        }
-                    }
-                    for l in &seg.node.labels {
-                        if !ctx.policy.allows_label(l.as_str()) {
-                            return LayerVerdict::Violated {
-                                layer: self.layer_id(),
-                                reason: format!(
-                                    "unauthorized RBAC access to restricted label `:{}`",
-                                    l.as_str()
-                                ),
-                            };
-                        }
-                    }
-                    if let Some(props) = &seg.node.properties {
-                        let lbl = seg.node.labels.first().map(|l| l.as_str());
-                        for k in props.keys() {
-                            if !ctx.policy.allows_property(lbl, k) {
-                                return LayerVerdict::Violated {
-                                    layer: self.layer_id(),
-                                    reason: format!(
-                                        "unauthorized RBAC/PII access to restricted property `{k}`"
-                                    ),
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut exprs = Vec::new();
-        if let Some(wc) = &q.where_clause {
-            exprs.push(&wc.predicate);
-        }
-        if let Some(rc) = &q.return_clause {
-            for item in &rc.items {
-                exprs.push(&item.expression);
-            }
-        }
-        for e in exprs {
-            if let Err(reason) = check_expr_rbac_pii(e, &var_labels, ctx.policy) {
-                return LayerVerdict::Violated {
-                    layer: self.layer_id(),
-                    reason,
-                };
-            }
+        if let Err(reason) = check_rbac_pii(q, ctx.policy) {
+            return LayerVerdict::Violated {
+                layer: self.layer_id(),
+                reason,
+            };
         }
 
         LayerVerdict::Satisfied { cost_score: None }
@@ -1892,7 +1821,8 @@ impl ComposableConstraintEngine {
                     });
                 }
                 None => {
-                    // All soft layers relaxed; `hard_survivors` is non-empty so pick cheapest hard survivor!
+                    // Every soft layer is relaxed. Unreachable in practice: with all of them relaxed
+                    // each hard survivor is valid above. Keep the first.
                     let (chosen_idx, chosen_cost) = hard_survivors[0];
                     return ConstraintSelectionOutcome::Selected {
                         cypher: candidates[chosen_idx].clone(),
@@ -2128,38 +2058,495 @@ fn check_expr_properties_and_types(
     }
 }
 
-fn check_expr_rbac_pii(
-    expr: &Expression,
-    var_labels: &HashMap<String, Vec<String>>,
-    policy: &ConstraintPolicy,
-) -> Result<(), String> {
-    match expr {
-        Expression::Property { variable, property } => {
-            let lbl = var_labels
-                .get(variable)
-                .and_then(|ls| ls.first())
-                .map(|s| s.as_str());
-            if !policy.allows_property(lbl, property) {
+/// What a query reads, flattened out of its clauses and every nested expression.
+///
+/// `EXISTS`/`COUNT` bodies and correlated `CALL` bodies are folded in, because they share
+/// variables with the query around them. `UNION` branches and uncorrelated `CALL` subqueries
+/// have a scope of their own and are kept in `scoped`.
+#[derive(Default)]
+struct QueryReads<'q> {
+    patterns: Vec<&'q Pattern>,
+    withs: Vec<&'q WithClause>,
+    /// What each correlated `CALL` imports by name.
+    imports: Vec<&'q [String]>,
+    exprs: Vec<&'q Expression>,
+    scoped: Vec<&'q Query>,
+    /// A clause whose output this check cannot trace back to a label.
+    opaque: Option<&'static str>,
+}
+
+impl<'q> QueryReads<'q> {
+    fn query(&mut self, q: &'q Query) {
+        for mc in &q.match_clauses {
+            self.pattern(&mc.pattern);
+        }
+        for wc in [&q.where_clause, &q.post_with_where_clause].into_iter().flatten() {
+            self.expr(&wc.predicate);
+        }
+        if let Some(rc) = &q.return_clause {
+            self.items(&rc.items);
+        }
+        self.order_by(q.order_by.as_ref());
+        if let Some(w) = &q.with_clause {
+            self.with(w);
+        }
+        for (w, unwind, matches, where_clause) in &q.extra_with_stages {
+            self.with(w);
+            if let Some(u) = unwind {
+                self.expr(&u.expression);
+            }
+            for mc in matches {
+                self.pattern(&mc.pattern);
+            }
+            if let Some(wc) = where_clause {
+                self.expr(&wc.predicate);
+            }
+        }
+        for u in q
+            .unwind_clause
+            .iter()
+            .chain(&q.extra_unwind_clauses)
+            .chain(&q.post_with_unwind_clauses)
+        {
+            self.expr(&u.expression);
+        }
+        for (pattern, predicate) in &q.optional_where {
+            self.pattern(pattern);
+            self.expr(predicate);
+        }
+        for e in q.deferred_skip.iter().chain(&q.deferred_limit) {
+            self.expr(e);
+        }
+        if q.call_clause.is_some() {
+            self.opaque = Some("CALL of a procedure");
+        }
+        if q.load_csv_clause.is_some() || q.load_parquet_clause.is_some() {
+            self.opaque = Some("LOAD");
+        }
+        if let Some(sub) = &q.call_subquery {
+            self.scoped.push(sub);
+        }
+        if let Some(cc) = &q.correlated_call {
+            self.imports.extend(cc.imports.as_deref());
+            self.query(&cc.body);
+        }
+        self.scoped.extend(q.union_queries.iter().map(|(u, _)| u));
+        for c in &q.clauses {
+            match c {
+                Clause::Match(mc) => self.pattern(&mc.pattern),
+                Clause::Where(wc) => self.expr(&wc.predicate),
+                Clause::Unwind(u) => self.expr(&u.expression),
+                Clause::With(w) => self.with(w),
+                Clause::Return(rc) => self.items(&rc.items),
+                Clause::Call(_) => self.opaque = Some("CALL of a procedure"),
+                Clause::LoadCsv(_) | Clause::LoadParquet(_) => self.opaque = Some("LOAD"),
+                Clause::Create(_)
+                | Clause::Merge(_)
+                | Clause::Set(_)
+                | Clause::Remove(_)
+                | Clause::Delete(_)
+                | Clause::Foreach(_) => self.opaque = Some("a write clause"),
+            }
+        }
+    }
+
+    fn with(&mut self, w: &'q WithClause) {
+        self.withs.push(w);
+        for item in &w.items {
+            // `WITH e` carries the entity on without reading it. `WITH e AS x` hides which
+            // label the later `x.ssn` is about, so it counts as a projection of `e`.
+            if passed_through(item).is_none() {
+                self.expr(&item.expression);
+            }
+        }
+        if let Some(wc) = &w.where_clause {
+            self.expr(&wc.predicate);
+        }
+        self.order_by(w.order_by.as_ref());
+        for e in w.deferred_skip.iter().chain(&w.deferred_limit) {
+            self.expr(e);
+        }
+    }
+
+    fn items(&mut self, items: &'q [ReturnItem]) {
+        for item in items {
+            self.expr(&item.expression);
+        }
+    }
+
+    fn order_by(&mut self, ob: Option<&'q OrderByClause>) {
+        for item in ob.into_iter().flat_map(|ob| &ob.items) {
+            self.expr(&item.expression);
+        }
+    }
+
+    fn pattern(&mut self, p: &'q Pattern) {
+        self.patterns.push(p);
+        for path in &p.paths {
+            self.values(path.start.property_exprs.as_ref());
+            for seg in &path.segments {
+                self.values(seg.edge.property_exprs.as_ref());
+                self.values(seg.node.property_exprs.as_ref());
+            }
+        }
+    }
+
+    fn values(&mut self, exprs: Option<&'q HashMap<String, Expression>>) {
+        for e in exprs.into_iter().flat_map(|m| m.values()) {
+            self.expr(e);
+        }
+    }
+
+    /// Record `e` for checking, and the patterns nested in it for scoping.
+    fn expr(&mut self, e: &'q Expression) {
+        self.exprs.push(e);
+        self.nested(e);
+    }
+
+    fn nested(&mut self, e: &'q Expression) {
+        match e {
+            Expression::ExistsSubquery {
+                pattern,
+                where_clause,
+                body,
+                ..
+            } => {
+                self.pattern(pattern);
+                if let Some(wc) = where_clause {
+                    self.expr(&wc.predicate);
+                }
+                if let Some(b) = body {
+                    self.query(b);
+                }
+            }
+            Expression::PatternComprehension { pattern, .. } => self.pattern(pattern),
+            _ => {}
+        }
+        for child in expr_children(e) {
+            self.nested(child);
+        }
+    }
+}
+
+/// The variable a `WITH` item carries on under its own name, if that is all it does.
+fn passed_through(item: &ReturnItem) -> Option<&str> {
+    match &item.expression {
+        Expression::Variable(v) if item.alias.as_ref().is_none_or(|a| a == v) => Some(v),
+        _ => None,
+    }
+}
+
+/// The direct sub-expressions of `e`. No wildcard arm: a new `Expression` variant has to be
+/// placed here before it can reach the RBAC check unread.
+fn expr_children(e: &Expression) -> Vec<&Expression> {
+    match e {
+        Expression::Property { .. }
+        | Expression::Literal(_)
+        | Expression::Variable(_)
+        | Expression::PathVariable(_)
+        | Expression::Parameter(_)
+        // Read by `QueryReads::nested`, which records its pattern, WHERE and body.
+        | Expression::ExistsSubquery { .. } => Vec::new(),
+        Expression::Binary { left, right, .. } => vec![&**left, &**right],
+        Expression::Unary { expr, .. } => vec![&**expr],
+        Expression::Function { args, .. } => args.iter().collect(),
+        Expression::Case {
+            operand,
+            when_clauses,
+            else_result,
+        } => operand
+            .iter()
+            .chain(else_result)
+            .map(|b| &**b)
+            .chain(when_clauses.iter().flat_map(|(w, t)| [w, t]))
+            .collect(),
+        Expression::Index { expr, index } => vec![&**expr, &**index],
+        Expression::ListSlice { expr, start, end } => std::iter::once(expr)
+            .chain(start)
+            .chain(end)
+            .map(|b| &**b)
+            .collect(),
+        Expression::ListComprehension {
+            list_expr,
+            filter,
+            map_expr,
+            ..
+        } => [list_expr, map_expr]
+            .into_iter()
+            .chain(filter)
+            .map(|b| &**b)
+            .collect(),
+        Expression::PredicateFunction {
+            list_expr,
+            predicate,
+            ..
+        } => vec![&**list_expr, &**predicate],
+        Expression::Reduce {
+            init,
+            list_expr,
+            expression,
+            ..
+        } => vec![&**init, &**list_expr, &**expression],
+        Expression::PatternComprehension {
+            filter, projection, ..
+        } => std::iter::once(projection)
+            .chain(filter)
+            .map(|b| &**b)
+            .collect(),
+        Expression::ListExpr(items) => items.iter().collect(),
+        Expression::MapExpr(entries) => entries.iter().map(|(_, v)| v).collect(),
+    }
+}
+
+/// Refuse `q` if anything it reads is withheld by `policy`, or cannot be shown not to be.
+fn check_rbac_pii(q: &Query, policy: &ConstraintPolicy) -> Result<(), String> {
+    let rag_rules = policy.rag_policy.as_ref().map_or(0, |rp| rp.rules().count());
+    if policy.pii_blocked_properties.is_empty() && rag_rules == 0 {
+        return Ok(());
+    }
+    let mut reads = QueryReads::default();
+    reads.query(q);
+    if let Some(what) = reads.opaque {
+        return Err(format!(
+            "{what} cannot be checked against the RBAC/PII policy, so it is refused while a rule is in force"
+        ));
+    }
+    for sub in &reads.scoped {
+        check_rbac_pii(sub, policy)?;
+    }
+    let scope = ReadScope::new(&reads, policy);
+    for p in &reads.patterns {
+        scope.check_pattern(p)?;
+    }
+    for e in &reads.exprs {
+        scope.check_expr(e)?;
+    }
+    Ok(())
+}
+
+/// Labels (or, for a relationship, types) of every variable a query's patterns bind.
+struct ReadScope<'a> {
+    policy: &'a ConstraintPolicy,
+    /// Empty when the pattern does not say, which every rule then applies to.
+    names: HashMap<&'a str, Vec<String>>,
+    /// Which of `names` are relationships.
+    edges: HashSet<&'a str>,
+    has_label_rule: bool,
+    has_edge_rule: bool,
+}
+
+impl<'a> ReadScope<'a> {
+    fn new(reads: &QueryReads<'a>, policy: &'a ConstraintPolicy) -> Self {
+        let mut occurrences: HashMap<&str, Vec<Vec<String>>> = HashMap::new();
+        let mut edges = HashSet::new();
+        for path in reads.patterns.iter().flat_map(|p| &p.paths) {
+            if let Some(v) = &path.path_variable {
+                // A path holds nodes the pattern may not label. Always unknown.
+                occurrences.entry(v).or_default().push(Vec::new());
+            }
+            let nodes = std::iter::once(&path.start).chain(path.segments.iter().map(|s| &s.node));
+            for n in nodes {
+                if let Some(v) = &n.variable {
+                    let labels = n.labels.iter().map(|l| l.as_str().to_string()).collect();
+                    occurrences.entry(v).or_default().push(labels);
+                }
+            }
+            for seg in &path.segments {
+                if let Some(v) = &seg.edge.variable {
+                    let types = seg.edge.types.iter().map(|t| t.as_str().to_string()).collect();
+                    occurrences.entry(v).or_default().push(types);
+                    edges.insert(v.as_str());
+                }
+            }
+        }
+        let names = occurrences
+            .into_iter()
+            .map(|(v, seen)| {
+                // `(n)` means the `(n:Drug)` bound earlier only while `n` stays in scope. A
+                // WITH that drops `n`, or a CALL that does not import it, makes a later `(n)` a different, unlabelled node.
+                let one_binding = reads
+                    .withs
+                    .iter()
+                    .all(|w| w.items.iter().any(|i| passed_through(i) == Some(v)))
+                    && reads.imports.iter().all(|names| names.iter().any(|n| n == v));
+                let known = one_binding || seen.iter().all(|ls| !ls.is_empty());
+                let labels = if known { seen.concat() } else { Vec::new() };
+                (v, labels)
+            })
+            .collect();
+        let rule = |f: fn(&RagRule) -> bool| {
+            policy.rag_policy.as_ref().is_some_and(|rp| rp.rules().any(f))
+        };
+        Self {
+            policy,
+            names,
+            edges,
+            has_label_rule: rule(|r| matches!(r, RagRule::Label(_))),
+            has_edge_rule: rule(|r| matches!(r, RagRule::Edge(_))),
+        }
+    }
+
+    fn check_pattern(&self, p: &Pattern) -> Result<(), String> {
+        for path in &p.paths {
+            self.check_node(&path.start)?;
+            for seg in &path.segments {
+                self.check_node(&seg.node)?;
+                if seg.edge.types.is_empty() && self.has_edge_rule {
+                    return Err(
+                        "a relationship pattern with no type may match a restricted one".to_string(),
+                    );
+                }
+                for et in &seg.edge.types {
+                    if !self.policy.allows_edge_type(et.as_str()) {
+                        return Err(format!(
+                            "unauthorized RBAC access to restricted relationship `:{}`",
+                            et.as_str()
+                        ));
+                    }
+                }
+                let types: Vec<String> =
+                    seg.edge.types.iter().map(|t| t.as_str().to_string()).collect();
+                for k in pattern_keys(&seg.edge.properties, &seg.edge.property_exprs) {
+                    self.check_key(&types, k)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_node(&self, n: &NodePattern) -> Result<(), String> {
+        for l in &n.labels {
+            if !self.policy.allows_label(l.as_str()) {
                 return Err(format!(
-                    "unauthorized RBAC/PII access to restricted property `{variable}.{property}`"
+                    "unauthorized RBAC access to restricted label `:{}`",
+                    l.as_str()
                 ));
             }
+        }
+        let own: Vec<String> = n.labels.iter().map(|l| l.as_str().to_string()).collect();
+        let labels = match n.variable.as_deref().and_then(|v| self.names.get(v)) {
+            Some(ls) if own.is_empty() => ls,
+            _ => &own,
+        };
+        for k in pattern_keys(&n.properties, &n.property_exprs) {
+            self.check_node_label_known(labels, k)?;
+            self.check_key(labels, k)?;
+        }
+        Ok(())
+    }
+
+    /// Reading a property of a node whose label is unknown may read a withheld node.
+    fn check_node_label_known(&self, labels: &[String], prop: &str) -> Result<(), String> {
+        if labels.is_empty() && self.has_label_rule {
+            return Err(format!(
+                "property `{prop}` is read from a node whose label the pattern does not state, \
+                 which may be a restricted one"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_key(&self, labels: &[String], prop: &str) -> Result<(), String> {
+        let allowed = if labels.is_empty() {
+            self.policy.allows_property(None, prop)
+        } else {
+            labels.iter().all(|l| self.policy.allows_property(Some(l), prop))
+        };
+        if allowed {
             Ok(())
+        } else {
+            Err(format!(
+                "unauthorized RBAC/PII access to restricted property `{prop}`"
+            ))
         }
-        Expression::Binary { left, right, .. } => {
-            check_expr_rbac_pii(left, var_labels, policy)?;
-            check_expr_rbac_pii(right, var_labels, policy)
-        }
-        Expression::Unary { expr: inner, .. } => {
-            check_expr_rbac_pii(inner, var_labels, policy)
-        }
-        Expression::Function { args, .. } => {
-            for a in args {
-                check_expr_rbac_pii(a, var_labels, policy)?;
+    }
+
+    fn check_expr(&self, e: &Expression) -> Result<(), String> {
+        match e {
+            Expression::Property { variable, property } => match self.names.get(variable.as_str()) {
+                Some(labels) => {
+                    if !self.edges.contains(variable.as_str()) {
+                        self.check_node_label_known(labels, property)?;
+                    }
+                    self.check_key(labels, property)
+                }
+                // Not bound by a pattern: a value or an alias. Entities are refused where
+                // they are aliased, so only the key is left to check.
+                None => self.check_key(&[], property),
+            },
+            Expression::Variable(v) | Expression::PathVariable(v) => {
+                match self.names.get(v.as_str()) {
+                    Some(labels) => self
+                        .policy
+                        .whole_entity_refusal(v, Some(labels))
+                        .map_or(Ok(()), Err),
+                    None => Ok(()),
+                }
             }
-            Ok(())
+            Expression::Function { name, args, .. } => {
+                if name.eq_ignore_ascii_case("hasLabels") {
+                    for l in args.iter().flat_map(literal_strings) {
+                        if !self.policy.allows_label(l) {
+                            return Err(format!(
+                                "unauthorized RBAC access to restricted label `:{l}`"
+                            ));
+                        }
+                    }
+                }
+                // `startNode(r)` returns a node, which the pattern need not have labelled.
+                if ["startNode", "endNode"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                    if let Some(reason) = self.policy.whole_entity_refusal(name, None) {
+                        return Err(reason);
+                    }
+                }
+                let reads_no_property = ["count", "id", "elementId", "type", "labels", "hasLabels", "length"]
+                    .iter()
+                    .any(|f| name.eq_ignore_ascii_case(f));
+                for a in args {
+                    if !(reads_no_property && is_bare_variable(a)) {
+                        self.check_expr(a)?;
+                    }
+                }
+                Ok(())
+            }
+            // `a = b` and `a IS NULL` compare identity, not properties.
+            Expression::Binary {
+                left,
+                op: BinaryOp::Eq | BinaryOp::Ne,
+                right,
+            } if is_bare_variable(left) && is_bare_variable(right) => Ok(()),
+            Expression::Unary {
+                op: UnaryOp::IsNull | UnaryOp::IsNotNull,
+                expr,
+            } if is_bare_variable(expr) => Ok(()),
+            _ => expr_children(e).into_iter().try_for_each(|c| self.check_expr(c)),
         }
-        _ => Ok(()),
+    }
+}
+
+fn is_bare_variable(e: &Expression) -> bool {
+    matches!(e, Expression::Variable(_) | Expression::PathVariable(_))
+}
+
+fn pattern_keys<'p>(
+    literal: &'p Option<HashMap<String, PropertyValue>>,
+    computed: &'p Option<HashMap<String, Expression>>,
+) -> impl Iterator<Item = &'p str> {
+    let literal = literal.iter().flat_map(|m| m.keys());
+    let computed = computed.iter().flat_map(|m| m.keys());
+    literal.chain(computed).map(String::as_str)
+}
+
+fn literal_strings(e: &Expression) -> Vec<&str> {
+    match e {
+        Expression::Literal(PropertyValue::Array(items)) => items
+            .iter()
+            .filter_map(|v| match v {
+                PropertyValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
