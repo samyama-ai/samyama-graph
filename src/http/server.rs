@@ -236,6 +236,14 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
     if *method == Method::PUT && (path == "/api/structure" || path == "/api/icons") {
         return Role::Write;
     }
+    // Adding or deleting a Mem0-compatible memory writes the graph; search
+    // only reads (#2134).
+    if path.starts_with("/v1/memories")
+        && (*method == Method::DELETE
+            || (*method == Method::POST && !super::mem0::is_search_path(path)))
+    {
+        return Role::Write;
+    }
     // Defining or dropping a named subgraph changes the tenant graph's
     // catalog (#337).
     if (*method == Method::POST || *method == Method::DELETE) && path.starts_with("/api/subgraphs") {
@@ -1525,6 +1533,8 @@ impl HttpServer {
             .route("/api/queries/:id/run", post(super::queries::run_handler))
             .route("/api/snapshot/import", post(restore_snapshot_handler)
                 .layer(DefaultBodyLimit::max(SNAPSHOT_IMPORT_BODY_LIMIT)))
+            // Mem0-compatible memory on Smriti (#2134).
+            .merge(super::mem0::routes())
             .with_state(state);
 
         let mut app = main_router
