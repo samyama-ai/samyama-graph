@@ -436,14 +436,14 @@ pub struct MonotonicityViolation {
 /// Configuration for bounded, monotonic multi-step agentic execution (#2588).
 #[derive(Clone, Copy, Debug)]
 pub struct MonotonicLoopConfig {
-    /// Safety upper bound on iterations (`0` terminates immediately at fixed point).
+    /// Safety upper bound on iterations (`0` runs nothing and ends as `MaxStepsReached`).
     pub max_steps: usize,
     /// Decidable maximum number of sub-queries / tool calls allowed in a single step.
     pub max_step_fanout: usize,
     /// When `true`, any proposal that retracts previously verified bindings halts
     /// immediately with [`TerminationReason::MonotonicityViolation`]; when `false`,
-    /// the violation is logged and repaired via lattice `join`, then checked for
-    /// strict expansion.
+    /// the violation is logged, the retraction is ignored, and the step's tool
+    /// results are checked for strict expansion.
     pub halt_on_violation: bool,
 }
 
@@ -463,8 +463,15 @@ impl Default for MonotonicLoopConfig {
 pub enum TerminationReason {
     /// Agent marked the task complete after monotonic progression.
     GoalSatisfied,
-    /// Step produced zero new verified subgraph elements (`\perp` fixed point).
+    /// Every tool call of the step answered and none added a verified element
+    /// (`\perp` fixed point).
     LatticeFixedPointBottom,
+    /// The step added nothing, but `failed` of its `requested` tool calls
+    /// returned an error, so whether more evidence exists is unknown.
+    ToolCallsFailed {
+        failed: usize,
+        requested: usize,
+    },
     /// Step attempted to discard previously verified subgraph bindings.
     MonotonicityViolation,
     /// Step requested more sub-queries than `max_step_fanout` permits.
@@ -498,7 +505,8 @@ pub struct MonotonicStepProposal {
     /// Sub-queries / tool calls to run in this step (subject to `max_step_fanout`).
     pub calls: Vec<ToolCall>,
     /// Optional agent-proposed evidence state; checked for superset inclusion
-    /// against accumulated verified coverage.
+    /// against accumulated verified coverage. It is never added to that
+    /// coverage: only tool results are.
     pub proposed_coverage: Option<SubgraphCoverage>,
     /// Set `true` when the controller already has sufficient verified evidence.
     pub done: bool,
@@ -570,7 +578,8 @@ impl PlanExecutor {
     /// 3. Requires every step to **strictly expand** verified subgraph coverage
     ///    (`|C_t| > |C_{t-1}|` with `C_{t-1} <= C_t`), terminating deterministically
     ///    at `\perp` ([`TerminationReason::LatticeFixedPointBottom`]) as soon as a
-    ///    step adds no new verified evidence.
+    ///    step adds no new verified evidence. If a tool call of that step failed,
+    ///    the reason is [`TerminationReason::ToolCallsFailed`] instead.
     pub async fn execute_monotonic_loop<F, Fut>(
         &self,
         prompt: &str,
@@ -588,6 +597,10 @@ impl PlanExecutor {
         }
 
         let qid = Self::question_id(prompt);
+        // Its own trace id, as the plan-run path makes one at the top of
+        // `run`: `write_telemetry` stamps it on every row the run writes, and
+        // two runs of the same prompt must not share one.
+        let trace_id = uuid::Uuid::new_v4().simple().to_string();
         let t0 = Instant::now();
         let mut coverage = SubgraphCoverage::empty();
         let mut all_records: Vec<ToolCallRecord> = Vec::new();
@@ -644,6 +657,8 @@ impl PlanExecutor {
             steps_executed += 1;
 
             let mut step_delta = SubgraphCoverage::empty();
+            let requested = step_records.len();
+            let failed = step_records.iter().filter(|r| r.error.is_some()).count();
             for rec in &step_records {
                 if let Some(ref val) = rec.result {
                     step_delta = step_delta.join(&SubgraphCoverage::from_tool_value(val));
@@ -651,23 +666,19 @@ impl PlanExecutor {
             }
             all_records.extend(step_records);
 
-            let candidate_next = match proposal.proposed_coverage {
-                // When `halt_on_violation` is false, lattice-join restores monotonicity.
-                Some(prop) => coverage.join(&prop).join(&step_delta),
-                None => coverage.join(&step_delta),
-            };
+            let candidate_next = coverage.join(&step_delta);
 
             if !candidate_next.strictly_expands(&coverage) {
-                termination = TerminationReason::LatticeFixedPointBottom;
+                termination = if failed > 0 {
+                    TerminationReason::ToolCallsFailed { failed, requested }
+                } else {
+                    TerminationReason::LatticeFixedPointBottom
+                };
                 break;
             }
 
             coverage = candidate_next;
             step_cardinalities.push(coverage.cardinality());
-        }
-
-        if config.max_steps == 0 {
-            termination = TerminationReason::LatticeFixedPointBottom;
         }
 
         let total_latency_ms = t0.elapsed().as_millis() as u64;
@@ -676,8 +687,6 @@ impl PlanExecutor {
         if !all_records.is_empty() {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let tenant = self.tenant.as_str();
-            // One loop is one run: a fresh trace id, as `execute` gives its own.
-            let trace_id = uuid::Uuid::new_v4().simple().to_string();
             self.writer
                 .write(tenant, |store| {
                     write_telemetry(store, tenant, &qid, &trace_id, prompt, &all_records, now_ms)

@@ -211,78 +211,85 @@ fn paradigm_algebra_percolation_cliff_and_conversion_boundaries() {
     assert!(used.contains(&DataParadigm::Conversion));
 }
 
+/// The operator names of the tree at the top of an EXPLAIN, or of a PROFILE.
+fn plan_text(engine: &QueryEngine, store: &GraphStore, cypher: &str) -> String {
+    let out = engine.execute(cypher, store).unwrap_or_else(|e| panic!("{cypher}: {e}"));
+    match out.records[0].get("plan") {
+        Some(samyama::query::Value::Property(PropertyValue::String(s))) => s.clone(),
+        other => panic!("no plan text: {other:?}"),
+    }
+}
+
+/// The plan EXPLAIN draws, without its row and cost estimates.
+fn operator_tree(explain: &str) -> String {
+    explain.split("\n---").next().unwrap_or_default().to_string()
+}
+
+const Q3: &str = "CALL db.index.vector.queryNodes('paper_emb', 5, [0.5, 0.2, -0.1, 0.4, 0.3, -0.2, 0.1, 0.6]) \
+     YIELD node, score \
+     MATCH (node)-[:CO_AUTHOR]->(a:Author) \
+     WHERE point.distance(a.loc, point({latitude: 15.0, longitude: 75.0})) < 300000 \
+     RETURN node, score";
+const Q4: &str = "CALL db.index.vector.queryNodes('paper_emb', 5, [0.5, 0.2, -0.1, 0.4, 0.3, -0.2, 0.1, 0.6]) \
+     YIELD node, score \
+     MATCH (node)-[:CO_AUTHOR]->(a:Author) \
+     WHERE point.distance(a.loc, point({latitude: 15.0, longitude: 75.0})) < 300000 \
+       AND node.abstract CONTAINS 'spatiotemporal' \
+     RETURN DISTINCT node";
+
 #[test]
-fn cypher_planner_cost_explain_enumerates_three_and_four_paradigm_orders() {
+fn cypher_planner_cost_explain_prices_three_and_four_paradigm_orders() {
     let (store, _) = build_four_paradigm_corpus(300, 100, 8);
     let engine = QueryEngine::new();
+    for (q, orders) in [(Q3, 4), (Q4, 5)] {
+        let text = plan_text(&engine, &store, &format!("CYPHER planner=cost EXPLAIN {q}"));
+        let section = text
+            .split("--- Cross-paradigm cost model (advisory) ---")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no cross-paradigm section in:\n{text}"));
+        assert!(section.contains(&format!("Orders priced: {orders}")), "{section}");
+        assert!(section.contains("BitsetMaskSeed") || section.contains("CandidateSetProbe"), "{section}");
+        assert!(section.contains("not run"), "says the orders are not what runs:\n{section}");
+        assert!(!operator_tree(&text).contains("estimated rows=?"), "{text}");
 
-    // 1. 3-Paradigm Cypher Query (Vector + Graph + Spatial)
-    let q3 = "CYPHER planner=cost EXPLAIN \
-              CALL db.index.vector.queryNodes('paper_emb', 5, [0.5, 0.2, -0.1, 0.4, 0.3, -0.2, 0.1, 0.6]) \
-              YIELD node, score \
-              MATCH (node)-[:CO_AUTHOR]->(a:Author) \
-              WHERE point.distance(a.loc, point({latitude: 15.0, longitude: 75.0})) < 300000 \
-              RETURN node, score";
-    let res3 = engine.execute(q3, &store).expect("3-paradigm EXPLAIN");
-    let explain3 = format!("{:?}", res3.records[0]);
-    assert!(
-        explain3.contains("--- Planner Diagnostics ---"),
-        "missing Planner Diagnostics in:\n{explain3}"
-    );
-    assert!(
-        explain3.contains("Candidates evaluated: 4"),
-        "3-paradigm query should evaluate 4 orders (Vector, Spatial, Graph, Bitset), got:\n{explain3}"
-    );
-    assert!(
-        explain3.contains("BitsetMaskSeed") || explain3.contains("CandidateSetProbe"),
-        "missing paradigm-conversion boundary operators in:\n{explain3}"
-    );
-    assert!(
-        !explain3.contains("estimated rows=?"),
-        "Vector/Spatial/Graph operators must emit calibrated row estimates:\n{explain3}"
-    );
-
-    // 2. 4-Paradigm Cypher Query (Vector + Graph + Spatial + Full-Text)
-    let q4 = "CYPHER planner=cost EXPLAIN \
-              CALL db.index.vector.queryNodes('paper_emb', 5, [0.5, 0.2, -0.1, 0.4, 0.3, -0.2, 0.1, 0.6]) \
-              YIELD node, score \
-              MATCH (node)-[:CO_AUTHOR]->(a:Author) \
-              WHERE point.distance(a.loc, point({latitude: 15.0, longitude: 75.0})) < 300000 \
-                AND node.abstract CONTAINS 'spatiotemporal' \
-              RETURN node, score";
-    let res4 = engine.execute(q4, &store).expect("4-paradigm EXPLAIN");
-    let explain4 = format!("{:?}", res4.records[0]);
-    assert!(
-        explain4.contains("Candidates evaluated: 5"),
-        "4-paradigm query should evaluate all 5 cross-paradigm orders, got:\n{explain4}"
-    );
-    assert!(
-        explain4.contains("Forceable plans: 5"),
-        "4-paradigm query should expose 5 forceable plans, got:\n{explain4}"
-    );
-
-    // Verify `CYPHER planner=cost plan=1 .. plan=5` executes cleanly and out-of-range `plan=6` errors cleanly
-    let base_exec = "CALL db.index.vector.queryNodes('paper_emb', 5, [0.5, 0.2, -0.1, 0.4, 0.3, -0.2, 0.1, 0.6]) \
-                     YIELD node, score \
-                     MATCH (node)-[:CO_AUTHOR]->(a:Author) \
-                     WHERE point.distance(a.loc, point({latitude: 15.0, longitude: 75.0})) < 300000 \
-                       AND node.abstract CONTAINS 'spatiotemporal' \
-                     RETURN DISTINCT node";
-    let expected = engine
-        .execute(&format!("CYPHER planner=cost plan=1 {base_exec}"), &store)
-        .expect("plan=1")
-        .records
-        .len();
-    for p in 2..=5 {
-        let count = engine
-            .execute(&format!("CYPHER planner=cost plan={p} {base_exec}"), &store)
-            .unwrap_or_else(|e| panic!("plan={p} failed: {e}"))
-            .records
-            .len();
-        assert_eq!(count, expected, "plan={p} row count mismatch");
+        // Only where the cost planner was asked for.
+        let plain = plan_text(&engine, &store, &format!("EXPLAIN {q}"));
+        assert!(!plain.contains("Cross-paradigm"), "{plain}");
     }
-    let err = engine.execute(&format!("CYPHER planner=cost plan=6 {base_exec}"), &store);
-    assert!(err.is_err(), "plan=6 beyond 5 enumerated candidates must be refused");
+}
+
+/// `plan=N` runs the N-th plan EXPLAIN offers or is refused; it never runs
+/// another one under that number. The offered count is the count of *different*
+/// operator trees, so a harness comparing them is not comparing one with itself.
+#[test]
+fn forced_plan_numbers_are_the_plans_that_run() {
+    let (store, _) = build_four_paradigm_corpus(300, 100, 8);
+    let engine = QueryEngine::new();
+    for q in [Q3, Q4] {
+        let text = plan_text(&engine, &store, &format!("CYPHER planner=cost EXPLAIN {q}"));
+        let offered: usize = text
+            .split("Forceable plans: ")
+            .nth(1)
+            .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no forceable count in:\n{text}"));
+        assert!(offered >= 1);
+
+        let mut trees = std::collections::BTreeSet::new();
+        let mut rows = std::collections::BTreeSet::new();
+        for n in 1..=offered {
+            let forced = plan_text(&engine, &store, &format!("CYPHER planner=cost plan={n} EXPLAIN {q}"));
+            assert!(trees.insert(operator_tree(&forced)), "plan={n} repeats another plan:\n{forced}");
+            rows.insert(
+                engine.execute(&format!("CYPHER planner=cost plan={n} {q}"), &store).unwrap().records.len(),
+            );
+        }
+        assert_eq!(rows.len(), 1, "every plan answers the same query: {rows:?}");
+
+        let past = format!("CYPHER planner=cost plan={} {q}", offered + 1);
+        let err = engine.execute(&past, &store).expect_err("a plan past the offered range");
+        assert!(err.to_string().contains("plan="), "names the option: {err}");
+    }
 }
 
 #[test]
