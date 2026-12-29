@@ -30,6 +30,8 @@
 //!
 //! So: this is the cheap half, it is measured, and it does not close #531.
 
+use super::dict::StringData;
+use super::packed::IntData;
 use crate::graph::PropertyValue;
 use crate::graph::types::NodeId;
 use rustc_hash::FxHashMap;
@@ -120,11 +122,11 @@ impl<T> ColumnData<T> {
 }
 
 impl<T: Clone + Default> ColumnData<T> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         ColumnData::Sparse(FxHashMap::default())
     }
 
-    fn get(&self, idx: usize) -> Option<&T> {
+    pub(super) fn get(&self, idx: usize) -> Option<&T> {
         match self {
             ColumnData::Sparse(m) => m.get(&idx),
             ColumnData::Dense { base, values, present, .. } => {
@@ -137,18 +139,18 @@ impl<T: Clone + Default> ColumnData<T> {
         }
     }
 
-    fn has(&self, idx: usize) -> bool {
+    pub(super) fn has(&self, idx: usize) -> bool {
         self.get(idx).is_some()
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             ColumnData::Sparse(m) => m.len(),
             ColumnData::Dense { count, .. } => *count,
         }
     }
 
-    fn remove(&mut self, idx: usize) {
+    pub(super) fn remove(&mut self, idx: usize) {
         match self {
             ColumnData::Sparse(m) => {
                 m.remove(&idx);
@@ -171,7 +173,7 @@ impl<T: Clone + Default> ColumnData<T> {
         }
     }
 
-    fn set(&mut self, idx: usize, value: T) {
+    pub(super) fn set(&mut self, idx: usize, value: T) {
         match self {
             ColumnData::Sparse(m) => {
                 m.insert(idx, value);
@@ -280,7 +282,7 @@ impl<T: Clone + Default> ColumnData<T> {
 
     /// Visit every present `(row index, value)` pair. Used when a column has
     /// to give up its typed representation for one it cannot hold.
-    fn for_each(&self, mut visit: impl FnMut(usize, &T)) {
+    pub(super) fn for_each(&self, mut visit: impl FnMut(usize, &T)) {
         match self {
             ColumnData::Sparse(m) => {
                 for (idx, value) in m {
@@ -338,24 +340,24 @@ impl<T: Clone + Default> ColumnData<T> {
 
 /// Below this, the map is small enough that the representation does not
 /// matter and the scan to decide would cost more than it saves.
-const PROMOTE_MIN_ENTRIES: usize = 1024;
+pub(super) const PROMOTE_MIN_ENTRIES: usize = 1024;
 
 #[inline]
-fn bit(words: &[u64], slot: usize) -> bool {
+pub(super) fn bit(words: &[u64], slot: usize) -> bool {
     words
         .get(slot / 64)
         .is_some_and(|w| w & (1u64 << (slot % 64)) != 0)
 }
 
 #[inline]
-fn set_bit(words: &mut [u64], slot: usize) {
+pub(super) fn set_bit(words: &mut [u64], slot: usize) {
     if let Some(w) = words.get_mut(slot / 64) {
         *w |= 1u64 << (slot % 64);
     }
 }
 
 #[inline]
-fn clear_bit(words: &mut [u64], slot: usize) {
+pub(super) fn clear_bit(words: &mut [u64], slot: usize) {
     if let Some(w) = words.get_mut(slot / 64) {
         *w &= !(1u64 << (slot % 64));
     }
@@ -377,7 +379,9 @@ thread_local! {
 /// property into `0` or `""` -- a wrong answer rather than a slow one.
 #[derive(Debug, Clone)]
 pub enum Column {
-    Int(ColumnData<i64>),
+    /// Dense spans are bit-packed in 1,024-row blocks with a zone map per
+    /// block; see [`super::packed`] (#2489).
+    Int(IntData),
     /// `PropertyValue::DateTime`, the epoch-millisecond `i64` it wraps.
     ///
     /// Before this variant a date went to `Other`: a hash-map entry holding a
@@ -385,10 +389,12 @@ pub enum Column {
     /// SNB SF10 against the ~9 an `i64` slot and its presence bit take here
     /// (#1195). Dates are the commonest temporal property -- every message's
     /// `creationDate` -- and a scan filtering or sorting on one read it
-    /// through a hash probe per row.
-    DateTime(ColumnData<i64>),
+    /// through a hash probe per row. Packed like `Int`.
+    DateTime(IntData),
     Float(ColumnData<f64>),
-    String(ColumnData<String>),
+    /// Unpooled strings, or `u16` / `u32` dictionary codes once the column is
+    /// large enough and its values repeat (#2417).
+    String(StringData),
     Bool(ColumnData<bool>),
     /// Anything the typed columns cannot hold, kept as whole values.
     ///
@@ -414,10 +420,10 @@ impl Column {
     /// Resident bytes of this column's data, at capacity.
     pub fn heap_bytes(&self) -> usize {
         match self {
-            Column::Int(d) | Column::DateTime(d) => d.heap_bytes(std::mem::size_of::<i64>(), |_| 0),
+            Column::Int(d) | Column::DateTime(d) => d.heap_bytes(),
             Column::Float(d) => d.heap_bytes(std::mem::size_of::<f64>(), |_| 0),
             Column::Bool(d) => d.heap_bytes(std::mem::size_of::<bool>(), |_| 0),
-            Column::String(d) => d.heap_bytes(std::mem::size_of::<String>(), |s: &String| s.len()),
+            Column::String(d) => d.heap_bytes(),
             Column::Other(m) => {
                 m.capacity()
                     * (std::mem::size_of::<usize>() + std::mem::size_of::<PropertyValue>() + 1)
@@ -446,10 +452,10 @@ fn property_value_heap(v: &PropertyValue) -> usize {
 }
 
 impl Column {
-    pub fn new_int() -> Self { Column::Int(ColumnData::new()) }
-    pub fn new_datetime() -> Self { Column::DateTime(ColumnData::new()) }
+    pub fn new_int() -> Self { Column::Int(IntData::new()) }
+    pub fn new_datetime() -> Self { Column::DateTime(IntData::new()) }
     pub fn new_float() -> Self { Column::Float(ColumnData::new()) }
-    pub fn new_string() -> Self { Column::String(ColumnData::new()) }
+    pub fn new_string() -> Self { Column::String(StringData::new()) }
     pub fn new_bool() -> Self { Column::Bool(ColumnData::new()) }
 
     /// A column that can hold every `PropertyValue`, chosen from the first
@@ -495,11 +501,11 @@ impl Column {
         }
         let mut spilled: FxHashMap<usize, PropertyValue> = FxHashMap::default();
         match self {
-            Column::Int(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Integer(*v)); }),
-            Column::DateTime(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::DateTime(*v)); }),
+            Column::Int(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Integer(v)); }),
+            Column::DateTime(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::DateTime(v)); }),
             Column::Float(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Float(*v)); }),
             Column::Bool(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Boolean(*v)); }),
-            Column::String(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::String(v.clone())); }),
+            Column::String(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::String(v.to_owned())); }),
             Column::Other(_) => unreachable!("checked above"),
         }
         *self = Column::Other(spilled);
@@ -522,11 +528,11 @@ impl Column {
         #[cfg(test)]
         COLUMN_READS.with(|c| c.set(c.get() + 1));
         match self {
-            Column::Int(m) => m.get(idx).map(|&v| PropertyValue::Integer(v)).unwrap_or(PropertyValue::Null),
-            Column::DateTime(m) => m.get(idx).map(|&v| PropertyValue::DateTime(v)).unwrap_or(PropertyValue::Null),
+            Column::Int(m) => m.get(idx).map(PropertyValue::Integer).unwrap_or(PropertyValue::Null),
+            Column::DateTime(m) => m.get(idx).map(PropertyValue::DateTime).unwrap_or(PropertyValue::Null),
             Column::Float(m) => m.get(idx).map(|&v| PropertyValue::Float(v)).unwrap_or(PropertyValue::Null),
             Column::Bool(m) => m.get(idx).map(|&v| PropertyValue::Boolean(v)).unwrap_or(PropertyValue::Null),
-            Column::String(m) => m.get(idx).map(|s| PropertyValue::String(s.clone())).unwrap_or(PropertyValue::Null),
+            Column::String(m) => m.get_owned(idx).map(PropertyValue::String).unwrap_or(PropertyValue::Null),
             Column::Other(m) => m.get(&idx).cloned().unwrap_or(PropertyValue::Null),
         }
     }
@@ -538,7 +544,7 @@ impl Column {
         #[cfg(test)]
         COLUMN_READS.with(|c| c.set(c.get() + 1));
         match self {
-            Column::String(m) => m.get(idx).map(|s| s.as_str()),
+            Column::String(m) => m.get_str(idx),
             _ => None,
         }
     }
@@ -565,16 +571,108 @@ impl Column {
         }
     }
 
+    /// A dense integer column a block at a time, as `(first row, values,
+    /// present)`, the layout the vectorized kernels read ([`super::simd`],
+    /// #1688): slot `i` is row `first + i`. Returns `false`, having visited
+    /// nothing, for a sparse or non-integer column.
+    ///
+    /// In blocks because the column is bit-packed (#2489) and has no `&[i64]`
+    /// to lend: each block is decoded into one reused buffer. Blocks with no
+    /// present row are skipped.
+    pub fn for_each_dense_i64_block(&self, visit: impl FnMut(usize, &[i64], &[u64])) -> bool {
+        match self {
+            Column::Int(IntData::Packed(p)) => {
+                p.for_each_block(visit);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A dense float column as `(base, values, present)`: slot `i` is row
+    /// `base + i`. `None` for a sparse or non-float column.
+    pub fn dense_f64(&self) -> Option<(usize, &[f64], &[u64])> {
+        match self {
+            Column::Float(ColumnData::Dense { base, values, present, .. }) => Some((*base, values, present)),
+            _ => None,
+        }
+    }
+
     /// Whether this column is stored densely. Diagnostics and tests only --
     /// no caller should behave differently based on it.
     pub fn is_dense(&self) -> bool {
         match self {
-            Column::Int(m) | Column::DateTime(m) => matches!(m, ColumnData::Dense { .. }),
+            Column::Int(m) | Column::DateTime(m) => m.is_dense(),
             Column::Float(m) => matches!(m, ColumnData::Dense { .. }),
-            Column::String(m) => matches!(m, ColumnData::Dense { .. }),
+            Column::String(m) => m.is_dense(),
             Column::Bool(m) => matches!(m, ColumnData::Dense { .. }),
             // Irregular values are never worth a dense array.
             Column::Other(_) => false,
+        }
+    }
+
+    /// Whether this string column is currently dictionary-encoded (`Dict16` or
+    /// `Dict32`), as opposed to spilled `Plain` or non-string (#2417).
+    pub fn is_dictionary_encoded(&self) -> bool {
+        match self {
+            Column::String(m) => m.is_dictionary_encoded(),
+            _ => false,
+        }
+    }
+
+    /// Number of distinct dictionary entries when dictionary-encoded (#2417).
+    pub fn dict_unique_count(&self) -> Option<usize> {
+        match self {
+            Column::String(m) => m.dict_unique_count(),
+            _ => None,
+        }
+    }
+
+    /// Dictionary code width in bytes (`2` for `u16`, `4` for `u32`) when
+    /// dictionary-encoded (#2417).
+    pub fn dict_code_width_bytes(&self) -> Option<usize> {
+        match self {
+            Column::String(m) => m.code_width_bytes(),
+            _ => None,
+        }
+    }
+
+    /// Visit every row of a `String` column whose value equals `needle`,
+    /// probing the column dictionary once in O(1) when dictionary-encoded
+    /// (#2417, PERF-05). Returns `false` on non-string columns.
+    pub fn for_each_str_eq(&self, needle: &str, visit: impl FnMut(usize)) -> bool {
+        match self {
+            Column::String(m) => {
+                m.for_each_eq(needle, visit);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Visit every row of an `Int` or `DateTime` column whose value is in
+    /// `lo..=hi`, skipping the 1,024-row blocks whose zone map rules them out
+    /// (#2489). Dates compare as their epoch milliseconds.
+    ///
+    /// Returns `false`, visiting nothing, for any other column, so a caller
+    /// falls back to reading rows.
+    pub fn for_each_int_in_range(&self, lo: i64, hi: i64, visit: impl FnMut(usize, i64)) -> bool {
+        match self {
+            Column::Int(m) | Column::DateTime(m) => {
+                m.for_each_in_range(lo, hi, visit);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The smallest and largest value of an `Int` or `DateTime` column, read
+    /// from its zone map when packed. `None` for an empty column or any other
+    /// type.
+    pub fn int_min_max(&self) -> Option<(i64, i64)> {
+        match self {
+            Column::Int(m) | Column::DateTime(m) => m.min_max(),
+            _ => None,
         }
     }
 }
@@ -1001,6 +1099,26 @@ mod tests {
             t * 4 < o,
             "typed date column {t} B against {o} B in the spill map: expected under a quarter"
         );
+    }
+
+    #[test]
+    fn int_and_date_columns_answer_range_scans_and_bounds() {
+        let col = dense_int_column(0);
+        let mut rows = Vec::new();
+        assert!(col.for_each_int_in_range(100, 104, |idx, v| rows.push((idx, v))));
+        rows.sort_unstable();
+        assert_eq!(rows, (100..=104).map(|i| (i, i as i64)).collect::<Vec<_>>());
+        assert_eq!(col.int_min_max(), Some((0, DENSE_N as i64 - 1)));
+
+        let mut dates = Column::new_datetime();
+        dates.set(3, PropertyValue::DateTime(-5));
+        dates.set(9, PropertyValue::DateTime(8));
+        assert_eq!(dates.int_min_max(), Some((-5, 8)));
+
+        let strings = Column::new_string();
+        assert!(!strings.for_each_int_in_range(0, 1, |_, _| panic!("not an int column")));
+        assert_eq!(strings.int_min_max(), None);
+        assert_eq!(Column::new_int().int_min_max(), None);
     }
 
     #[test]

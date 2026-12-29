@@ -2,11 +2,13 @@
 //!
 //! Implements Text-to-Cypher translation using LLMs.
 
+pub mod constraints;
 pub mod cache;
 pub mod client;
 pub mod ir;
 pub mod pricing;
 pub mod metrics;
+pub mod repair;
 #[cfg(test)]
 #[path = "test_http_cov.rs"]
 pub(crate) mod test_http;
@@ -30,6 +32,59 @@ pub enum NLQError {
 }
 
 pub type NLQResult<T> = Result<T, NLQError>;
+
+impl NLQError {
+    /// Stable machine-readable error kind for HTTP and SDK clients (#2692).
+    pub fn error_kind(&self) -> &'static str {
+        match self {
+            NLQError::ApiError(_) => "api_error",
+            NLQError::ConfigError(_) => "config_error",
+            NLQError::NetworkError(_) => "network_error",
+            NLQError::SerializationError(_) => "serialization_error",
+            NLQError::ValidationError(_) => "validation_error",
+        }
+    }
+}
+
+/// An NLQ translation failure together with the rejected generated Cypher text,
+/// when the model produced a candidate query that failed parsing or the
+/// read-only safety check (#2362).
+#[derive(Debug)]
+pub struct TranslationError {
+    pub error: NLQError,
+    pub cypher: Option<String>,
+}
+
+impl From<NLQError> for TranslationError {
+    fn from(error: NLQError) -> Self {
+        let cypher = match &error {
+            NLQError::ValidationError(msg) => extract_tagged_cypher(msg),
+            _ => None,
+        };
+        let error = match (error, &cypher) {
+            (NLQError::ValidationError(msg), Some(_)) => {
+                NLQError::ValidationError(strip_tagged_cypher(&msg))
+            }
+            (other, _) => other,
+        };
+        Self { error, cypher }
+    }
+}
+
+fn extract_tagged_cypher(msg: &str) -> Option<String> {
+    let start = msg.find(" [cypher: ")?;
+    let rest = &msg[start + " [cypher: ".len()..];
+    let inner = rest.strip_suffix(']')?;
+    let trimmed = inner.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn strip_tagged_cypher(msg: &str) -> String {
+    match msg.find(" [cypher: ") {
+        Some(idx) if msg.ends_with(']') => msg[..idx].to_string(),
+        _ => msg.to_string(),
+    }
+}
 
 fn signature_error_to_nlq(error: crate::agent::AgentError) -> NLQError {
     match error {
@@ -181,6 +236,31 @@ impl NLQPipeline {
     /// translation that passed the safety check is remembered, so a cached
     /// answer is one a fresh call would also have returned.
     pub async fn translate(&self, question: &str, schema_summary: &str) -> NLQResult<Translation> {
+        self.translate_detailed(question, schema_summary)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// [`Self::translate`], also preserving the rejected generated Cypher text
+    /// when validation fails so `/api/nlq` can return it for auditing (#2362).
+    pub async fn translate_detailed(
+        &self,
+        question: &str,
+        schema_summary: &str,
+    ) -> Result<Translation, TranslationError> {
+        self.translate_observed(question, schema_summary, |_| {}).await
+    }
+
+    /// [`Self::translate_detailed`], reporting every model call as it returns:
+    /// `Some(&usage)` when the provider answered, `None` when the call failed.
+    /// Calls behind a translation that is then refused are reported too, which
+    /// the returned error cannot say (#2689).
+    pub async fn translate_observed(
+        &self,
+        question: &str,
+        schema_summary: &str,
+        mut on_call: impl FnMut(Option<&client::TokenUsage>) + Send,
+    ) -> Result<Translation, TranslationError> {
         let key = cache::CacheKey::new(question, schema_summary, &self.model);
         if let Some(cypher) = self.cache.get(&key) {
             return Ok(Translation {
@@ -198,24 +278,30 @@ impl NLQPipeline {
             latency: llm_latency,
             decoding,
         } = if self.client.supports_response_schema() {
-            self.translate_structured(question, schema_summary).await?
+            self.translate_structured(question, schema_summary, &mut on_call)
+                .await
+                .map_err(TranslationError::from)?
         } else {
-            self.translate_as_text(question, schema_summary).await?
+            self.translate_as_text(question, schema_summary, &mut on_call)
+                .await
+                .map_err(TranslationError::from)?
         };
 
-        if self.is_safe_query(&cleaned_cypher) {
-            self.cache.put(key, cleaned_cypher.clone());
-            Ok(Translation {
-                cypher: cleaned_cypher,
-                usage,
-                llm_latency,
-                cached: false,
-                decoding,
-            })
-        } else {
-            Err(NLQError::ValidationError(
-                "Generated query contains write operations or unsafe keywords".to_string(),
-            ))
+        match Self::validate_read_only_query(&cleaned_cypher) {
+            Ok(()) => {
+                self.cache.put(key, cleaned_cypher.clone());
+                Ok(Translation {
+                    cypher: cleaned_cypher,
+                    usage,
+                    llm_latency,
+                    cached: false,
+                    decoding,
+                })
+            }
+            Err(reason) => Err(TranslationError {
+                error: NLQError::ValidationError(reason),
+                cypher: (!cleaned_cypher.is_empty()).then_some(cleaned_cypher),
+            }),
         }
     }
 
@@ -377,6 +463,7 @@ impl NLQPipeline {
         &self,
         question: &str,
         schema_summary: &str,
+        on_call: &mut (impl FnMut(Option<&client::TokenUsage>) + Send),
     ) -> NLQResult<Decoded> {
         let signature = crate::agent::signature::SignatureSpec {
             id: "smriti.nlq_cypher.v1",
@@ -395,10 +482,11 @@ impl NLQPipeline {
             ],
         };
         let outcome = crate::agent::signature::SignatureRunner::default()
-            .invoke_without_store::<_, StructuredCypherOutput>(
+            .invoke_without_store_observed::<_, StructuredCypherOutput, _>(
                 &self.client,
                 &signature,
                 &serde_json::json!({"question":question, "schema_summary":schema_summary}),
+                |usage, _| on_call(usage),
             )
             .await;
 
@@ -421,7 +509,7 @@ impl NLQPipeline {
             // that has already failed, and cannot pass anything unsafe: the
             // salvaged text goes through `is_safe_query` like any other.
             Err(crate::agent::AgentError::ExecutionError(message)) => {
-                match self.translate_as_text(question, schema_summary).await {
+                match self.translate_as_text(question, schema_summary, on_call).await {
                     Ok(text) if !text.cypher.is_empty() => Ok(Decoded {
                         decoding: Decoding::SchemaIgnored,
                         ..text
@@ -443,9 +531,16 @@ impl NLQPipeline {
     /// schema, and the mock calls no model, so asking either for JSON cannot
     /// be enforced -- and as [`Self::translate_structured`]'s salvage when a
     /// provider that accepted a schema answers with text anyway.
-    async fn translate_as_text(&self, question: &str, schema_summary: &str) -> NLQResult<Decoded> {
+    async fn translate_as_text(
+        &self,
+        question: &str,
+        schema_summary: &str,
+        on_call: &mut (impl FnMut(Option<&client::TokenUsage>) + Send),
+    ) -> NLQResult<Decoded> {
         let prompt = Self::build_prompt(question, schema_summary, false);
-        let completion = self.client.complete(&prompt).await?;
+        let completion = self.client.complete(&prompt).await;
+        on_call(completion.as_ref().ok().map(|c| &c.usage));
+        let completion = completion?;
         Ok(Decoded {
             cypher: Self::extract_cypher(&completion.text),
             usage: completion.usage,
@@ -497,6 +592,11 @@ impl NLQPipeline {
     /// [`Self::translate_as_text`].
     fn extract_cypher(response: &str) -> String {
         let trimmed = response.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(parsed) = serde_json::from_str::<StructuredCypherOutput>(trimmed) {
+                return parsed.cypher.trim().to_string();
+            }
+        }
 
         // If response contains a fenced code block, extract the first one
         if let Some(start) = trimmed.find("```") {
@@ -553,10 +653,22 @@ impl NLQPipeline {
     /// to reject it later -- which is a different component deciding a security
     /// question by accident.
     pub fn is_safe_query(&self, query: &str) -> bool {
-        match crate::query::parse_query(query) {
-            Ok(parsed) => !parsed.is_write(),
-            Err(_) => false,
+        Self::validate_read_only_query(query).is_ok()
+    }
+
+    /// Validate that a generated Cypher statement parses and is strictly
+    /// read-only, distinguishing parse errors from write operations and naming
+    /// the offending write clause (#2362).
+    pub fn validate_read_only_query(query: &str) -> Result<(), String> {
+        let parsed = crate::query::parse_query(query)
+            .map_err(|e| format!("Generated query does not parse: {e}"))?;
+        if parsed.is_write() {
+            let clause = parsed.first_write_operation().unwrap_or("WRITE");
+            return Err(format!(
+                "Generated query contains write operations ({clause})"
+            ));
         }
+        Ok(())
     }
 }
 
@@ -577,7 +689,7 @@ pub fn api_key_var(provider: &LLMProvider) -> Option<&'static str> {
 }
 
 /// The NLQ configuration the process environment describes: `NLQ_PROVIDER`
-/// (no default), `NLQ_MODEL` (default `gpt-4o`), the provider's own key
+/// (no default), `NLQ_MODEL` (default `gpt-4o`, or `claude-opus-5-6` for Anthropic), the provider's own key
 /// variable (see [`api_key_var`]) and optional `NLQ_API_BASE_URL`.
 ///
 /// One reader for `POST /api/nlq`, `GRAPH.NLQ` and the enrichment worker, so
@@ -608,10 +720,15 @@ pub fn config_from(get: impl Fn(&str) -> Option<String>) -> Result<NLQConfig, St
             }
         },
     };
+    // A default must be a model the provider serves.
+    let default_model = match provider {
+        LLMProvider::Anthropic => "claude-opus-5-6",
+        _ => "gpt-4o",
+    };
     Ok(NLQConfig {
         enabled: true,
         provider,
-        model: get("NLQ_MODEL").unwrap_or_else(|| "gpt-4o".to_string()),
+        model: get("NLQ_MODEL").unwrap_or_else(|| default_model.to_string()),
         api_key,
         api_base_url: get("NLQ_API_BASE_URL"),
         system_prompt: None,
@@ -816,11 +933,15 @@ mod tests {
 
     #[test]
     fn config_for_refuses_a_saved_provider_that_is_not_implemented() {
-        // A tenant row can hold Anthropic or AzureOpenAI -- the enum has them --
-        // and the request path must refuse it rather than build a client for it.
-        let err = config_for(Some(saved(LLMProvider::Anthropic, Some("k"))), no_env)
-            .expect_err("anthropic is not implemented");
+        // A tenant row can hold AzureOpenAI -- the enum has it -- and the request
+        // path must refuse it rather than build a client for it, whereas Anthropic
+        // is now implemented (#2693).
+        let err = config_for(Some(saved(LLMProvider::AzureOpenAI, Some("k"))), no_env)
+            .expect_err("azure is not implemented");
         assert!(err.contains("not implemented"), "unexpected error: {err}");
+        let ok = config_for(Some(saved(LLMProvider::Anthropic, Some("k"))), no_env)
+            .expect("anthropic is implemented");
+        assert_eq!(ok.provider, LLMProvider::Anthropic);
     }
 
     #[test]
@@ -1259,11 +1380,20 @@ mod tests {
 
     #[test]
     fn an_unimplemented_provider_is_refused_before_its_key_is_asked_for() {
-        for name in ["anthropic", "azure"] {
+        for name in ["azure"] {
             let err = config_from(env(&[("NLQ_PROVIDER", name)])).unwrap_err();
             assert!(err.contains("not implemented"), "{name}: {err}");
             assert!(!err.contains("API_KEY"), "{name}: {err}");
         }
+        // Anthropic is now implemented (#2693) and requires ANTHROPIC_API_KEY.
+        let err = config_from(env(&[("NLQ_PROVIDER", "anthropic")])).unwrap_err();
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+        let ok = config_from(env(&[
+            ("NLQ_PROVIDER", "anthropic"),
+            ("ANTHROPIC_API_KEY", "test-placeholder"),
+        ]))
+        .expect("anthropic config resolves with ANTHROPIC_API_KEY");
+        assert_eq!(ok.provider, LLMProvider::Anthropic);
     }
 }
 
@@ -1569,8 +1699,71 @@ mod text_answers_are_read_as_cypher {
             .await
             .expect_err("a write must not pass because it arrived as text");
         assert!(
-            matches!(err, NLQError::ValidationError(ref m) if m.contains("write operations")),
+            matches!(err, NLQError::ValidationError(ref m) if m.contains("write operations") && m.contains("(DELETE)")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn validate_read_only_query_distinguishes_parse_errors_from_named_write_clauses() {
+        // #2362: unparseable read queries must say "does not parse", not "write operations".
+        let unparseable = NLQPipeline::validate_read_only_query("MATCH (n WHERE RETURN")
+            .expect_err("syntax error must be rejected");
+        assert!(
+            unparseable.contains("does not parse:"),
+            "expected parse error diagnostic, got: {unparseable}"
+        );
+        assert!(
+            !unparseable.contains("write operations"),
+            "parse error must not be reported as a write: {unparseable}"
+        );
+
+        for (query, expected_clause) in [
+            ("CREATE (:Person {name: 'Ada'})", "CREATE"),
+            ("MATCH (n:Person) SET n.age = 42 RETURN n", "SET"),
+            ("MATCH (n:Person) DETACH DELETE n", "DELETE"),
+            ("MERGE (n:Person {name: 'Ada'}) RETURN n", "MERGE"),
+            ("MATCH (n:Person) REMOVE n.age RETURN n", "REMOVE"),
+            ("DROP INDEX ON :Person(name)", "DROP INDEX"),
+        ] {
+            let err = NLQPipeline::validate_read_only_query(query)
+                .expect_err("write query must be rejected");
+            assert!(
+                err.contains(&format!("({expected_clause})")),
+                "expected clause `{expected_clause}` in `{err}` for `{query}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_detailed_preserves_rejected_cypher_for_unparseable_and_write_queries() {
+        // 1. Write query -> carries rejected query text and names the write clause.
+        let write_q = "MATCH (n:Person) SET n.admin = true RETURN n";
+        let srv_w = MockHttp::serve(vec![(200, openai_says(write_q)); 4]);
+        let pipe_w = NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv_w.base_url))).unwrap();
+        let err_w = pipe_w
+            .translate_detailed("make everyone admin", "Labels: Person")
+            .await
+            .expect_err("write query must be refused");
+        assert_eq!(err_w.error.error_kind(), "validation_error");
+        assert!(
+            err_w.error.to_string().contains("(SET)"),
+            "expected (SET) in {}",
+            err_w.error
+        );
+        assert_eq!(err_w.cypher.as_deref(), Some(write_q));
+
+        // 2. Unparseable query -> says "does not parse" (not "write operations") and carries rejected query text.
+        let bad_q = "MATCH (p:Person WHERE p.name = 'Ada' RETURN p";
+        let srv_u = MockHttp::serve(vec![(200, openai_says(bad_q)); 4]);
+        let pipe_u = NLQPipeline::new(cfg(LLMProvider::OpenAI, Some(&srv_u.base_url))).unwrap();
+        let err_u = pipe_u
+            .translate_detailed("find ada", "Labels: Person")
+            .await
+            .expect_err("unparseable query must be refused");
+        let msg_u = err_u.error.to_string();
+        assert!(msg_u.contains("does not parse:"), "{msg_u}");
+        assert!(!msg_u.contains("write operations"), "{msg_u}");
+        assert_eq!(err_u.cypher.as_deref(), Some(bad_q));
     }
 }

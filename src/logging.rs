@@ -116,8 +116,16 @@ pub fn init(format: LogFormat) {
             .with(logs.with_filter(LevelFilter::INFO))
             .with(crate::otel::layer(provider))
             .init();
+        // Operator spans cost a query PROFILE's clock, so they are sampled,
+        // and only asked for alongside export (#2077).
+        let every = crate::query::executor::operator_trace::every_from(|v| std::env::var(v).ok());
+        crate::query::executor::operator_trace::set_sample_every(every);
         // Through the subscriber, so it is JSON under `--log-format json`.
-        tracing::info!(endpoint = %endpoint, "OpenTelemetry traces export started");
+        tracing::info!(
+            endpoint = %endpoint,
+            operator_spans_one_query_in = every,
+            "OpenTelemetry traces export started"
+        );
         return;
     }
     match format {
