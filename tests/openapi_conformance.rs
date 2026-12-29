@@ -209,6 +209,14 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
+        ("POST", "/api/memory/traces") => vec![
+            json("a trace", "/api/memory/traces", r#"{"scope": {"session_id": "s"}, "question": "q", "calls": [{"tool": "search"}]}"#),
+            json("no session", "/api/memory/traces", r#"{"scope": {"agent_id": "a"}, "question": "q", "calls": []}"#),
+            json("an empty question", "/api/memory/traces", r#"{"scope": {"session_id": "s"}, "question": " ", "calls": []}"#),
+            json("a bad visibility", "/api/memory/traces", r#"{"scope": {"session_id": "s"}, "question": "q", "calls": [], "visibility": "everyone"}"#),
+            json("broken JSON", "/api/memory/traces", BROKEN),
+            raw("not JSON", "/api/memory/traces", "text/plain", "q"),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
