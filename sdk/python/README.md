@@ -324,6 +324,35 @@ Nodes are `(:__Node__:<label> {id, ...})`; Cypher works through
 `structured_query`, and `get_schema_str` feeds text-to-Cypher retrievers.
 It does not answer vector queries: give the index a vector store beside it.
 
+**Graphiti (Zep's agent memory).** `SamyamaDriver` (`samyama_graphiti`) is a
+`GraphDriver` for `graphiti-core` 1.x: `pip install 'samyama[graphiti]'`.
+
+```python
+from graphiti_core import Graphiti
+from samyama_graphiti import SamyamaDriver
+
+driver = SamyamaDriver.embedded(path="agent_mem.sgsnap", vector_dimensions=1536)
+# or a server: SamyamaDriver(url="http://localhost:8080")
+await driver.build_indices_and_constraints()
+graphiti = Graphiti(graph_driver=driver)
+```
+
+It rewrites the Neo4j-only parts of the Cypher Graphiti sends. What to know:
+
+- **Facts have no full-text index.** Text search over facts reads every fact of
+  the searched groups and scores it in Python. Node, episode and community
+  text search use the engine's index.
+- **Transactions** are atomic in embedded mode only. Against a server each
+  statement commits on its own.
+- **Groups** share one graph and are kept apart by `group_id`; `clone()`
+  returns the same driver, as Graphiti's Neo4j driver does. A server refuses a
+  `database` it does not serve.
+- **Credentials** are not sent; `user` / `password` raise.
+- Embeddings travel inside the query text, so bulk writes are large statements.
+
+Without `graphiti-core` the driver still offers its own `add_episode`,
+`facts_as_of` and `hybrid_search`.
+
 The client sends query text without a parameter map, so both adapters write
 `$name` parameters into the query as escaped literals, and every label and
 property name as a backticked name. In embedded mode there is one graph,

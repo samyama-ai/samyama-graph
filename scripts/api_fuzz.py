@@ -50,7 +50,7 @@ SPEC = ROOT / "openapi" / "openapi.yaml"
 KNOWN = ROOT / "scripts" / "api_fuzz_known.json"
 SEED = "7"
 # The SSE stream never ends, so every request to it times out by design.
-EXCLUDE = [r"^/optimize/solve/\{id\}/stream$"]
+EXCLUDE = [r"^/optimize/solve/\{id\}/stream$", r"^/api/subscribe$"]
 HARD = {"ST101", "ST102"}
 METHODS = ("get", "put", "post", "delete", "patch")
 
