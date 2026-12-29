@@ -286,6 +286,7 @@ pub fn unknown_procedure_message(name: &str) -> String {
         .chain(KNOWN_OTHER_PROCEDURES)
         .chain(super::feature_ops::FeatureProcedure::NAMES)
         .chain(super::memory_ops::MemoryProcedure::NAMES)
+        .chain(super::optimizer_ops::OptimizerProcedure::NAMES)
         .copied();
     match crate::query::suggest::closest(name, known) {
         Some(known) => format!("Unknown procedure: `{name}`. Did you mean `{known}`?"),
@@ -327,6 +328,21 @@ impl QueryPlanner {
     /// Get the current planner configuration
     pub fn config(&self) -> &PlannerConfig {
         &self.config
+    }
+
+    /// The advisory cross-paradigm costs EXPLAIN adds when the cost planner is
+    /// asked for, by the query or by configuration (#2586). It never affects
+    /// which plan runs.
+    pub(crate) fn cross_paradigm_section(&self, query: &Query, store: &GraphStore) -> Option<String> {
+        use crate::query::ast::PlannerChoice;
+        let options = &query.plan_options;
+        let cost_based = match options.planner {
+            Some(choice) => choice == PlannerChoice::Cost,
+            None => options.plan.is_some() || self.config.graph_native,
+        };
+        (cost_based && self.subgraph.is_none())
+            .then(|| super::cross_paradigm::explain_section(query, store))
+            .flatten()
     }
 
     /// Confine every plan this planner makes to a named subgraph (#337).
@@ -827,10 +843,51 @@ impl QueryPlanner {
         // Saved and put back rather than cleared: a subquery planned through
         // `plan` must not hand its outer query's scan away, or keep it.
         let outer = std::mem::replace(&mut *self.nearest.lock().unwrap(), nearest_top_k(query, store));
-        let plan = self.plan_with_hints(query, store);
+        let net_diag = if crate::query::executor::network_cost::has_active_network_profile()
+            && self.subgraph.is_none()
+        {
+            let forced = self.forcing.lock().unwrap().plan;
+            let res = crate::query::executor::network_cost::maybe_attach_network_plan_diagnostics(
+                query, store, forced,
+            )?;
+            if res.is_some() {
+                self.forcing.lock().unwrap().plan = None;
+            }
+            res
+        } else {
+            crate::query::executor::network_cost::DISTRIBUTED_EXPLAIN_SECTION
+                .with(|s| s.borrow_mut().take());
+            None
+        };
+        let mut plan = self.plan_with_hints(query, store);
+        if let (Ok(p), Some((diag, count))) = (&mut plan, net_diag) {
+            p.candidates_evaluated = diag.candidates_evaluated;
+            p.chosen_plan_cost = diag.chosen_plan_cost;
+            p.candidate_costs = diag.candidate_costs.clone();
+            PLAN_DIAGNOSTICS.with(|d| *d.borrow_mut() = Some(diag));
+            FORCEABLE_PLANS.with(|f| f.set(Some(count)));
+        }
         *self.nearest.lock().unwrap() = outer;
         *self.forcing.lock().unwrap() = Forcing::default();
-        plan
+        let plan = plan?;
+        let calls = query.call_clause.is_some() || query.clauses.iter().any(|c| matches!(c, Clause::Call(_)));
+        if calls && FORCEABLE_PLANS.with(|f| f.get()).is_none() {
+            // A MATCH that expands from a procedure's rows never reaches the
+            // enumerator, so `plan=N` was read by nobody and every N ran the
+            // same plan. There is one plan: number it, and refuse the rest.
+            match options.plan {
+                Some(n) if n != 1 => {
+                    return Err(ExecutionError::PlanningError(format!(
+                        "cannot honour CYPHER plan={n}: this query has one plan, because the \
+                         cost-based enumerator does not plan a MATCH that starts from a CALL"
+                    )));
+                }
+                Some(_) => note_forceable_plans(1),
+                None if options.planner == Some(PlannerChoice::Cost) => note_forceable_plans(1),
+                None => {}
+            }
+        }
+        Ok(plan)
     }
 
     fn plan_with_hints(&self, query: &Query, store: &GraphStore) -> ExecutionResult<ExecutionPlan> {
@@ -1078,6 +1135,7 @@ impl Default for QueryPlanner {
 // re-exported, so every item keeps its `planner::` path; the rest are
 // `impl QueryPlanner` blocks.
 mod aggregate;
+mod isolation;
 mod anchor;
 mod call;
 mod clauses;
@@ -1849,6 +1907,8 @@ mod tests {
             create_fulltext_index_clause: None,
             drop_fulltext_index_clause: None,
             point_index_ddl: None,
+            exclusive_temporal_ddl: None,
+            bitemporal_matches: Vec::new(),
             create_index_clause: None,
             drop_index_clause: None,
             create_constraint_clause: None,
