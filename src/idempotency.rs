@@ -194,6 +194,18 @@ impl IdempotencyLog {
         self.order.make_contiguous().sort_by_key(|(t, _)| *t);
     }
 
+    /// Forget the replies in `keys`, whose write did not reach disk. The client
+    /// was told it failed, so a retry must not be answered with the success.
+    pub(crate) fn forget(&mut self, keys: &PendingWrites) {
+        for (tenant, key, record) in &keys.puts {
+            let slot = (tenant.clone(), key.clone());
+            // `order` keeps its entry: `expire` skips one with no reply behind it.
+            if self.entries.get(&slot).is_some_and(|r| r.created_ms == record.created_ms) {
+                self.entries.remove(&slot);
+            }
+        }
+    }
+
     /// The writes queued since the last call, for the persistence layer.
     pub fn take_pending(&mut self) -> PendingWrites {
         std::mem::take(&mut self.pending)

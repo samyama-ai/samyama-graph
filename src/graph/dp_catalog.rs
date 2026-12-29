@@ -1,40 +1,41 @@
-//! Differentially-Private (`(ε, δ)` Edge-DP & Clipped Node-DP) `GraphCatalog` Statistics
-//! for Privacy-Preserving Query Optimization (TRUST-13, #2592).
+//! Differentially private (edge-level) `GraphCatalog` statistics for sharing planner
+//! statistics with other tenants and federation peers (TRUST-13, #2592).
 //!
-//! Sharing raw [`GraphCatalog`] metadata across multi-tenant boundaries or cross-organization
-//! federation peers (#320) leaks sensitive structural facts:
-//! - Exact `source_degrees` / `target_degrees` maps expose per-vertex adjacency counts,
-//! - Raw `TripleStats::max_out_degree` reveals outlier hub degree (e.g., a super-spreader
-//!   account or high-profile clinical patient),
-//! - Exact `(L_src, T, L_tgt)` counts reveal existence of rare 1-edge relationships.
+//! A raw [`GraphCatalog`] exposes per-vertex degrees, the exact largest hub, and
+//! relationship types that occur once. This module releases noisy statistics instead.
 //!
-//! ## Mechanisms & Theoretical Foundations
+//! **What is protected.** Any single relationship: two graphs that differ in one edge
+//! give almost the same distribution of outputs. A *node* is not protected: one node
+//! can carry any number of edges, so its presence can shift these statistics by far
+//! more than the noise. There is no node-level mode. A correct one needs a projection
+//! that bounds a node's effect on every released statistic, not only on the edge count.
 //!
-//! 1. **Edge-DP (`DpPrivacyModel::EdgeDp`)**:
-//!    - Protects addition or removal of any single relationship $e = (u, v)$.
-//!    - Under `max_labels_per_node = L_max` ($1$ for single-label schemas), by McSherry's
-//!      Parallel Composition Theorem, disjoint `(L_src, T, L_tgt)` triples partition the
-//!      edge space: one edge modifies at most $L_{\max}^2$ triples with $\Delta_1(\text{count}) = L_{\max}^2$,
-//!      $\Delta_1(\text{distinct}) = L_{\max}^2$, and shifts the log-bucketed degree histogram by
-//!      at most $\Delta_1(\text{hist}) = 2 L_{\max}^2$.
-//! 2. **Bounded-Degree Node-DP (`DpPrivacyModel::BoundedNodeDp { degree_clip_tau }`)**:
-//!    - Following Kasiviswanathan et al. (TCC 2013), projects every vertex's per-triple
-//!      out-degree and in-degree onto $[0, \tau]$ before noise injection so adding/removing
-//!      an arbitrary hub node of degree $d_{\max} \gg \tau$ has bounded sensitivity
-//!      $\Delta_1(\text{count}) = 2 \tau$, $\Delta_1(\text{distinct}) = \tau + 1$ per active
-//!      incident triple rather than $\Delta = d_{\max}$.
-//! 3. **Post-Processing Consistency & Regularized Ratio Estimation**:
-//!    - Applies Pool-Adjacent-Violators Algorithm (PAVA) isotonic regression onto noisy
-//!      degree CDFs so $0 \le F(b_0) \le \dots \le F(b_{K-1}) = 1$,
-//!    - Enforces `0 <= distinct_sources <= label_counts[src]`, `0 <= distinct_targets <= label_counts[tgt]`,
-//!      non-negativity, and Hillebrand–Suppakitpaisarn–Shibuya (KDD 2023) variance-stabilized
-//!      ratio smoothing so `cost_model.rs` never sees negative, zero-divide, or `NaN` degrees,
-//!    - Never exports raw `source_degrees`, `target_degrees`, or unclipped `max_out_degree`.
+//! **What is released.** Exactly the triples and labels the caller declares in
+//! [`DpCatalogConfig::triples`], each with noise, including those with no edges. The
+//! declaration must come from a public schema, never from the store: which triples
+//! exist is itself private. Triples the store holds beyond the declaration are left
+//! out without being reported.
+//!
+//! **Sensitivity.** Each node counts under at most `L = max_labels_per_node` of the
+//! declared labels (the first in name order; the rest are ignored), so one edge falls
+//! in at most `K = L * L` triples. Over all triples together, one edge changes the
+//! counts by at most `K` (L1), the distinct endpoints by `2K`, and the degree
+//! histograms by `2K`. The budget is split over the four families by sequential
+//! composition. Label counts do not depend on edges; their noise additionally hides
+//! one node that has no edges.
+//!
+//! **Post-processing** uses only noisy values: rounding, clamping, isotonic (PAVA)
+//! projection of the degree CDF, and smoothed ratios, so `cost_model.rs` never sees a
+//! negative or `NaN` degree.
+//!
+//! **Noise** is drawn from a ChaCha generator keyed by the operating system, and the
+//! caller cannot choose the key: noise that can be recomputed can be subtracted.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::RwLock;
 
+use rand::rngs::{OsRng, StdRng};
+use rand::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -51,13 +52,8 @@ pub const DEGREE_HIST_BOUNDS: [usize; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, u
 /// Differential privacy adjacency model for graph catalog sanitization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DpPrivacyModel {
-    /// Neighboring graphs differ by 1 edge (`Δ_1 = 1` per single-label triple).
+    /// Neighboring graphs differ by one edge.
     EdgeDp,
-    /// Neighboring graphs differ by 1 vertex and all its incident edges, projected onto `[0, τ]`.
-    BoundedNodeDp {
-        /// Per-vertex per-triple degree clipping threshold `τ >= 1`.
-        degree_clip_tau: usize,
-    },
 }
 
 /// Additive noise distribution calibrated to `(ε, δ)` sensitivity.
@@ -65,27 +61,28 @@ pub enum DpPrivacyModel {
 pub enum DpNoiseMechanism {
     /// Pure `ε`-DP Laplace mechanism (`scale = Δ_1 / ε`, valid for all `δ >= 0`).
     Laplace,
-    /// Approximate `(ε, δ)`-DP Gaussian mechanism (`σ = Δ_2 * sqrt(2 ln(1.25 / δ)) / ε`, requires `0 < δ < 1`).
+    /// Approximate `(ε, δ)`-DP Gaussian mechanism (`σ = Δ_2 * sqrt(2 ln(1.25 / δ)) / ε`).
+    /// That formula is proven only for `ε < 1`, which must hold for every share of the budget.
     Gaussian,
 }
 
 /// Configuration for exporting a [`DpGraphCatalog`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DpCatalogConfig {
-    /// Total privacy budget `ε > 0` (`f64::INFINITY` produces a deterministic clipped/unclipped baseline with zero noise).
+    /// Total privacy budget `ε`, finite and at least [`MIN_EPSILON`].
     pub epsilon: f64,
     /// Approximate DP failure probability `δ ∈ [0, 1)` (`0.0` enforces pure `ε`-DP Laplace).
     pub delta: f64,
-    /// Edge-DP vs. Bounded-Degree Node-DP model.
+    /// What two neighboring graphs may differ in.
     pub model: DpPrivacyModel,
-    /// Noise distribution (`Gaussian` automatically requires `0.0 < delta < 1.0`).
+    /// Noise distribution.
     pub mechanism: DpNoiseMechanism,
-    /// Upper bound on labels carried by a single vertex (`1` for single-label schemas).
+    /// How many of the declared labels one node counts under (`>= 1`). Enforced: a
+    /// node with more counts under the first this many in name order.
     pub max_labels_per_node: usize,
-    /// Upper bound on distinct triple types a single vertex participates in under Node-DP (`>= 1`).
-    pub max_triples_per_node: usize,
-    /// Optional deterministic PRNG seed (for reproducible statistical DP unit tests; `None` mixes OS clock + counter).
-    pub seed: Option<u64>,
+    /// The `(source label, edge type, target label)` triples to release, from a public
+    /// schema. All are released, with noise, whether or not the store has such edges.
+    pub triples: Vec<(String, String, String)>,
 }
 
 impl Default for DpCatalogConfig {
@@ -96,8 +93,7 @@ impl Default for DpCatalogConfig {
             model: DpPrivacyModel::EdgeDp,
             mechanism: DpNoiseMechanism::Laplace,
             max_labels_per_node: 1,
-            max_triples_per_node: 4,
-            seed: None,
+            triples: Vec::new(),
         }
     }
 }
@@ -107,6 +103,9 @@ impl Default for DpCatalogConfig {
 pub enum DpCatalogError {
     #[error("invalid privacy parameter: {0}")]
     InvalidParameter(String),
+
+    #[error("the operating system gave no randomness for the noise: {0}")]
+    NoRandomness(String),
 
     #[error(
         "privacy budget exhausted for peer '{peer}': requested (ε={req_eps:.4}, δ={req_delta:.2e}), remaining (ε={rem_eps:.4}, δ={rem_delta:.2e})"
@@ -120,18 +119,22 @@ pub enum DpCatalogError {
     },
 }
 
+/// Smallest `ε` accepted. Far below any useful value; it keeps noise scales finite.
+pub const MIN_EPSILON: f64 = 1e-6;
+/// Smallest `δ` accepted by the Gaussian mechanism, for the same reason.
+pub const MIN_GAUSSIAN_DELTA: f64 = 1e-30;
+
+/// Shares of `ε` for label counts, triple counts, distinct endpoints and degree
+/// histograms. They sum to 1.
+const EPS_SHARES: [f64; 4] = [0.15, 0.35, 0.25, 0.25];
+
 impl DpCatalogConfig {
     pub fn validate(&self) -> Result<(), DpCatalogError> {
-        if !self.epsilon.is_nan() && self.epsilon <= 0.0 {
+        if !self.epsilon.is_finite() || self.epsilon < MIN_EPSILON {
             return Err(DpCatalogError::InvalidParameter(format!(
-                "epsilon must be > 0, got {}",
+                "epsilon must be finite and at least {MIN_EPSILON}, got {}",
                 self.epsilon
             )));
-        }
-        if self.epsilon.is_nan() {
-            return Err(DpCatalogError::InvalidParameter(
-                "epsilon must not be NaN".to_string(),
-            ));
         }
         if self.delta.is_nan() || !(0.0..1.0).contains(&self.delta) {
             return Err(DpCatalogError::InvalidParameter(format!(
@@ -139,20 +142,26 @@ impl DpCatalogConfig {
                 self.delta
             )));
         }
-        if matches!(self.mechanism, DpNoiseMechanism::Gaussian)
-            && self.epsilon.is_finite()
-            && self.delta <= 0.0
-        {
-            return Err(DpCatalogError::InvalidParameter(
-                "Gaussian mechanism requires delta in (0.0, 1.0)".to_string(),
-            ));
-        }
-        if let DpPrivacyModel::BoundedNodeDp { degree_clip_tau } = self.model {
-            if degree_clip_tau == 0 {
-                return Err(DpCatalogError::InvalidParameter(
-                    "BoundedNodeDp degree_clip_tau must be >= 1".to_string(),
-                ));
+        if matches!(self.mechanism, DpNoiseMechanism::Gaussian) {
+            if self.delta < MIN_GAUSSIAN_DELTA {
+                return Err(DpCatalogError::InvalidParameter(format!(
+                    "Gaussian mechanism requires delta of at least {MIN_GAUSSIAN_DELTA:e}, got {}",
+                    self.delta
+                )));
             }
+            let largest_share = EPS_SHARES.into_iter().fold(0.0, f64::max);
+            if self.epsilon * largest_share >= 1.0 {
+                return Err(DpCatalogError::InvalidParameter(format!(
+                    "Gaussian mechanism is only valid below epsilon {:.3}, got {}; use Laplace",
+                    1.0 / largest_share,
+                    self.epsilon
+                )));
+            }
+        }
+        if self.triples.is_empty() {
+            return Err(DpCatalogError::InvalidParameter(
+                "declare the triples to release, from a public schema".to_string(),
+            ));
         }
         Ok(())
     }
@@ -161,7 +170,7 @@ impl DpCatalogConfig {
 /// Sanitized per-triple statistics safe for cross-tenant and federated export.
 ///
 /// Deliberately omits per-node degree maps and exact `max_out_degree`; `dp_upper_degree_p99`
-/// is derived solely from the isotonic post-processed DP degree CDF (and capped at `τ` under Node-DP).
+/// is derived solely from the isotonic post-processed DP degree CDF.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DpTripleStats {
     pub source_label: String,
@@ -189,81 +198,72 @@ pub struct DpGraphCatalog {
     pub triples: Vec<DpTripleStats>,
 }
 
-/// Deterministic / entropy-mixed SplitMix64 stream for zero-dependency Laplace & Gaussian sampling.
-struct DpRng {
-    state: u64,
+/// Where the noise comes from.
+struct NoiseSource {
+    /// `None` adds no noise: the evaluator's non-private baseline.
+    rng: Option<StdRng>,
 }
 
-static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(0x517c_c1b7_2722_0a95);
-
-impl DpRng {
-    fn new(seed: Option<u64>) -> Self {
-        let s = match seed {
-            Some(v) => v ^ 0x9e37_79b9_7f4a_7c15,
-            None => {
-                let nanos = crate::clock::SystemTime::now()
-                    .duration_since(crate::clock::UNIX_EPOCH)
-                    .map_or(0u64, |d| d.as_nanos() as u64);
-                let seq = ENTROPY_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-                let addr = (&nanos as *const u64 as usize) as u64;
-                nanos ^ seq ^ addr.rotate_left(17)
-            }
-        };
-        Self { state: s }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+impl NoiseSource {
+    /// A ChaCha generator keyed from the operating system. The only source a release uses.
+    fn from_os() -> Result<Self, DpCatalogError> {
+        let mut key = <StdRng as SeedableRng>::Seed::default();
+        OsRng
+            .try_fill_bytes(&mut key)
+            .map_err(|e| DpCatalogError::NoRandomness(e.to_string()))?;
+        Ok(Self { rng: Some(StdRng::from_seed(key)) })
     }
 
     /// Open uniform `u ∈ (0, 1)` strictly away from `0.0` and `1.0` so `ln` never overflows.
-    fn next_open_unit(&mut self) -> f64 {
-        let bits = (self.next_u64() >> 11) | 1; // odd integer in [1, 2^53 - 1]
+    fn next_open_unit(rng: &mut StdRng) -> f64 {
+        let bits = (rng.next_u64() >> 11) | 1; // odd integer in [1, 2^53 - 1]
         (bits as f64) / ((1u64 << 53) as f64)
     }
 
-    fn sample_laplace(&mut self, scale: f64) -> f64 {
-        if scale <= 0.0 || !scale.is_finite() {
-            return 0.0;
-        }
-        let u = self.next_open_unit() - 0.5;
+    fn sample_laplace(rng: &mut StdRng, scale: f64) -> f64 {
+        let u = Self::next_open_unit(rng) - 0.5;
         let sign = if u < 0.0 { -1.0 } else { 1.0 };
         let abs_two_u = (2.0 * u.abs()).min(1.0 - 1e-15);
         -scale * sign * (1.0 - abs_two_u).ln()
     }
 
-    fn sample_gaussian(&mut self, sigma: f64) -> f64 {
-        if sigma <= 0.0 || !sigma.is_finite() {
-            return 0.0;
-        }
-        let u1 = self.next_open_unit();
-        let u2 = self.next_open_unit();
+    fn sample_gaussian(rng: &mut StdRng, sigma: f64) -> f64 {
+        let u1 = Self::next_open_unit(rng);
+        let u2 = Self::next_open_unit(rng);
         let r = (-2.0 * u1.ln()).sqrt();
         let theta = std::f64::consts::TAU * u2;
         sigma * r * theta.cos()
     }
 
-    fn sample_noise(
-        &mut self,
-        mechanism: DpNoiseMechanism,
-        l1_sensitivity: f64,
-        l2_sensitivity: f64,
-        eps: f64,
-        delta: f64,
-    ) -> f64 {
-        if !eps.is_finite() {
-            return 0.0;
-        }
+    /// `value` with noise, rounded to a whole number. Rounding every released value
+    /// also removes the low-order bits through which a floating-point sampler leaks
+    /// its input (Mironov, CCS 2012).
+    fn release(&mut self, value: usize, noise: &NoiseScale) -> f64 {
+        let Some(rng) = &mut self.rng else {
+            return value as f64;
+        };
+        let drawn = match *noise {
+            NoiseScale::Laplace(scale) => Self::sample_laplace(rng, scale),
+            NoiseScale::Gaussian(sigma) => Self::sample_gaussian(rng, sigma),
+        };
+        (value as f64 + drawn).round().max(0.0)
+    }
+}
+
+/// Noise calibrated to one family of statistics.
+enum NoiseScale {
+    Laplace(f64),
+    Gaussian(f64),
+}
+
+impl NoiseScale {
+    /// `changes` is how many counters one edge can move, each by at most 1, over the
+    /// whole family: the L1 sensitivity, and the square of the L2 sensitivity.
+    fn new(mechanism: DpNoiseMechanism, changes: f64, eps: f64, delta: f64) -> Self {
         match mechanism {
-            DpNoiseMechanism::Laplace => self.sample_laplace(l1_sensitivity / eps),
+            DpNoiseMechanism::Laplace => Self::Laplace(changes / eps),
             DpNoiseMechanism::Gaussian => {
-                let c = (2.0 * (1.25 / delta.max(1e-15)).ln()).sqrt();
-                let sigma = l2_sensitivity * c / eps;
-                self.sample_gaussian(sigma)
+                Self::Gaussian(changes.sqrt() * (2.0 * (1.25 / delta).ln()).sqrt() / eps)
             }
         }
     }
@@ -322,7 +322,7 @@ fn degree_bucket_index(deg: usize) -> usize {
     DEGREE_HIST_BOUNDS.len() - 1
 }
 
-fn p99_from_cdf(cdf: &[f64], cap: Option<usize>) -> usize {
+fn p99_from_cdf(cdf: &[f64]) -> usize {
     let mut bound = 1usize;
     for (i, &p) in cdf.iter().enumerate() {
         if p >= 0.99 {
@@ -331,197 +331,128 @@ fn p99_from_cdf(cdf: &[f64], cap: Option<usize>) -> usize {
             break;
         }
     }
-    match cap {
-        Some(tau) => bound.min(tau.max(1)),
-        None => bound.max(1),
+    bound
+}
+
+/// The exact statistics of one declared triple.
+#[derive(Default)]
+struct TripleTally {
+    count: usize,
+    src_degrees: HashMap<NodeId, usize>,
+    tgt_degrees: HashMap<NodeId, usize>,
+}
+
+impl TripleTally {
+    /// Source nodes per out-degree bucket.
+    fn histogram(&self) -> [usize; DEGREE_HIST_BOUNDS.len()] {
+        let mut bins = [0usize; DEGREE_HIST_BOUNDS.len()];
+        for &d in self.src_degrees.values() {
+            bins[degree_bucket_index(d)] += 1;
+        }
+        bins
     }
 }
 
-#[derive(Default)]
-struct RawTripleAccumulator {
-    src_degrees: HashMap<NodeId, usize>,
-    tgt_degrees: HashMap<NodeId, usize>,
-    raw_count: usize,
+type TripleName = (String, String, String);
+
+/// Exact statistics for the declared labels and triples and nothing else, zeros
+/// included. The keys depend only on `config`, and one edge of `store` moves at most
+/// `max_labels_per_node²` triples.
+fn tally(
+    store: &GraphStore,
+    config: &DpCatalogConfig,
+) -> (BTreeMap<String, usize>, BTreeMap<TripleName, TripleTally>) {
+    let mut triples: BTreeMap<TripleName, TripleTally> =
+        config.triples.iter().map(|t| (t.clone(), TripleTally::default())).collect();
+    let mut labels: BTreeMap<String, usize> = config
+        .triples
+        .iter()
+        .flat_map(|(s, _, t)| [(s.clone(), 0), (t.clone(), 0)])
+        .collect();
+    let declared: BTreeSet<String> = labels.keys().cloned().collect();
+    let counted_labels = |node: &crate::graph::Node| -> Vec<String> {
+        let mut of_node: Vec<String> = node
+            .labels
+            .iter()
+            .map(|l| l.as_str().to_string())
+            .filter(|l| declared.contains(l))
+            .collect();
+        of_node.sort();
+        of_node.dedup();
+        of_node.truncate(config.max_labels_per_node.max(1));
+        of_node
+    };
+
+    // By id, so a node stored in several versions is counted once, as it is now.
+    let ids: BTreeSet<NodeId> = store.all_nodes().iter().map(|n| n.id).collect();
+    for node in ids.into_iter().filter_map(|id| store.get_node(id)) {
+        let src_labels = counted_labels(node);
+        for l in &src_labels {
+            if let Some(n) = labels.get_mut(l) {
+                *n += 1;
+            }
+        }
+        if src_labels.is_empty() {
+            continue;
+        }
+        for (_, _, tgt_id, edge_type) in store.get_outgoing_edge_targets(node.id) {
+            let Some(tgt_node) = store.get_node(tgt_id) else { continue };
+            let tgt_labels = counted_labels(tgt_node);
+            for sl in &src_labels {
+                for tl in &tgt_labels {
+                    let key = (sl.clone(), edge_type.as_str().to_string(), tl.clone());
+                    if let Some(t) = triples.get_mut(&key) {
+                        t.count += 1;
+                        *t.src_degrees.entry(node.id).or_insert(0) += 1;
+                        *t.tgt_degrees.entry(tgt_id).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    (labels, triples)
 }
 
 impl DpGraphCatalog {
-    /// Export a differentially-private catalog snapshot directly from `store` under `config`.
+    /// Release the declared triples of `store` under edge-level `(ε, δ)`-DP.
     ///
-    /// Applies exact Edge-DP or $\tau$-projected Bounded-Degree Node-DP, calibrated Laplace/Gaussian
-    /// noise, PAVA isotonic degree CDF projection, and structural invariant post-processing.
+    /// Charges no budget: use [`PrivacyBudgetLedger::authorize_and_export`] for anything
+    /// that leaves the process.
     pub fn export_from_store(
         store: &GraphStore,
         config: &DpCatalogConfig,
     ) -> Result<Self, DpCatalogError> {
         config.validate()?;
-        let mut rng = DpRng::new(config.seed);
+        Ok(Self::sanitize(store, config, &mut NoiseSource::from_os()?))
+    }
 
-        // Collect raw label counts and per-triple vertex degree maps from `store`.
-        let mut raw_labels: HashMap<String, usize> = HashMap::new();
-        let mut raw_triples: HashMap<(String, String, String), RawTripleAccumulator> =
-            HashMap::new();
-
-        for node in store.all_nodes() {
-            for lbl in node.labels.iter() {
-                *raw_labels.entry(lbl.as_str().to_string()).or_insert(0) += 1;
-            }
-            for (_, _, tgt_id, edge_type) in store.get_outgoing_edge_targets(node.id) {
-                if let Some(tgt_node) = store.get_node(tgt_id) {
-                    for sl in node.labels.iter() {
-                        for tl in tgt_node.labels.iter() {
-                            let key = (
-                                sl.as_str().to_string(),
-                                edge_type.as_str().to_string(),
-                                tl.as_str().to_string(),
-                            );
-                            let acc = raw_triples.entry(key).or_default();
-                            acc.raw_count += 1;
-                            *acc.src_degrees.entry(node.id).or_insert(0) += 1;
-                            *acc.tgt_degrees.entry(tgt_id).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Split total (ε, δ) budget across 4 query families via sequential composition:
-        //   15% label counts, 35% triple edge counts, 25% distinct endpoints, 25% degree histograms.
-        let eps_labels = config.epsilon * 0.15;
-        let eps_counts = config.epsilon * 0.35;
-        let eps_distinct = config.epsilon * 0.25;
-        let eps_hist = config.epsilon * 0.25;
-
-        let delta_q = config.delta / 4.0;
+    fn sanitize(store: &GraphStore, config: &DpCatalogConfig, source: &mut NoiseSource) -> Self {
+        let [eps_labels, eps_counts, eps_distinct, eps_hist] = EPS_SHARES.map(|s| s * config.epsilon);
+        let delta_q = config.delta / EPS_SHARES.len() as f64;
         let l_max = config.max_labels_per_node.max(1) as f64;
-        let t_max = match config.model {
-            DpPrivacyModel::EdgeDp => (l_max * l_max).max(1.0),
-            DpPrivacyModel::BoundedNodeDp { .. } => config.max_triples_per_node.max(1) as f64,
-        };
+        // Triples one edge can fall in; `tally` enforces it.
+        let k = l_max * l_max;
+        let scale = |changes: f64, eps: f64| NoiseScale::new(config.mechanism, changes, eps, delta_q);
+        let label_noise = scale(l_max, eps_labels);
+        let count_noise = scale(k, eps_counts);
+        let distinct_noise = scale(2.0 * k, eps_distinct);
+        let hist_noise = scale(2.0 * k, eps_hist);
 
-        // 1. Sanitize label_counts (sorted key order so seeded runs are platform-deterministic)
-        let mut sorted_label_names: Vec<String> = raw_labels.keys().cloned().collect();
-        sorted_label_names.sort();
-        let mut dp_labels: HashMap<String, usize> = HashMap::with_capacity(sorted_label_names.len());
-        for name in sorted_label_names {
-            let true_c = raw_labels[&name] as f64;
-            let noise = rng.sample_noise(
-                config.mechanism,
-                l_max,
-                l_max.sqrt(),
-                eps_labels,
-                delta_q,
-            );
-            let sanitized = (true_c + noise).round().max(0.0) as usize;
-            dp_labels.insert(name, sanitized);
-        }
+        let (raw_labels, raw_triples) = tally(store, config);
+        let dp_labels: HashMap<String, usize> = raw_labels
+            .into_iter()
+            .map(|(name, n)| (name, source.release(n, &label_noise) as usize))
+            .collect();
 
-        // 2. Sanitize each triple under Edge-DP or τ-clipped Node-DP
-        let mut triple_keys: Vec<(String, String, String)> = raw_triples.keys().cloned().collect();
-        triple_keys.sort();
-
-        let tau_opt = match config.model {
-            DpPrivacyModel::EdgeDp => None,
-            DpPrivacyModel::BoundedNodeDp { degree_clip_tau } => Some(degree_clip_tau.max(1)),
-        };
-
-        let mut dp_triples = Vec::with_capacity(triple_keys.len());
-        for key in triple_keys {
-            let acc = &raw_triples[&key];
+        let mut dp_triples = Vec::with_capacity(raw_triples.len());
+        for (key, raw) in raw_triples {
             let src_label_cap = dp_labels.get(&key.0).copied().unwrap_or(0);
             let tgt_label_cap = dp_labels.get(&key.2).copied().unwrap_or(0);
-
-            // Project degrees onto [0, τ] when BoundedNodeDp is active.
-            let (projected_count, proj_dist_src, proj_dist_tgt, hist_counts) = match tau_opt {
-                None => {
-                    let mut bins = [0usize; DEGREE_HIST_BOUNDS.len()];
-                    for &d in acc.src_degrees.values() {
-                        bins[degree_bucket_index(d)] += 1;
-                    }
-                    (
-                        acc.raw_count,
-                        acc.src_degrees.len(),
-                        acc.tgt_degrees.len(),
-                        bins,
-                    )
-                }
-                Some(tau) => {
-                    let mut out_sum = 0usize;
-                    let mut bins = [0usize; DEGREE_HIST_BOUNDS.len()];
-                    for &d in acc.src_degrees.values() {
-                        let dc = d.min(tau);
-                        out_sum += dc;
-                        bins[degree_bucket_index(dc)] += 1;
-                    }
-                    let in_sum: usize = acc.tgt_degrees.values().map(|&d| d.min(tau)).sum();
-                    // Symmetric τ-projection guarantees removing 1 vertex changes total weight by <= 2*τ.
-                    let clipped_m = out_sum.min(in_sum);
-                    (
-                        clipped_m,
-                        acc.src_degrees.len(),
-                        acc.tgt_degrees.len(),
-                        bins,
-                    )
-                }
-            };
-
-            let is_same_label = key.0 == key.2 || config.max_labels_per_node > 1;
-            let (sens_count_l1, sens_count_l2, sens_dist_l1, sens_dist_l2, sens_hist_l1, sens_hist_l2) =
-                match tau_opt {
-                    None => (
-                        1.0 * t_max,
-                        1.0 * t_max.sqrt(),
-                        2.0 * t_max,
-                        std::f64::consts::SQRT_2 * t_max.sqrt(),
-                        2.0 * t_max,
-                        std::f64::consts::SQRT_2 * t_max.sqrt(),
-                    ),
-                    Some(tau) => {
-                        let tf = tau as f64;
-                        // When L_src != L_tgt under single-label vertices, one removed vertex sits on
-                        // at most one side of the triple: clipped edge count changes by <= τ (<= 2τ if same label),
-                        // and (distinct_src, distinct_tgt) changes by <= (1, τ) or (τ, 1) -> L1 = τ+1, L2 = sqrt(1+τ²).
-                        let count_s = if is_same_label { 2.0 * tf } else { tf };
-                        let dist_l1 = if is_same_label { 2.0 * (tf + 1.0) } else { tf + 1.0 };
-                        let dist_l2 = if is_same_label {
-                            std::f64::consts::SQRT_2 * (tf + 1.0)
-                        } else {
-                            (1.0 + tf * tf).sqrt()
-                        };
-                        (
-                            count_s * t_max,
-                            count_s * t_max.sqrt(),
-                            dist_l1 * t_max,
-                            dist_l2 * t_max.sqrt(),
-                            (tf + 1.0) * t_max,
-                            (2.0 + tf).sqrt() * t_max.sqrt(),
-                        )
-                    }
-                };
-
-            let noisy_count = (projected_count as f64)
-                + rng.sample_noise(
-                    config.mechanism,
-                    sens_count_l1,
-                    sens_count_l2,
-                    eps_counts,
-                    delta_q,
-                );
-            let noisy_dsrc = (proj_dist_src as f64)
-                + rng.sample_noise(
-                    config.mechanism,
-                    sens_dist_l1,
-                    sens_dist_l2,
-                    eps_distinct,
-                    delta_q / 2.0,
-                );
-            let noisy_dtgt = (proj_dist_tgt as f64)
-                + rng.sample_noise(
-                    config.mechanism,
-                    sens_dist_l1,
-                    sens_dist_l2,
-                    eps_distinct,
-                    delta_q / 2.0,
-                );
+            let noisy_count = source.release(raw.count, &count_noise);
+            let noisy_dsrc = source.release(raw.src_degrees.len(), &distinct_noise);
+            let noisy_dtgt = source.release(raw.tgt_degrees.len(), &distinct_noise);
+            let noisy_bins = raw.histogram().map(|n| source.release(n, &hist_noise));
+            // Nothing below reads `raw`.
 
             // Post-processing consistency invariants:
             if src_label_cap == 0 || tgt_label_cap == 0 {
@@ -540,53 +471,17 @@ impl DpGraphCatalog {
                 continue;
             }
 
-            let mut count = noisy_count.round().max(0.0) as usize;
+            let count = noisy_count as usize;
             let (distinct_sources, distinct_targets) = if count == 0 {
                 (0, 0)
             } else {
-                let mut ds = (noisy_dsrc.round().max(1.0) as usize)
-                    .min(src_label_cap)
-                    .min(count);
-                let mut dt = (noisy_dtgt.round().max(1.0) as usize)
-                    .min(tgt_label_cap)
-                    .min(count);
-                if let Some(tau) = tau_opt {
-                    // Under τ-degree projection, total edges cannot exceed `distinct * τ`.
-                    let max_possible = (ds.saturating_mul(tau)).min(dt.saturating_mul(tau));
-                    if count > max_possible {
-                        // Raise distinct endpoints within label cap first, then cap count at `cap * τ`.
-                        let min_ds = ((count + tau - 1) / tau).min(src_label_cap).max(1);
-                        let min_dt = ((count + tau - 1) / tau).min(tgt_label_cap).max(1);
-                        ds = ds.max(min_ds);
-                        dt = dt.max(min_dt);
-                        count = count
-                            .min(ds.saturating_mul(tau))
-                            .min(dt.saturating_mul(tau));
-                    }
-                }
-                if count == 0 {
-                    (0, 0)
-                } else {
-                    (ds.min(count), dt.min(count))
-                }
+                let ds = (noisy_dsrc.max(1.0) as usize).min(src_label_cap).min(count);
+                let dt = (noisy_dtgt.max(1.0) as usize).min(tgt_label_cap).min(count);
+                (ds, dt)
             };
 
             // Noisy histogram -> cumulative counts -> PAVA isotonic CDF projection
-            let mut noisy_bins = [0.0_f64; DEGREE_HIST_BOUNDS.len()];
-            let mut total_mass = 0.0_f64;
-            for (i, &b) in hist_counts.iter().enumerate() {
-                let nb = ((b as f64)
-                    + rng.sample_noise(
-                        config.mechanism,
-                        sens_hist_l1,
-                        sens_hist_l2,
-                        eps_hist,
-                        delta_q,
-                    ))
-                .max(0.0);
-                noisy_bins[i] = nb;
-                total_mass += nb;
-            }
+            let total_mass: f64 = noisy_bins.iter().sum();
             let raw_cdf: Vec<f64> = if total_mass <= 1e-12 {
                 vec![1.0; DEGREE_HIST_BOUNDS.len()]
             } else {
@@ -603,35 +498,18 @@ impl DpGraphCatalog {
 
             // Regularized ratio smoothing (Hillebrand et al., KDD 2023): damp denominator noise
             // when `eps` is small while remaining exact as `eps -> inf`.
-            let alpha = if config.epsilon.is_finite() {
-                (sens_dist_l1 / eps_distinct.max(1e-6)).min(4.0)
-            } else {
-                0.0
-            };
+            let alpha = if source.rng.is_some() { (2.0 * k / eps_distinct).min(4.0) } else { 0.0 };
             let (avg_out_degree, avg_in_degree, dp_upper_degree_p99) = if count == 0 {
                 (0.0, 0.0, 0)
             } else {
-                let prior_deg = if let Some(tau) = tau_opt {
-                    (tau as f64 * 0.5).max(1.0)
-                } else {
-                    2.0
-                };
-                let mut avg_out = ((count as f64 + alpha * prior_deg)
+                let prior_deg = 2.0;
+                let avg_out = ((count as f64 + alpha * prior_deg)
                     / (distinct_sources as f64 + alpha))
                     .max(1.0);
-                let mut avg_in = ((count as f64 + alpha * prior_deg)
+                let avg_in = ((count as f64 + alpha * prior_deg)
                     / (distinct_targets as f64 + alpha))
                     .max(1.0);
-                if let Some(tau) = tau_opt {
-                    let tf = tau as f64;
-                    avg_out = avg_out.min(tf);
-                    avg_in = avg_in.min(tf);
-                }
-                let mut p99 = p99_from_cdf(&degree_cdf, tau_opt)
-                    .max(avg_out.ceil() as usize);
-                if let Some(tau) = tau_opt {
-                    p99 = p99.min(tau);
-                }
+                let p99 = p99_from_cdf(&degree_cdf).max(avg_out.ceil() as usize);
                 (avg_out, avg_in, p99)
             };
 
@@ -649,14 +527,14 @@ impl DpGraphCatalog {
             });
         }
 
-        Ok(Self {
+        Self {
             epsilon_spent: config.epsilon,
             delta_spent: config.delta,
             model: config.model,
             mechanism: config.mechanism,
             label_counts: dp_labels,
             triples: dp_triples,
-        })
+        }
     }
 
     /// Materialize a drop-in [`GraphCatalog`] usable by `cost_model.rs` and `plan_enumerator.rs`
@@ -744,6 +622,9 @@ struct PeerBudgetEntry {
 }
 
 /// Thread-safe cumulative `(ε, δ)` privacy-budget ledger per tenant or federation peer.
+///
+/// Held in memory only: a restart forgets what was spent. Peers are budgeted apart, so
+/// peers that pool their exports learn as much as one peer given the sum.
 pub struct PrivacyBudgetLedger {
     default_max_epsilon: f64,
     default_max_delta: f64,
@@ -797,11 +678,6 @@ impl PrivacyBudgetLedger {
         config: &DpCatalogConfig,
     ) -> Result<DpGraphCatalog, DpCatalogError> {
         config.validate()?;
-        if !config.epsilon.is_finite() {
-            return Err(DpCatalogError::InvalidParameter(
-                "infinite epsilon (non-private export) cannot be authorized through PrivacyBudgetLedger".to_string(),
-            ));
-        }
         {
             let mut g = self.peers.write().map_err(|_| {
                 DpCatalogError::InvalidParameter("privacy ledger lock poisoned".to_string())
@@ -863,7 +739,10 @@ pub fn catalog_hub_density(catalog: &GraphCatalog) -> f64 {
 }
 
 /// Evaluate Q-error and plan-cost regret across `epsilons` (e.g. `[0.1, 0.5, 1.0, 2.0, 5.0, f64::INFINITY]`)
-/// for a workload of `MatchClause` patterns on `store`.
+/// for a workload of `MatchClause` patterns on `store`; an infinite epsilon adds no noise.
+///
+/// For tuning by whoever may read `store`; the points are computed from the exact
+/// catalog and are not private. Noise here is seeded, so a sweep is repeatable.
 pub fn evaluate_privacy_plan_frontier(
     store: &GraphStore,
     workload: &[MatchClause],
@@ -878,6 +757,17 @@ pub fn evaluate_privacy_plan_frontier(
     let enum_cfg = EnumerationConfig {
         max_candidate_plans: 32,
     };
+    let triples: Vec<TripleName> = true_catalog
+        .all_triple_stats()
+        .keys()
+        .map(|p| {
+            (
+                p.source_label.as_str().to_string(),
+                p.edge_type.as_str().to_string(),
+                p.target_label.as_str().to_string(),
+            )
+        })
+        .collect();
     let trials = trials_per_eps.max(1);
     let mut frontier = Vec::with_capacity(epsilons.len());
 
@@ -896,10 +786,17 @@ pub fn evaluate_privacy_plan_frontier(
                 model,
                 mechanism,
                 max_labels_per_node: 1,
-                max_triples_per_node: 3,
-                seed: Some(0x2592_0000 + (ei as u64) * 1_000 + (t as u64)),
+                triples: triples.clone(),
             };
-            let dp_snap = DpGraphCatalog::export_from_store(store, &cfg)?;
+            let mut source = if eps == f64::INFINITY {
+                NoiseSource { rng: None }
+            } else {
+                cfg.validate()?;
+                NoiseSource {
+                    rng: Some(StdRng::seed_from_u64(0x2592_0000 + (ei as u64) * 1_000 + t as u64)),
+                }
+            };
+            let dp_snap = DpGraphCatalog::sanitize(store, &cfg, &mut source);
             let dp_cat = dp_snap.to_graph_catalog();
 
             for mc in workload {
@@ -947,4 +844,95 @@ pub fn evaluate_privacy_plan_frontier(
     }
 
     Ok(frontier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Vec<TripleName> {
+        let mut out = Vec::new();
+        for s in ["A", "B", "C"] {
+            for t in ["A", "B", "C"] {
+                out.push((s.to_string(), "R".to_string(), t.to_string()));
+            }
+        }
+        out
+    }
+
+    /// 30 nodes with one to three labels, 120 edges including loops and parallels, less
+    /// the edge numbered `skip`.
+    fn graph(skip: Option<usize>) -> GraphStore {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut store = GraphStore::new();
+        let nodes: Vec<NodeId> = (0..30)
+            .map(|i| {
+                let n = store.create_node(["A", "B", "C"][i % 3]);
+                for extra in ["A", "B", "C"].into_iter().take(i % 4) {
+                    store.add_label_to_node("default", n, extra).unwrap();
+                }
+                n
+            })
+            .collect();
+        for e in 0..120 {
+            // Half the edges leave one hub.
+            let from = if e % 2 == 0 { 0 } else { rng.next_u64() as usize % 30 };
+            let to = rng.next_u64() as usize % 30;
+            if skip != Some(e) {
+                store.create_edge(nodes[from], nodes[to], "R").unwrap();
+            }
+        }
+        store
+    }
+
+    /// The noise is only as good as the sensitivity it is scaled to. Remove each edge in
+    /// turn and measure how far every family of statistics really moves.
+    #[test]
+    fn one_edge_moves_no_statistic_past_its_sensitivity() {
+        for l_max in [1usize, 2, 3] {
+            let config = DpCatalogConfig {
+                max_labels_per_node: l_max,
+                triples: schema(),
+                ..Default::default()
+            };
+            let k = l_max * l_max;
+            let (labels, full) = tally(&graph(None), &config);
+            let mut worst = [0usize; 3];
+            for skip in 0..120 {
+                let (labels_less, less) = tally(&graph(Some(skip)), &config);
+                assert_eq!(labels, labels_less);
+                assert!(full.keys().eq(less.keys()));
+                let mut moved = [0usize; 3];
+                for (a, b) in full.values().zip(less.values()) {
+                    moved[0] += a.count.abs_diff(b.count);
+                    moved[1] += a.src_degrees.len().abs_diff(b.src_degrees.len())
+                        + a.tgt_degrees.len().abs_diff(b.tgt_degrees.len());
+                    moved[2] += a
+                        .histogram()
+                        .iter()
+                        .zip(b.histogram())
+                        .map(|(x, y)| x.abs_diff(y))
+                        .sum::<usize>();
+                }
+                for (w, m) in worst.iter_mut().zip(moved) {
+                    *w = (*w).max(m);
+                }
+            }
+            assert!(worst[0] <= k && worst[1] <= 2 * k && worst[2] <= 2 * k, "L={l_max}: {worst:?}");
+            assert!(worst[0] > 0, "the test graph exercises the bound");
+        }
+    }
+
+    /// Mean absolute Laplace deviation is the scale; Gaussian standard deviation is sigma.
+    #[test]
+    fn samplers_have_the_spread_they_are_calibrated_to() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let n = 200_000;
+        let lap: f64 =
+            (0..n).map(|_| NoiseSource::sample_laplace(&mut rng, 3.0).abs()).sum::<f64>() / n as f64;
+        assert!((lap - 3.0).abs() < 0.05, "laplace {lap}");
+        let var: f64 =
+            (0..n).map(|_| NoiseSource::sample_gaussian(&mut rng, 3.0).powi(2)).sum::<f64>() / n as f64;
+        assert!((var.sqrt() - 3.0).abs() < 0.05, "gaussian {}", var.sqrt());
+    }
 }

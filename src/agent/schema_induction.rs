@@ -10,14 +10,22 @@
 //!
 //! ## Three-Stage Pipeline
 //!
-//! 1. **Stage 1 — Candidate Tuple Extraction with Provenance Spans**:
-//!    Extracts `(entity_mention, candidate_label, relation_phrase, target_mention, candidate_target_label)`
-//!    tuples carrying retrievable [`ProvenanceSpan`] metadata compatible with [`crate::provenance`].
+//! 1. **Stage 1 — Candidate Tuple Reader with Provenance Spans**:
+//!    Reads `(entity_mention, candidate_label, relation_phrase, target_mention, candidate_target_label)`
+//!    tuples, each carrying a retrievable [`ProvenanceSpan`] compatible with [`crate::provenance`].
+//!    This stage does **not** call a language model and does not extract from prose: it parses
+//!    already-typed lines of the form `Mention [Label] --RELATION--> Mention [Label]`, which is
+//!    what an extractor upstream of this module is expected to emit.
 //! 2. **Stage 2 — Symbolic Upper-Ontology Alignment**:
 //!    Aligns candidate labels and relation phrases against an optional [`UpperOntology`]
-//!    (loaded from OWL/SKOS Turtle or a live `HierarchyIndex`) using hybrid lexical +
-//!    subword-embedding cosine similarity + transitive subsumption `(domain, range)`
-//!    consistency checks, while retaining high-support unaligned clusters as novel concepts.
+//!    (loaded from OWL/SKOS Turtle or a live `HierarchyIndex`) using hybrid lexical overlap +
+//!    cosine similarity over deterministic character-trigram projections (a local signature,
+//!    not a learned embedding; pass `embedding` on the ontology entry to use a real one) +
+//!    transitive subsumption `(domain, range)` consistency checks, while retaining high-support
+//!    unaligned clusters as novel concepts. A relation phrase aligns only with a name of the
+//!    same polarity, so `NOT_ASSOCIATED_WITH` and `INHIBITS_X` stay as written rather than
+//!    becoming `ASSOCIATED_WITH` and `ACTIVATES_X`. Polarity is read from a fixed English word
+//!    list: a reversal worded in some other way is not seen.
 //! 3. **Stage 3 — Minimum-Description-Length (MDL) Schema Pruning & Attribute Reification**:
 //!    Minimizes two-part Rissanen encoding cost $L(S) + L(G \mid S)$ in bits by greedily
 //!    merging near-synonymous induced types when $\Delta L < 0$ and reifying low-support
@@ -117,13 +125,11 @@ pub fn extract_candidates_from_documents(docs: &[CorpusDocument]) -> Vec<Candida
                                 doc_id: doc.doc_id.clone(),
                                 source_uri: doc.source_uri.clone(),
                                 source_version: doc.source_version.clone(),
-                                retrieved_at: "2026-12-26T00:00:00Z".to_string(),
+                                retrieved_at: chrono::Utc::now().to_rfc3339(),
                                 license: doc.license.clone(),
-                                redistributable: if doc.license.is_some() {
-                                    Redistributable::Yes
-                                } else {
-                                    Redistributable::Unknown
-                                },
+                                redistributable: redistributable_for_license(
+                                    doc.license.as_deref(),
+                                ),
                                 char_start: offset,
                                 char_end: offset + line_len,
                                 evidence_quote: trimmed.chars().take(240).collect(),
@@ -136,6 +142,54 @@ pub fn extract_candidates_from_documents(docs: &[CorpusDocument]) -> Vec<Candida
         }
     }
     out
+}
+
+/// What a licence string says about redistribution.
+///
+/// Having *a* licence says nothing: "All rights reserved" is a licence string. Only a
+/// licence recognised as permitting redistribution marks the span redistributable; a
+/// recognised restrictive one marks it as not; anything unrecognised stays
+/// [`Redistributable::Unknown`], which is what an unread licence is.
+pub fn redistributable_for_license(license: Option<&str>) -> Redistributable {
+    let Some(raw) = license.map(str::trim).filter(|l| !l.is_empty()) else {
+        return Redistributable::Unknown;
+    };
+    let l = raw.to_ascii_uppercase().replace(['_', ' '], "-");
+    const RESTRICTIVE: &[&str] = &[
+        "ALL-RIGHTS-RESERVED",
+        "PROPRIETARY",
+        "CONFIDENTIAL",
+        "NO-REDISTRIBUTION",
+        "-NC",
+        "NONCOMMERCIAL",
+        "-ND",
+        "NODERIV",
+        "UMLS",
+        "SNOMED",
+        "DRUGBANK",
+    ];
+    if RESTRICTIVE.iter().any(|m| l.contains(m)) {
+        return Redistributable::No;
+    }
+    // Whole identifiers only: `contains("MIT")` also matches LIMITED and PERMITTED.
+    const PERMISSIVE: &[&str] = &[
+        "CC0",
+        "CC0-1.0",
+        "CC-BY-4.0",
+        "CC-BY-3.0",
+        "CC-BY-SA-4.0",
+        "CC-BY-SA-3.0",
+        "APACHE-2.0",
+        "MIT",
+        "BSD-2-CLAUSE",
+        "BSD-3-CLAUSE",
+        "PUBLIC-DOMAIN",
+        "ODBL-1.0",
+    ];
+    if PERMISSIVE.contains(&l.trim_end_matches("-LICENSE")) {
+        return Redistributable::Yes;
+    }
+    Redistributable::Unknown
 }
 
 fn parse_typed_mention(s: &str) -> Option<(String, String)> {
@@ -229,7 +283,8 @@ impl UpperOntology {
     /// `skos:altLabel`, `rdfs:domain`, `rdfs:range`, `owl:ObjectProperty`, `owl:Class`).
     pub fn from_turtle(ttl: &str) -> Self {
         let mut ont = Self::new();
-        for raw_stmt in ttl.split('.') {
+        for raw_stmt in split_turtle_statements(ttl) {
+            let raw_stmt = raw_stmt.as_str();
             let line = raw_stmt
                 .lines()
                 .map(str::trim)
@@ -451,6 +506,56 @@ impl UpperOntology {
     }
 }
 
+/// Split Turtle into statements on the `.` that ends one.
+///
+/// Splitting on every `.` tore apart full IRIs (`<http://purl.obolibrary.org/obo/...>`),
+/// prefixed names and decimals, so an ontology written with full IRIs parsed to nothing and
+/// reported no error. A terminator is a `.` outside `<>` and `""` and followed by
+/// whitespace or end of input.
+fn split_turtle_statements(ttl: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_iri = false;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut chars = ttl.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_str && !escaped => {
+                escaped = true;
+                cur.push(c);
+                continue;
+            }
+            '"' if !in_iri && !escaped => {
+                in_str = !in_str;
+                cur.push(c);
+            }
+            '<' if !in_str => {
+                in_iri = true;
+                cur.push(c);
+            }
+            '>' if !in_str => {
+                in_iri = false;
+                cur.push(c);
+            }
+            '#' if !in_str && !in_iri => {
+                while chars.peek().is_some_and(|n| *n != '\n') {
+                    chars.next();
+                }
+            }
+            '.' if !in_str && !in_iri && chars.peek().is_none_or(|n| n.is_whitespace()) => {
+                out.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+        escaped = false;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn split_first_token(s: &str) -> Option<(&str, &str)> {
     let idx = s.find(char::is_whitespace)?;
     Some((&s[..idx], s[idx..].trim()))
@@ -661,6 +766,31 @@ fn canonicalize_screaming_snake(raw: &str) -> String {
     }
 }
 
+/// Property key for a reified relation, kept clear of the keys ingestion owns.
+///
+/// `HAS_NAME` canonicalizes to `name`, which is the key every ingested node already holds
+/// for its mention: writing the reified value there replaced the entity's own name.
+/// Reserved keys get the relation phrase back, unstripped.
+fn reified_property_key(raw_rel: &str) -> String {
+    const RESERVED: &[&str] = &["name", "id", "labels", "label"];
+    let key = canonicalize_snake_property(raw_rel);
+    if RESERVED.contains(&key.as_str()) || key.starts_with('_') {
+        let full: Vec<String> = raw_rel
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        let joined = full.join("_");
+        if joined.is_empty() || RESERVED.contains(&joined.as_str()) {
+            format!("{key}_value")
+        } else {
+            joined
+        }
+    } else {
+        key
+    }
+}
+
 fn canonicalize_snake_property(raw: &str) -> String {
     let toks: Vec<String> = raw
         .split(|c: char| !c.is_alphanumeric())
@@ -757,6 +887,89 @@ pub struct InducedSchemaReport {
     pub mdl_bits_after: f64,
 }
 
+/// Words that negate the phrase they appear in, in the forms they are written in.
+const NEGATION_WORDS: &[&str] = &[
+    "not", "no", "non", "never", "neither", "without", "lack", "lacks", "lacking", "exclude",
+    "excludes", "excluded", "absent", "absence", "fail", "fails", "failed", "cannot",
+];
+/// Prefixes that negate the word they are attached to. Only applied when the rest of the word
+/// is in the other phrase, so `Disease` and `Device` are not read as negations.
+const NEGATION_PREFIXES: &[&str] = &[
+    "contra", "counter", "anti", "non", "un", "in", "im", "de", "dis", "dys", "mis",
+];
+/// Words that say which way an effect goes: raising or enabling, and lowering or blocking.
+const UP_WORDS: &[&str] = &[
+    "activate", "activates", "activation", "activator", "increase", "increases", "increased",
+    "induce", "induces", "induced", "upregulate", "upregulates", "upregulated", "up", "promote",
+    "promotes", "enhance", "enhances", "stimulate", "stimulates", "raise", "raises", "elevate",
+    "elevates", "agonist", "agonizes", "allow", "allows", "permit", "permits", "enable",
+    "enables", "gain", "gains", "protects",
+];
+const DOWN_WORDS: &[&str] = &[
+    "inhibit", "inhibits", "inhibition", "inhibitor", "decrease", "decreases", "decreased",
+    "suppress", "suppresses", "repress", "represses", "downregulate", "downregulates",
+    "downregulated", "down", "reduce", "reduces", "block", "blocks", "prevent", "prevents",
+    "lower", "lowers", "antagonist", "antagonizes", "deny", "denies", "forbid", "forbids",
+    "disable", "disables", "loss", "loses", "harms",
+];
+
+/// Which way round a phrase asserts something.
+#[derive(Debug, PartialEq, Eq)]
+struct Polarity {
+    negations: BTreeSet<String>,
+    up: bool,
+    down: bool,
+}
+
+fn polarity(tokens: &[String]) -> Polarity {
+    // Tokens come out of `split_identifier_tokens` stemmed, so the words are stemmed to match.
+    let is_one_of = |tok: &str, words: &[&str]| words.iter().any(|w| light_stem(w) == tok);
+    Polarity {
+        negations: tokens
+            .iter()
+            .filter(|t| is_one_of(t, NEGATION_WORDS))
+            .cloned()
+            .collect(),
+        up: tokens.iter().any(|t| is_one_of(t, UP_WORDS)),
+        down: tokens.iter().any(|t| is_one_of(t, DOWN_WORDS)),
+    }
+}
+
+/// Whether one phrase holds a word the other holds with a negating prefix, as
+/// `CONTRAINDICATED_FOR` does beside `INDICATED_FOR`.
+fn negated_by_prefix(a: &[String], b: &[String]) -> bool {
+    let negates = |x: &str, y: &str| {
+        NEGATION_PREFIXES
+            .iter()
+            .any(|pfx| x.strip_prefix(pfx).is_some_and(|rest| rest == y))
+    };
+    a.iter()
+        .any(|x| b.iter().any(|y| negates(x, y) || negates(y, x)))
+}
+
+/// Whether two **relation** phrases certainly assert the same way round.
+///
+/// Token overlap cannot see this: `NOT_ASSOCIATED_WITH` contains every token of
+/// `ASSOCIATED_WITH`, and `INHIBITS_EXPRESSION_OF` shares all but one with
+/// `ACTIVATES_EXPRESSION_OF`. The polarity has to be equal, not merely not opposite: a
+/// phrase with a direction does not map to a relation that states none, because the direction
+/// would be lost. An ontology that wants that mapping says so with a synonym.
+fn same_polarity(a: &str, b: &str) -> bool {
+    let (ta, tb) = (split_identifier_tokens(a), split_identifier_tokens(b));
+    polarity(&ta) == polarity(&tb) && !negated_by_prefix(&ta, &tb)
+}
+
+/// Whether two **labels** could name the same class. A label may carry a direction its class
+/// does not (`KinaseInhibitor` is a `Drug`), so only a negation or an opposite direction
+/// separates them.
+fn labels_not_opposed(a: &str, b: &str) -> bool {
+    let (ta, tb) = (split_identifier_tokens(a), split_identifier_tokens(b));
+    let (pa, pb) = (polarity(&ta), polarity(&tb));
+    let opposed = (pa.up && !pa.down && pb.down && !pb.up)
+        || (pa.down && !pa.up && pb.up && !pb.down);
+    pa.negations == pb.negations && !opposed && !negated_by_prefix(&ta, &tb)
+}
+
 fn align_label_to_ontology(
     raw_label: &str,
     ontology: Option<&UpperOntology>,
@@ -768,20 +981,13 @@ fn align_label_to_ontology(
     let mut best_name = String::new();
     let mut best_score = 0.0_f64;
     for cls in ont.classes.values() {
-        let mut s = hybrid_concept_similarity(
-            raw_label,
-            None,
-            &cls.canonical_label,
-            cls.embedding.as_deref(),
-        );
-        for syn in &cls.synonyms {
-            s = s.max(hybrid_concept_similarity(
-                raw_label,
-                None,
-                syn,
-                cls.embedding.as_deref(),
-            ));
-        }
+        let s = std::iter::once(&cls.canonical_label)
+            .chain(&cls.synonyms)
+            .filter(|name| labels_not_opposed(raw_label, name))
+            .map(|name| {
+                hybrid_concept_similarity(raw_label, None, name, cls.embedding.as_deref())
+            })
+            .fold(0.0, f64::max);
         if s > best_score {
             best_score = s;
             best_name = cls.canonical_label.clone();
@@ -807,20 +1013,16 @@ fn align_relation_to_ontology(
     let mut best_name = String::new();
     let mut best_score = 0.0_f64;
     for rel in ont.relations.values() {
-        let mut lex = hybrid_concept_similarity(
-            raw_rel,
-            None,
-            &rel.canonical_type,
-            rel.embedding.as_deref(),
-        );
-        for syn in &rel.synonyms {
-            lex = lex.max(hybrid_concept_similarity(
-                raw_rel,
-                None,
-                syn,
-                rel.embedding.as_deref(),
-            ));
-        }
+        // A name that asserts the opposite is not a match at any similarity. With no name
+        // left, neither is the relation: the domain/range bonus must not revive it.
+        let Some(lex) = std::iter::once(&rel.canonical_type)
+            .chain(&rel.synonyms)
+            .filter(|name| same_polarity(raw_rel, name))
+            .map(|name| hybrid_concept_similarity(raw_rel, None, name, rel.embedding.as_deref()))
+            .reduce(f64::max)
+        else {
+            continue;
+        };
         // Symbolic domain/range subsumption consistency bonus or violation penalty!
         let dom_ok = rel
             .domain
@@ -848,27 +1050,40 @@ fn align_relation_to_ontology(
     }
 }
 
-fn looks_attribute_like(target_label: &str, target_mentions: &[&str]) -> bool {
-    let lower_lbl = target_label.to_lowercase();
-    let attr_keywords = [
+fn looks_attribute_like(target_label: &str, target_mention: &str) -> bool {
+    const ATTRIBUTE_NOUNS: &[&str] = &[
         "value", "number", "code", "id", "score", "date", "time", "timestamp", "metric",
-        "measurement", "reading", "version", "rev", "hash", "literal", "amount", "rate",
-        "concentration", "ic50", "serial", "unit", "status",
+        "measurement", "reading", "version", "revision", "hash", "literal", "amount", "rate",
+        "concentration", "serial", "unit", "status",
     ];
-    if attr_keywords.iter().any(|k| lower_lbl.contains(k)) {
+    // The head noun decides: a `PatientId` is an id, a `MeasurementDevice` is a device. A
+    // trailing index (`BatchCode12`) is not part of the noun.
+    let label = target_label.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    let tokens = split_identifier_tokens(label);
+    if tokens
+        .last()
+        .is_some_and(|head| ATTRIBUTE_NOUNS.iter().any(|n| light_stem(n) == *head))
+    {
         return true;
     }
-    if target_mentions.is_empty() {
-        return false;
+    is_literal_mention(target_mention)
+}
+
+/// Whether a mention is a value rather than a name: a number with an optional unit, a date or
+/// a boolean. `TP53` and `CHEMBL25` hold digits and are names.
+fn is_literal_mention(mention: &str) -> bool {
+    let m = mention.trim();
+    if m.eq_ignore_ascii_case("true") || m.eq_ignore_ascii_case("false") {
+        return true;
     }
-    let numeric_or_code = target_mentions
-        .iter()
-        .filter(|m| {
-            let digits = m.chars().filter(|c| c.is_ascii_digit()).count();
-            digits * 3 >= m.len().max(1)
-        })
-        .count();
-    numeric_or_code * 2 >= target_mentions.len()
+    if chrono::NaiveDate::parse_from_str(m, "%Y-%m-%d").is_ok()
+        || chrono::DateTime::parse_from_rfc3339(m).is_ok()
+    {
+        return true;
+    }
+    let mut parts = m.split_whitespace();
+    let number = parts.next().unwrap_or("").trim_end_matches('%');
+    number.parse::<f64>().is_ok_and(f64::is_finite) && parts.count() <= 1
 }
 
 /// Compute two-part Minimum-Description-Length $L(S) + L(G \mid S)$ in bits.
@@ -1082,28 +1297,26 @@ pub fn induce_schema(
                 .iter()
                 .filter(|t| &t.relation_phrase == raw_rel)
                 .collect();
-            let tgt_mentions: Vec<&str> = matching_tuples
-                .iter()
-                .map(|t| t.target_mention.as_str())
-                .collect();
             let Some(first_t) = matching_tuples.first() else {
                 continue;
             };
             let src_canon = label_alignments[&first_t.candidate_label]
                 .canonical_target
                 .clone();
-            let tgt_canon = label_alignments[&first_t.candidate_target_label]
-                .canonical_target
-                .clone();
-            let tgt_is_ont = ontology.is_some_and(|o| o.classes.contains_key(&tgt_canon));
-
-            if !tgt_is_ont
-                && (looks_attribute_like(&tgt_canon, &tgt_mentions) || support == 1)
-            {
+            // Only attribute-like targets are reified. A relation to a real entity used to be
+            // folded into a string property as well, which deleted the target node: cheap in
+            // bits, and a lost fact. The phrase is reified as a whole, so every one of its
+            // targets has to qualify, not the first.
+            let every_target_is_an_attribute = matching_tuples.iter().all(|t| {
+                let tgt = &label_alignments[&t.candidate_target_label].canonical_target;
+                !ontology.is_some_and(|o| o.classes.contains_key(tgt))
+                    && looks_attribute_like(tgt, &t.target_mention)
+            });
+            if every_target_is_an_attribute {
                 // ΔL of reifying 1 triple + singleton target instances into 1 property key:
                 let saved_bits = config.mdl_triple_cost_bits - config.mdl_property_cost_bits;
                 if saved_bits > 0.0 {
-                    let prop_key = canonicalize_snake_property(raw_rel);
+                    let prop_key = reified_property_key(raw_rel);
                     reified_relations.insert(raw_rel.clone(), (src_canon, prop_key));
                     novel_relations.remove(&dec.canonical_target);
                 }
@@ -1146,6 +1359,9 @@ pub fn induce_schema(
                 }
                 let tgt_sup = active_label_support.get(target).copied().unwrap_or(1);
                 if !ont_classes.contains(target) && (tgt_sup < cand_sup || (tgt_sup == cand_sup && target > cand)) {
+                    continue;
+                }
+                if !labels_not_opposed(cand, target) {
                     continue;
                 }
                 let sim = hybrid_concept_similarity(cand, None, target, None);
@@ -1205,6 +1421,9 @@ pub fn induce_schema(
                     continue;
                 }
                 if !ont_rels.contains(orc) && (osup < sup || (osup == sup && orc > rc)) {
+                    continue;
+                }
+                if !same_polarity(rc, orc) {
                     continue;
                 }
                 let sim = hybrid_concept_similarity(rc, None, orc, None);
@@ -1420,13 +1639,24 @@ impl InducedSchemaReport {
             )?;
 
             if let Some((_, prop_key)) = self.reified_relations.get(&t.relation_phrase) {
+                // A node can carry the same reified relation more than once ("has reading
+                // 4.1", "has reading 4.7"). Overwriting kept only the last one, so the
+                // values accumulate into an array instead.
+                let incoming = PropertyValue::String(t.target_mention.trim().to_string());
+                let merged = match store.node_property(src_id, prop_key) {
+                    Some(PropertyValue::Array(mut existing)) => {
+                        if !existing.contains(&incoming) {
+                            existing.push(incoming);
+                        }
+                        PropertyValue::Array(existing)
+                    }
+                    Some(prior) if prior != incoming && !prior.is_null() => {
+                        PropertyValue::Array(vec![prior, incoming])
+                    }
+                    _ => incoming,
+                };
                 store
-                    .set_node_property(
-                        tenant,
-                        src_id,
-                        prop_key,
-                        PropertyValue::String(t.target_mention.trim().to_string()),
-                    )
+                    .set_node_property(tenant, src_id, prop_key, merged)
                     .map_err(|e| e.to_string())?;
                 summary.properties_reified += 1;
                 continue;
@@ -1455,6 +1685,17 @@ impl InducedSchemaReport {
                     SOURCE_URI,
                     PropertyValue::String(t.span.source_uri.clone()),
                 )
+                .map_err(|e| e.to_string())?;
+            // The nodes carry `_generated`; without it on the edge, a retract leaves the
+            // edge behind and only the node marker goes.
+            let mut gen_map = HashMap::new();
+            gen_map.insert("created".to_string(), PropertyValue::Boolean(true));
+            gen_map.insert(
+                "pipeline".to_string(),
+                PropertyValue::String("ai-19-neuro-symbolic-schema-induction".to_string()),
+            );
+            store
+                .set_edge_property(eid, GENERATED_PROPERTY, PropertyValue::Map(gen_map))
                 .map_err(|e| e.to_string())?;
             summary.edges_created += 1;
         }
