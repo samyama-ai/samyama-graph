@@ -307,7 +307,7 @@ pub fn generate_hybrid_keypair() -> Result<(HybridPublicKey, HybridPrivateKey), 
 }
 
 /// Key material capable of decrypting an encrypted `.sgsnap` (`v1` or `v2`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SnapshotDecryptionKey {
     /// Raw 32-byte symmetric key (`v1`, or `v2` with `kek_alg_id == 0x00`).
     Symmetric([u8; KEY_BYTES]),
@@ -315,14 +315,32 @@ pub enum SnapshotDecryptionKey {
     HybridPrivate(HybridPrivateKey),
 }
 
+impl std::fmt::Debug for SnapshotDecryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symmetric(_) => write!(f, "Symmetric([REDACTED])"),
+            Self::HybridPrivate(k) => f.debug_tuple("HybridPrivate").field(k).finish(),
+        }
+    }
+}
+
 /// Encryption target for writing an `SGSNAPENC\0\0\x02` stream (`#2458`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SnapshotEncryptionRecipient {
     /// `kek_alg_id = 0x00` — direct 32-byte symmetric key.
     Symmetric([u8; KEY_BYTES]),
     /// `kek_alg_id = 0x01` — hybrid `X25519 + ML-KEM-768` public key wrapping a
     /// fresh random per-snapshot 256-bit DEK.
     HybridPublic(HybridPublicKey),
+}
+
+impl std::fmt::Debug for SnapshotEncryptionRecipient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Symmetric(_) => write!(f, "Symmetric([REDACTED])"),
+            Self::HybridPublic(k) => f.debug_tuple("HybridPublic").field(k).finish(),
+        }
+    }
 }
 
 /// Is this the start of an encrypted snapshot (`v1`, `v2`, or any `SGSNAPENC` version)?
@@ -350,7 +368,8 @@ fn decode_raw_or_hex(raw: &[u8], expected_bytes: &[usize], path: &Path) -> Resul
             }
         }
     }
-    if hex.len() % 2 != 0 || !expected_bytes.iter().any(|&b| b * 2 == hex.len()) {
+    // Sliced by byte below, so anything but ASCII is refused here.
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) || !expected_bytes.iter().any(|&b| b * 2 == hex.len()) {
         let wanted: Vec<String> = expected_bytes.iter().map(|b| format!("{b}")).collect();
         return Err(format!(
             "{} holds {} bytes; expected {} raw bytes (or twice that in hexadecimal)",
@@ -384,7 +403,7 @@ pub fn read_hybrid_public_key(path: &Path) -> Result<HybridPublicKey, String> {
 }
 
 /// Read either a 32-byte symmetric key or a 2,432-byte hybrid `X25519 + ML-KEM-768`
-/// private key for decryption (`--decrypt-key` / `--snapshot-key`).
+/// private key for decryption (`snapshot-decrypt --decrypt-key`).
 pub fn read_decryption_key(path: &Path) -> Result<SnapshotDecryptionKey, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let decoded = decode_raw_or_hex(&raw, &[KEY_BYTES, HYBRID_PRIVATE_KEY_BYTES], path)?;
@@ -932,7 +951,7 @@ impl<R: Read> DecryptingReader<R> {
                             SnapshotDecryptionKey::Symmetric(_) => {
                                 return Err(
                                     "this snapshot's DEK is wrapped with hybrid X25519+ML-KEM-768 \
-                                     (kek_alg_id=0x01); supply the hybrid private key via --decrypt-key / --snapshot-key"
+                                     (kek_alg_id=0x01); decrypt it first with `samyama snapshot-decrypt --decrypt-key <private key>`"
                                         .to_string(),
                                 )
                             }
@@ -1110,6 +1129,21 @@ mod tests {
 
     fn key() -> [u8; KEY_BYTES] {
         [7u8; KEY_BYTES]
+    }
+
+    /// A symmetric key in a log line is the key. Both enums carry one.
+    #[test]
+    fn debug_output_never_prints_a_symmetric_key() {
+        let k = [0xA7u8; KEY_BYTES];
+        for shown in [
+            format!("{:?}", SnapshotDecryptionKey::Symmetric(k)),
+            format!("{:#?}", SnapshotDecryptionKey::Symmetric(k)),
+            format!("{:?}", SnapshotEncryptionRecipient::Symmetric(k)),
+            format!("{:#?}", SnapshotEncryptionRecipient::Symmetric(k)),
+        ] {
+            assert!(shown.contains("REDACTED"), "{shown}");
+            assert!(!shown.contains("167") && !shown.to_lowercase().contains("a7"), "{shown}");
+        }
     }
 
     fn seal(data: &[u8], k: &[u8; KEY_BYTES]) -> Vec<u8> {

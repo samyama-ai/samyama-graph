@@ -17,6 +17,11 @@
 //! - [`CrossParadigmOp::CandidateSetProbe`]: enumerate a small surviving candidate set from
 //!   a selective Spatial, Full-Text, or Graph anchor and probe exact vector distance or
 //!   secondary predicates directly when combined selectivity drops below $s_c$.
+//!
+//! The orders are advisory. `CYPHER planner=cost EXPLAIN` prints their costs in a
+//! section of its own; the planner does not lower them to operators, so they do
+//! not change which plan runs and `CYPHER plan=N` does not number them.
+//! [`execute_cross_paradigm_order`] runs one directly, for measuring regret.
 
 use std::collections::{HashMap, HashSet};
 use crate::clock::Instant;
@@ -2138,7 +2143,7 @@ pub fn measure_plan_regret(
 }
 
 // ---------------------------------------------------------------------------
-// Cypher AST Extraction & `CYPHER planner=cost EXPLAIN` Integration (#2586)
+// Cypher AST Extraction & the advisory `CYPHER planner=cost EXPLAIN` section (#2586)
 // ---------------------------------------------------------------------------
 
 fn flatten_conjuncts(expr: &Expression, out: &mut Vec<Expression>) {
@@ -2632,60 +2637,42 @@ pub fn extract_from_cypher_query(query: &Query, store: &GraphStore) -> Option<Cr
     }
 }
 
-/// Format enumerated cross-paradigm candidate plans for [`super::planner::PlanDiagnostics`].
-pub fn build_cross_paradigm_diagnostics(
-    spec: &CrossParadigmSpec,
-    store: &GraphStore,
-    forced_plan: Option<usize>,
-) -> ExecutionResult<(super::planner::PlanDiagnostics, usize)> {
+/// The advisory EXPLAIN section for a query that spans three or more paradigms:
+/// each execution order with its calibrated cost, cheapest first.
+///
+/// These orders are priced, not lowered to operators. The plan that runs is the
+/// tree EXPLAIN prints first, and `CYPHER plan=N` numbers that tree's own
+/// alternatives, so nothing here is written to the planner diagnostics.
+pub(crate) fn explain_section(query: &Query, store: &GraphStore) -> Option<String> {
+    let spec = extract_from_cypher_query(query, store)?;
     let calibration = ParadigmCostCalibration::for_store(store);
-    let plans = enumerate_cross_paradigm_plans(spec, store, &calibration);
+    let plans = enumerate_cross_paradigm_plans(&spec, store, &calibration);
     if plans.is_empty() {
-        return Err(ExecutionError::PlanningError(
-            "No cross-paradigm candidate plans enumerated".to_string(),
-        ));
+        return None;
     }
-    let pick = match forced_plan {
-        Some(0) => {
-            return Err(ExecutionError::PlanningError(
-                "CYPHER plan=N is 1-based (plan=1 ..)".to_string(),
-            ))
+    let mut text = format!(
+        "\n--- Cross-paradigm cost model (advisory) ---\n\
+         Orders priced: {} -- estimates only, not run: the plan above is what runs, \
+         and CYPHER plan=N does not select from this list\n",
+        plans.len()
+    );
+    for p in &plans {
+        let b = &p.breakdown;
+        text.push_str(&format!(
+            "  {} (cost {:.0}ns): est_rows={:.1}, graph={:.0}ns, vec={:.0}ns, spatial={:.0}ns, \
+             ft={:.0}ns, conv={:.0}ns\n",
+            p.order.name(),
+            b.total_ns,
+            b.estimated_rows,
+            b.graph_ns,
+            b.vector_ns,
+            b.spatial_ns,
+            b.fulltext_ns,
+            b.conversion_ns,
+        ));
+        for line in p.root.display_plan(1).lines() {
+            text.push_str(&format!("    {line}\n"));
         }
-        Some(n) if n > plans.len() => {
-            return Err(ExecutionError::PlanningError(format!(
-                "cannot honour CYPHER plan={n}: this cross-paradigm query has {} candidate plans; \
-                 EXPLAIN under CYPHER planner=cost lists them",
-                plans.len()
-            )))
-        }
-        Some(n) => n - 1,
-        None => 0,
-    };
-
-    let candidate_costs: Vec<(String, f64)> = plans
-        .iter()
-        .map(|p| {
-            let summary = format!(
-                "Order: {} [est_rows={:.1}, graph={:.0}ns, vec={:.0}ns, spatial={:.0}ns, ft={:.0}ns, conv={:.0}ns]\n{}",
-                p.order.name(),
-                p.breakdown.estimated_rows,
-                p.breakdown.graph_ns,
-                p.breakdown.vector_ns,
-                p.breakdown.spatial_ns,
-                p.breakdown.fulltext_ns,
-                p.breakdown.conversion_ns,
-                p.root.display_plan(1)
-            );
-            (summary, p.breakdown.total_ns)
-        })
-        .collect();
-
-    let count = plans.len();
-    let diag = super::planner::PlanDiagnostics {
-        candidates_evaluated: count,
-        chosen_plan_cost: plans[pick].breakdown.total_ns,
-        candidate_costs,
-        chosen: pick,
-    };
-    Ok((diag, count))
+    }
+    Some(text)
 }

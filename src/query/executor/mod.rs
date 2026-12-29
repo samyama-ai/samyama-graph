@@ -87,7 +87,9 @@ pub mod hierarchy_ops;
 pub mod feature_ops;
 pub mod cross_paradigm;
 pub mod retention_ops;
+pub mod routing_call;
 pub mod memory_ops;
+pub mod gsp_call;
 pub mod optimizer_ops;
 pub mod projection_ops;
 pub mod structure_ops;
@@ -95,6 +97,7 @@ pub mod network_cost;
 pub mod point_ops;
 pub mod ctdg_call;
 pub mod shacl_call;
+pub mod bitemporal_ops;
 pub mod rag_ops;
 pub mod claim_ops;
 pub mod udf_ops;
@@ -112,11 +115,13 @@ pub mod mvcc_pipeline;
 pub mod temporal;
 pub mod operator;
 pub mod budget;
+pub mod memory_budget;
 pub mod profile;
 pub mod operator_trace;
 mod plan_json;
 pub mod physical_planner;
 pub mod plan_enumerator;
+pub mod plan_stability;
 pub mod planner;
 pub mod record;
 
@@ -260,6 +265,7 @@ pub struct QueryExecutor<'a> {
     /// Counts, and optionally caps, the rows every operator produces. See
     /// `with_work_meter`.
     work_meter: Option<std::sync::Arc<budget::WorkMeter>>,
+    memory_budget: usize,
 }
 
 impl<'a> QueryExecutor<'a> {
@@ -274,6 +280,7 @@ impl<'a> QueryExecutor<'a> {
             plan_hash: false,
             step_trace: false,
             work_meter: None,
+            memory_budget: 0,
         }
     }
 
@@ -288,6 +295,7 @@ impl<'a> QueryExecutor<'a> {
             plan_hash: false,
             step_trace: false,
             work_meter: None,
+            memory_budget: 0,
         }
     }
 
@@ -302,6 +310,11 @@ impl<'a> QueryExecutor<'a> {
     /// its work at build time and is run against a multiple of it.
     pub fn with_work_meter(mut self, meter: std::sync::Arc<budget::WorkMeter>) -> Self {
         self.work_meter = Some(meter);
+        self
+    }
+
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = bytes;
         self
     }
 
@@ -484,10 +497,25 @@ impl<'a> QueryExecutor<'a> {
     }
 
     pub fn execute(&self, query: &Query) -> ExecutionResult<RecordBatch> {
+        let _mem_scope =
+            memory_budget::MemoryScope::enter(self.memory_budget, None, 0, self.deadline)?;
+        let mut result_slot = memory_budget::MemorySlot::new("ResultCollector");
+        let track = result_slot.is_active();
+        let mut result_heap = 0usize;
         let mut records = Vec::new();
         let (columns, plan_hash) =
             self.execute_each(query, COLLECT_BATCH_ROWS, &mut |_, mut rows| {
+                if track {
+                    for r in &rows {
+                        result_heap = result_heap.saturating_add(r.approx_heap_bytes());
+                    }
+                }
                 records.append(&mut rows);
+                if track {
+                    result_slot.set_bytes(
+                        records.capacity() * std::mem::size_of::<Record>() + result_heap,
+                    )?;
+                }
                 Ok(())
             })?;
         Ok(RecordBatch { records, columns, plan_hash })
@@ -526,6 +554,8 @@ impl<'a> QueryExecutor<'a> {
         // "now" is fixed for the whole statement, so two `datetime()` calls in
         // one query return the same instant (#793). The guard clears it on the
         // way out, including on an early return.
+        let _mem_scope =
+            memory_budget::MemoryScope::enter(self.memory_budget, None, 0, self.deadline)?;
         let _clock = crate::query::executor::operator::statement_clock::begin();
         crate::query::executor::operator::notifications::begin();
         // Substitute parameters if any
@@ -572,7 +602,13 @@ impl<'a> QueryExecutor<'a> {
         }
         if query.explain {
             let mut batch =
-                Self::explain_plan_with_stats(&mut plan, Some(self.store), self.row_budget, &query.hints);
+                Self::explain_plan_with_stats(
+                    &mut plan,
+                    Some(self.store),
+                    self.row_budget,
+                    &query.hints,
+                    self.planner.cross_paradigm_section(query, self.store),
+                );
             batch.plan_hash = plan_hash;
             return whole(batch, sink);
         }
@@ -671,6 +707,7 @@ impl<'a> QueryExecutor<'a> {
         store: Option<&GraphStore>,
         row_budget: u64,
         hints: &[crate::query::ast::PlanHint],
+        cross_paradigm: Option<String>,
     ) -> RecordBatch {
         use crate::graph::PropertyValue;
         use crate::query::executor::planner::PLAN_DIAGNOSTICS;
@@ -734,6 +771,11 @@ impl<'a> QueryExecutor<'a> {
                 1 => "Forceable plans: 1 -- CYPHER plan=1 runs it\n".to_string(),
                 k => format!("Forceable plans: {k} -- CYPHER plan=1 .. plan={k} runs each\n"),
             });
+        }
+
+        // After the plan and its alternatives: these orders are priced, not run.
+        if let Some(section) = cross_paradigm {
+            plan_text.push_str(&section);
         }
 
         // The `USING` hints, each with what it did (LANG-13). Listing them
@@ -803,9 +845,22 @@ impl<'a> QueryExecutor<'a> {
     }
 
     fn execute_plan(&self, plan: ExecutionPlan) -> ExecutionResult<RecordBatch> {
+        let mut result_slot = memory_budget::MemorySlot::new("ResultCollector");
+        let track = result_slot.is_active();
+        let mut result_heap = 0usize;
         let mut records = Vec::new();
         let columns = self.execute_plan_into(plan, COLLECT_BATCH_ROWS, &mut |_, mut rows| {
+            if track {
+                for r in &rows {
+                    result_heap = result_heap.saturating_add(r.approx_heap_bytes());
+                }
+            }
             records.append(&mut rows);
+            if track {
+                result_slot.set_bytes(
+                    records.capacity() * std::mem::size_of::<Record>() + result_heap,
+                )?;
+            }
             Ok(())
         })?;
         Ok(RecordBatch { records, columns, plan_hash: None })
@@ -893,6 +948,7 @@ pub struct MutQueryExecutor<'a> {
     /// See `QueryExecutor::with_deadline`. Writes had none, so a runaway
     /// `MATCH … SET` ran unbounded (#1593).
     deadline: Option<crate::clock::Instant>,
+    memory_budget: usize,
 }
 
 impl<'a> MutQueryExecutor<'a> {
@@ -907,6 +963,7 @@ impl<'a> MutQueryExecutor<'a> {
             plan_hash: false,
             step_trace: false,
             deadline: None,
+            memory_budget: 0,
         }
     }
 
@@ -916,6 +973,11 @@ impl<'a> MutQueryExecutor<'a> {
     /// `QueryEngine` runs every write in, does (#1593).
     pub fn with_deadline(mut self, deadline: crate::clock::Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn with_memory_budget(mut self, bytes: usize) -> Self {
+        self.memory_budget = bytes;
         self
     }
 
@@ -956,6 +1018,8 @@ impl<'a> MutQueryExecutor<'a> {
     /// For CREATE queries, nodes/edges are created in the graph store
     pub fn execute(&mut self, query: &Query) -> ExecutionResult<RecordBatch> {
         // See the read-only executor above: one clock per statement (#793).
+        let _mem_scope =
+            memory_budget::MemoryScope::enter(self.memory_budget, None, 0, self.deadline)?;
         let _clock = crate::query::executor::operator::statement_clock::begin();
         crate::query::executor::operator::notifications::begin();
         // Substitute parameters if any
@@ -1011,7 +1075,13 @@ impl<'a> MutQueryExecutor<'a> {
         if query.explain {
             let store_ref: &GraphStore = self.store;
             let mut batch =
-                QueryExecutor::explain_plan_with_stats(&mut plan, Some(store_ref), self.row_budget, &query.hints);
+                QueryExecutor::explain_plan_with_stats(
+                    &mut plan,
+                    Some(store_ref),
+                    self.row_budget,
+                    &query.hints,
+                    self.planner.cross_paradigm_section(query, store_ref),
+                );
             batch.plan_hash = plan_hash;
             return Ok(batch);
         }
@@ -1031,7 +1101,16 @@ impl<'a> MutQueryExecutor<'a> {
             || query.create_index_clause.is_some()
             || query.create_hierarchy_index_clause.is_some();
         let steps = trace_steps(self.step_trace, &mut plan, plan_hash);
-        let batch = self.execute_plan_mut(plan, index_build);
+        // `EXCLUSIVE TEMPORAL` rules judge what the statement leaves behind,
+        // not the intervals it passes through on the way (#2653).
+        self.store.bitemporal.begin_statement();
+        let batch = self.execute_plan_mut(plan, index_build).and_then(|batch| {
+            self.store
+                .enforce_temporal_rules()
+                .map(|()| batch)
+                .map_err(|e| ExecutionError::RuntimeError(e.to_string()))
+        });
+        self.store.bitemporal.end_statement();
         if let Some((hash, steps)) = steps {
             crate::usdt::operator_steps(hash, &steps);
             operator_trace::emit(&steps);
@@ -1233,6 +1312,19 @@ fn substitute_params(query: &mut Query, params: &HashMap<String, crate::graph::P
                     substitute_expr(&mut item.expression, p)?;
                 }
             }
+        }
+    }
+    for (_, bt) in &mut query.bitemporal_matches {
+        match &mut bt.valid {
+            Some(crate::query::ast::BiTemporalValidBound::Point(e)) => substitute_expr(e, p)?,
+            Some(crate::query::ast::BiTemporalValidBound::Between { start, end }) => {
+                substitute_expr(start, p)?;
+                substitute_expr(end, p)?;
+            }
+            None => {}
+        }
+        if let Some(se) = &mut bt.system {
+            substitute_expr(se, p)?;
         }
     }
     resolve_row_count(&mut query.deferred_skip, &mut query.skip, p)?;
