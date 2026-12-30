@@ -313,6 +313,10 @@ required-features = ["failpoints"]
 name = "net_fault_simulation"
 required-features = ["failpoints"]
 
+[[test]]
+name = "failpoints_env"
+required-features = ["failpoints"]
+
 # These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
 # `test = false`, so without this the tests inside them compile and never run —
 # `cargo test --workspace` reported them as passing by never executing them.
