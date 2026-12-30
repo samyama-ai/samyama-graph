@@ -2567,14 +2567,18 @@ fn import_tenant_inner(
                 }
             };
             // Which ends came through an absorbed node, on that node's record.
-            let src_end = absorbed.get(&snap_edge.src).copied();
-            let tgt_end = absorbed.get(&snap_edge.tgt).copied();
-            let edge_type = snap_edge.edge_type.as_str();
-            if src_end.is_some() && src_end == tgt_end {
-                note_edge(&mut merge_records, src_end, new_edge, "both", edge_type);
-            } else {
-                note_edge(&mut merge_records, src_end, new_edge, "src", edge_type);
-                note_edge(&mut merge_records, tgt_end, new_edge, "tgt", edge_type);
+            // Skipped when nothing merged: a plain import pays nothing per
+            // edge for merge records (PERF-18 instruction counts).
+            if !absorbed.is_empty() {
+                let src_end = absorbed.get(&snap_edge.src).copied();
+                let tgt_end = absorbed.get(&snap_edge.tgt).copied();
+                let edge_type = snap_edge.edge_type.as_str();
+                if src_end.is_some() && src_end == tgt_end {
+                    note_edge(&mut merge_records, src_end, new_edge, "both", edge_type);
+                } else {
+                    note_edge(&mut merge_records, src_end, new_edge, "src", edge_type);
+                    note_edge(&mut merge_records, tgt_end, new_edge, "tgt", edge_type);
+                }
             }
 
             // Looked up before inserting, for the reason given for labels.
