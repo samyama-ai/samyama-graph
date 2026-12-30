@@ -35,7 +35,7 @@ python -m pip install samyama
 
 ## Step 2: Get the example application
 
-**[⬇ Download quickstart.py](https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/python/quickstart.py)**
+**[⬇ Download quickstart.py](https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/setup/quickstart.py)**
 
 If your browser opens the file instead of saving it, right-click the link and
 choose **Save link as**. Or save the following as `quickstart.py`:

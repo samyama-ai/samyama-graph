@@ -11,7 +11,7 @@ file yourself.
 
 ## Step 1: Download the Docker Compose file
 
-**[⬇ Download docker-compose.yml](https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/docker/docker-compose.yml)**
+**[⬇ Download docker-compose.yml](https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/setup/docker-compose.yml)**
 
 Save it in a new, empty folder. If your browser opens the file instead of
 saving it, right-click the link and choose **Save link as**.
