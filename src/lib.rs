@@ -174,6 +174,7 @@ pub mod agent;
 pub mod migrate;
 pub mod snapshot;
 pub mod convert;
+pub mod memory_estimator;
 pub mod mcp;
 pub use auth::{Credential, Secret, Role, read_credentials};
 pub mod optimization;
