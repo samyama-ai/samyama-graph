@@ -4,8 +4,9 @@ This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
 `.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`,
-`.github/workflows/triage-sla.yml`, `.github/workflows/adoption-report.yml`, and
-`.github/workflows/docs-site.yml`.
+`.github/workflows/triage-sla.yml`, `.github/workflows/adoption-report.yml`,
+`.github/workflows/docs-site.yml`, and
+`.github/workflows/close-promoted-issues.yml`.
 
 ## Automated checks
 
@@ -36,6 +37,8 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `build_docs_site.py` | Builds the versioned documentation site: `book` turns `docs/` at a release into an mdBook source tree with "You are reading the documentation for vX" at the top of every page and a generated `SUMMARY.md`; `index` writes `index.html`, `versions.html` and `versions.json` over the versions published so far. `docs-site.yml` runs it for each release. | `python3 scripts/build_docs_site.py book --version 1.20.0 --out book && mdbook build book` |
 | `test_build_docs_site.py` | Tests the docs-site rules offline: version parsing, the banner on every page, every page in `SUMMARY.md`, and version ordering in the index. | `python3 scripts/test_build_docs_site.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
+| `close_promoted_issues.py` | Given a promotion PR merged into `main`, finds the dev PRs it carried and closes the open issues their bodies name with a closing keyword (`fixes #N`, not `For #N`), commenting which PR closed each and in which promotion it shipped (#2669). `close-promoted-issues.yml` runs it on every merged promotion; idempotent; `--dry-run` only reports. Needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/close_promoted_issues.py --pr 2644 --dry-run` |
+| `test_close_promoted_issues.py` | Tests the closing-keyword parser and the close plan offline: mentions, code spans, other repositories, already-closed issues, pull requests, reruns. | `python3 scripts/test_close_promoted_issues.py` |
 | `verify-sweep.sh` | Runs tests, examples, benchmarks, and case studies, recording a result for each. The nightly workflow runs it. | `scripts/verify-sweep.sh --only tests` |
 
 The full sweep accepts `--provision`, `--out DIR`, `--jobs N`, and repeatable

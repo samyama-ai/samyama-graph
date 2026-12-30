@@ -1,0 +1,69 @@
+name: Close promoted issues
+
+# Pull requests merge into `dev`, and GitHub honours a closing keyword
+# ("Fixes #12") only when a PR merges into the default branch. So an issue a dev
+# PR fixed stays open until someone closes it by hand. When a promotion PR
+# merges into main, this closes the issues named by closing keywords in each
+# dev PR the promotion carried (#2669). See scripts/close_promoted_issues.py for
+# exactly what counts as a closing keyword; "For #N" and "Part of #N" do not.
+#
+# Promotion heads: promote/*, release/*, hotfix/*, and `dev` itself -- the
+# branches allowed into main. A release or hotfix PR usually carries no dev PRs
+# and then closes nothing.
+#
+# workflow_dispatch backfills one promotion, and is a dry run unless told
+# otherwise.
+#
+# `pull_request: closed` runs the workflow file from the merge commit on main,
+# so this starts once it reaches main.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Merged promotion PR into main"
+        required: true
+        type: number
+      dry_run:
+        description: "Only report what would be closed"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: close-promoted-issues-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  close:
+    name: close issues released to main
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       (github.event.pull_request.head.ref == 'dev' ||
+        startsWith(github.event.pull_request.head.ref, 'promote/') ||
+        startsWith(github.event.pull_request.head.ref, 'release/') ||
+        startsWith(github.event.pull_request.head.ref, 'hotfix/')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Rules of the keyword parser
+        run: python3 scripts/test_close_promoted_issues.py
+      - name: Close the issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number || inputs.pr }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --pr "$PR")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 scripts/close_promoted_issues.py "${args[@]}"
