@@ -674,8 +674,12 @@ pub fn build_federated_cellgemma_store() -> Result<(GraphStore, FederatedBuildSu
     ))
 }
 
+/// The `created_at` every deterministic export carries, in the header and in
+/// each merge record, so the bytes do not depend on when the build ran.
+const PINNED_TIME: &str = "2026-12-25T00:00:00Z";
+
 /// Export `store` as a byte-for-byte deterministic `.sgsnap` archive (`mtime = 0`, canonical sorted JSON keys,
-/// pinned `created_at` header) and return `(bytes, lowercase_sha256_hex)`.
+/// pinned `created_at` header, pinned merge-record times) and return `(bytes, lowercase_sha256_hex)`.
 pub fn export_deterministic_sgsnap(store: &GraphStore) -> Result<(Vec<u8>, String), CellGemmaError> {
     let mut raw_gz = Vec::new();
     export_tenant(store, &mut raw_gz).map_err(|e| CellGemmaError::Snapshot(e.to_string()))?;
@@ -700,7 +704,7 @@ pub fn export_deterministic_sgsnap(store: &GraphStore) -> Result<(Vec<u8>, Strin
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "created_at".to_string(),
-                    serde_json::Value::String("2026-12-25T00:00:00Z".to_string()),
+                    serde_json::Value::String(PINNED_TIME.to_string()),
                 );
                 if let Some(serde_json::Value::Array(arr)) = obj.get_mut("labels") {
                     sort_json_strings(arr);
@@ -737,6 +741,16 @@ pub fn export_deterministic_sgsnap(store: &GraphStore) -> Result<(Vec<u8>, Strin
                     obj.remove("updated_at");
                     if let Some(serde_json::Value::Array(arr)) = obj.get_mut("labels") {
                         sort_json_strings(arr);
+                    }
+                    // The federation merges nodes, and each merge is recorded
+                    // on the survivor (`_merged_from`, KG-10) with the clock
+                    // times of the import and of the absorbed snapshot. Pin
+                    // them like the header's `created_at`, or two builds of
+                    // the same graph export different bytes.
+                    if let Some(props) = obj.get_mut("props").and_then(|p| p.as_object_mut()) {
+                        if let Some(records) = props.get_mut(crate::snapshot::unmerge::MERGE_PROVENANCE_KEY) {
+                            pin_merge_record_times(records);
+                        }
                     }
                 }
                 node_lines.push((id, canonical_json_line(&val)?));
@@ -821,6 +835,43 @@ fn canonicalize_value(v: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Array(items.iter().map(canonicalize_value).collect())
         }
         other => other.clone(),
+    }
+}
+
+/// Clock fields of a merge record (`snapshot::unmerge::MergeRecord`).
+const MERGE_RECORD_TIMES: [&str; 2] = ["imported_at", "snapshot_created_at"];
+
+/// Set the clock fields of every merge record under `v` to the pinned date.
+///
+/// A record is stored as a JSON string inside the node's list property; the
+/// list's own encoding is walked rather than assumed, so a string, an array
+/// or a tagged wrapper around either is handled the same way.
+fn pin_merge_record_times(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let Ok(serde_json::Value::Object(mut rec)) = serde_json::from_str::<serde_json::Value>(s) {
+                if MERGE_RECORD_TIMES.iter().any(|k| rec.contains_key(*k)) {
+                    for k in MERGE_RECORD_TIMES {
+                        if rec.contains_key(k) {
+                            rec.insert(k.to_string(), serde_json::Value::String(PINNED_TIME.to_string()));
+                        }
+                    }
+                    if let Ok(out) = serde_json::to_string(&serde_json::Value::Object(rec)) {
+                        *s = out;
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(pin_merge_record_times),
+        serde_json::Value::Object(map) => {
+            for k in MERGE_RECORD_TIMES {
+                if map.contains_key(k) {
+                    map.insert(k.to_string(), serde_json::Value::String(PINNED_TIME.to_string()));
+                }
+            }
+            map.values_mut().for_each(pin_merge_record_times);
+        }
+        _ => {}
     }
 }
 
