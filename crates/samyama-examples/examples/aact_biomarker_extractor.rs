@@ -43,6 +43,10 @@ fn fmt_num(n: usize) -> String {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: aact_biomarker_extractor needs --eligibilities <AACT eligibilities.txt>");
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!("Usage: cargo run --release --example aact_biomarker_extractor [OPTIONS]");

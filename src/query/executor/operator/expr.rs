@@ -1222,7 +1222,23 @@ pub(super) fn exists_start_paths(
         // whole match, cannot hold.
         Some(_) => return Ok(false),
         None => match path.start.labels.first() {
-            Some(label) => store.get_nodes_by_label(label).iter().map(|n| n.id).collect(),
+            Some(label) => {
+                let indexed = path.start.properties.as_ref().and_then(|props| {
+                    props.iter().find_map(|(k, v)| {
+                        if matches!(v, PropertyValue::Null) {
+                            return None;
+                        }
+                        store
+                            .property_index
+                            .get_index(label, k)
+                            .map(|idx| idx.read().unwrap().get(v))
+                    })
+                });
+                match indexed {
+                    Some(ids) => ids,
+                    None => store.get_nodes_by_label(label).iter().map(|n| n.id).collect(),
+                }
+            }
             None => store.all_nodes().iter().map(|n| n.id).collect(),
         },
     };
