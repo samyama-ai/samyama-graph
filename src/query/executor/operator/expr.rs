@@ -628,7 +628,10 @@ pub(super) fn eval_unary_op(op: &UnaryOp, val: Value) -> ExecutionResult<Value> 
             Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(-f))),
             // -null is null, matching NOT above and the binary arithmetic ops (#457).
             Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-            _ => Err(ExecutionError::TypeError("Negation requires numeric type".to_string())),
+            other => Err(ExecutionError::TypeError(format!(
+                "Negation requires a number, got {}",
+                type_name_of(&other)
+            ))),
         },
     }
 }
@@ -1275,7 +1278,23 @@ pub(super) fn exists_start_paths(
         // whole match, cannot hold.
         Some(_) => return Ok(false),
         None => match path.start.labels.first() {
-            Some(label) => store.get_nodes_by_label(label).iter().map(|n| n.id).collect(),
+            Some(label) => {
+                let indexed = path.start.properties.as_ref().and_then(|props| {
+                    props.iter().find_map(|(k, v)| {
+                        if matches!(v, PropertyValue::Null) {
+                            return None;
+                        }
+                        store
+                            .property_index
+                            .get_index(label, k)
+                            .map(|idx| idx.read().unwrap().get(v))
+                    })
+                });
+                match indexed {
+                    Some(ids) => ids,
+                    None => store.get_nodes_by_label(label).iter().map(|n| n.id).collect(),
+                }
+            }
             None => store.all_nodes().iter().map(|n| n.id).collect(),
         },
     };
