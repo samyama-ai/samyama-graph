@@ -93,17 +93,62 @@ Mark dataset ready
 
 ## Implementation Tasks
 
-* [ ] Profile the current ingestion pipeline and publish a baseline
-* [ ] Add stage-level timing and throughput metrics
+* [ ] Profile the current ingestion pipeline and publish a baseline (harness exists, #1662; no SF10 run yet)
+* [x] Add stage-level timing and throughput metrics (LDBC loader, #1662)
 * [ ] Benchmark the existing snapshot-import path as the comparison point
-* [ ] Add configurable node and relationship batch sizes
-* [ ] Add parallel parsing with bounded queues ahead of serial apply
+* [ ] Add configurable node and relationship batch sizes (chunk size is a `LoadOptions` field, not yet a knob)
+* [x] Add parallel parsing with bounded queues ahead of serial apply (LDBC loader, #1662)
 * [ ] Decide and record the parallel-write ownership approach (or rule it out)
 * [ ] Reduce repeated serialization and transformation
 * [ ] Investigate incremental indexing
 * [ ] Implement load/index overlap where safe
 * [ ] Add dataset integrity validation
 * [ ] Add performance and correctness tests
+
+## Progress: stage profiling and parallel parse (#1662)
+
+Implemented for the LDBC SNB loader (`crates/samyama-examples/benches/ldbc_common/`),
+which is the loader PERF-15 (SF10 time-to-ready <= 300 s) is measured with.
+
+**Stage profiling.** `load_dataset_with` returns the wall-clock time of each phase (nodes,
+multi-value attributes, edges, optional adjacency compaction) and, per input file, the rows
+written, rows skipped and wall time. On the parallel path it also returns reader/parser busy
+time and writer busy time for each file. The two overlap; a writer busy time close to the
+file's wall time says the single writer is the bottleneck and more parser threads will not
+help, which is the question §1 asks before anything else is built.
+
+**Time-to-ready harness.** `cargo bench -p samyama-examples --bench ldbc_benchmark --
+--data-dir <extract> --time-to-ready` times load, index (the 13 `CREATE INDEX` statements the
+query suite relies on) and statistics (`GraphStore::statistics()`, a full computation after the
+load invalidated the cache) separately and in total, prints a per-file table, and emits one
+JSON line on stdout. The scale factor is detected from the person count, cross-checked against
+the directory name; `sf10_time_to_ready_seconds` and `pass` are `null` unless the extract is
+SF10, so an SF1 run is reported as SF1 and never as a weaker PERF-15.
+`scripts/download_ldbc_snb_sf10.sh` fetches the extract.
+
+**Parallel parse, serial apply (§3, first shape).** A reader thread reads each file in chunks of
+whole lines (8 MiB by default), parses each chunk with rayon -- field split, integer parse,
+property values, and for edges the two LDBC-id -> `NodeId` lookups, which are read-only once the
+node phase is done -- and sends the parsed rows through a channel bounded at four chunks to the
+writer. The writer applies them with the same store calls (`create_node` + `set_node_property`,
+`create_edge` + `set_edge_properties_sparse`) in file order, so the result is the same graph as
+the serial path, not merely an equivalent one: same node and edge ids, properties, adjacency
+order and skipped rows. `crates/samyama-examples/tests/ldbc_parallel_load.rs` asserts that,
+with chunk sizes down to one line.
+
+The bulk stub API (`create_node_stub`, `create_edge_stub_fast`) was deliberately **not** used:
+it skips the edge-type index, the catalog's triple statistics and sorted adjacency, so the graph
+would differ from the serial path's and need `finish_bulk_load` to repair -- a second change to
+measure separately, once the per-file profile says the writer is the bottleneck.
+
+`ldbc_benchmark` now loads along the parallel path; `--serial-load` takes the serial one.
+`load_dataset` -- what the other probes and benches call -- still takes the serial path, so the
+numbers they publish are unchanged.
+
+**Not yet measured.** No SF10 time-to-ready has been taken with this harness; the reference
+figures on #1662 (about 148 s of node load and 400 s of edge load, from a v1.7.1 run on a 16-core
+Linux host) predate it. Acceptance stays open until a run on a host with enough memory publishes
+the stage breakdown for both paths.
 
 ## Dataset States
 
