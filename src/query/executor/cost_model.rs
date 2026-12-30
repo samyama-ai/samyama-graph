@@ -161,6 +161,10 @@ struct PlanEvalState {
     /// If the immediately preceding operator was an `Expand`, records `(target_var, source_label, edge_types, direction)`
     /// so an immediately following `Filter(hasLabels(target_var, [L]))` computes exact target-label branch share!
     last_expand: Option<(String, Option<Label>, Vec<EdgeType>, ExpandDirection)>,
+    /// C_out: the estimated rows produced by every operator of this subplan,
+    /// itself included (#2807). Every candidate for a query returns the same
+    /// result, so `rows` cannot tell them apart; this can.
+    work: f64,
 }
 
 impl PlanEvalState {
@@ -172,6 +176,7 @@ impl PlanEvalState {
             applied_predicates: HashSet::new(),
             active_vars: HashSet::new(),
             last_expand: None,
+            work: 0.0,
         }
     }
 }
@@ -209,6 +214,15 @@ pub fn estimate_plan_cost_with_diagnostics(
     (state.rows, fallbacks)
 }
 
+/// C_out: the estimated rows produced by every operator in `plan`, summed
+/// (#2807). The work a plan does, where [`estimate_plan_cost`] is the rows it
+/// returns; the cost planner ranks candidates by this. Kept separate because
+/// `algo_cost` and the NLQ row budget read [`estimate_plan_cost`] as rows.
+pub fn estimate_plan_work(plan: &LogicalPlanNode, ctx: &CostModelContext<'_>) -> f64 {
+    let mut fallbacks = FallbackCounters::default();
+    eval_plan(plan, ctx, &mut fallbacks).work
+}
+
 fn label_total_rows(label: &Label, ctx: &CostModelContext<'_>) -> Option<f64> {
     if let Some(&c) = ctx.catalog.label_counts.get(label) {
         if c > 0 {
@@ -235,7 +249,18 @@ fn all_nodes_total(ctx: &CostModelContext<'_>) -> f64 {
     (sum as f64).max(1.0)
 }
 
+/// Evaluate `plan` and add the rows it produces to its children's work.
 fn eval_plan(
+    plan: &LogicalPlanNode,
+    ctx: &CostModelContext<'_>,
+    fallbacks: &mut FallbackCounters,
+) -> PlanEvalState {
+    let mut st = eval_plan_node(plan, ctx, fallbacks);
+    st.work += st.rows;
+    st
+}
+
+fn eval_plan_node(
     plan: &LogicalPlanNode,
     ctx: &CostModelContext<'_>,
     fallbacks: &mut FallbackCounters,
@@ -561,6 +586,7 @@ fn eval_plan(
         LogicalPlanNode::Join { left, right, .. } => {
             let mut l = eval_plan(left, ctx, fallbacks);
             let r = eval_plan(right, ctx, fallbacks);
+            l.work += r.work;
             l.rows += r.rows;
             l.var_labels.extend(r.var_labels);
             for (k, v) in r.var_selectivity {
@@ -578,6 +604,7 @@ fn eval_plan(
         LogicalPlanNode::CartesianProduct { left, right } => {
             let mut l = eval_plan(left, ctx, fallbacks);
             let r = eval_plan(right, ctx, fallbacks);
+            l.work += r.work;
             l.rows *= r.rows;
             l.var_labels.extend(r.var_labels);
             l.var_selectivity.extend(r.var_selectivity);
