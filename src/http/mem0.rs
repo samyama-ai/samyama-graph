@@ -298,7 +298,11 @@ async fn add_memories(
         (Some(run), _, _) => run.clone(),
         (None, Some(user), _) => format!("mem0:user:{user}"),
         (None, None, Some(agent)) => format!("mem0:agent:{agent}"),
-        (None, None, None) => unreachable!("Ids::checked requires one"),
+        // `Ids::checked` refuses this already; answer rather than panic on a
+        // request path (REL-12).
+        (None, None, None) => {
+            return error(StatusCode::BAD_REQUEST, "one of user_id, agent_id or run_id is required")
+        }
     };
     let visibility = if ids.user_id.is_some() {
         Visibility::User
