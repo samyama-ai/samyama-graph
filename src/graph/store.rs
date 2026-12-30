@@ -6396,7 +6396,11 @@ NodeDeleted { id, .. } => {
                     let observed = *count as f64;
                     if observed > 0.0 {
                         let mut ranked: Vec<&(PropertyValue, usize)> = counts.values().collect();
-                        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                        // Ties by value: `counts` is hash-ordered, so ranking by
+                        // count alone put tied values in a different order on
+                        // every build, and `db.schema.forLLM` showed different
+                        // samples for one graph (#1509, #2095).
+                        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                         most_common = ranked
                             .into_iter()
                             .take(MAX_MCV)
@@ -9437,7 +9441,8 @@ fn spawn_auto_embed(
     }
     tokio::spawn(async move {
         let pipeline = match crate::embed::EmbedPipeline::new(config) {
-            Ok(p) => p,
+            // Never refused: a node skipped here stays without an embedding.
+            Ok(p) => p.for_background(),
             Err(e) => {
                 tracing::warn!("auto-embed: pipeline unavailable for {}.{}: {}", label, target_key, e);
                 return;
