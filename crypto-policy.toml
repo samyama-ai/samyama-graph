@@ -1,0 +1,336 @@
+# Cryptography policy and inventory (#2459, REL-14 / TRUST-08).
+#
+# Read by scripts/cbom.py, which does two things with it:
+#
+#   check     the `supply-chain` job in ci.yml. Fails a pull request whose
+#             shipped dependency graph (normal and build edges from every
+#             workspace member, every target platform; dev-dependencies are
+#             not shipped and only warn) contains
+#               - a crate under [disallowed] that has no entry in [[waiver]],
+#               - a crate under [watch] that no [[library]] below describes,
+#                 so the CBOM would silently leave it out, or
+#               - rustls / rustls-webpki without the aws-lc-rs provider, or
+#                 with ring as their provider.
+#   generate  tag-release.yml. Writes cbom.cyclonedx.json, a CycloneDX 1.6
+#             Cryptography Bill of Materials: every [[library]] present in the
+#             shipped graph at its resolved version, the [[algorithm]]s it
+#             provides, and the TLS protocol versions rustls is built with.
+#
+# The algorithm facts (OIDs, security levels) are about the algorithm and are
+# written here once. Which crate provides them, and at what version, is read
+# from Cargo.lock through `cargo metadata` every time, so the CBOM cannot fall
+# behind the lockfile -- only behind this file, which is what [watch] catches.
+
+[disallowed]
+# Broken or retired algorithms (NIST SP 800-131A Rev. 2, IR 8547). A crate here
+# may appear only with a [[waiver]] that says why and what removes it.
+md-5 = "MD5: collisions are practical"
+md5 = "MD5: collisions are practical"
+sha1 = "SHA-1: collisions are practical (SHAttered, 2017)"
+sha-1 = "SHA-1: collisions are practical (SHAttered, 2017)"
+sha1_smol = "SHA-1: collisions are practical (SHAttered, 2017)"
+# The pure-Rust `rsa` crate: RSA key generation and decryption in software,
+# with no floor on the modulus (RSA-1024 is accepted) and the Marvin timing
+# side channel (RUSTSEC-2023-0071) unfixed. RSA signature *verification* in
+# TLS goes through aws-lc-rs via rustls-webpki, which refuses moduli under
+# 2048 bits; that is listed as an algorithm below, not banned.
+rsa = "RSA in software: no modulus floor (RSA-1024 accepted), RUSTSEC-2023-0071"
+des = "DES / 3DES: 56/112-bit, retired"
+rc4 = "RC4: broken stream cipher"
+md4 = "MD4: broken"
+
+# Waivers. Each needs `crate`, `reason` and `remove_when`; an unused waiver is
+# an error, so one cannot outlive the dependency it was written for.
+#
+# [[waiver]]
+# crate = "sha1"
+# reason = "git object ids in <crate>, not used for security"
+# remove_when = "<crate> moves to SHA-256 object format"
+
+[watch]
+# Crates that implement cryptography. If one of these is in the shipped graph,
+# a [[library]] must describe it (or [disallowed] must reject it).
+crates = [
+    "aes", "aes-gcm", "aes-gcm-siv", "argon2", "aws-lc-rs", "bcrypt", "blake2",
+    "blake3", "boring", "chacha20", "chacha20poly1305", "curve25519-dalek",
+    "ecdsa", "ed25519-dalek", "hkdf", "hmac", "jsonwebtoken", "k256", "ml-dsa",
+    "ml-kem", "native-tls", "openssl", "openssl-sys", "p256", "p384", "p521",
+    "pbkdf2", "poly1305", "ring", "rustls", "rustls-webpki", "scrypt", "sha2",
+    "sha3", "x25519-dalek",
+]
+
+[tls]
+# rustls and the certificate verifier must use aws-lc-rs, the provider with
+# X25519MLKEM768. `ring` as their provider has no ML-KEM.
+crates = ["rustls", "rustls-webpki"]
+require_feature = "aws-lc-rs"
+forbid_feature = "ring"
+
+# ---------------------------------------------------------------------------
+# Libraries: what each crate provides and where the engine uses it.
+
+[[library]]
+crate = "rustls"
+usage = "TLS on the HTTPS listener (REL-09, src/http/server.rs) and in outbound HTTPS through reqwest"
+algorithms = [
+    "X25519MLKEM768", "X25519", "ECDH-P256", "ECDH-P384",
+    "AES-256-GCM", "AES-128-GCM", "ChaCha20-Poly1305",
+    "SHA-256", "SHA-384", "HKDF-SHA256", "HKDF-SHA384",
+]
+
+[[library]]
+crate = "aws-lc-rs"
+usage = "Cryptographic provider behind rustls and rustls-webpki"
+algorithms = [
+    "X25519MLKEM768", "X25519", "ECDH-P256", "ECDH-P384",
+    "AES-256-GCM", "AES-128-GCM", "ChaCha20-Poly1305",
+    "SHA-256", "SHA-384", "HKDF-SHA256", "HKDF-SHA384",
+    "ECDSA-P256-SHA256", "ECDSA-P384-SHA384", "Ed25519", "RSA-PKCS1-SHA256", "RSA-PSS-SHA256",
+]
+
+[[library]]
+crate = "rustls-webpki"
+usage = "X.509 certificate chain verification for TLS"
+algorithms = ["ECDSA-P256-SHA256", "ECDSA-P384-SHA384", "Ed25519", "RSA-PKCS1-SHA256", "RSA-PSS-SHA256"]
+
+[[library]]
+crate = "ring"
+usage = "Ed25519 signatures on agent capability grants (#2216, src/auth/grant.rs)"
+algorithms = ["Ed25519"]
+
+[[library]]
+crate = "chacha20poly1305"
+usage = "At-rest encryption of snapshots (REL-09, src/snapshot/encryption.rs)"
+algorithms = ["ChaCha20-Poly1305"]
+
+[[library]]
+crate = "chacha20"
+usage = "ChaCha20 stream cipher: inside chacha20poly1305, and (feature `rng`) the ChaCha-based generator behind rand's StdRng"
+algorithms = ["ChaCha20"]
+
+[[library]]
+crate = "poly1305"
+usage = "Authenticator inside chacha20poly1305"
+algorithms = ["ChaCha20-Poly1305"]
+
+[[library]]
+crate = "sha2"
+usage = "Machine-token digests (src/auth.rs), snapshot content hashes and manifests (src/snapshot/), idempotency keys"
+algorithms = ["SHA-256"]
+
+[[library]]
+crate = "argon2"
+usage = "Password hashing for the REL-08 credential store (src/auth.rs, src/main.rs)"
+algorithms = ["Argon2id"]
+
+[[library]]
+crate = "blake2"
+usage = "BLAKE2b inside Argon2id"
+algorithms = ["BLAKE2b-512"]
+
+# ---------------------------------------------------------------------------
+# Algorithms. Field names follow CycloneDX 1.6 `algorithmProperties`.
+# `nist_quantum_level` is the NIST PQC security category (0 = broken by a
+# cryptographically relevant quantum computer); `classical_level` is bits.
+
+[[algorithm]]
+name = "X25519MLKEM768"
+primitive = "kem"
+parameter_set = "768"
+functions = ["keygen", "encapsulate", "decapsulate"]
+classical_level = 128
+nist_quantum_level = 3
+note = "Hybrid X25519 + ML-KEM-768 (FIPS 203) TLS 1.3 key exchange, codepoint 0x11EC"
+
+[[algorithm]]
+name = "X25519"
+primitive = "key-agree"
+oid = "1.3.101.110"
+functions = ["keygen", "keyderive"]
+classical_level = 128
+nist_quantum_level = 0
+
+[[algorithm]]
+name = "ECDH-P256"
+primitive = "key-agree"
+parameter_set = "P-256"
+curve = "secp256r1"
+oid = "1.2.840.10045.3.1.7"
+functions = ["keygen", "keyderive"]
+classical_level = 128
+nist_quantum_level = 0
+
+[[algorithm]]
+name = "ECDH-P384"
+primitive = "key-agree"
+parameter_set = "P-384"
+curve = "secp384r1"
+oid = "1.3.132.0.34"
+functions = ["keygen", "keyderive"]
+classical_level = 192
+nist_quantum_level = 0
+
+[[algorithm]]
+name = "AES-256-GCM"
+primitive = "ae"
+parameter_set = "256"
+mode = "gcm"
+oid = "2.16.840.1.101.3.4.1.46"
+functions = ["encrypt", "decrypt", "tag"]
+classical_level = 256
+nist_quantum_level = 5
+
+[[algorithm]]
+name = "AES-128-GCM"
+primitive = "ae"
+parameter_set = "128"
+mode = "gcm"
+oid = "2.16.840.1.101.3.4.1.6"
+functions = ["encrypt", "decrypt", "tag"]
+classical_level = 128
+nist_quantum_level = 1
+
+[[algorithm]]
+name = "ChaCha20-Poly1305"
+primitive = "ae"
+parameter_set = "256"
+oid = "1.2.840.113549.1.9.16.3.18"
+functions = ["encrypt", "decrypt", "tag"]
+classical_level = 256
+nist_quantum_level = 5
+
+[[algorithm]]
+name = "ChaCha20"
+primitive = "stream-cipher"
+parameter_set = "256"
+functions = ["encrypt", "decrypt", "generate"]
+classical_level = 256
+nist_quantum_level = 5
+
+[[algorithm]]
+name = "SHA-256"
+primitive = "hash"
+parameter_set = "256"
+oid = "2.16.840.1.101.3.4.2.1"
+functions = ["digest"]
+classical_level = 128
+nist_quantum_level = 2
+
+[[algorithm]]
+name = "SHA-384"
+primitive = "hash"
+parameter_set = "384"
+oid = "2.16.840.1.101.3.4.2.2"
+functions = ["digest"]
+classical_level = 192
+nist_quantum_level = 4
+
+[[algorithm]]
+name = "HKDF-SHA256"
+primitive = "kdf"
+oid = "1.2.840.113549.1.9.16.3.28"
+functions = ["keyderive"]
+classical_level = 128
+nist_quantum_level = 2
+
+[[algorithm]]
+name = "HKDF-SHA384"
+primitive = "kdf"
+oid = "1.2.840.113549.1.9.16.3.29"
+functions = ["keyderive"]
+classical_level = 192
+nist_quantum_level = 4
+
+[[algorithm]]
+name = "ECDSA-P256-SHA256"
+primitive = "signature"
+parameter_set = "P-256"
+curve = "secp256r1"
+oid = "1.2.840.10045.4.3.2"
+functions = ["verify"]
+classical_level = 128
+nist_quantum_level = 0
+
+[[algorithm]]
+name = "ECDSA-P384-SHA384"
+primitive = "signature"
+parameter_set = "P-384"
+curve = "secp384r1"
+oid = "1.2.840.10045.4.3.3"
+functions = ["verify"]
+classical_level = 192
+nist_quantum_level = 0
+
+[[algorithm]]
+name = "Ed25519"
+primitive = "signature"
+curve = "Ed25519"
+oid = "1.3.101.112"
+functions = ["keygen", "sign", "verify"]
+classical_level = 128
+nist_quantum_level = 0
+
+[[algorithm]]
+name = "RSA-PKCS1-SHA256"
+primitive = "signature"
+parameter_set = "2048-8192"
+oid = "1.2.840.113549.1.1.11"
+functions = ["verify"]
+classical_level = 112
+nist_quantum_level = 0
+note = "Certificate verification only; rustls-webpki rejects moduli under 2048 bits"
+
+[[algorithm]]
+name = "RSA-PSS-SHA256"
+primitive = "signature"
+parameter_set = "2048-8192"
+oid = "1.2.840.113549.1.1.10"
+functions = ["verify"]
+classical_level = 112
+nist_quantum_level = 0
+note = "Certificate verification only; rustls-webpki rejects moduli under 2048 bits"
+
+[[algorithm]]
+name = "Argon2id"
+primitive = "kdf"
+parameter_set = "v19,m=19456,t=2,p=1"
+functions = ["keyderive", "digest"]
+note = "argon2 crate defaults (Argon2::default()); RFC 9106"
+
+[[algorithm]]
+name = "BLAKE2b-512"
+primitive = "hash"
+parameter_set = "512"
+oid = "1.3.6.1.4.1.1722.12.2.1.16"
+functions = ["digest"]
+classical_level = 256
+
+# ---------------------------------------------------------------------------
+# Protocols, emitted when `crate` is shipped (and has `feature`, when one is
+# named). `key_exchange` lists the groups in rustls's default order.
+
+[[protocol]]
+name = "TLS 1.3"
+version = "1.3"
+crate = "rustls"
+key_exchange = ["X25519MLKEM768", "X25519", "ECDH-P256", "ECDH-P384"]
+cipher_suites = [
+    { name = "TLS_AES_256_GCM_SHA384", id = "0x13,0x02", algorithms = ["AES-256-GCM", "HKDF-SHA384"] },
+    { name = "TLS_AES_128_GCM_SHA256", id = "0x13,0x01", algorithms = ["AES-128-GCM", "HKDF-SHA256"] },
+    { name = "TLS_CHACHA20_POLY1305_SHA256", id = "0x13,0x03", algorithms = ["ChaCha20-Poly1305", "HKDF-SHA256"] },
+]
+
+[[protocol]]
+name = "TLS 1.2"
+version = "1.2"
+crate = "rustls"
+feature = "tls12"
+key_exchange = ["X25519", "ECDH-P256", "ECDH-P384"]
+cipher_suites = [
+    { name = "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", id = "0xC0,0x2C", algorithms = ["ECDSA-P256-SHA256", "AES-256-GCM", "SHA-384"] },
+    { name = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", id = "0xC0,0x2B", algorithms = ["ECDSA-P256-SHA256", "AES-128-GCM", "SHA-256"] },
+    { name = "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", id = "0xCC,0xA9", algorithms = ["ECDSA-P256-SHA256", "ChaCha20-Poly1305", "SHA-256"] },
+    { name = "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", id = "0xC0,0x30", algorithms = ["RSA-PKCS1-SHA256", "AES-256-GCM", "SHA-384"] },
+    { name = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", id = "0xC0,0x2F", algorithms = ["RSA-PKCS1-SHA256", "AES-128-GCM", "SHA-256"] },
+    { name = "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256", id = "0xCC,0xA8", algorithms = ["RSA-PKCS1-SHA256", "ChaCha20-Poly1305", "SHA-256"] },
+]

@@ -222,6 +222,11 @@ impl NLQPipeline {
         self
     }
 
+    /// Why calls to the model are being refused without being sent, if they are.
+    pub fn unavailable(&self) -> Option<crate::breaker::Unavailable> {
+        self.client.unavailable()
+    }
+
     pub async fn text_to_cypher(&self, question: &str, schema_summary: &str) -> NLQResult<String> {
         self.translate(question, schema_summary)
             .await
