@@ -1236,6 +1236,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Cold, both runners compile RocksDB from source; Windows is the slower.
     timeout-minutes: 90
+    env:
+      # About 850 test and example binaries each link the whole engine. By
+      # 2026-12-29 they filled the 94 GiB that "Free disk space" leaves on
+      # macos-15, and pull requests on a current dev failed there. The symbol
+      # table is about a third of each binary and only names functions in a
+      # backtrace; a panic still prints its message, file and line.
+      CARGO_PROFILE_DEV_STRIP: symbols
     strategy:
       fail-fast: false
       matrix:
@@ -1291,6 +1298,13 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: cargo test --doc --workspace --no-fail-fast
+
+      # So the next approach to the limit shows in the log before it fails.
+      - name: Disk left
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          df -h /
+          du -sh target
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
