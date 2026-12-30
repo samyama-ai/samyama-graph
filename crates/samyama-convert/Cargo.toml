@@ -22,7 +22,7 @@ cargo-args = ["--config", 'env.CXXFLAGS="-include cstdint"']
 [dependencies]
 # No default features: a library must not bring the server's allocator (ADR-038),
 # the same rule crates/samyama-sdk follows.
-samyama = { path = "../..", version = "1.20.0", default-features = false, features = ["rocksdb"] }
+samyama = { path = "../..", version = "1.21.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "1.0"
 
