@@ -2532,7 +2532,11 @@ jobs:
   #
   #   - at most MAX_MUTANTS: a larger set is split into shards and shard 0 is
   #     run, round-robin so the sample spans every changed file. The summary
-  #     says how many were skipped.
+  #     says how many were skipped. The value has to leave room for the build:
+  #     at `--timeout 300` a shard of 30 is 9000 s, which is the whole
+  #     `timeout-minutes` budget before `--build-timeout 1200` has spent any of
+  #     it, so a slow shard could not finish and the job died on the wall clock
+  #     instead of reporting (#2205). 10 leaves ~100 min of the 150 unspent.
   #   - each mutant is tested against its crate's UNIT tests (`-- --lib`). Every
   #     mutant otherwise relinks ~550 integration-test binaries, which is hours
   #     for a handful of mutants. The cost of this is a false "missed": a mutant
@@ -2549,7 +2553,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
-      MAX_MUTANTS: "30"
+      MAX_MUTANTS: "10"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
