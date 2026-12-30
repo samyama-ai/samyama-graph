@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import warnings
 
@@ -113,9 +114,20 @@ def main(argv: list[str] | None = None) -> None:
         help="Graph name to serve (default: 'default').",
     )
     parser.add_argument(
+        "--graphs",
+        default=None,
+        help="Comma-separated graph names to serve from one process, instead of --graph. "
+        "Needs --url and a server that holds every one of them.",
+    )
+    parser.add_argument(
         "--url",
         default=None,
         help="Connect to a running Samyama server at this URL.",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="Bearer token for --url (defaults to $SAMYAMA_TOKEN).",
     )
     parser.add_argument(
         "--config",
@@ -141,17 +153,30 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
 
+    graphs = (
+        list(dict.fromkeys(g.strip() for g in args.graphs.split(",") if g.strip()))
+        if args.graphs
+        else None
+    )
+    if graphs and len(graphs) > 1 and not args.url:
+        parser.error("--graphs with more than one graph needs --url: an in-process store holds one graph")
+
     # --- Client ---
     from samyama import SamyamaClient
 
+    token = args.token if args.token is not None else os.environ.get("SAMYAMA_TOKEN")
     if args.url:
-        client = SamyamaClient.connect(args.url)
+        client = (
+            SamyamaClient.connect(args.url, token=token)
+            if token
+            else SamyamaClient.connect(args.url)
+        )
     else:
         client = SamyamaClient.embedded()
 
     # --- Demo data ---
     if args.demo == "social":
-        _build_social_demo(client, args.graph)
+        _build_social_demo(client, graphs[0] if graphs else args.graph)
 
     # --- Config ---
     from samyama_mcp.config import ToolConfig
@@ -163,12 +188,19 @@ def main(argv: list[str] | None = None) -> None:
     # --- Server ---
     from samyama_mcp.server import SamyamaMCPServer
 
-    server = SamyamaMCPServer(
-        client,
-        graph=args.graph,
-        server_name=args.name,
-        config=config,
-    )
+    try:
+        server = SamyamaMCPServer(
+            client,
+            graph=args.graph,
+            server_name=args.name,
+            config=config,
+            graphs=graphs,
+        )
+    except ValueError as exc:
+        if not (graphs or config.graphs):
+            raise
+        # One of several graphs is not there: a usage error, not a traceback.
+        parser.error(str(exc))
 
     if args.list_tools:
         tools = server.list_tools()
