@@ -312,6 +312,7 @@ or the `samyama_read_resource` tool:
 | `samyama://default/node/{id}` | one node, every property |
 | `samyama://default/node/{id}/provenance` | the node's source, licence and derivation path (`samyama::provenance`) |
 | `samyama://default/results/{cursor}?offset=N&limit=M` | a page of a cut answer |
+| `samyama://default/diagnostics/backends` | the embedding and language-model providers called so far: `alive`, and for one that is not, `reason` and `retry_after_ms`. Names only, no addresses |
 | `samyama://default/sdk/tools.d.ts` | the session's tools as TypeScript declarations (`application/typescript`) |
 | `samyama://default/diagnostics/slowlog` | the 50 most recent slow queries; over stdio, and over HTTP to an Admin credential only, as `/api/slowlog` is |
 
@@ -351,6 +352,17 @@ it, and ending a session drops its cursors immediately.
 indexes change (not its data). The check runs after each message the session
 sends, and a change is announced once, with that message's answer, as
 `notifications/resources/updated`. Over stdio the snapshot never changes.
+
+**Providers that are down.** No tool of this server calls a provider: it embeds
+nothing. The engine does, for `/api/nlq`, for `/api/vector-search` with
+`query_text`, and to embed nodes as they load. After three calls in a row get
+no answer (no connection, a timeout, a 5xx), callers are refused at once
+instead of each waiting out a timeout: a `503` with `Retry-After` and
+`{"backend", "alive": false, "reason", "retry_after_ms"}`. After 5 seconds one
+call is let through to see; while it fails the wait doubles, up to a minute.
+Embedding nodes as they load is never refused, since a skipped node would stay
+without its embedding. `diagnostics/backends` shows the same state to a model
+that wants to know before it asks.
 
 `samyama://default/diagnostics/doctor`, which #2220 lists, is not served:
 `doctor` is a `samyama-cli` command that checks a server from outside, and the
@@ -460,7 +472,6 @@ suite's own test tools, or resources and prompts (#2220).
 
 ## Not here yet
 
-- **Health circuit-breakers**: #2220.
 - **Resources and prompts in the Python generator** (`sdk/python/samyama_mcp`):
   #2220.
 - **Per-grant capabilities**: the HTTP route is held to the server's
