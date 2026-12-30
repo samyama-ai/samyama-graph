@@ -3,7 +3,7 @@
   "name": "ai.samyama/samyama-graph",
   "title": "Samyama Graph Database MCP Server",
   "description": "Read-only graph discovery, parameterized Cypher, vector search and graph algorithms.",
-  "version": "1.20.0",
+  "version": "1.21.0",
   "websiteUrl": "https://samyama.ai",
   "repository": {
     "url": "https://github.com/samyama-ai/samyama-graph",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "samyama",
-      "version": "1.20.0",
+      "version": "1.21.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

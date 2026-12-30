@@ -43,6 +43,8 @@ const READ_POSTS: &[&str] = &[
     "POST /api/subscribe",
     "POST /api/hierarchies/{name}/cues",
     "POST /api/structure/cues",
+    // Looks up evidence; `/api/evidence/sync` is the one that writes.
+    "POST /api/evidence/query",
     "POST /api/snapshot/export",
     "POST /optimize/solve",
     "POST /optimize/solve/{id}/cancel",
