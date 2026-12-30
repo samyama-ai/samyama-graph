@@ -224,8 +224,10 @@ replaying them after `reset(task_id)` gives the same reward.
 
 The answer key is computed from a copy of the snapshot the agent never
 touches, so deleting nodes cannot change what it is scored against. An episode
-that wrote to the graph is undone at the next `reset` (`info["restores"]`
-counts these), and the same seed draws the same tasks. The tasks-file format
+that wrote to the graph is undone at the next `reset`: by rolling back to a
+checkpoint of the snapshot, in time proportional to what it changed
+(`info["rollbacks"]`), or by re-importing the snapshot after a schema change
+such as a new index (`info["restores"]`). The same seed draws the same tasks. The tasks-file format
 is in [`crates/samyama-sdk/src/env.rs`](../../crates/samyama-sdk/src/env.rs).
 
 ## asyncio
@@ -324,10 +326,65 @@ Nodes are `(:__Node__:<label> {id, ...})`; Cypher works through
 `structured_query`, and `get_schema_str` feeds text-to-Cypher retrievers.
 It does not answer vector queries: give the index a vector store beside it.
 
+**Graphiti (Zep's agent memory).** `SamyamaDriver` (`samyama_graphiti`) is a
+`GraphDriver` for `graphiti-core` 1.x: `pip install 'samyama[graphiti]'`.
+
+```python
+from graphiti_core import Graphiti
+from samyama_graphiti import SamyamaDriver
+
+driver = SamyamaDriver.embedded(path="agent_mem.sgsnap", vector_dimensions=1536)
+# or a server: SamyamaDriver(url="http://localhost:8080")
+await driver.build_indices_and_constraints()
+graphiti = Graphiti(graph_driver=driver)
+```
+
+It rewrites the Neo4j-only parts of the Cypher Graphiti sends. What to know:
+
+- **Facts have no full-text index.** Text search over facts reads every fact of
+  the searched groups and scores it in Python. Node, episode and community
+  text search use the engine's index.
+- **Transactions** are atomic in embedded mode only. Against a server each
+  statement commits on its own.
+- **Groups** share one graph and are kept apart by `group_id`; `clone()`
+  returns the same driver, as Graphiti's Neo4j driver does. A server refuses a
+  `database` it does not serve.
+- **Credentials** are not sent; `user` / `password` raise.
+- Embeddings travel inside the query text, so bulk writes are large statements.
+
+Without `graphiti-core` the driver still offers its own `add_episode`,
+`facts_as_of` and `hybrid_search`.
+
 The client sends query text without a parameter map, so both adapters write
 `$name` parameters into the query as escaped literals, and every label and
 property name as a backticked name. In embedded mode there is one graph,
 `default`; a server serves several, chosen with `graph=`.
+
+**LangGraph.** `SamyamaCheckpointSaver` is a LangGraph checkpointer
+(`BaseCheckpointSaver`, sync and async), so a compiled graph keeps its threads
+in Samyama (#2134, `pip install 'samyama[langgraph]'`):
+
+```python
+import samyama
+from samyama_integrations.langgraph import SamyamaCheckpointSaver
+
+client = samyama.SamyamaClient.embedded()             # or SamyamaClient.connect(url)
+app = builder.compile(checkpointer=SamyamaCheckpointSaver(client))
+app.invoke(inputs, {"configurable": {"thread_id": "t1"}})
+app.get_state_history({"configurable": {"thread_id": "t1"}})   # time travel by checkpoint id
+```
+
+- Each checkpoint is an `(:AgentCheckpoint)` node and each pending write an
+  `(:AgentCheckpointWrite)`, keyed by `thread`, `ns` and `checkpoint_id`:
+  ordinary nodes, so a server persists them and a thread outlives the process.
+  (#2093's MVCC checkpoints are in-memory only, so they are not used here.)
+- `copy_thread` forks a thread with its whole history; `prune` with
+  `keep_latest` keeps the newest checkpoint's full parent chain;
+  `delete_thread` and `delete_for_runs` remove what they name.
+- Both labels are **agent memory**: a default `export_snapshot` leaves them
+  out, since a checkpoint can hold a user's conversation, and
+  `export_snapshot(path, include_agent_memory=True)` writes them for a full
+  backup an embedded agent can resume from.
 
 ## More
 

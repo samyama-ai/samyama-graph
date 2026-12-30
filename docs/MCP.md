@@ -108,6 +108,7 @@ The meta-tools, which every mode reaches (`lazy` once they are found):
 | `graph_execute_plan(steps, return, include_vectors)` | several steps in one call, only one step's rows returned: see [Plans](#plans). `lazy` mode lists it as `samyama_execute_plan`, with a short schema. | 20 steps; 100,000 rows a step |
 | `samyama_read_resource(uri)` | reads a `samyama://` [resource](#resources): the next page of a cut answer, a node, its provenance, one label's schema. For clients that do not read MCP resources themselves. | a page is at most `max_rows` rows (100 with `limit`) and the byte budget |
 | `graph_invoke_catalog_query(entry_id, params)` | a catalogued question by id; only listed when `--catalog` is given | |
+| `agent_optimizer_compile(signature_id, instruction, val_fraction, budget_tokens, min_reward, k_max)` | a **preview** of `CALL agent.optimizer.compile` (#2131): the example set and selection weights that best predict the attested tool plans of held-out agent runs, the score before and after (`baseline_score`, `compiled_score`, `lift`), the examples, and `to_keep` -- the statement and parameters that would keep it as a `:PromptVersion`. Writes nothing: keeping it is a write, which no tool here does. Only listed on a graph with agent memory (`:AgentQuestion` nodes), so an ordinary graph's tool list does not grow. | the procedure's: `val_fraction` 0.25, `min_reward` 0.7, `k_max` 5 (at most 50); at most 20 examples listed, with `demos_total` |
 
 Every tool declares MCP's annotations as read-only, not destructive,
 idempotent and closed-world.
@@ -311,6 +312,7 @@ or the `samyama_read_resource` tool:
 | `samyama://default/node/{id}` | one node, every property |
 | `samyama://default/node/{id}/provenance` | the node's source, licence and derivation path (`samyama::provenance`) |
 | `samyama://default/results/{cursor}?offset=N&limit=M` | a page of a cut answer |
+| `samyama://default/diagnostics/backends` | the embedding and language-model providers called so far: `alive`, and for one that is not, `reason` and `retry_after_ms`. Names only, no addresses |
 | `samyama://default/sdk/tools.d.ts` | the session's tools as TypeScript declarations (`application/typescript`) |
 | `samyama://default/diagnostics/slowlog` | the 50 most recent slow queries; over stdio, and over HTTP to an Admin credential only, as `/api/slowlog` is |
 
@@ -350,6 +352,17 @@ it, and ending a session drops its cursors immediately.
 indexes change (not its data). The check runs after each message the session
 sends, and a change is announced once, with that message's answer, as
 `notifications/resources/updated`. Over stdio the snapshot never changes.
+
+**Providers that are down.** No tool of this server calls a provider: it embeds
+nothing. The engine does, for `/api/nlq`, for `/api/vector-search` with
+`query_text`, and to embed nodes as they load. After three calls in a row get
+no answer (no connection, a timeout, a 5xx), callers are refused at once
+instead of each waiting out a timeout: a `503` with `Retry-After` and
+`{"backend", "alive": false, "reason", "retry_after_ms"}`. After 5 seconds one
+call is let through to see; while it fails the wait doubles, up to a minute.
+Embedding nodes as they load is never refused, since a skipped node would stay
+without its embedding. `diagnostics/backends` shows the same state to a model
+that wants to know before it asks.
 
 `samyama://default/diagnostics/doctor`, which #2220 lists, is not served:
 `doctor` is a `samyama-cli` command that checks a server from outside, and the
@@ -459,7 +472,6 @@ suite's own test tools, or resources and prompts (#2220).
 
 ## Not here yet
 
-- **Health circuit-breakers**: #2220.
 - **Resources and prompts in the Python generator** (`sdk/python/samyama_mcp`):
   #2220.
 - **Per-grant capabilities**: the HTTP route is held to the server's
