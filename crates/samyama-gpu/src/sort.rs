@@ -3,8 +3,8 @@
 //! Sorts an array of f64 values on GPU and returns the sorted indices.
 //! Uses bitonic sort which is O(n log^2 n) but highly parallel.
 
-use crate::buffer::{try_dispatch_compute, 
-    create_storage_buffer_rw, create_uniform_buffer, download_u32,
+use crate::buffer::{
+    create_storage_buffer_rw, create_uniform_buffer, download_u32, try_dispatch_compute,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;

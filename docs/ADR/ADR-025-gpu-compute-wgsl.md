@@ -160,7 +160,7 @@ What this table says, and does not:
 - **HITS is measured at tolerance 1e-5.** The engine's default, 1e-8, is
   below what `f32` resolves (`HITS_MIN_TOLERANCE`, ~3.8e-6) and stays on the
   CPU; sent to the GPU it ran 63 s at 1M nodes before this was gated.
-- **Triangle count launches one workgroup per edge**, so above
+- **Triangle count launches one workgroup per 256 edges**, so above
   65,535 × 256 ≈ 16.7M edges the device cannot take the dispatch. Until this
   change wgpu's error handler turned that into a panic: the process died
   instead of falling back. Every kernel now checks the limit first

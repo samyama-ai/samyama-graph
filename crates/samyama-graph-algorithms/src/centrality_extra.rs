@@ -221,10 +221,6 @@ pub fn personalised_page_rank(
             teleport[s] += 1.0 / valid.len() as f64;
         }
     }
-    let mut rank = teleport.clone();
-    let out_deg: Vec<usize> = (0..n).map(|i| view.successors(i).len()).collect();
-    for _ in 0..max_iter {
-        let last = rank.clone();
     #[cfg(not(feature = "gpu"))]
     crate::cpu_fallback::note_not_compiled(crate::cpu_fallback::GpuAlgorithm::PersonalisedPageRank);
     #[cfg(feature = "gpu")]
@@ -250,6 +246,10 @@ pub fn personalised_page_rank(
             ),
         },
     }
+    let mut rank = teleport.clone();
+    let out_deg: Vec<usize> = (0..n).map(|i| view.successors(i).len()).collect();
+    for _ in 0..max_iter {
+        let last = rank.clone();
         // Dangling mass goes to the teleport distribution, not uniformly.
         // Spreading it uniformly would leak rank to nodes the personalisation
         // deliberately excluded, which is the bug that makes a personalised

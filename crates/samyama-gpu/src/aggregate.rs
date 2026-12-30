@@ -3,8 +3,9 @@
 //! Provides GPU SUM via tree reduction in shared memory.
 //! Returns f64 result from f32 GPU computation.
 
-use crate::buffer::{try_dispatch_compute, 
+use crate::buffer::{
     create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer, download_f32,
+    try_dispatch_compute,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;

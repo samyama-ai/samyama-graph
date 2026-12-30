@@ -13,9 +13,9 @@
 //! - Fused mat-vec + normalize shader (eliminates CPU normalization round-trip)
 //! - Tiled covariance shader (improved GPU occupancy)
 
-use crate::buffer::{try_dispatch_compute, 
+use crate::buffer::{
     create_empty_buffer_rw, create_storage_buffer, create_storage_buffer_rw, create_uniform_buffer,
-    download_f32,
+    download_f32, try_dispatch_compute,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;

@@ -231,7 +231,7 @@ pub fn gpu_katz(
         pull.step(&x, &y, alpha, beta, 0.0)?;
         // The test is the CPU's, on two consecutive iterates, but only every
         // KATZ_CHECK_INTERVAL steps: a converged iterate keeps converging, so
-        // stopping a few steps after the CPU would changes it by less than the
+        // stopping a few steps after the CPU changes it by less than the
         // tolerance, and the read-back per step is what made this slow.
         if step % KATZ_CHECK_INTERVAL != 0 && step != max_iter {
             std::mem::swap(&mut x, &mut y);
@@ -309,11 +309,11 @@ pub fn gpu_personalised_page_rank(
     Ok(last)
 }
 
-/// `1 / sum`, or `1` when the sum is not positive -- the CPU's `normalise_sum`
-/// leaves such a vector as it is.
 /// HITS scores: `(hubs, authorities)`.
 pub type HubsAuthorities = (Vec<f64>, Vec<f64>);
 
+/// `1 / sum`, or `1` when the sum is not positive -- the CPU's `normalise_sum`
+/// leaves such a vector as it is.
 fn inverse_sum(v: &[f64]) -> f64 {
     let s: f64 = v.iter().sum();
     if s > 0.0 {

@@ -110,9 +110,11 @@ version's own rule. Two limits, by design:
   noise is larger than the tolerance, so the iteration could never stop; the
   engine's default (`1e-8`) therefore stays on the CPU, and says so.
 - **Katz** and **HITS** report non-convergence only from the CPU: when the
-  `f32` iterate does not converge, the CPU recomputes in `f64` and decides. The CPU path is the source of truth, and no call
-fails because a GPU is missing: it runs on the CPU instead, and says why on
-the `samyama::gpu` log target (HW-10):
+  `f32` iterate does not converge, the CPU recomputes in `f64` and decides.
+
+The CPU path is the source of truth, and no call fails because a GPU is
+missing: it runs on the CPU instead, and says why on the `samyama::gpu` log
+target (HW-10):
 
 | Reason | Level | Logged |
 |---|---|---|

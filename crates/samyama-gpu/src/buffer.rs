@@ -198,7 +198,10 @@ pub fn try_dispatch_compute(
     bind_group: &wgpu::BindGroup,
     workgroup_count: u32,
 ) -> Result<(), GpuError> {
-    check_workgroups(workgroup_count, ctx.device.limits().max_compute_workgroups_per_dimension)?;
+    check_workgroups(
+        workgroup_count,
+        ctx.device.limits().max_compute_workgroups_per_dimension,
+    )?;
     dispatch_compute(ctx, pipeline, bind_group, workgroup_count);
     Ok(())
 }
@@ -249,7 +252,10 @@ mod dispatch_limit_tests {
     fn a_workgroup_count_over_the_limit_is_an_error_not_a_panic() {
         assert!(check_workgroups(65_535, 65_535).is_ok());
         match check_workgroups(66_964, 65_535) {
-            Err(GpuError::DataTooLarge { requested, available }) => {
+            Err(GpuError::DataTooLarge {
+                requested,
+                available,
+            }) => {
                 assert_eq!((requested, available), (66_964, 65_535));
             }
             other => panic!("expected DataTooLarge, got {other:?}"),
