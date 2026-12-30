@@ -187,7 +187,7 @@ mod tests {
                 vec![("a", Value::Property(P::String("x, y".into()))), ("b,c", Value::Property(P::Integer(3)))],
                 vec![("a", Value::Null), ("b,c", Value::Property(P::Null))],
                 vec![("a", Value::Property(P::Array(vec![P::Integer(1)])))],
-                vec![("a", Value::Property(P::Map(m))), ("b,c", Value::Property(P::Vector(vec![0.5])))],
+                vec![("a", Value::Property(P::Map(Box::new(m)))), ("b,c", Value::Property(P::Vector(vec![0.5])))],
                 vec![("a", Value::NodeRef(NodeId::new(9))), ("b,c", Value::Property(P::String("=cmd".into())))],
                 vec![("a", Value::Property(P::Boolean(true))), ("b,c", Value::Property(P::Float(1.5)))],
             ],

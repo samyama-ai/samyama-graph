@@ -251,7 +251,7 @@ impl NodeSpec {
         };
         let label = m.get("label").map(|l| name_of("label", l)).transpose()?;
         let mut properties = Vec::new();
-        for (k, value) in m {
+        for (k, value) in m.iter() {
             if k == "label" {
                 continue;
             }
@@ -380,7 +380,7 @@ impl Options {
         };
         refuse_unknown_keys("the options", m, &OPTION_KEYS)?;
         let mut options = Self::default();
-        for (key, value) in m {
+        for (key, value) in m.iter() {
             if matches!(value, PropertyValue::Null) {
                 continue;
             }

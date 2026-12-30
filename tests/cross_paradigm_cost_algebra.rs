@@ -19,7 +19,7 @@ fn make_geo_point(lon: f64, lat: f64) -> PropertyValue {
     m.insert("longitude".to_string(), PropertyValue::Float(lon));
     m.insert("latitude".to_string(), PropertyValue::Float(lat));
     m.insert("crs".to_string(), PropertyValue::String("wgs-84".to_string()));
-    PropertyValue::Map(m)
+    PropertyValue::Map(Box::new(m))
 }
 
 fn deterministic_unit_vec(seed: u64, dim: usize) -> Vec<f32> {

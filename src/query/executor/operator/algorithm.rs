@@ -3485,7 +3485,7 @@ impl AlgorithmOperator {
         let (mut label, mut edge_type) = (None, None);
         for arg in &self.args {
             let Expression::Literal(PropertyValue::Map(m)) = arg else { continue };
-            for (key, value) in m {
+            for (key, value) in m.iter() {
                 match (key.as_str(), value) {
                     ("fanout", PropertyValue::Array(hops)) => {
                         let mut parsed = Vec::with_capacity(hops.len());
@@ -3610,7 +3610,7 @@ impl AlgorithmOperator {
             .args
             .iter()
             .find_map(|a| match a {
-                Expression::Literal(PropertyValue::Map(m)) => Some(m),
+                Expression::Literal(PropertyValue::Map(m)) => Some(&**m),
                 _ => None,
             })
             .unwrap_or(&empty);

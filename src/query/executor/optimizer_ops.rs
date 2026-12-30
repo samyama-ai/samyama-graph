@@ -246,7 +246,7 @@ impl OptimizerOperator {
         match self.arg(3, store)? {
             v if v.is_null() => {}
             Value::Property(PropertyValue::Map(m)) => {
-                for (key, value) in &m {
+                for (key, value) in m.iter() {
                     let number = || match value {
                         PropertyValue::Float(f) => Ok(*f),
                         PropertyValue::Integer(i) => Ok(*i as f64),
@@ -288,7 +288,7 @@ impl OptimizerOperator {
         match self.arg(1, store)? {
             v if v.is_null() => {}
             Value::Property(PropertyValue::Map(m)) => {
-                for (key, value) in &m {
+                for (key, value) in m.iter() {
                     let number = || match value {
                         PropertyValue::Float(f) => Ok(*f),
                         PropertyValue::Integer(i) => Ok(*i as f64),

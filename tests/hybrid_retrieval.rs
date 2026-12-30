@@ -418,7 +418,7 @@ fn every_row_carries_the_stage_timings() {
                 "vectorMs"
             ]
         );
-        for (k, v) in m {
+        for (k, v) in m.iter() {
             match v {
                 PropertyValue::Float(f) => assert!(f.is_finite() && *f >= 0.0, "{k}: {f}"),
                 other => panic!("{k}: {other:?}"),

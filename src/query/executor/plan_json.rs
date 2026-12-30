@@ -25,7 +25,7 @@ use super::{estimate_node, EstimatedNode, Record, RecordBatch, Value};
 pub const FORMAT_VERSION: i64 = 1;
 
 fn map(entries: Vec<(&str, PropertyValue)>) -> PropertyValue {
-    PropertyValue::Map(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    PropertyValue::Map(Box::new(entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))
 }
 
 fn number(v: Option<f64>) -> PropertyValue {

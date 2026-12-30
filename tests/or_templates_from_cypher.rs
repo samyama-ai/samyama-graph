@@ -100,7 +100,7 @@ fn maps(v: &Value) -> Vec<HashMap<String, PropertyValue>> {
         Value::Property(PropertyValue::Array(a)) => a
             .iter()
             .map(|x| match x {
-                PropertyValue::Map(m) => m.clone(),
+                PropertyValue::Map(m) => (**m).clone(),
                 other => panic!("not a map: {other:?}"),
             })
             .collect(),

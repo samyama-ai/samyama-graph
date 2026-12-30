@@ -299,7 +299,7 @@ impl SimulateCascadeOperator {
                                     }
                                 }
                             }
-                            v.push(PropertyValue::Map(m));
+                            v.push(PropertyValue::Map(Box::new(m)));
                         }
                         other => {
                             return Err(ExecutionError::PlanningError(format!(

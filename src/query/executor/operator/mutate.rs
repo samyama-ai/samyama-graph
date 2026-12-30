@@ -1366,7 +1366,7 @@ impl PhysicalOperator for SetPropertyOperator {
                         Value::Null => PropertyValue::Null,
                         // Degrades to ids, as the node and edge arms below do:
                         // a `PropertyValue` cannot hold an entity.
-                        Value::Map(entries) => PropertyValue::Map(
+                        Value::Map(entries) => PropertyValue::Map(Box::new(
                             entries
                                 .iter()
                                 .map(|(k, v)| {
@@ -1385,7 +1385,7 @@ impl PhysicalOperator for SetPropertyOperator {
                                     )
                                 })
                                 .collect(),
-                        ),
+                        )),
                         Value::List(items) => PropertyValue::Array(
                             items
                                 .iter()

@@ -1617,7 +1617,7 @@ impl InducedSchemaReport {
                 PropertyValue::String("ai-19-neuro-symbolic-schema-induction".to_string()),
             );
             store
-                .set_node_property(tenant, nid, GENERATED_PROPERTY, PropertyValue::Map(gen_map))
+                .set_node_property(tenant, nid, GENERATED_PROPERTY, PropertyValue::Map(Box::new(gen_map)))
                 .map_err(|e| e.to_string())?;
 
             entity_map.insert((canonical_label.to_string(), norm_key), nid);
@@ -1695,7 +1695,7 @@ impl InducedSchemaReport {
                 PropertyValue::String("ai-19-neuro-symbolic-schema-induction".to_string()),
             );
             store
-                .set_edge_property(eid, GENERATED_PROPERTY, PropertyValue::Map(gen_map))
+                .set_edge_property(eid, GENERATED_PROPERTY, PropertyValue::Map(Box::new(gen_map)))
                 .map_err(|e| e.to_string())?;
             summary.edges_created += 1;
         }

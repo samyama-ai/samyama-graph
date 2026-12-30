@@ -254,12 +254,12 @@ fn floats_lists_nested_maps_and_relationship_properties_are_preserved() {
     );
 
     let map = |pairs: Vec<(&str, PropertyValue)>| {
-        P::Map(
+        P::Map(Box::new(
             pairs
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v))
                 .collect::<HashMap<_, _>>(),
-        )
+        ))
     };
     let a = props_of(&output, "a");
     assert_eq!(a.get("price"), Some(&P::Float(2.5)));
@@ -325,12 +325,12 @@ fn floats_lists_nested_maps_and_relationship_properties_are_preserved() {
     )
     .is_err());
     assert!(samyama::graph::store::property_is_storable(&P::Map(
-        HashMap::from([(
+        Box::new(HashMap::from([(
             "inner".to_string(),
-            P::Array(vec![P::Integer(1), P::Map(HashMap::new())]),
-        )])
+            P::Array(vec![P::Integer(1), P::Map(Box::default())]),
+        )]))
     )));
     assert!(!samyama::graph::store::property_is_storable(&P::Array(
-        vec![P::Map(HashMap::new())]
+        vec![P::Map(Box::default())]
     )));
 }

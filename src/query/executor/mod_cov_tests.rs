@@ -258,7 +258,7 @@ fn parameters_inside_expressions_of_every_shape() {
                 .map(|v| v.as_property().cloned().unwrap_or(PropertyValue::Null))
                 .collect(),
         ),
-        Some(Value::Map(m)) => PropertyValue::Map(
+        Some(Value::Map(m)) => PropertyValue::Map(Box::new(
             m.iter()
                 .map(|(k, v)| {
                     (
@@ -267,7 +267,7 @@ fn parameters_inside_expressions_of_every_shape() {
                     )
                 })
                 .collect(),
-        ),
+        )),
         Some(Value::Property(p)) => p.clone(),
         other => panic!("{n}: {other:?}"),
     };

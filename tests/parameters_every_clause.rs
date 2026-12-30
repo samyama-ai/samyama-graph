@@ -70,7 +70,7 @@ fn delete_of_a_list_element_by_parameter() {
 #[test]
 fn unwind_of_a_parameter_list_then_merge() {
     let mut s = GraphStore::new();
-    let row = |id: i64| PropertyValue::Map([("id".to_string(), int(id))].into_iter().collect());
+    let row = |id: i64| PropertyValue::Map(Box::new([("id".to_string(), int(id))].into_iter().collect()));
     let rows = PropertyValue::Array(vec![row(1), row(2), row(1)]);
     write(&mut s, "UNWIND $rows AS r MERGE (:M {id: r.id})", params(&[("rows", rows)])).unwrap();
     assert_eq!(count(&s, "MATCH (m:M) RETURN count(m) AS c"), "2");

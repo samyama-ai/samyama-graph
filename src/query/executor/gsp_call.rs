@@ -126,8 +126,8 @@ impl GspCallOperator {
             (
                 Some(Expression::Literal(PropertyValue::String(p))),
                 Some(Expression::Literal(PropertyValue::Map(m))),
-            ) => (Some(p.clone()), m),
-            (Some(Expression::Literal(PropertyValue::Map(m))), None) => (None, m),
+            ) => (Some(p.clone()), &**m),
+            (Some(Expression::Literal(PropertyValue::Map(m))), None) => (None, &**m),
             (None, None) => (None, &empty_map),
             _ => {
                 return Err(ExecutionError::PlanningError(

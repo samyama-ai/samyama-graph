@@ -118,7 +118,7 @@ fn a_map_equals_the_property_map_spelling_of_itself_and_hashes_alike() {
     let mut pm = HashMap::new();
     pm.insert("b".to_string(), s("z"));
     pm.insert("a".to_string(), int(1));
-    let pmap = p(PropertyValue::Map(pm.clone()));
+    let pmap = p(PropertyValue::Map(Box::new(pm.clone())));
     assert_eq!(vmap, pmap);
     assert_eq!(pmap, vmap);
     assert_eq!(h(&vmap), h(&pmap));
@@ -126,11 +126,11 @@ fn a_map_equals_the_property_map_spelling_of_itself_and_hashes_alike() {
     // A differing value or key breaks the equality.
     let mut other = pm.clone();
     other.insert("a".to_string(), int(2));
-    assert_ne!(vmap, p(PropertyValue::Map(other)));
+    assert_ne!(vmap, p(PropertyValue::Map(Box::new(other))));
     let mut missing = pm;
     missing.remove("a");
     missing.insert("c".to_string(), int(1));
-    assert_ne!(vmap, p(PropertyValue::Map(missing)));
+    assert_ne!(vmap, p(PropertyValue::Map(Box::new(missing))));
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn edge_ref_reads_through_the_store() {
 fn map_values_resolve_their_keys() {
     let mut m = HashMap::new();
     m.insert("a".to_string(), int(1));
-    let v = p(PropertyValue::Map(m));
+    let v = p(PropertyValue::Map(Box::new(m)));
     let store = GraphStore::new();
     assert_eq!(v.resolve_property("a", &store), int(1));
     assert_eq!(v.resolve_property("b", &store), PropertyValue::Null);
@@ -407,7 +407,7 @@ fn cursor_delegates_non_entities_and_unbound_variables() {
     let mut m = HashMap::new();
     m.insert("k".to_string(), int(4));
     let mut r = Record::new();
-    r.bind("m", p(PropertyValue::Map(m)));
+    r.bind("m", p(PropertyValue::Map(Box::new(m))));
     assert_eq!(PropertyCursor::new("m", "k").read(&r, &store), int(4));
     assert_eq!(
         PropertyCursor::new("unbound", "k").read(&r, &store),
@@ -615,7 +615,7 @@ fn ranks_follow_the_opencypher_cross_type_order() {
             w[1]
         );
     }
-    assert_eq!(cypher_order_rank(&p(PropertyValue::Map(HashMap::new()))), 0);
+    assert_eq!(cypher_order_rank(&p(PropertyValue::Map(Box::default()))), 0);
     assert_eq!(cypher_order_rank(&p(PropertyValue::Array(vec![]))), 3);
     assert_eq!(cypher_order_rank(&p(PropertyValue::Vector(vec![1.0]))), 3);
     assert_eq!(cypher_order_rank(&p(PropertyValue::Null)), 9);

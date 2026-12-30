@@ -158,7 +158,7 @@ impl RetentionOperator {
         let call = self.procedure.name();
         let config: HashMap<String, PropertyValue> =
             match eval_expression(&self.args[1], &Record::new(), store)? {
-                Value::Property(PropertyValue::Map(m)) => m,
+                Value::Property(PropertyValue::Map(m)) => *m,
                 other => {
                     return Err(bad(
                         call,

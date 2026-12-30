@@ -2126,7 +2126,7 @@ pub(crate) fn cypher_ordering(left: &PropertyValue, right: &PropertyValue) -> Op
 /// produces (#772).
 pub(super) fn temporal_arg_map(v: &Value) -> Option<std::collections::HashMap<String, PropertyValue>> {
     match v {
-        Value::Property(PropertyValue::Map(m)) => Some(m.clone()),
+        Value::Property(PropertyValue::Map(m)) => Some((**m).clone()),
         Value::Map(entries) => {
             let mut out = std::collections::HashMap::new();
             for (k, val) in entries {

@@ -6,7 +6,7 @@ use crate::graph::{EdgeId, EdgeType, GraphStore, NodeId, WriteAdmission};
 use crate::query::executor::record::Record;
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{Float64Type, Int64Type};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 fn p(v: PropertyValue) -> Value {
     Value::Property(v)
@@ -111,7 +111,7 @@ fn kind_of_property_covers_every_variant() {
         kind_of_property(&P::Array(vec![P::Boolean(true)])),
         Kind::Json
     );
-    assert_eq!(kind_of_property(&P::Map(HashMap::new())), Kind::Json);
+    assert_eq!(kind_of_property(&P::Map(Box::default())), Kind::Json);
 }
 
 #[test]

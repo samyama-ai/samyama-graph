@@ -97,7 +97,7 @@ fn expr_to_property(expr: &Expression, who: &str) -> ExecutionResult<PropertyVal
             for (k, val_e) in entries {
                 m.insert(k.clone(), expr_to_property(val_e, who)?);
             }
-            Ok(PropertyValue::Map(m))
+            Ok(PropertyValue::Map(Box::new(m)))
         }
         other => Err(ExecutionError::PlanningError(format!(
             "`{who}` arguments must be literals, got {other:?}"
@@ -268,7 +268,7 @@ impl CtdgSampleCallOperator {
         let cfg_map = match args.get(1) {
             None => HashMap::new(),
             Some(e) => match expr_to_property(e, "algo.ctdg.sample")? {
-                PropertyValue::Map(m) => m,
+                PropertyValue::Map(m) => *m,
                 other => {
                     return Err(ExecutionError::PlanningError(format!(
                         "algo.ctdg.sample: `config` must be a map, got {other:?}"
@@ -607,7 +607,7 @@ impl CtdgVerifySplitCallOperator {
         let cfg_map = match args.first() {
             None => HashMap::new(),
             Some(e) => match expr_to_property(e, "algo.ctdg.verifySplit")? {
-                PropertyValue::Map(m) => m,
+                PropertyValue::Map(m) => *m,
                 other => {
                     return Err(ExecutionError::PlanningError(format!(
                         "algo.ctdg.verifySplit: `config` must be a map, got {other:?}"

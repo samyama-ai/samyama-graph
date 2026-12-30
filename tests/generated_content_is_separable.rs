@@ -86,7 +86,7 @@ fn ask(store: &GraphStore, cypher: &str) -> Vec<Value> {
 
 fn generated_map(store: &GraphStore, id: NodeId) -> Option<std::collections::HashMap<String, PropertyValue>> {
     match store.node_properties_merged(id).get(GENERATED_PROPERTY) {
-        Some(PropertyValue::Map(m)) => Some(m.clone()),
+        Some(PropertyValue::Map(m)) => Some((**m).clone()),
         _ => None,
     }
 }

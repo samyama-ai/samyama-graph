@@ -61,12 +61,12 @@ fn s(x: &str) -> PropertyValue {
 }
 
 fn map(entries: &[(&str, PropertyValue)]) -> PropertyValue {
-    PropertyValue::Map(
+    PropertyValue::Map(Box::new(
         entries
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect(),
-    )
+    ))
 }
 
 fn id_of(v: Option<&Value>) -> u64 {

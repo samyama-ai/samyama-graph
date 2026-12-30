@@ -87,7 +87,7 @@ fn expr_to_property(expr: &Expression, who: &str) -> ExecutionResult<PropertyVal
             for (k, val_e) in entries {
                 m.insert(k.clone(), expr_to_property(val_e, who)?);
             }
-            Ok(PropertyValue::Map(m))
+            Ok(PropertyValue::Map(Box::new(m)))
         }
         other => Err(ExecutionError::PlanningError(format!(
             "`{who}` arguments must be literals, got {other:?}"
@@ -184,7 +184,7 @@ impl TdAStarCallOperator {
         let cfg_map = match args.get(3) {
             None => HashMap::new(),
             Some(e) => match expr_to_property(e, "algo.tdAStar")? {
-                PropertyValue::Map(m) => m,
+                PropertyValue::Map(m) => *m,
                 other => {
                     return Err(ExecutionError::PlanningError(format!(
                         "algo.tdAStar: `config` must be a map, got {other:?}"
@@ -509,7 +509,7 @@ impl EdgeDisjointPathsCallOperator {
         let cfg_map = match args.get(3) {
             None => HashMap::new(),
             Some(e) => match expr_to_property(e, "algo.edgeDisjointPaths")? {
-                PropertyValue::Map(m) => m,
+                PropertyValue::Map(m) => *m,
                 other => {
                     return Err(ExecutionError::PlanningError(format!(
                         "algo.edgeDisjointPaths: `config` must be a map, got {other:?}"
@@ -765,7 +765,7 @@ impl RerouteFlowCallOperator {
         let cfg_map = match args.get(2) {
             None => HashMap::new(),
             Some(e) => match expr_to_property(e, "opt.rerouteFlow")? {
-                PropertyValue::Map(m) => m,
+                PropertyValue::Map(m) => *m,
                 other => {
                     return Err(ExecutionError::PlanningError(format!(
                         "opt.rerouteFlow: `config` must be a map, got {other:?}"

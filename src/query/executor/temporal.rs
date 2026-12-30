@@ -424,7 +424,7 @@ fn decompose(
                 Some(local.div_euclid(86_400)),
                 Some(local.rem_euclid(86_400) * NANOS_PER_SEC + *nanos as i64),
                 Some(*offset_seconds),
-                zone.clone(),
+                zone.as_deref().map(str::to_owned),
             )
         }
         other => return Err(err(format!("not a temporal value: {}", other.type_name()))),
@@ -456,7 +456,7 @@ fn build(
                 secs: days * 86_400 + tod.div_euclid(NANOS_PER_SEC) - off as i64,
                 nanos: tod.rem_euclid(NANOS_PER_SEC) as u32,
                 offset_seconds: off,
-                zone,
+                zone: zone.map(Into::into),
             }
         }
         other => return Err(err(format!("cannot truncate to {other}"))),

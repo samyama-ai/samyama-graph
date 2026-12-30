@@ -324,7 +324,7 @@ pub(crate) fn join_key_of(v: &PropertyValue) -> Option<JoinKey> {
         }
         Map(entries) => {
             let mut parts: Vec<(std::string::String, JoinKey)> = Vec::with_capacity(entries.len());
-            for (k, val) in entries {
+            for (k, val) in entries.iter() {
                 parts.push((k.clone(), join_key_of(val)?));
             }
             parts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -421,7 +421,7 @@ mod join_key_tests {
         );
         let mut m = std::collections::HashMap::new();
         m.insert("k".to_string(), P::Null);
-        assert_eq!(join_key_of(&P::Map(m)), None, "a null inside a map likewise");
+        assert_eq!(join_key_of(&P::Map(Box::new(m))), None, "a null inside a map likewise");
     }
 
     /// Two maps written in different orders are one key.
@@ -433,7 +433,7 @@ mod join_key_tests {
         let mut b = std::collections::HashMap::new();
         b.insert("y".to_string(), P::Integer(2));
         b.insert("x".to_string(), P::Integer(1));
-        assert_eq!(join_key_of(&P::Map(a)), join_key_of(&P::Map(b)));
+        assert_eq!(join_key_of(&P::Map(Box::new(a))), join_key_of(&P::Map(Box::new(b))));
     }
 
     /// Above 2^53 an `as f64` round trip loses bits, so the integer arm must do
@@ -2188,7 +2188,7 @@ mod tests {
         map.insert("year".to_string(), PropertyValue::Integer(2024));
         map.insert("month".to_string(), PropertyValue::Integer(6));
         map.insert("day".to_string(), PropertyValue::Integer(15));
-        let result = eval_function("date", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("date", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(p @ PropertyValue::Date(_)) => {
                 assert_eq!(p.to_cypher_string(), "2024-06-15");
@@ -2209,7 +2209,7 @@ mod tests {
         map.insert("year".to_string(), PropertyValue::Integer(2024));
         map.insert("month".to_string(), PropertyValue::Integer(13)); // invalid month
         map.insert("day".to_string(), PropertyValue::Integer(1));
-        let result = eval_function("date", &[Value::Property(PropertyValue::Map(map))], None);
+        let result = eval_function("date", &[Value::Property(PropertyValue::Map(Box::new(map)))], None);
         assert!(result.is_err());
     }
 
@@ -2259,7 +2259,7 @@ mod tests {
         map.insert("hour".to_string(), PropertyValue::Integer(10));
         map.insert("minute".to_string(), PropertyValue::Integer(30));
         map.insert("second".to_string(), PropertyValue::Integer(45));
-        let result = eval_function("datetime", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("datetime", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(p @ PropertyValue::ZonedDateTime { .. }) => {
                 assert_eq!(p.to_cypher_string(), "2024-03-15T10:30:45Z");
@@ -2316,7 +2316,7 @@ mod tests {
         map.insert("months".to_string(), PropertyValue::Integer(3));
         map.insert("days".to_string(), PropertyValue::Integer(5));
         map.insert("hours".to_string(), PropertyValue::Integer(2));
-        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(PropertyValue::Duration { months, days, seconds, .. }) => {
                 assert_eq!(months, 3);
@@ -2332,7 +2332,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("years".to_string(), PropertyValue::Integer(2));
         map.insert("months".to_string(), PropertyValue::Integer(6));
-        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(map))], None).unwrap();
+        let result = eval_function("duration", &[Value::Property(PropertyValue::Map(Box::new(map)))], None).unwrap();
         match result {
             Value::Property(PropertyValue::Duration { months, .. }) => {
                 assert_eq!(months, 30); // 2*12 + 6
@@ -3819,7 +3819,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("key".to_string(), PropertyValue::Integer(42));
         let result = eval_index(
-            Value::Property(PropertyValue::Map(map)),
+            Value::Property(PropertyValue::Map(Box::new(map))),
             Value::Property(PropertyValue::String("key".to_string())),
             &GraphStore::new(),
         ).unwrap();
@@ -3831,7 +3831,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("key".to_string(), PropertyValue::Integer(42));
         let result = eval_index(
-            Value::Property(PropertyValue::Map(map)),
+            Value::Property(PropertyValue::Map(Box::new(map))),
             Value::Property(PropertyValue::String("missing".to_string())),
             &GraphStore::new(),
         ).unwrap();

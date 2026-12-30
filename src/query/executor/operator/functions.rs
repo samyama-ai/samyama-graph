@@ -964,7 +964,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                         secs: utc,
                         nanos,
                         offset_seconds,
-                        zone,
+                        zone: zone.map(Into::into),
                     }))
                 }
                 Value::Map(_) | Value::Property(PropertyValue::Map(_)) => {
@@ -1028,7 +1028,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                                 match zone {
                                     Some(name) => {
                                         let sp = tmp::parse_timezone_spec(name)?;
-                                        (tmp::resolve_offset(&sp, d as i64, t)?, zone.clone())
+                                        (tmp::resolve_offset(&sp, d as i64, t)?, Some(name.to_string()))
                                     }
                                     // A bare offset has no date to depend on.
                                     None => (*offset_seconds, None),
@@ -1079,7 +1079,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                         secs: utc_secs,
                         nanos: local_nanos,
                         offset_seconds,
-                        zone,
+                        zone: zone.map(Into::into),
                     }))
                 }
                 Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
@@ -1263,7 +1263,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             };
             let empty = std::collections::HashMap::new();
             let overrides = match args.get(2) {
-                Some(Value::Property(PropertyValue::Map(m))) => m.clone(),
+                Some(Value::Property(PropertyValue::Map(m))) => (**m).clone(),
                 _ => empty,
             };
             let target = lowered.split('.').next().unwrap_or("date");
@@ -1353,22 +1353,22 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                         Some(s) => s.node_properties_full(*id),
                         None => node.properties.clone(),
                     };
-                    Ok(Value::Property(PropertyValue::Map(props)))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(props))))
                 }
                 Value::NodeRef(id) => {
                     let s = store.ok_or_else(|| ExecutionError::RuntimeError("properties() on NodeRef requires store".to_string()))?;
                     if s.get_node(*id).is_none() {
                         return Err(ExecutionError::RuntimeError(format!("Node {} not found", id.as_u64())));
                     }
-                    Ok(Value::Property(PropertyValue::Map(s.node_properties_full(*id))))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(s.node_properties_full(*id)))))
                 }
                 Value::Edge(_, edge) => {
-                    Ok(Value::Property(PropertyValue::Map(edge.properties.clone())))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(edge.properties.clone()))))
                 }
                 Value::EdgeRef(eid, _, _, _) => {
                     let s = store.ok_or_else(|| ExecutionError::RuntimeError("properties() on EdgeRef requires store".to_string()))?;
                     let edge = s.get_edge(*eid).ok_or_else(|| ExecutionError::RuntimeError(format!("Edge {} not found", eid.as_u64())))?;
-                    Ok(Value::Property(PropertyValue::Map(edge.properties.clone())))
+                    Ok(Value::Property(PropertyValue::Map(Box::new(edge.properties.clone()))))
                 }
                 Value::Property(PropertyValue::Map(m)) => Ok(Value::Property(PropertyValue::Map(m.clone()))),
                 Value::Null => Ok(Value::Null),
@@ -1497,7 +1497,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                 out.insert("crs".to_string(), PropertyValue::String(
                     if three_d { "cartesian-3d" } else { "cartesian" }.to_string()));
             }
-            Ok(Value::Property(PropertyValue::Map(out)))
+            Ok(Value::Property(PropertyValue::Map(Box::new(out))))
         }
         "point.distance" | "distance" => {
             let a = as_point(&args[0], "point.distance")?;
@@ -1724,7 +1724,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             match args.get(2) {
                 None => {}
                 Some(Value::Property(PropertyValue::Map(options))) => {
-                    for (key, value) in options {
+                    for (key, value) in options.iter() {
                         let n = match value {
                             PropertyValue::Integer(i) if *i >= 0 => *i as u64,
                             _ => {

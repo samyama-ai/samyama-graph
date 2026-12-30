@@ -144,7 +144,7 @@ pub fn build_generated_provenance(stage: &str, confidence: f64, properties: &[&s
                 .collect(),
         ),
     );
-    PropertyValue::Map(map)
+    PropertyValue::Map(Box::new(map))
 }
 
 /// One gene differential-expression prediction emitted by `CellGemma` Stage 1 + Stage 2.
