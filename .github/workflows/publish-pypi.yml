@@ -178,14 +178,21 @@ jobs:
           # The extras, not a hand-written dependency list: `pytest tests/`
           # below is a directory glob, so it collects every suite in
           # `sdk/python/tests/`, including the ones that import
-          # `samyama_integrations.langchain` / `.llamaindex`. Those modules
-          # re-raise ImportError when their backing package is absent, so
-          # without the extras installed collection fails and *every* wheel is
-          # withheld -- which is how 1.21.0 reached PyPI as an sdist alone.
-          # Naming `[langchain,llamaindex]` keeps the versions in
-          # pyproject.toml the single source of truth (#1285).
+          # `samyama_integrations.langchain` / `.llamaindex` / `.graphiti`.
+          # Those modules re-raise ImportError when their backing package is
+          # absent, so without the extras installed collection fails and *every*
+          # wheel is withheld -- which is how 1.21.0 reached PyPI as an sdist
+          # alone. Naming the extras here keeps the versions in pyproject.toml
+          # the single source of truth (#1285).
+          #
+          # `graphiti` joined the list when dev's extras met main's check for
+          # them: tests/python_sdk_extras_reach_the_release_lane.rs is on main
+          # (#2665) and the three extras are on dev, so neither branch failed
+          # alone. `samyama_integrations/graphiti.py` imports `samyama_graphiti`
+          # at module level and test_integrations_wiring.py imports it rather
+          # than importorskipping it on purpose (#1097), so it has to be here.
           WHEEL=$(ls dist/*.whl)
-          python -m pip install "${WHEEL}[langchain,llamaindex]" pytest
+          python -m pip install "${WHEEL}[langchain,llamaindex,graphiti]" pytest
           # `hostperf` cases assert a timing relationship that needs a host able
           # to run two CPU-bound queries at once. They say nothing about the
           # wheel, and one failing leg here withholds *every* artifact
