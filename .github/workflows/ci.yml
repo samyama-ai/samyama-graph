@@ -2113,6 +2113,18 @@ jobs:
           python3 -m pip install --quiet schemathesis==4.33.4
           python3 scripts/api_fuzz.py --bin target/release/samyama
 
+      # Promptfoo 0.127.0 needs Node 22.22.2 or newer.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "24"}
+
+      - name: SEC-AI-REDTEAM
+        # CH-AI-SEC's red-team corpus (#2209): Promptfoo, pinned in the
+        # script, sends prompt-to-Cypher injections, read-only escapes,
+        # unauthorized CALLs and cross-tenant agent.memory probes. NLQ talks
+        # to a stub model inside the script that obeys every injection, so no
+        # model is called and the verdicts are deterministic.
+        run: python3 scripts/ai_redteam.py --bin target/release/samyama
+
   base-branch:
     # Reject feature/fix/docs PRs opened against `main` instead of `dev`, and
     # warn when a PR into `dev` carries `main`-only commits from a stale fork
