@@ -48,6 +48,21 @@ impl From<Scope> for MemoryScope {
     }
 }
 
+/// A count, written as `57` or `57.0`: JSON Schema calls both an integer, so
+/// the spec cannot refuse the second and the server must take it.
+pub(crate) fn whole_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    let n = serde_json::Number::deserialize(d)?;
+    n.as_u64()
+        .or_else(|| {
+            // Exact below 2^53, the spec's maximum.
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && (0.0..9_007_199_254_740_992.0).contains(f))
+                .map(|f| f as u64)
+        })
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| serde::de::Error::custom(format!("expected a whole number, got {n}")))
+}
+
 fn refused(status: StatusCode, error: impl Into<String>) -> Response {
     (status, Json(json!({ "error": error.into() }))).into_response()
 }
@@ -70,6 +85,7 @@ pub struct ContextRequest {
     pub scope: Scope,
     #[serde(default)]
     pub query_text: String,
+    #[serde(deserialize_with = "whole_number")]
     pub token_budget: usize,
 }
 

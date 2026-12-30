@@ -1223,21 +1223,27 @@ paths:
                 scope:
                   type: object
                   additionalProperties: false
+                  minProperties: 1
                   properties:
                     agent_id:
                       type: string
+                      minLength: 1
                     session_id:
                       type: string
+                      minLength: 1
                     user_id:
                       type: string
+                      minLength: 1
                     namespace:
                       type: string
+                      minLength: 1
                 query_text:
                   type: string
                   description: What the agent is about to do; ranks the facts and rules.
                 token_budget:
                   type: integer
-                  minimum: 0
+                  minimum: 1
+                  maximum: 9007199254740991
             examples:
               context:
                 summary: The context for one agent in one session

@@ -184,6 +184,15 @@ async fn it_writes_nothing_and_refuses_what_it_cannot_answer() {
             json!({"scope": {"agent_id": "A"}, "token_budget": 100}),
             StatusCode::OK,
         ),
+        // JSON Schema calls 57.0 an integer, so the spec cannot refuse it (#2133).
+        (
+            json!({"scope": {"agent_id": "A"}, "token_budget": 57.0}),
+            StatusCode::OK,
+        ),
+        (
+            json!({"scope": {"agent_id": "A"}, "token_budget": 57.5}),
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         let (status, reply) = post(&app, body.clone(), None).await;
         assert_eq!(status, want, "{body} -> {reply}");
