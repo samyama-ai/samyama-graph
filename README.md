@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://samyama.dev/">
-    <img src=".github/assets/samyama-logo.png" width="96" height="96" alt="Samyama logo" />
+    <img src="docs/assets/samyama-logo.png" width="96" height="96" alt="Samyama logo" />
   </a>
 </p>
 
@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/samyama-ai/samyama-graph/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.21.0-blue?style=flat-square" /></a>
   <a href="https://github.com/samyama-ai/samyama-graph/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/samyama-ai/samyama-graph?sort=semver&amp;style=flat-square" /></a>
   <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/publish-docker.yml"><img alt="Docker publish workflow" src="https://github.com/samyama-ai/samyama-graph/actions/workflows/publish-docker.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/samyama-ai/samyama-graph?style=flat-square" /></a>
@@ -246,7 +247,7 @@ See the [publication tracker](https://graph.samyama.cloud/book/publication_track
 
 We welcome contributions to documentation, examples, tests, bug fixes, and features.
 
-Start with the [Contributor Onboarding Guide](CONTRIBUTING.md) to set up a development environment, understand the repository, run relevant checks, and submit your first pull request.
+Start with the [contributor setup guide](docs/getting-started/setup/contributing.md) to set up a development environment, build, test and submit your first pull request. The [Contributor Onboarding Guide](CONTRIBUTING.md) has the full rules.
 
 - [Browse and report issues](https://github.com/samyama-ai/samyama-graph/issues)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
