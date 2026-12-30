@@ -631,6 +631,11 @@ jobs:
     # post-run cache save, so every following run on the branch started cold too
     # and could never pass (#1608).
     timeout-minutes: 60
+    env:
+      # Same reason as `platforms` below: on 2026-12-30 the test binaries left
+      # too little disk here for the doctests to link (`ld terminated with
+      # signal 7`), after every other test had passed.
+      CARGO_PROFILE_DEV_STRIP: symbols
     strategy:
       fail-fast: false
       matrix:
@@ -703,6 +708,13 @@ jobs:
         # Runs after a failed nextest step too, so both sets of failures show.
         if: ${{ !cancelled() }}
         run: cargo test --doc --workspace --no-fail-fast
+
+      # So the next approach to the limit shows in the log before it fails.
+      - name: Disk left
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh target
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
