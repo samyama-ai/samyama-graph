@@ -228,8 +228,6 @@ See the [publication tracker](https://graph.samyama.cloud/book/publication_track
 | [MCP and agent integration](https://samyama.dev/mcp) | Graph access for compatible AI-agent workflows. |
 | [The Book](https://graph.samyama.cloud/book) | Architecture, guides, research, and benchmarks. |
 
-Develop with the [Python embedded mode](docs/getting-started/setup/python-embedded.md), [SDKs](docs/getting-started/setup/sdk.md), [CLI](docs/getting-started/setup/cli.md), or [REST API](docs/getting-started/setup/rest-api.md).
-
 ## Documentation
 
 | Resource | Link |
@@ -267,7 +265,7 @@ Use a tested, supported release version for reproducible deployments. Pull reque
 
 Samyama Graph's open-source edition provides the core engine and query capabilities. The Enterprise Edition adds options for production operations, backup and disaster recovery, administration, and enterprise support.
 
-[Compare editions](https://samyama.dev/editions) · [Explore enterprise solutions](https://samyama.dev/use-cases)
+[Compare editions](https://samyama.dev/editions) · [See use cases](https://samyama.dev/use-cases)
 
 ## Community and Support
 
