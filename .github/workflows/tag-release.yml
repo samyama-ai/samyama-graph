@@ -506,3 +506,23 @@ jobs:
     with:
       version: ${{ needs.tag.outputs.version }}
       only: release
+
+  # The release's quality-metrics ledger (#2669, item 6), attached to the
+  # Release as release-metrics-ledger.yaml. Last, so the publish workflows the
+  # tag job dispatched have had the binaries' and verify's time to reach the
+  # registries it reads. It cannot fail the release, which is already out: a
+  # source that is down is recorded in the ledger as an error, and the collect
+  # and attach steps are continue-on-error.
+  metrics:
+    name: Record the release's quality metrics
+    needs: [tag, binaries, verify]
+    if: ${{ !cancelled() && needs.tag.outputs.new == 'true' }}
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+      pull-requests: read
+      issues: read
+    uses: ./.github/workflows/release-metrics.yml
+    with:
+      version: ${{ needs.tag.outputs.version }}

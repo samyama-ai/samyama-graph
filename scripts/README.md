@@ -4,7 +4,8 @@ This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
 `.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`,
-`.github/workflows/triage-sla.yml`, and `.github/workflows/adoption-report.yml`.
+`.github/workflows/triage-sla.yml`, `.github/workflows/adoption-report.yml`, and
+`.github/workflows/release-metrics.yml`.
 
 ## Automated checks
 
@@ -33,6 +34,8 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `test_release_gate_predicate.py` | Tests the predicate builder offline, with `gh` replaced by a fake. | `python3 scripts/test_release_gate_predicate.py` |
 | `triage_sla.py` | Reports the first-response time of every issue opened from outside the maintainer team, and fails if one opened since `SUPPORT.md` was published waited more than 2 business days. `triage-sla.yml` runs it on weekdays; it needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/triage_sla.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
+| `release_metrics.py` | Writes one release's quality-metrics ledger entry (`release-metrics-ledger.yaml`) for the Runtime (R1-R16) and Hygiene (HY1-HY12) metrics defined in `docs/QUALITY-METRICS-TRIFECTA.md`, with Build/CI/SAST (B1-B12) as a stub for its owner (#2669). Each metric names its source and a status: a value that was not read is `null` with `not_measured`, `error` or `skipped` and a reason, never a guess; a runtime figure from an older release is `stale`. Reads the CH-REGRESS verdict (`RELEASE-GATE.json`, R1) and the runtime envelope (`RUNTIME-ENVELOPE.json`: `run_id`, `engine_commit`, `host`, `measured_at`, `metrics` keyed R2 and R4-R16, each `{value, unit}`; the shape is in the script's docstring) from the `release-gate` branch, taking the newest whose `engine_commit` is in the tag's history; an envelope of an older release is `stale`, none is `not_measured`. R3 is `ok` only when `instruction-counts` concluded `success`. It also reads known-defect `#[ignore]` attributes with `git grep` at the tag, the GitHub API (branches, PRs, issues, triage SLA, the release PR's `instruction-counts`, dev's push and merge-queue `ci.yml` runs for dev red time (HY11) and unguarded merges (HY12)), and crates.io, PyPI, npm and GHCR. `release-metrics.yml` runs it after every release (from `tag-release.yml`) and attaches the ledger; a source that is down is recorded, not failed. `--offline` reads git only. | `GH_TOKEN=$(gh auth token) python3 scripts/release_metrics.py --tag v1.21.0 --check` |
+| `test_release_metrics.py` | Tests the ledger offline, against a throwaway git repository and fake HTTP answers. | `python3 scripts/test_release_metrics.py` |
 | `verify-sweep.sh` | Runs tests, examples, benchmarks, and case studies, recording a result for each. The nightly workflow runs it. | `scripts/verify-sweep.sh --only tests` |
 
 The full sweep accepts `--provision`, `--out DIR`, `--jobs N`, and repeatable
