@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Samyama Graph Database API
-  version: 1.20.0
+  version: 1.21.0
   description: |
     HTTP API for the Samyama high-performance distributed graph database.
     Supports OpenCypher queries, graph status, and CRUD operations.
@@ -1190,6 +1190,117 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/memory/estimate:
+    get:
+      operationId: estimateMemory
+      summary: Estimate steady and bulk-load peak RAM for a graph shape
+      description: >
+        Version-pinned analytical memory sizing estimator (#2524). Computes
+        `steady_rss_bytes`, `peak_load_rss_bytes` (including the
+        `finish_bulk_load` CSR compaction high-water mark), component breakdowns
+        (`topology_bytes`, `property_columns_bytes`, `vector_index_bytes`,
+        `oeh_btree_index_bytes`), and `recommended_ram_gib`.
+      parameters:
+        - name: nodes
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: edges
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: avg_props_per_node
+          in: query
+          required: false
+          schema: {type: number, minimum: 0}
+        - name: avg_string_bytes
+          in: query
+          required: false
+          schema: {type: number, minimum: 0}
+        - name: string_prop_ratio
+          in: query
+          required: false
+          schema: {type: number, minimum: 0, maximum: 1}
+        - name: vector_count
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: vector_dim
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: vector_dtype
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [f32, fp16, int8]
+        - name: vector_stored_as_property
+          in: query
+          required: false
+          schema: {type: boolean}
+        - name: btree_indexed_props
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: hierarchy_count
+          in: query
+          required: false
+          schema: {type: integer, minimum: 0}
+        - name: edge_types_count
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1}
+        - name: profile
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [server, workstation, edge, micro]
+        - name: include_rocksdb_budget
+          in: query
+          required: false
+          schema: {type: boolean}
+        - name: reserved_capacity
+          in: query
+          required: false
+          schema: {type: boolean}
+      responses:
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '200':
+          description: Memory sizing breakdown
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - engine_version
+                  - steady_rss_bytes
+                  - peak_load_rss_bytes
+                  - topology_bytes
+                  - property_columns_bytes
+                  - vector_index_bytes
+                  - oeh_btree_index_bytes
+                  - recommended_ram_gib
+                properties:
+                  engine_version: {type: string}
+                  profile: {type: string}
+                  nodes: {type: integer}
+                  edges: {type: integer}
+                  steady_rss_bytes: {type: integer}
+                  peak_load_rss_bytes: {type: integer}
+                  steady_heap_bytes: {type: integer}
+                  peak_load_heap_bytes: {type: integer}
+                  topology_bytes: {type: integer}
+                  property_columns_bytes: {type: integer}
+                  vector_index_bytes: {type: integer}
+                  oeh_btree_index_bytes: {type: integer}
+                  rocksdb_budget_bytes: {type: integer}
+                  allocator_overhead_bytes: {type: integer}
+                  steady_bytes_per_edge: {type: [number, 'null']}
+                  peak_bytes_per_edge: {type: [number, 'null']}
+                  recommended_ram_gib: {type: number}
   /metrics:
     get:
       operationId: getMetrics
@@ -1287,7 +1398,7 @@ paths:
                 $ref: '#/components/schemas/StatusResponse'
               example:
                 status: healthy
-                version: 1.20.0
+                version: 1.21.0
                 storage:
                   nodes: 2000
                   edges: 11000
@@ -2663,6 +2774,132 @@ paths:
         '503':
           description: Writes are refused because persistence is degraded
 
+  /api/evidence/query:
+    post:
+      operationId: postEvidenceQuery
+      summary: Execute a read-only biomedical query with structured path & citation provenance
+      description: >
+        Evaluates a read-only Cypher query against the evidence graph and returns
+        structured multi-hop `paths`, per-edge `relationship_evidence`,
+        deduplicated canonical `PMID` / `NCT` / `Reactome` / `ChEMBL` `sources`,
+        and dataset license compliance (`#1280`). Refuses write statements with
+        `403`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query:
+                  type: string
+                graph:
+                  type: string
+                  default: default
+                parameters:
+                  type: object
+      responses:
+        '200':
+          description: Structured evidence response
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          description: Write statement refused on read-only evidence layer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/evidence/compliance:
+    get:
+      operationId: getEvidenceCompliance
+      summary: Audit biomedical dataset licensing and redistribution compliance
+      description: >
+        Audits nodes and edges against the default biomedical dataset licensing
+        assumptions (`PubMed`, `ClinicalTrials.gov`, `Reactome`, `ChEMBL`,
+        `OpenTargets`, `SIDER`, `DrugBank`, `UMLS`) for a target deployment mode
+        (`#1286`). Those defaults are not legal advice and are expected to be
+        reviewed per deployment. The scan stops on the query deadline or at
+        1,000 violations and then reports `truncated: true`; a truncated report
+        is never `compliant: true` (`#1286`).
+      parameters:
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - enterprise_evidence_layer
+              - commercial_saas
+              - public_redistribution
+              - academic_research
+        - name: licensed
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Dataset compliance report
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /api/evidence/sync:
+    post:
+      operationId: postEvidenceSync
+      summary: Idempotent CDC / external biomedical evidence sync
+      description: >
+        Upserts external clinical, safety, or research nodes and relationships
+        while preserving original source identity (`__external_source_id`,
+        `__source_system`, `__synced_at`) and accumulating edge citations across
+        updates (`#1286`). Requires `Write` role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_system, source_version, license, redistributable, synced_at]
+              properties:
+                source_system:
+                  type: string
+                source_version:
+                  type: string
+                license:
+                  type: string
+                redistributable:
+                  type: boolean
+                synced_at:
+                  type: string
+                nodes:
+                  type: array
+                  items:
+                    type: object
+                edges:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: Sync applied
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          description: Writes are refused because persistence is degraded
+
   /api/agent/changes/{id}:
     get:
       operationId: getAgentChange
@@ -3852,7 +4089,7 @@ components:
           type: string
           description: Server version
           examples:
-            - 1.20.0
+            - 1.21.0
         storage:
           type: object
           properties:
