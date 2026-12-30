@@ -1,8 +1,31 @@
-# Samyama Graph
+<p align="center">
+  <h1 align="center">Samyama Graph</h1>
+  <p align="center">A Rust-native graph-vector database for GraphRAG, knowledge graphs, and billion-edge analytics.</p>
+  <p align="center">
+    <strong>99.9% of the openCypher TCK's evaluated scenarios pass · LDBC SNB Interactive 21/21 and BI 20/20, no timeouts · 1B edges on one machine</strong>
+  </p>
+  <p align="center">
+    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.21.0-blue" alt="Version"></a>
+    <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
+    <a href="https://graph.samyama.cloud/book/"><img src="https://img.shields.io/badge/book-read_the_docs-orange" alt="Book"></a>
+    <a href="https://chat.whatsapp.com/Jjjkb3uWRDi1YMdfffaD9d"><img src="https://img.shields.io/badge/community-WhatsApp-25D366?logo=whatsapp&logoColor=white" alt="WhatsApp Community"></a>
+  </p>
+</p>
 
-A Rust-native graph-vector database for knowledge graphs, GraphRAG, and AI applications. Query connected data, search vectors and text, and run graph algorithms in one engine.
+---
 
-[Website](https://samyama.dev/) · [Documentation](https://graph.samyama.cloud/book) · [Getting Started Videos](https://samyama.dev/videos) · [Releases](https://github.com/samyama-ai/samyama-graph/releases)
+## What it is
+
+Samyama Graph stores, queries, searches and analyses connected data in one
+system: graph traversal, openCypher-style querying, HNSW vector search, graph
+algorithms and Redis-compatible access, with no separate vector store to keep in
+sync.
+
+People use it for GraphRAG, knowledge graphs, AI-agent memory, biomedical and
+clinical graphs, and fraud, investigation and dependency analysis. The demos and
+benchmarks below are the short version of why.
 
 ## Getting Started
 
@@ -61,10 +84,6 @@ To query without a hosted visualizer account, use the [REST API Quickstart](docs
 docker compose down
 ```
 
-Your graph data stays in the `samyama-data` volume. `docker compose down -v` deletes it.
-
-**Upgrading from 1.18 or earlier:** older images stored data in `/app/samyama_data` and ran as root. Point the volume at `/data` and follow the upgrade steps in the [Docker Getting Started guide](docs/getting-started/setup/docker-setup.md).
-
 See the [Docker Getting Started guide](docs/getting-started/setup/docker-setup.md) for the full configuration, further queries, and troubleshooting.
 
 ### Choose Your Development Path
@@ -75,12 +94,6 @@ See the [Docker Getting Started guide](docs/getting-started/setup/docker-setup.m
 | [CLI](docs/getting-started/setup/cli.md) | Query a running server from the terminal. |
 | [SDKs](docs/getting-started/setup/sdk.md) | Develop applications in Python, TypeScript/JavaScript, or Rust. |
 | [REST API](docs/getting-started/setup/rest-api.md) | Integrate through HTTP without an SDK. |
-
-**Next, a path for your role** — each a short tutorial whose every query CI runs:
-[application developer](docs/getting-started/application-developer.md) ·
-[data scientist](docs/getting-started/data-scientist.md) ·
-[AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
-[DBA](docs/getting-started/dba.md).
 
 ### Explore More
 
@@ -105,65 +118,27 @@ See the [Docker Getting Started guide](docs/getting-started/setup/docker-setup.m
 
 - [Demo Videos](https://samyama.dev/videos) — watch practical demonstrations of Samyama Graph across domains.
 - [Use Cases](https://samyama.dev/use-cases) — explore real-world applications of Samyama Graph.
-
-### Featured demo: four public datasets, one graph, one query
-
-We loaded the entire PubMed corpus plus ClinicalTrials.gov, Reactome pathways and
-DrugBank into **one graph** — 74M nodes, 1B edges on a single machine — then
-asked *"what drugs are most tested in cancer clinical trials?"*
-
-```cypher graph=pubmed-sample
-MATCH (m:MeSHTerm)<-[:ANNOTATED_WITH]-(a:Article)
-      -[:REFERENCED_IN]->(t:ClinicalTrial)-[:TESTS]->(i:Intervention)
-WHERE m.name = 'Neoplasms'
-RETURN i.name, count(DISTINCT t) AS trials
-ORDER BY trials DESC LIMIT 5
-```
-
-| Drug | Trials |
-|------|--------|
-| **Placebo** | **521** |
-| Pembrolizumab | 137 |
-| Carboplatin | 106 |
-| Paclitaxel | 106 |
-| Cyclophosphamide | 98 |
-
-**10.3 seconds.** One query. Four databases. No ETL between the four sources —
-they are joined at query time on shared identifiers.
-
-That is query `XK02`: 10,250.2 ms in
-[`verified-results.csv`](https://graph.samyama.cloud/book/data/benchmark/verified-results.csv),
-measured 2026-04-02 on one r6a.8xlarge and not re-measured since. 96 of the 100
-queries in that suite return real data. Per-row provenance and caveats are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md#biomedical-scale-and-cross-kg-queries).
-
-| ID | Query | Time | First row (CSV) |
-|----|-------|------|-----------------|
-| XK02 | Cancer → Trial interventions | 10.3s | Placebo (521 trials) |
-| XK07 | Cancer trial sites by country | 4.2s | United States (4,062) |
-| XK08 | NCI-funded → Trial interventions | 20.5s | Placebo (933) |
-
-[See all 100 queries →](https://graph.samyama.cloud/book/biomedical_benchmark.html)
-
-### More demos and knowledge graphs
-
 - [Knowledge Graph Catalog](docs/KG-CATALOG.md) — explore published domain-specific graphs.
 - [Case Studies](case_studies/) — run demonstrations on real datasets.
 - [Examples](examples/README.md) — find runnable programs, loaders, and query examples.
 
 ## Benchmarks and Quality
 
-| Suite | Result |
-|-------|--------|
-| openCypher TCK | 3,845 / 3,847 evaluated scenarios, 98.7% corpus coverage (2026-09-15) |
-| LDBC SNB Interactive (SF1) | 21/21 complete, 21/21 return rows (`CH-BENCH-LDBC`) |
-| LDBC SNB BI (SF1) | 20/20 complete, 0 timeouts (`CH-BENCH-LDBC`) |
-| LDBC Graphalytics | 22/22 agree with the LDBC reference at S and M, up to 129M edges (`CH-BENCH-GALX`; see docs/BENCHMARKS.md) |
-| HIER (subsumption and roll-up) | Latest: **108/108 agree** — `benches/hier/results/PROVENANCE.json`, engine commit `30d0731` with `"dirty": true`, so it is not a reproducible commit; 4 further corpus queries are specified but uncontrolled and are not in that denominator. Covers ground LDBC and FinBench do not |
-| Memory | 200 resident bytes per edge on SNB SF10, 176M edges (`CH-MEM-01`, against a 256 B/edge target) |
-| Cross-KG biomedical | 96 / 100 queries return real data, measured 2026-04-02 — the featured demo above |
+| Suite | Published Result |
+| ----- | ---------------- |
+| openCypher TCK | 3,845 of 3,847 evaluated scenarios pass (99.9%; 98.7% corpus coverage, measured 15 September 2026) |
+| LDBC SNB Interactive | 21 of 21 queries at SF1 |
+| LDBC SNB BI | 20 of 20 queries at SF1, without timeouts |
+| HIER (subsumption and roll-up) | Latest: **108/108 agree** — `benches/hier/results/PROVENANCE.json`, engine commit `30d0731` with `"dirty": true`, so it is not a reproducible commit; 4 further corpus queries are specified but uncontrolled and are not in that denominator |
+| Cross-KG biomedical | 96 / 100 queries return real data, measured 2026-04-02 |
 
-These run in-tree; LDBC certification is a formal third-party process we have not been through. The published benchmark results are tied to recorded versions, workloads, and test environments. See the [benchmarks](docs/BENCHMARKS.md) and [quality metrics](docs/QUALITY.md) for the complete results, qualifications, and methodology.
+**10.3 seconds.** One query. Four databases. The cross-KG query `XK02` joins PubMed, ClinicalTrials.gov, Reactome and DrugBank in one graph (74M nodes, 1B edges, one machine): 10,250.2 ms in [`verified-results.csv`](https://graph.samyama.cloud/book/data/benchmark/verified-results.csv), measured 2026-04-02 and not re-measured since.
+
+| ID | Query | Time | First row |
+| -- | ----- | ---- | --------- |
+| XK02 | Cancer → Trial interventions | 10.3s | Placebo (521 trials) |
+
+The published benchmark results are tied to recorded versions, workloads, and test environments. See the [benchmarks](docs/BENCHMARKS.md) and [quality metrics](docs/QUALITY.md) for the complete results, qualifications, and methodology.
 
 ## Research and Publications
 
@@ -204,7 +179,7 @@ Read the [Contributor Onboarding Guide](CONTRIBUTING.md) to understand the repos
 
 ## Releases and Repository Policy
 
-Use a supported, tested release version for reproducible deployments. From v1.21.0, every release tarball, `.deb`, `.rpm` and Docker image is signed; follow the [release verification guide](docs/SUPPLY-CHAIN.md) to check what you downloaded.
+Use a supported, tested release version for reproducible deployments. Follow the [release verification guide](docs/SUPPLY-CHAIN.md).
 
 Pull requests target `dev`; tagged releases are published from `main`. See the [contributor guide](CONTRIBUTING.md) for the workflow.
 
