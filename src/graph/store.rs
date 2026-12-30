@@ -9450,7 +9450,8 @@ fn spawn_auto_embed(
     }
     tokio::spawn(async move {
         let pipeline = match crate::embed::EmbedPipeline::new(config) {
-            Ok(p) => p,
+            // Never refused: a node skipped here stays without an embedding.
+            Ok(p) => p.for_background(),
             Err(e) => {
                 tracing::warn!("auto-embed: pipeline unavailable for {}.{}: {}", label, target_key, e);
                 return;

@@ -6407,8 +6407,30 @@ pub async fn tenant_nlq_handler(
             )
                 .into_response()
         }
-        Err(failure) => nlq_error_response(&failure.error, failure.cypher.as_deref()),
+        // Refused because the provider is down: say when to try again (#2220).
+        Err(failure) => match (&failure.error, pipeline.unavailable()) {
+            (crate::nlq::NLQError::NetworkError(_) | crate::nlq::NLQError::ApiError(_), Some(u)) => {
+                backend_unavailable(&u, Some(failure.error.error_kind()))
+            }
+            _ => nlq_error_response(&failure.error, failure.cypher.as_deref()),
+        },
     }
+}
+
+/// 503 for a provider that is not answering: which, why, and when to try
+/// again, in the body and in `Retry-After` (#2220). `kind` is the `error_kind`
+/// of a route that has one.
+pub(crate) fn backend_unavailable(
+    u: &crate::breaker::Unavailable,
+    kind: Option<&str>,
+) -> axum::response::Response {
+    let mut body = u.to_json();
+    body["error"] = json!(u.to_string());
+    if let Some(kind) = kind {
+        body["error_kind"] = json!(kind);
+    }
+    let retry = [(axum::http::header::RETRY_AFTER, u.retry_after_secs().to_string())];
+    (StatusCode::SERVICE_UNAVAILABLE, retry, Json(body)).into_response()
 }
 
 /// Map [`crate::nlq::NLQError`] variants to proper HTTP status codes (#2692)

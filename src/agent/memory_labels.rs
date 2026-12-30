@@ -38,6 +38,11 @@ pub const EXTRACTION_ATTEMPT: &str = "ExtractionAttempt";
 pub const EXTRACTION_SOURCE: &str = "ExtractionSource";
 /// Extraction telemetry: a verified extraction kept as a demonstration.
 pub const VERIFIED_EXTRACTION_DEMO: &str = "VerifiedExtractionDemo";
+/// A LangGraph checkpoint the Python `SamyamaCheckpointSaver` keeps (#2134):
+/// an agent's whole state at one step, which can hold a user's conversation.
+pub const AGENT_CHECKPOINT: &str = "AgentCheckpoint";
+/// A pending write of a LangGraph checkpoint (#2134).
+pub const AGENT_CHECKPOINT_WRITE: &str = "AgentCheckpointWrite";
 
 /// Every label that marks a node as agent memory.
 ///
@@ -56,6 +61,8 @@ pub const MEMORY_LABELS: &[&str] = &[
     EXTRACTION_ATTEMPT,
     EXTRACTION_SOURCE,
     VERIFIED_EXTRACTION_DEMO,
+    AGENT_CHECKPOINT,
+    AGENT_CHECKPOINT_WRITE,
 ];
 
 /// Is `label` one of the memory labels? Exact and case-sensitive, as labels

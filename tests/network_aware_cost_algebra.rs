@@ -256,7 +256,7 @@ fn structural_plan_switches_across_profiles_and_outperforms_network_blind_by_ove
     let ldbc_mc = &ldbc_q.match_clauses[0];
     let ldbc_cat = ldbc_store.catalog();
 
-    // Single-node network-blind choice: starts from `f:Forum` (40 nodes < 400 unindexed `:Person` nodes!)
+    // Single-node, network-blind candidates.
     let blind_plans = enumerate_distributed_plans(
         ldbc_mc,
         ldbc_q.where_clause.as_ref(),
@@ -266,12 +266,21 @@ fn structural_plan_switches_across_profiles_and_outperforms_network_blind_by_ove
         &NetworkCostProfile::single_node_zero(),
         16,
     );
-    let blind_logical = &blind_plans[0].logical_plan;
+    // Ranked by estimated work (#2807), even the network-blind planner starts
+    // from `p:Person`: 400 scanned, 8 kept by `country = 'CH'`, ~160 posts,
+    // against 40 forums fanning out to all 8,000 posts and their creators.
+    // Ranked by output rows it started from `f:Forum` (40 < 400), the plan
+    // this test measures the network-aware planner against.
     assert_eq!(
-        root_start_var(blind_logical).as_deref(),
-        Some("f"),
-        "single-node network-blind planner starts from small 40-node Forum label"
+        root_start_var(&blind_plans[0].logical_plan).as_deref(),
+        Some("p"),
+        "the work-ranked single-node planner starts from the filtered Person side"
     );
+    let blind_logical = &blind_plans
+        .iter()
+        .find(|c| root_start_var(&c.logical_plan).as_deref() == Some("f"))
+        .expect("a Forum-start candidate")
+        .logical_plan;
 
     for (prof_name, prof) in [
         ("loopback", NetworkCostProfile::loopback()),
