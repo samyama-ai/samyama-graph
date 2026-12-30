@@ -659,6 +659,11 @@ jobs:
     # post-run cache save, so every following run on the branch started cold too
     # and could never pass (#1608).
     timeout-minutes: 60
+    env:
+      # Same reason as `platforms` below: on 2026-12-30 the test binaries left
+      # too little disk here for the doctests to link (`ld terminated with
+      # signal 7`), after every other test had passed.
+      CARGO_PROFILE_DEV_STRIP: symbols
     strategy:
       fail-fast: false
       matrix:
@@ -733,6 +738,13 @@ jobs:
         # Runs after a failed nextest step too, so both sets of failures show.
         if: ${{ !cancelled() }}
         run: cargo test --doc --workspace --no-fail-fast
+
+      # So the next approach to the limit shows in the log before it fails.
+      - name: Disk left
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh target
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
@@ -809,7 +821,7 @@ jobs:
           SAMYAMA_SIM_SEEDS: "12"
         run: >-
           cargo test --features failpoints
-          --test failpoint_recovery --test net_fault_simulation
+          --test failpoint_recovery --test net_fault_simulation --test failpoints_env
           -- --test-threads=1
 
   # The conformance gates, lifted out of `test` (#2173).
@@ -1019,6 +1031,8 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
           python3 scripts/test_release_gate_predicate.py
+          # cargo binstall asks for the tarball tag-release.yml uploads (#2200)
+          python3 scripts/test_binstall_metadata.py
           # install.sh installs only a checked download that runs (#2200)
           python3 scripts/test_install_sh.py
 
@@ -1045,6 +1059,13 @@ jobs:
         # an issue got a reply is not a property of a PR. Its rules are, and a
         # change that breaks them should fail here, not on some later weekday.
         run: python3 scripts/test_triage_sla.py
+
+      - name: Closing an issue on promotion reads closing keywords, not mentions
+        if: matrix.os == 'ubuntu-24.04'
+        # close-promoted-issues.yml runs only when a promotion merges into
+        # main, so a parser that started closing "For #N" issues would first
+        # show up by closing them. Its rules are pinned here instead (#2669).
+        run: python3 scripts/test_close_promoted_issues.py
 
       - name: The adoption report never prints an unknown number as one
         if: matrix.os == 'ubuntu-24.04'
@@ -1314,6 +1335,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Cold, both runners compile RocksDB from source; Windows is the slower.
     timeout-minutes: 90
+    env:
+      # About 850 test and example binaries each link the whole engine. By
+      # 2026-12-29 they filled the 94 GiB that "Free disk space" leaves on
+      # macos-15, and pull requests on a current dev failed there. The symbol
+      # table is about a third of each binary and only names functions in a
+      # backtrace; a panic still prints its message, file and line.
+      CARGO_PROFILE_DEV_STRIP: symbols
     strategy:
       fail-fast: false
       matrix:
@@ -1371,6 +1399,13 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: cargo test --doc --workspace --no-fail-fast
+
+      # So the next approach to the limit shows in the log before it fails.
+      - name: Disk left
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          df -h /
+          du -sh target
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
@@ -2105,6 +2140,18 @@ jobs:
         run: |
           python3 -m pip install --quiet schemathesis==4.33.4
           python3 scripts/api_fuzz.py --bin target/release/samyama
+
+      # Promptfoo 0.127.0 needs Node 22.22.2 or newer.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "24"}
+
+      - name: SEC-AI-REDTEAM
+        # CH-AI-SEC's red-team corpus (#2209): Promptfoo, pinned in the
+        # script, sends prompt-to-Cypher injections, read-only escapes,
+        # unauthorized CALLs and cross-tenant agent.memory probes. NLQ talks
+        # to a stub model inside the script that obeys every injection, so no
+        # model is called and the verdicts are deterministic.
+        run: python3 scripts/ai_redteam.py --bin target/release/samyama
 
   base-branch:
     # Reject feature/fix/docs PRs opened against `main` instead of `dev`, and
