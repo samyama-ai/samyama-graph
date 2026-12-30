@@ -46,7 +46,7 @@ jobs:
       pull-requests: read   # which PR produced this commit
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked] -- tag job executes git fetch origin release-gate and git push origin v$VERSION
         with:
           fetch-depth: 0   # need full tag history to check what already exists
 
@@ -316,6 +316,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.tag.outputs.version }}
+          persist-credentials: false
 
       # On AlmaLinux 9 in a container, so the binary runs on glibc 2.34 and newer
       # (#2203). Built on the runner itself it needed glibc 2.39, and the
@@ -342,7 +343,7 @@ jobs:
           done
           df -h /
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         if: runner.os == 'macOS'
         with:
           toolchain: stable
