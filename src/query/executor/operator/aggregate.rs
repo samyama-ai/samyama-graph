@@ -167,6 +167,62 @@ impl CountDistinctSet {
 }
 
 impl AggregatorState {
+    /// `update`, applied `weight` times, without the loop (#2596).
+    fn update_weighted(&mut self, value: &Value, weight: i64) {
+        if weight <= 1 {
+            if weight == 1 {
+                self.update(value);
+            }
+            return;
+        }
+        match self {
+            AggregatorState::Count(c) => {
+                if !value.is_null() {
+                    *c += weight;
+                }
+            }
+            AggregatorState::CountDistinct(_)
+            | AggregatorState::Min(_)
+            | AggregatorState::Max(_)
+            | AggregatorState::CollectDistinct(_) => {
+                self.update(value);
+            }
+            AggregatorState::Sum { int_acc, float_acc, int_only } => {
+                if let Some(prop) = value.as_property() {
+                    if let PropertyValue::Integer(i) = prop {
+                        if *int_only {
+                            *int_acc += (*i).saturating_mul(weight);
+                        } else {
+                            *float_acc += (*i as f64) * (weight as f64);
+                        }
+                    } else if let Some(f) = prop.as_float() {
+                        if *int_only {
+                            *int_only = false;
+                            *float_acc = *int_acc as f64;
+                        }
+                        *float_acc += f * (weight as f64);
+                    }
+                }
+            }
+            AggregatorState::Avg { sum, count } => {
+                if let Some(prop) = value.as_property() {
+                    if let Some(f) = prop.as_float() {
+                        *sum += f * (weight as f64);
+                        *count += weight;
+                    } else if let Some(i) = prop.as_integer() {
+                        *sum += (i as f64) * (weight as f64);
+                        *count += weight;
+                    }
+                }
+            }
+            _ => {
+                for _ in 0..weight {
+                    self.update(value);
+                }
+            }
+        }
+    }
+
     /// Values this state keeps. The accumulators keep none, and a `DISTINCT`
     /// state keeps a repeated value once.
     fn held_values(&self) -> usize {
@@ -179,15 +235,18 @@ impl AggregatorState {
         }
     }
 
-    /// `update`, returning the bytes the state now holds beyond before (#2276).
-    pub(super) fn update_charged(&mut self, val: &Value) -> usize {
+    /// `update_weighted`, returning the bytes the state now holds beyond
+    /// before (#2276, #2596).
+    ///
+    /// Charged by how many values the state actually gained, not one per call:
+    /// a factorized record with `multiplicity` n pushes n copies into a
+    /// `Collect`, and charging one would under-report the budget by n-1.
+    /// For `weight == 1` this is the one-value charge it replaces.
+    pub(super) fn update_charged(&mut self, val: &Value, weight: i64) -> usize {
         let before = self.held_values();
-        self.update(val);
-        if self.held_values() > before {
-            std::mem::size_of::<Value>() + val.approx_heap_bytes()
-        } else {
-            0
-        }
+        self.update_weighted(val, weight);
+        self.held_values().saturating_sub(before)
+            * (std::mem::size_of::<Value>() + val.approx_heap_bytes())
     }
 
     pub(super) fn new(func: &AggregateType, distinct: bool) -> Self {
@@ -618,10 +677,22 @@ pub struct AggregateOperator {
 
 impl AggregateOperator {
     pub fn new(
-        input: OperatorBox,
+        mut input: OperatorBox,
         group_by: Vec<(Expression, String)>,
         aggregates: Vec<AggregateFunction>
     ) -> Self {
+        if aggregates.iter().all(|a| {
+            matches!(
+                a.func,
+                AggregateType::Count
+                    | AggregateType::Sum
+                    | AggregateType::Avg
+                    | AggregateType::Min
+                    | AggregateType::Max
+            )
+        }) {
+            let _ = input.enable_factorized_multiplicity();
+        }
         let group_names = group_by.iter().map(|(_, a)| std::sync::Arc::from(a.as_str())).collect();
         let agg_names = aggregates.iter().map(|a| std::sync::Arc::from(a.alias.as_str())).collect();
         Self {
@@ -894,6 +965,31 @@ impl RowReader {
         state.update(&self.read(record, store)?);
         Ok(())
     }
+
+    /// `update`, applied `weight` times, without the loop (#2596).
+    ///
+    /// Keeps both halves of the merge: the `count(v)` shortcut above, which
+    /// looks at the binding in place rather than cloning it, and the
+    /// factorized multiplicity the GPML walk engine folds in.
+    fn update_weighted(
+        &mut self,
+        state: &mut AggregatorState,
+        record: &Record,
+        store: &GraphStore,
+        weight: i64,
+    ) -> ExecutionResult<()> {
+        if let (AggregatorState::Count(_), RowReader::General(Expression::Variable(var))) =
+            (&*state, &*self)
+        {
+            if let Some(value) = record.get(var) {
+                state.update_weighted(value, weight);
+                return Ok(());
+            }
+        }
+        let value = self.read(record, store)?;
+        state.update_weighted(&value, weight);
+        Ok(())
+    }
 }
 
 /// The group key of a row, before the key expressions are evaluated.
@@ -1036,19 +1132,21 @@ impl AggregateOperator {
                     state_heap = state_heap.saturating_add(state_vec_bytes);
                 }
 
+                let w = record.multiplicity() as i64;
                 if all_simple_count {
                     for state in states.iter_mut() {
                         if let AggregatorState::Count(c) = state {
-                            *c += 1;
+                            *c += w;
                         }
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         if track {
                             let val = reader.read(&record, store)?;
-                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                            state_heap =
+                                state_heap.saturating_add(states[i].update_charged(&val, w));
                         } else {
-                            reader.update(&mut states[i], &record, store)?;
+                            reader.update_weighted(&mut states[i], &record, store, w)?;
                         }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
@@ -1162,19 +1260,21 @@ impl AggregateOperator {
                     }
                 };
 
+                let w = record.multiplicity() as i64;
                 if all_simple_count {
                     for state in states.iter_mut() {
                         if let AggregatorState::Count(c) = state {
-                            *c += 1;
+                            *c += w;
                         }
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         if track {
                             let val = reader.read(&record, store)?;
-                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                            state_heap =
+                                state_heap.saturating_add(states[i].update_charged(&val, w));
                         } else {
-                            reader.update(&mut states[i], &record, store)?;
+                            reader.update_weighted(&mut states[i], &record, store, w)?;
                         }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
@@ -1233,20 +1333,22 @@ impl AggregateOperator {
                     state_heap = state_heap.saturating_add(key_heap + state_vec_bytes);
                 }
 
+                let w = record.multiplicity() as i64;
                 if all_simple_count {
                     // Fast path: just increment all counters without evaluating aggregate expressions
                     for state in states.iter_mut() {
                         if let AggregatorState::Count(c) = state {
-                            *c += 1;
+                            *c += w;
                         }
                     }
                 } else {
                     for (i, reader) in readers.iter_mut().enumerate() {
                         if track {
                             let val = reader.read(&record, store)?;
-                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                            state_heap =
+                                state_heap.saturating_add(states[i].update_charged(&val, w));
                         } else {
-                            reader.update(&mut states[i], &record, store)?;
+                            reader.update_weighted(&mut states[i], &record, store, w)?;
                         }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
@@ -1293,8 +1395,7 @@ impl AggregateOperator {
             check_deadline()?;
 
             if all_simple_count {
-                // Ultra-fast: just count rows
-                let row_count = batch.records.len() as i64;
+                let row_count: i64 = batch.records.iter().map(|r| r.multiplicity() as i64).sum();
                 for state in states.iter_mut() {
                     if let AggregatorState::Count(c) = state {
                         *c += row_count;
@@ -1302,12 +1403,14 @@ impl AggregateOperator {
                 }
             } else {
                 for record in batch.records {
+                    let w = record.multiplicity() as i64;
                     for (i, reader) in readers.iter_mut().enumerate() {
                         if track {
                             let val = reader.read(&record, store)?;
-                            state_heap = state_heap.saturating_add(states[i].update_charged(&val));
+                            state_heap =
+                                state_heap.saturating_add(states[i].update_charged(&val, w));
                         } else {
-                            reader.update(&mut states[i], &record, store)?;
+                            reader.update_weighted(&mut states[i], &record, store, w)?;
                         }
                         if let Some(p) = &self.aggregates[i].percentile {
                             states[i].set_percentile(&eval_expression(p, &record, store)?)?;
@@ -2117,3 +2220,4 @@ impl PhysicalOperator for AdjacencyCountAggregateOperator {
         }
     }
 }
+
