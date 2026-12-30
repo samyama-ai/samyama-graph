@@ -1057,13 +1057,21 @@ impl QueryEngine {
     /// until a tenant is given one, and the default tenant's can be set with
     /// `--max-query-time-ms` (#2046).
     fn deadline(&self, time_limit: Option<std::time::Duration>) -> Option<std::time::Instant> {
+        Some(std::time::Instant::now() + self.effective_time_limit(time_limit)?)
+    }
+
+    /// The shorter of the server's `SAMYAMA_QUERY_TIMEOUT` and `time_limit`; `None` when
+    /// neither is set. For work that runs beside a query and has to stop when one would.
+    pub fn effective_time_limit(
+        &self,
+        time_limit: Option<std::time::Duration>,
+    ) -> Option<std::time::Duration> {
         let server = (self.query_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.query_timeout_secs));
-        let limit = match (server, time_limit) {
+        match (server, time_limit) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
-        }?;
-        Some(std::time::Instant::now() + limit)
+        }
     }
 
     /// Drop every cached result. For tests and for an operator who wants the
