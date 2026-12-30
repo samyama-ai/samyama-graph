@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from samyama_mcp.generators.base import ToolGenerator, register_tool, to_dicts
+from samyama_mcp.generators.base import ToolGenerator, is_embedded_client, register_tool, to_dicts
 
 
 class AlgorithmToolGenerator(ToolGenerator):
@@ -13,8 +13,8 @@ class AlgorithmToolGenerator(ToolGenerator):
     """
 
     def register(self, mcp) -> list[str]:
-        # Check if client supports algorithms (embedded mode)
-        if not hasattr(self.client, "page_rank"):
+        # A remote client has the methods too, but they raise (#2292)
+        if not is_embedded_client(self.client, "page_rank"):
             return []
 
         names: list[str] = []
