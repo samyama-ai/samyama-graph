@@ -56,6 +56,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Rules of the keyword parser
         run: python3 scripts/test_close_promoted_issues.py
       - name: Close the issues

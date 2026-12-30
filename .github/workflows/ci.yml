@@ -541,7 +541,7 @@ jobs:
       # or its certificate verifier off aws-lc-rs (the provider with
       # X25519MLKEM768), or adds a cryptographic crate the CBOM would not list.
       # Dev-dependencies are reported, not failed: they never reach a user.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: stable
 
