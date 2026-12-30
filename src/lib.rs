@@ -142,6 +142,8 @@ pub mod sandbox;
 pub mod usdt;
 pub mod store_lock;
 pub mod healthcheck;
+/// Circuit-breakers for embedding and language-model providers
+pub mod breaker;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod allocator;
