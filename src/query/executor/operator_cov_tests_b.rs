@@ -4902,7 +4902,10 @@ fn filter_unary_errors_and_nulls() {
         right: Box::new(li(1)),
     };
     assert!(
-        matches!(filter_count(&store, &rows, neg_str), Err(ExecutionError::TypeError(m)) if m.contains("Negation requires numeric"))
+        matches!(
+            filter_count(&store, &rows, neg_str),
+            Err(ExecutionError::TypeError(m)) if m == "Negation requires a number, got String"
+        )
     );
     let overflow = Expression::Unary {
         op: UnaryOp::Minus,
