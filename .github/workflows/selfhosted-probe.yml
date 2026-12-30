@@ -1,4 +1,4 @@
-# Throwaway: what can samyama-tc-01 actually run?
+# Throwaway: can a real CI job self-provision on samyama-tc-01?
 #
 # Deliberately NOT reachable from `pull_request`. A fork PR must never be able
 # to schedule work on a self-hosted runner in a public repo.
@@ -14,32 +14,26 @@ permissions:
 jobs:
   probe:
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - name: Machine
+      - name: Privilege and package access
         run: |
-          echo "host=$(hostname)  user=$(whoami)"
-          echo "kernel=$(uname -srm)"
-          grep -m1 PRETTY_NAME /etc/os-release || true
-          echo "cpus=$(nproc)"
-          free -h | sed -n '1,2p'
-          df -h / "$HOME" 2>/dev/null | sed -n '1,3p'
+          if sudo -n true 2>/dev/null; then echo "SUDO: passwordless OK"
+          else echo "SUDO: NOT available -> apt steps in ci.yml will fail"; fi
 
-      - name: Toolchain already on the box
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain pinned by the repo
+        run: cat rust-toolchain.toml 2>/dev/null || echo "(no rust-toolchain.toml)"
+
+      - name: Install Rust the way ci.yml does
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Does it link? (needs cc)
         run: |
-          for c in git curl jq cc docker rustup cargo rustc \
-                   cargo-nextest cargo-llvm-cov cargo-mutants cargo-deny; do
-            p=$(command -v "$c" 2>/dev/null) && echo "OK   $c -> $p" || echo "MISS $c"
-          done
-          echo "--- versions ---"
-          cargo --version 2>/dev/null || echo "no cargo"
-          rustc --version 2>/dev/null || echo "no rustc"
-
-      - name: Can it reach the network and check out?
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Workspace sanity
-        run: |
-          echo "pwd=$(pwd)"
-          ls -1 Cargo.toml rust-toolchain.toml 2>/dev/null || true
-          du -sh . 2>/dev/null | tail -1
+          cargo --version && rustc --version
+          cd "$(mktemp -d)" && cargo init -q --name linkcheck .
+          cargo build -q 2>&1 | tail -20 \
+            && echo "LINK: OK" || echo "LINK: FAILED (no C toolchain)"
