@@ -10,7 +10,7 @@ about ten minutes. Pick the one closest to what you are building:
 | An AI / agent developer | Vector, keyword and hybrid search, GraphRAG, a schema for the model, MCP | [ai-agent-developer.md](ai-agent-developer.md) |
 | A DBA or operator | Inspect the schema, read plans, add constraints, profile, check integrity | [dba.md](dba.md) |
 
-Each needs a running server first: the [README quickstart](../../README.md#quickstart)
+Each needs a running server first: the [README quickstart](../../README.md#getting-started)
 starts one with Docker or from source.
 
 ## How these pages are tested
