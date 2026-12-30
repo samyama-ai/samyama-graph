@@ -102,7 +102,9 @@ Where the GPU **loses**: one-shot batch vector cosine runs at **0.33–0.38× of
 
 All eight algorithms with a GPU dispatch site, measured on one machine in one
 sitting by `crates/samyama-graph-algorithms/examples/gpu_speedup_table.rs`
-(2026-12-10). Reproduce with:
+(2026-12-30; raw log:
+[`gpu-speedup-radeon-560x-2026-12-30.log`](../benchmarks/gpu-speedup-radeon-560x-2026-12-30.log)).
+Reproduce with:
 
 ```text
 cargo run --release -p samyama-graph-algorithms --features gpu \
@@ -121,39 +123,40 @@ labels and triangle counts exact).
 
 | Algorithm | Nodes | CPU baseline | CPU (ms) | wgpu (ms) | Speedup |
 |---|---:|---|---:|---:|---:|
-| PageRank (20 it.) | 250k | rayon, 16 threads | 91.8 | 148.8 | 0.62× |
-| CDLP (10 it.) | 250k | rayon, 16 threads | 517.7 | 1143.0 | 0.45× |
-| LCC | 250k | rayon, 16 threads | 344.3 | 487.1 | 0.71× |
-| Triangle count | 250k | rayon, 16 threads | 487.8 | 421.8 | 1.16× |
-| ArticleRank (20 it.) | 250k | 1 thread | 198.5 | 157.9 | 1.26× |
-| Katz (to 1e-6) | 250k | 1 thread | 178.3 | 171.9 | 1.04× |
-| Personalised PageRank | 250k | 1 thread | 193.9 | 208.9 | 0.93× |
-| HITS (to 1e-5) | 250k | 1 thread | 178.6 | 269.1 | 0.66× |
-| PageRank (20 it.) | 1M | rayon, 16 threads | 697.0 | 849.0 | 0.82× |
-| CDLP (10 it.) | 1M | rayon, 16 threads | 2564.2 | 7684.4 | 0.33× |
-| LCC | 1M | rayon, 16 threads | 1509.1 | 1891.1 | 0.80× |
-| Triangle count | 1M | rayon, 16 threads | 1857.3 | 1874.0 | 0.99× |
-| ArticleRank (20 it.) | 1M | 1 thread | 1726.7 | 868.1 | 1.99× |
-| Katz (to 1e-6) | 1M | 1 thread | 921.8 | 893.1 | 1.03× |
-| Personalised PageRank | 1M | 1 thread | 946.6 | 904.2 | 1.05× |
-| HITS (to 1e-5) | 1M | 1 thread | 914.4 | 1075.8 | 0.85× |
-| PageRank (20 it.) | 2M | rayon, 16 threads | 2677.1 | 1715.1 | 1.56× |
-| CDLP (10 it.) | 2M | rayon, 16 threads | 6527.2 | 16689.4 | 0.39× |
-| LCC | 2M | rayon, 16 threads | 2519.4 | 3610.5 | 0.70× |
+| PageRank (20 it.) | 250k | rayon, 16 threads | 101.1 | 146.7 | 0.69× |
+| CDLP (10 it.) | 250k | rayon, 16 threads | 541.5 | 1078.3 | 0.50× |
+| LCC | 250k | rayon, 16 threads | 441.5 | 582.8 | 0.76× |
+| Triangle count | 250k | rayon, 16 threads | 466.9 | 491.1 | 0.95× |
+| ArticleRank (20 it.) | 250k | 1 thread | 245.0 | 172.7 | 1.42× |
+| Katz (to 1e-6) | 250k | 1 thread | 203.8 | 185.5 | 1.10× |
+| Personalised PageRank | 250k | 1 thread | 189.6 | 212.7 | 0.89× |
+| HITS (to 1e-5) | 250k | 1 thread | 229.4 | 296.1 | 0.77× |
+| PageRank (20 it.) | 1M | rayon, 16 threads | 293.4 | 812.3 | 0.36× |
+| CDLP (10 it.) | 1M | rayon, 16 threads | 2730.0 | 14108.7 | 0.19× |
+| LCC | 1M | rayon, 16 threads | 2918.4 | 2290.4 | 1.27× |
+| Triangle count | 1M | rayon, 16 threads | 2591.7 | 2018.2 | 1.28× |
+| ArticleRank (20 it.) | 1M | 1 thread | 2124.6 | 853.8 | 2.49× |
+| Katz (to 1e-6) | 1M | 1 thread | 1535.7 | 902.9 | 1.70× |
+| Personalised PageRank | 1M | 1 thread | 1356.3 | 932.5 | 1.45× |
+| HITS (to 1e-5) | 1M | 1 thread | 1635.0 | 1503.0 | 1.09× |
+| PageRank (20 it.) | 2M | rayon, 16 threads | 1639.6 | 1721.6 | 0.95× |
+| CDLP (10 it.) | 2M | rayon, 16 threads | 6574.8 | 19590.9 | 0.34× |
+| LCC | 2M | rayon, 16 threads | 2380.6 | 3255.5 | 0.73× |
 | Triangle count | 2M | rayon, 16 threads | — | — | *GPU refuses: over the dispatch limit, runs on the CPU* |
-| ArticleRank (20 it.) | 2M | 1 thread | 3390.9 | 1747.6 | 1.94× |
-| Katz (to 1e-6) | 2M | 1 thread | 2191.1 | 1800.2 | 1.22× |
-| Personalised PageRank | 2M | 1 thread | 2161.4 | 1463.6 | 1.48× |
-| HITS (to 1e-5) | 2M | 1 thread | 2364.7 | 2020.6 | 1.17× |
+| ArticleRank (20 it.) | 2M | 1 thread | 3131.9 | 1650.8 | 1.90× |
+| Katz (to 1e-6) | 2M | 1 thread | 2222.5 | 1718.1 | 1.29× |
+| Personalised PageRank | 2M | 1 thread | 2291.1 | 1446.7 | 1.58× |
+| HITS (to 1e-5) | 2M | 1 thread | 2446.7 | 2046.2 | 1.20× |
 
 What this table says, and does not:
 
-- **On this device the GPU mostly loses to 16 CPU threads.** It wins against
-  the multi-threaded baseline only for PageRank at 2M (1.56×) and triangle
-  count at 250k (1.16×). This is an entry-level 2018 laptop GPU; the RTX 4050
-  table above is the better guide to a current part. Metal's default dispatch
-  threshold (`MIN_GPU_NODES_METAL`, 1M nodes) keeps every row at or below 1M
-  on the CPU in the engine.
+- **On this device the GPU mostly loses to 16 CPU threads.** Against the
+  multi-threaded baseline it wins two of eleven rows, LCC (1.27×) and triangle
+  count (1.28×) at 1M, and neither held in the earlier run described below.
+  This is an entry-level 2018 laptop GPU; the RTX 4050 table above is the
+  better guide to a current part. Metal's default dispatch threshold
+  (`MIN_GPU_NODES_METAL`, 1M nodes) keeps every row at or below 1M on the CPU
+  in the engine.
 - **The last four rows of each size are against one thread**, because those CPU
   functions are single-threaded. Their speedups would shrink, likely below
   1×, against a parallel CPU version, which does not exist yet.
@@ -168,8 +171,11 @@ What this table says, and does not:
   dispatch sites turn into a CPU fallback. The per-node kernels hit the same
   limit at ~16.7M nodes. Lifting it needs a 2-D dispatch in each shader; that
   is not done.
-- Between two runs the 2M PageRank CPU time moved from 3,181 ms to 2,677 ms:
-  this laptop was not a quiet host, and single figures here are ±20%.
+- **This laptop was not a quiet host**: the log records a load average of 14 at
+  the start and 13 at the end. An earlier run of the same program (2026-12-10,
+  no log kept) gave PageRank 0.82× at 1M and 1.56× at 2M, against 0.36× and
+  0.95× here, and LCC 0.80× at 1M against 1.27×. Read a single row as an
+  indication, not a figure to quote.
 
 ### Coverage and limits of these measurements
 
