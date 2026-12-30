@@ -8,7 +8,7 @@ name: CI
 # example, 12 benches, 11 case studies) takes ~50 minutes. That is the right
 # shape for a nightly and the wrong shape for a pull request.
 #
-#   this file  : fast lane, every PR and push to main
+#   this file  : fast lane, every PR and every push to dev and main
 #   nightly.yml: full sweep, once a day
 #
 # Tests run in the dev profile deliberately. Release compilation of the test
@@ -23,8 +23,18 @@ on:
     # between `main` and `dev`) triggers `base-branch` and recomputes `ci-ok`
     # against the new base (#2659).
     types: [opened, synchronize, reopened, edited]
+  # `dev` is here because the merge queue was removed from it on 2026-12-28.
+  # The queue was the only thing that ever tested dev's *integrated* state: a
+  # pull request proves its own branch, not the tree it lands in, and `strict`
+  # is false on dev, so a branch need not even be current to merge. Without
+  # this, breakage from two separately-green pull requests surfaces at the next
+  # promote to main, or at whichever later pull request happens to pick it up --
+  # which is exactly how dev came to not compile on 2026-12-28 (#2762).
+  #
+  # Nightly does not cover it: `schedule` runs on the default branch, so
+  # nightly.yml tests main.
   push:
-    branches: [main]
+    branches: [main, dev]
   # The merge queue builds the prospective merge of a pull request with dev
   # and runs this workflow against it, landing the pull request only if
   # `ci-ok` passes. Without this trigger an enqueued pull request waits
@@ -177,8 +187,23 @@ jobs:
             # runner must not be able to evict a pull request that passed
             # (#2698). A push to main still runs them -- that is the release
             # path, and HW-16 asks for it.
+            # A push to dev does not run the platform legs either, for the
+            # reason a dev-bound pull request already skips them: they are the
+            # release path, and a push to main still runs them, which is what
+            # HW-16 asks for. Kept as a separate `elif` rather than folded
+            # into the condition below, so that the merge_group test stays
+            # one unbroken line: #2711's
+            # `merge_group_never_schedules_macos_runners` asserts it as a
+            # literal substring (tests/platform_durability_gates.rs:309), and
+            # a compound condition would no longer contain it. The literal is
+            # deliberately not repeated in this comment -- `text.contains`
+            # would then be satisfied by the comment alone, and the guard would
+            # pass even if the line below changed.
             if [ "$EVENT" = "merge_group" ]; then
               echo "the merge queue does not run the macOS and Windows legs"
+              echo "platforms=false" >> "$GITHUB_OUTPUT"
+            elif [ "$EVENT" = "push" ] && [ "$GITHUB_REF" = "refs/heads/dev" ]; then
+              echo "a push to dev does not run the macOS and Windows legs"
               echo "platforms=false" >> "$GITHUB_OUTPUT"
             else
               echo "platforms=true" >> "$GITHUB_OUTPUT"
@@ -489,6 +514,42 @@ jobs:
           # A well-formed file listing nothing is the shape of failure worth catching:
           # the step would be green and the artifact useless.
           [ "$packages" -ge 50 ]
+
+      # #2459 (REL-14 / TRUST-08, PQC readiness). cargo-deny above judges
+      # advisories and licences; it has no view of *which cryptography* ships.
+      # This fails a pull request that brings MD5, SHA-1 or software RSA into
+      # the shipped graph without a waiver in crypto-policy.toml, moves rustls
+      # or its certificate verifier off aws-lc-rs (the provider with
+      # X25519MLKEM768), or adds a cryptographic crate the CBOM would not list.
+      # Dev-dependencies are reported, not failed: they never reach a user.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cryptographic policy (no MD5 / SHA-1 / software RSA; rustls on aws-lc-rs)
+        run: |
+          set -euo pipefail
+          cargo metadata --format-version 1 --locked > "$RUNNER_TEMP/metadata.json"
+          python3 scripts/cbom.py check --metadata "$RUNNER_TEMP/metadata.json"
+
+      # The release attaches a CBOM; generating and validating one here means a
+      # broken generator or an invalid document is found on a pull request,
+      # not on a tag. Pinned for the same reason zizmor is: a new validator
+      # release can re-judge the same document.
+      - name: CBOM generates and is valid CycloneDX 1.6
+        run: |
+          set -euo pipefail
+          python3 scripts/cbom.py generate --metadata "$RUNNER_TEMP/metadata.json" --out cbom.cyclonedx.json
+          python3 -m venv "$RUNNER_TEMP/cyclonedx"
+          "$RUNNER_TEMP/cyclonedx/bin/pip" install --quiet 'cyclonedx-python-lib[json-validation]==11.14.0'
+          "$RUNNER_TEMP/cyclonedx/bin/python" scripts/cbom.py validate cbom.cyclonedx.json
+
+      - name: Keep the CBOM for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cbom
+          path: cbom.cyclonedx.json
+          retention-days: 14
 
   workflow-audit:
     # #2198. Every action is pinned to a full commit SHA, so a moved or
@@ -926,6 +987,12 @@ jobs:
           python3 scripts/test_release_gate_predicate.py
           # install.sh installs only a checked download that runs (#2200)
           python3 scripts/test_install_sh.py
+
+      - name: The cryptography gate fails for every way the policy can be broken
+        if: matrix.os == 'ubuntu-24.04'
+        # supply-chain runs scripts/cbom.py against today's graph, where every
+        # rule passes; that proves nothing about a rule that should fail (#2459).
+        run: python3 scripts/test_cbom.py
 
       - name: Corpus runner reset preflights
         if: matrix.os == 'ubuntu-24.04'
@@ -1445,7 +1512,8 @@ jobs:
             tests/test_samyama_mcp_launcher.py \
             tests/test_arrow_helper.py \
             tests/test_integrations_cypher.py \
-            tests/test_integrations_wiring.py
+            tests/test_integrations_wiring.py \
+            tests/test_samyama_graphiti.py
 
       - name: SDKS -- every step above ran, and every one of them passed
         # The only step that fails this job. See the comment on the job.

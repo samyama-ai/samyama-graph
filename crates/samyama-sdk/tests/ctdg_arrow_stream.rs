@@ -5,8 +5,8 @@
 //! - Strict multi-hop time-causal past-cone invariant (`t_hop2 < t_hop1 < t_query`) and
 //!   point-in-time feature + windowed signal materialization (`[t_query - W, t_query)`, zero lookahead, `ML-07`).
 //! - `CALL algo.ctdg.verifySplit(config)` automated purge/embargo split & leakage verifier (`ML-05`).
-//! - `250,000`-edge temporal interaction graph 2-hop `[15, 10]` past-cone sampling latency benchmark
-//!   proving `p99 < 10 ms` (`ML-13`).
+//! - 2-hop `[15, 10]` sampling latency over a prebuilt `250,000`-edge `CtdgGraph`. It times the
+//!   sampler alone: `CALL algo.ctdg.sample` also builds that graph, on every call.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -100,6 +100,7 @@ async fn ctdg_arrow_stream_is_bit_identical_zero_leakage_and_pit_feature_exact()
                 lambda: 0.01, \
                 strictHopCausality: true, \
                 edgeFeatures: ['amount'], \
+                staticFeatures: ['amount'], \
                 signalProperty: 'telemetry', \
                 windowMs: 300, \
                 seed: 20261226\

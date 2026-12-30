@@ -30,6 +30,7 @@
 //!
 //! So: this is the cheap half, it is measured, and it does not close #531.
 
+use super::dict::StringData;
 use super::cold_string::{ColdStringColumn, HotStringCache};
 use super::packed::IntData;
 use crate::graph::PropertyValue;
@@ -393,7 +394,9 @@ pub enum Column {
     /// through a hash probe per row. Packed like `Int`.
     DateTime(IntData),
     Float(ColumnData<f64>),
-    String(ColumnData<String>),
+    /// Unpooled strings, or `u16` / `u32` dictionary codes once the column is
+    /// large enough and its values repeat (#2417).
+    String(StringData),
     /// Hybrid RAM/disk tiered string column (`#1656`, `#2420`, `PERF-11` / `HW-01`):
     /// compact 16 B prefix or 8 B offset directory in RAM + an unnamed file read by `pread`.
     ColdString(ColdStringColumn),
@@ -425,7 +428,7 @@ impl Column {
             Column::Int(d) | Column::DateTime(d) => d.heap_bytes(),
             Column::Float(d) => d.heap_bytes(std::mem::size_of::<f64>(), |_| 0),
             Column::Bool(d) => d.heap_bytes(std::mem::size_of::<bool>(), |_| 0),
-            Column::String(d) => d.heap_bytes(std::mem::size_of::<String>(), |s: &String| s.len()),
+            Column::String(d) => d.heap_bytes(),
             Column::ColdString(c) => c.ram_index_bytes(),
             Column::Other(m) => {
                 m.capacity()
@@ -458,7 +461,7 @@ impl Column {
     pub fn new_int() -> Self { Column::Int(IntData::new()) }
     pub fn new_datetime() -> Self { Column::DateTime(IntData::new()) }
     pub fn new_float() -> Self { Column::Float(ColumnData::new()) }
-    pub fn new_string() -> Self { Column::String(ColumnData::new()) }
+    pub fn new_string() -> Self { Column::String(StringData::new()) }
     pub fn new_bool() -> Self { Column::Bool(ColumnData::new()) }
 
     /// A column that can hold every `PropertyValue`, chosen from the first
@@ -522,7 +525,7 @@ impl Column {
             Column::DateTime(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::DateTime(v)); }),
             Column::Float(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Float(*v)); }),
             Column::Bool(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::Boolean(*v)); }),
-            Column::String(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::String(v.clone())); }),
+            Column::String(m) => m.for_each(|idx, v| { spilled.insert(idx, PropertyValue::String(v.to_owned())); }),
             Column::ColdString(c) => c.for_each_no_cache(|idx, s| { spilled.insert(idx, PropertyValue::String(s)); }),
             Column::Other(_) => unreachable!("checked above"),
         }
@@ -551,7 +554,7 @@ impl Column {
             Column::DateTime(m) => m.get(idx).map(PropertyValue::DateTime).unwrap_or(PropertyValue::Null),
             Column::Float(m) => m.get(idx).map(|&v| PropertyValue::Float(v)).unwrap_or(PropertyValue::Null),
             Column::Bool(m) => m.get(idx).map(|&v| PropertyValue::Boolean(v)).unwrap_or(PropertyValue::Null),
-            Column::String(m) => m.get(idx).map(|s| PropertyValue::String(s.clone())).unwrap_or(PropertyValue::Null),
+            Column::String(m) => m.get_owned(idx).map(PropertyValue::String).unwrap_or(PropertyValue::Null),
             Column::ColdString(c) => c.get_owned(idx).map(PropertyValue::String).unwrap_or(PropertyValue::Null),
             Column::Other(m) => m.get(&idx).cloned().unwrap_or(PropertyValue::Null),
         }
@@ -576,7 +579,7 @@ impl Column {
         #[cfg(test)]
         COLUMN_READS.with(|c| c.set(c.get() + 1));
         match self {
-            Column::String(m) => m.get(idx).map(|s| s.as_str()),
+            Column::String(m) => m.get_str(idx),
             _ => None,
         }
     }
@@ -638,11 +641,50 @@ impl Column {
         match self {
             Column::Int(m) | Column::DateTime(m) => m.is_dense(),
             Column::Float(m) => matches!(m, ColumnData::Dense { .. }),
-            Column::String(m) => matches!(m, ColumnData::Dense { .. }),
+            Column::String(m) => m.is_dense(),
             Column::ColdString(c) => c.is_dense(),
             Column::Bool(m) => matches!(m, ColumnData::Dense { .. }),
             // Irregular values are never worth a dense array.
             Column::Other(_) => false,
+        }
+    }
+
+    /// Whether this string column is currently dictionary-encoded (`Dict16` or
+    /// `Dict32`), as opposed to spilled `Plain` or non-string (#2417).
+    pub fn is_dictionary_encoded(&self) -> bool {
+        match self {
+            Column::String(m) => m.is_dictionary_encoded(),
+            _ => false,
+        }
+    }
+
+    /// Number of distinct dictionary entries when dictionary-encoded (#2417).
+    pub fn dict_unique_count(&self) -> Option<usize> {
+        match self {
+            Column::String(m) => m.dict_unique_count(),
+            _ => None,
+        }
+    }
+
+    /// Dictionary code width in bytes (`2` for `u16`, `4` for `u32`) when
+    /// dictionary-encoded (#2417).
+    pub fn dict_code_width_bytes(&self) -> Option<usize> {
+        match self {
+            Column::String(m) => m.code_width_bytes(),
+            _ => None,
+        }
+    }
+
+    /// Visit every row of a `String` column whose value equals `needle`,
+    /// probing the column dictionary once in O(1) when dictionary-encoded
+    /// (#2417, PERF-05). Returns `false` on non-string columns.
+    pub fn for_each_str_eq(&self, needle: &str, visit: impl FnMut(usize)) -> bool {
+        match self {
+            Column::String(m) => {
+                m.for_each_eq(needle, visit);
+                true
+            }
+            _ => false,
         }
     }
 
