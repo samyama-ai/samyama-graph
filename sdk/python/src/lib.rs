@@ -748,6 +748,12 @@ impl SamyamaClient {
         })
     }
 
+    /// True when backed by an in-process `EmbeddedClient`, false for `connect(url)` (#2292).
+    #[getter]
+    fn is_embedded(&self) -> bool {
+        matches!(&*self.inner, ClientInner::Embedded(_))
+    }
+
     /// Connect to a running Samyama server via HTTP.
     ///
     /// `timeout_seconds` bounds a whole request and `connect_timeout_seconds`
@@ -774,10 +780,7 @@ impl SamyamaClient {
     /// applied once. Turn it off for a server older than #2176, which ignores
     /// the header: writes then carry no key, and a write that times out is
     /// sent once and raises `RequestTimeoutError` (#2175).
-    #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0,
-                        max_retries=2, retry_base_delay_ms=100,
-                        pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0,
-                        idempotency_keys=true))]
+    #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0, max_retries=2, retry_base_delay_ms=100, pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0, idempotency_keys=true, token=None))]
     #[allow(clippy::too_many_arguments)]
     fn connect(
         url: &str,
@@ -788,6 +791,7 @@ impl SamyamaClient {
         pool_max_idle_per_host: usize,
         pool_idle_timeout_seconds: Option<f64>,
         idempotency_keys: bool,
+        token: Option<String>,
     ) -> PyResult<Self> {
         let secs = |v: Option<f64>| -> PyResult<Option<std::time::Duration>> {
             match v {
@@ -810,7 +814,13 @@ impl SamyamaClient {
             pool_idle_timeout: secs(pool_idle_timeout_seconds)?,
             ..Default::default()
         };
-        let client = RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
+        let mut client =
+            RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
+        if let Some(tok) = token {
+            if !tok.is_empty() {
+                client = client.with_bearer_token(tok);
+            }
+        }
         Ok(SamyamaClient {
             inner: Arc::new(ClientInner::Remote(client)),
         })

@@ -126,6 +126,10 @@ class SamyamaClient:
     def embedded() -> SamyamaClient:
         """An in-process store. No server, no socket."""
         ...
+    @property
+    def is_embedded(self) -> bool:
+        """True when backed by an in-process store, false for `connect(url)`."""
+        ...
     @staticmethod
     def connect(
         url: str,
@@ -136,6 +140,7 @@ class SamyamaClient:
         pool_max_idle_per_host: int = 8,
         pool_idle_timeout_seconds: float | None = 90.0,
         idempotency_keys: bool = True,
+        token: str | None = None,
     ) -> SamyamaClient:
         """A client for a server already running at `url`.
 

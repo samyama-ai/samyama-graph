@@ -26,6 +26,13 @@ samyama-mcp-serve --graph legal --url http://localhost:8080 \
 # Inspect what would be generated, without serving:
 samyama-mcp-serve --graph legal --url http://localhost:8080 --list-tools
 
+# A server started with --auth-file: pass its bearer token (or set SAMYAMA_TOKEN, which
+# keeps it out of the process list):
+samyama-mcp-serve --url https://graph.example.com --token "$TOKEN"
+
+# Several graphs from one process, on a server that holds them all:
+samyama-mcp-serve --url http://localhost:8080 --graphs clinical,finance
+
 # Fully self-contained: build a tiny in-memory social graph and serve it:
 samyama-mcp-serve --demo social
 ```
@@ -62,12 +69,25 @@ SamyamaMCPServer(client, graph="legal", server_name="Samyama Legal KG").run()
 | `GenericToolGenerator` | always on | `cypher_query`, `schema_info` | `cypher_query("MATCH (n) RETURN count(n)")` |
 | `NodeToolGenerator` | `include_node_tools` | `search_{label}`, `get_{label}_by_{prop}`, `count_{label}` | `count_case`, `search_judge`, `get_case_by_id` |
 | `EdgeToolGenerator` | `include_edge_tools` | `find_{rel}_connections`, `traverse_{rel}` | `find_decided_connections`, `traverse_cites` |
-| `AlgorithmToolGenerator` | `include_algorithm_tools` | `pagerank`, `communities`, `shortest_path`, … | `pagerank(...)` |
+| `AlgorithmToolGenerator` | `include_algorithm_tools` (embedded only) | `pagerank`, `communities`, `shortest_path`, … | `pagerank(...)` |
 | `VectorToolGenerator` | `include_vector_tools` | `find_similar_{label}` (embedded only), `retrieve_evidence_{label}` (per vector index) | `find_similar_case(...)`, `retrieve_evidence_case(...)` |
 
 So a legal graph with `Case/Judge/Party/Act/Topic` nodes and `DECIDED/CITES/PARTY_IN/ABOUT` edges
 yields `count_case`, `search_judge`, `find_decided_connections`, `traverse_cites`, `cypher_query`, … —
 all without writing a line of tool code.
+
+---
+
+### Several graphs in one process
+
+With two or more names in `--graphs`, `SamyamaMCPServer(..., graphs=[...])` or `graphs:` in the YAML
+config, `cypher_query` and `schema_info` take a `graph` argument, `list_graphs` names the graphs, and
+every other tool is prefixed with its graph: `clinical_count_patient`. Names that reduce to the same
+prefix (`sales-eu`, `sales.eu`) get a number, `sales_eu_2_...`; `list_graphs` reports each graph's prefix.
+
+The server at `--url` must hold every graph named: `default`, and the named subgraphs defined with
+`POST /api/subgraphs`. It refuses any other name, and startup then stops with an error naming the
+graph. An in-process store holds one graph, so more than one name needs `--url`.
 
 ---
 
@@ -82,6 +102,9 @@ include_node_tools: true
 include_edge_tools: true
 include_vector_tools: true
 include_algorithm_tools: true
+
+# Serve several graphs (same as --graphs):
+# graphs: [clinical, finance]
 
 # Skip noisy or internal labels:
 exclude_labels: [InternalAudit]
