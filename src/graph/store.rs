@@ -79,10 +79,10 @@
 
 use super::catalog::GraphCatalog;
 use super::edge::{Edge, EdgeView};
-use super::node::Node;
+use super::node::{Node, NodeLabelSet};
 use super::node_id_set::NodeIdSet;
 use super::property::{PropertyMap, PropertyValue};
-use super::types::{EdgeId, EdgeType, Label, NodeId};
+use super::types::{EdgeId, EdgeType, InternOverflowError, Label, LabelId, NodeId, PropertyKeyId};
 use crate::vector::{VectorIndexManager, DistanceMetric, VectorResult};
 use crate::index::IndexManager;
 use crate::index::hierarchy::HierarchyIndexManager;
@@ -188,6 +188,14 @@ pub enum GraphError {
     /// entities the rollback would undo. Carries the diff (#2093).
     #[error("{0}")]
     RollbackConflict(Box<RollbackConflict>),
+
+    /// Distinct node labels exceeded the `u16` (`65,535`) ADR-028 ceiling (#2419).
+    #[error("Label intern table exhausted: {0}")]
+    LabelIdOverflow(InternOverflowError),
+
+    /// Distinct property keys exceeded the `u16` (`65,535`) ADR-028 ceiling (#2419).
+    #[error("Property-key intern table exhausted: {0}")]
+    PropertyKeyIdOverflow(InternOverflowError),
 }
 
 pub type GraphResult<T> = Result<T, GraphError>;
@@ -1201,9 +1209,8 @@ pub struct Transaction {
     /// Set of edge IDs written (created or modified) by this transaction.
     pub edge_write_set: HashSet<EdgeId>,
     /// Node property writes buffered until commit (#1200 step 4); `None`
-    /// removes the key. No other reader sees them. The transaction itself
-    /// reads them over its snapshot, and commit applies them at a new version.
-    pub node_writes: HashMap<NodeId, HashMap<String, Option<PropertyValue>>>,
+    /// removes the key. Keyed by 2-byte `PropertyKeyId` (#2419, ADR-028).
+    pub node_writes: HashMap<NodeId, HashMap<PropertyKeyId, Option<PropertyValue>>>,
     /// Nodes this transaction created, with their labels. The id is reserved
     /// when the node is created; the node enters the store at commit.
     pub created_nodes: Vec<(NodeId, Vec<Label>)>,
@@ -1215,8 +1222,8 @@ pub struct Transaction {
 /// Endpoints and type are immutable; only properties are versioned.
 #[derive(Debug, Clone)]
 enum EdgeUndo {
-    /// Before version `at`, property `key` held `old` (`None`: it was absent).
-    Property { at: u64, key: String, old: Option<PropertyValue> },
+    /// Before version `at`, property `key` (`PropertyKeyId(u16)`, #2419) held `old`.
+    Property { at: u64, key: PropertyKeyId, old: Option<PropertyValue> },
     /// Before version `at`, the whole map was `old`. Only
     /// `get_edge_properties_mut` records this: it hands the map out without
     /// saying which key will change, so the one copy it costs is the price of
@@ -1251,8 +1258,8 @@ struct EdgeHistory {
 /// one value, not 20.
 #[derive(Debug, Clone)]
 enum NodeUndo {
-    /// Before version `at`, property `key` held `old` (`None`: it was absent).
-    Property { at: u64, key: String, old: Option<PropertyValue> },
+    /// Before version `at`, property `key` (`PropertyKeyId(u16)`, #2419) held `old`.
+    Property { at: u64, key: PropertyKeyId, old: Option<PropertyValue> },
     /// Before version `at`, the node did (`had`) or did not carry `label`.
     Label { at: u64, label: Label, had: bool },
 }
@@ -1970,9 +1977,10 @@ impl GraphStore {
         if let Some(history) = self.node_history.get(&id) {
             for entry in history.undo.iter().rev().take_while(|entry| entry.at() > version) {
                 if let NodeUndo::Property { key, old, .. } = entry {
+                    let key_str = key.as_str();
                     match old {
-                        Some(value) => { properties.insert(key.clone(), value.clone()); }
-                        None => { properties.remove(key); }
+                        Some(value) => { properties.insert(key_str.to_string(), value.clone()); }
+                        None => { properties.remove(key_str); }
                     }
                 }
             }
@@ -2229,6 +2237,30 @@ impl GraphStore {
         out
     }
 
+    /// Intern a node label name to its 2-byte [`LabelId`], enforcing the `u16::MAX` ceiling (#2419).
+    #[inline]
+    pub fn intern_label(&self, name: &str) -> GraphResult<LabelId> {
+        LabelId::try_intern(name).map_err(GraphError::LabelIdOverflow)
+    }
+
+    /// Resolve a [`LabelId`] back to its canonical `&'static Label` (#2419).
+    #[inline]
+    pub fn resolve_label(&self, id: LabelId) -> Option<&'static Label> {
+        id.as_label()
+    }
+
+    /// Intern a property key name to its 2-byte [`PropertyKeyId`], enforcing the `u16::MAX` ceiling (#2419).
+    #[inline]
+    pub fn intern_property_key(&self, key: &str) -> GraphResult<PropertyKeyId> {
+        PropertyKeyId::try_intern(key).map_err(GraphError::PropertyKeyIdOverflow)
+    }
+
+    /// Resolve a [`PropertyKeyId`] back to its `&'static str` key name (#2419).
+    #[inline]
+    pub fn resolve_property_key(&self, id: PropertyKeyId) -> &'static str {
+        id.as_str()
+    }
+
     pub fn memory_report(&self) -> MemoryReport {
         let node_versions: usize = self
             .nodes
@@ -2247,11 +2279,12 @@ impl GraphStore {
                         node_properties += sv.len();
                     }
                 }
-                node_labels += n.labels.capacity() * (std::mem::size_of::<Label>() + 1);
-                for l in n.labels.iter() {
-                    node_labels += l.as_str().len();
-                }
+                node_labels += n.labels.heap_bytes();
             }
+        }
+        // Account once per distinct active label in this store for its interned entry.
+        for l in self.label_index.keys() {
+            node_labels += std::mem::size_of::<Label>() + l.as_str().len();
         }
 
         let write_buffer = self.outgoing.heap_bytes() + self.incoming.heap_bytes();
@@ -2835,10 +2868,10 @@ NodeDeleted { id, .. } => {
         for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
             match entry {
                 NodeUndo::Property { key, old: Some(old), .. } => {
-                    node.properties.insert(key.clone(), old.clone());
+                    node.properties.insert(key.as_str().to_string(), old.clone());
                 }
                 NodeUndo::Property { key, old: None, .. } => {
-                    node.properties.remove(key);
+                    node.properties.remove(key.as_str());
                 }
                 NodeUndo::Label { label, had: true, .. } => {
                     node.labels.insert(label.clone());
@@ -3301,11 +3334,11 @@ NodeDeleted { id, .. } => {
         &mut self,
         tenant_id: &str,
         node_id: NodeId,
-        key: impl Into<String>,
+        key: impl AsRef<str>,
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
         self.invalidate_statistics_cache();
-        let key_str = key.into();
+        let key_ref = key.as_ref();
         let val = value.into();
         // Setting a property to null **removes** it. Cypher has no stored
         // null: `CREATE ({missing: null})` creates a node with no `missing`
@@ -3318,7 +3351,7 @@ NodeDeleted { id, .. } => {
         // to the same state.
         if !property_is_storable(&val) {
             return Err(GraphError::ConstraintViolation(format!(
-                "InvalidPropertyType: `{key_str}` cannot hold a map inside a list. \
+                "InvalidPropertyType: `{key_ref}` cannot hold a map inside a list. \
                  A property is a scalar or a list of scalars."
             )));
         }
@@ -3332,9 +3365,11 @@ NodeDeleted { id, .. } => {
             if self.get_node(node_id).is_none() {
                 return Err(GraphError::NodeNotFound(node_id));
             }
-            self.remove_node_property(node_id, &key_str);
+            self.remove_node_property(node_id, key_ref);
             return Ok(());
         }
+        let key_id = self.intern_property_key(key_ref)?;
+        let key_str = key_id.as_str();
         let idx = node_id.as_u64() as usize;
 
         // Enforce unique constraints on the write path. The constraint registry, the
@@ -3352,7 +3387,7 @@ NodeDeleted { id, .. } => {
             };
             labels
                 .into_iter()
-                .filter(|l| self.property_index.has_unique_constraint(l, &key_str))
+                .filter(|l| self.property_index.has_unique_constraint(l, key_str))
                 .collect()
         } else {
             Vec::new()
@@ -3362,7 +3397,7 @@ NodeDeleted { id, .. } => {
             // violation; only another node holding it is.
             if let Some(holder) =
                 self.property_index
-                    .unique_constraint_holder(label, &key_str, &val)
+                    .unique_constraint_holder(label, key_str, &val)
             {
                 if holder != node_id {
                     return Err(GraphError::ConstraintViolation(format!(
@@ -3383,18 +3418,18 @@ NodeDeleted { id, .. } => {
             .get_node(node_id)
             .ok_or(GraphError::NodeNotFound(node_id))?
             .version;
-        let old_val = self.node_property(node_id, &key_str);
+        let old_val = self.node_property(node_id, key_str);
         if self.undo_needed(node_id, last_write, |e| {
-            matches!(e, NodeUndo::Property { key, .. } if *key == key_str)
+            matches!(e, NodeUndo::Property { key, .. } if *key == key_id)
         }) {
             let at = self.current_version;
             let old = old_val.clone();
-            self.push_node_undo(node_id, NodeUndo::Property { at, key: key_str.clone(), old });
+            self.push_node_undo(node_id, NodeUndo::Property { at, key: key_id, old });
         }
 
         // Update columnar storage (always latest)
-        self.node_columns.set_property(idx, &key_str, val.clone());
-        self.update_hierarchies_for_property(node_id, &key_str, &val);
+        self.node_columns.set_property(idx, key_str, val.clone());
+        self.update_hierarchies_for_property(node_id, key_str, &val);
 
         // Scoped so the mutable borrow of `self.nodes` ends here; the indexing
         // below needs `&self` and the node's labels at the same time, which is
@@ -3413,7 +3448,7 @@ NodeDeleted { id, .. } => {
             // No row copy: the column is the only one (#1188). A value put in
             // the row directly through `get_node_mut` is superseded by this
             // write, so it goes rather than shadowing the column in the map.
-            node.remove_property(&key_str);
+            node.remove_property(key_str);
         }
 
         // Record the new value so subsequent writes can see it. Without this the
@@ -3460,7 +3495,7 @@ NodeDeleted { id, .. } => {
                     .last()
                     .map(|n| n.labels.iter().cloned().collect())
                     .unwrap_or_default(),
-                key: key_str,
+                key: key_str.to_string(),
                 old_value: old_val,
                 new_value: val,
             });
@@ -3480,10 +3515,10 @@ NodeDeleted { id, .. } => {
     pub fn set_edge_property(
         &mut self,
         edge_id: EdgeId,
-        key: impl Into<String>,
+        key: impl AsRef<str>,
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
-        let key_str = key.into();
+        let key_str = key.as_ref();
         let val = value.into();
         if !property_is_storable(&val) {
             return Err(GraphError::ConstraintViolation(format!(
@@ -3499,9 +3534,10 @@ NodeDeleted { id, .. } => {
         }
         // Null removes, as on the node path above (#952).
         if matches!(val, PropertyValue::Null) {
-            self.remove_edge_property(edge_id, &key_str);
+            self.remove_edge_property(edge_id, key_str);
             return Ok(());
         }
+        let _ = self.intern_property_key(key_str)?;
         // Column, row map, statistics cache and journal. This wrote the column
         // itself as well, and journalled the edge a second time.
         self.set_edge_property_sparse(edge_id, key_str, val);
@@ -4039,7 +4075,7 @@ NodeDeleted { id, .. } => {
         // on every single insert (#491).
         let version = self.current_version;
         let nodes = &self.nodes;
-        let label_set = |id: NodeId| -> Option<&std::collections::HashSet<Label>> {
+        let label_set = |id: NodeId| -> Option<&NodeLabelSet> {
             nodes
                 .get(id.as_u64() as usize)?
                 .iter()
@@ -4047,9 +4083,9 @@ NodeDeleted { id, .. } => {
                 .find(|n| n.version <= version)
                 .map(|n| &n.labels)
         };
-        static NO_LABELS: std::sync::OnceLock<std::collections::HashSet<Label>> =
+        static NO_LABELS: std::sync::OnceLock<NodeLabelSet> =
             std::sync::OnceLock::new();
-        let empty = NO_LABELS.get_or_init(std::collections::HashSet::new);
+        let empty = NO_LABELS.get_or_init(NodeLabelSet::new);
         let src_labels = label_set(source).unwrap_or(empty);
         let tgt_labels = label_set(target).unwrap_or(empty);
         self.catalog.on_edge_created(source, src_labels, &edge_type, target, tgt_labels);
@@ -4138,7 +4174,7 @@ NodeDeleted { id, .. } => {
         // on every single insert (#491).
         let version = self.current_version;
         let nodes = &self.nodes;
-        let label_set = |id: NodeId| -> Option<&std::collections::HashSet<Label>> {
+        let label_set = |id: NodeId| -> Option<&NodeLabelSet> {
             nodes
                 .get(id.as_u64() as usize)?
                 .iter()
@@ -4146,9 +4182,9 @@ NodeDeleted { id, .. } => {
                 .find(|n| n.version <= version)
                 .map(|n| &n.labels)
         };
-        static NO_LABELS: std::sync::OnceLock<std::collections::HashSet<Label>> =
+        static NO_LABELS: std::sync::OnceLock<NodeLabelSet> =
             std::sync::OnceLock::new();
-        let empty = NO_LABELS.get_or_init(std::collections::HashSet::new);
+        let empty = NO_LABELS.get_or_init(NodeLabelSet::new);
         let src_labels = label_set(source).unwrap_or(empty);
         let tgt_labels = label_set(target).unwrap_or(empty);
         self.catalog.on_edge_created(source, src_labels, &edge_type, target, tgt_labels);
@@ -4191,10 +4227,10 @@ NodeDeleted { id, .. } => {
             for entry in history.undo.iter().rev().take_while(|e| e.at() > version) {
                 match entry {
                     EdgeUndo::Property { key, old: Some(old), .. } => {
-                        properties.insert(key.clone(), old.clone());
+                        properties.insert(key.as_str().to_string(), old.clone());
                     }
                     EdgeUndo::Property { key, old: None, .. } => {
-                        properties.remove(key);
+                        properties.remove(key.as_str());
                     }
                     EdgeUndo::Map { old, .. } => properties = old.clone(),
                 }
@@ -4261,7 +4297,7 @@ NodeDeleted { id, .. } => {
         !history.is_some_and(|h| {
             h.undo.iter().rev().take_while(|e| e.at() == v).any(|e| match (e, key) {
                 (EdgeUndo::Map { .. }, _) => true,
-                (EdgeUndo::Property { key: k, .. }, Some(key)) => k == key,
+                (EdgeUndo::Property { key: k, .. }, Some(key)) => k.as_str() == key,
                 (EdgeUndo::Property { .. }, None) => false,
             })
         })
@@ -4276,10 +4312,13 @@ NodeDeleted { id, .. } => {
         if !self.edge_undo_needed(edge_id, Some(key)) {
             return;
         }
+        let Ok(key_id) = self.intern_property_key(key) else {
+            return;
+        };
         let at = self.current_version;
         self.checkpoints.touch_edge(at, edge_id);
         let old = self.edge_property(edge_id, key);
-        let entry = EdgeUndo::Property { at, key: key.to_string(), old };
+        let entry = EdgeUndo::Property { at, key: key_id, old };
         self.edge_history.entry(edge_id).or_default().undo.push(entry);
     }
 
@@ -4341,29 +4380,29 @@ NodeDeleted { id, .. } => {
     }
 
     /// DS-07c: Set a property on an edge via sparse map
-    pub fn set_edge_property_sparse(&mut self, edge_id: EdgeId, key: impl Into<String>, value: impl Into<PropertyValue>) {
+    pub fn set_edge_property_sparse(&mut self, edge_id: EdgeId, key: impl AsRef<str>, value: impl Into<PropertyValue>) {
         self.invalidate_statistics_cache();
-        let key = key.into();
+        let key = key.as_ref();
         let value = value.into();
         // Null removes, as on the other two property setters (#952). This is
         // the one CREATE and MERGE use for relationships, so without it
         // `CREATE ()-[:R {p: null}]->()` stored a key Cypher says is not
         // there.
         if matches!(value, PropertyValue::Null) {
-            self.remove_edge_property(edge_id, &key);
+            self.remove_edge_property(edge_id, key);
             return;
         }
         self.journal(crate::graph::event::Mutation::EdgeUpserted(edge_id));
-        self.log_edge_write(edge_id, &key);
+        self.log_edge_write(edge_id, key);
         // The column only. This is the setter CREATE, MERGE and SET use. It
         // once wrote the row map only, so reads fell back to a per-edge map
         // scattered across the heap (63% of a 2M-edge `WHERE r.p ... ORDER BY
         // r.p` scan); then it wrote both, which stored every value twice. The
         // column is now the only copy (#545, #1200 step 5). A value put in the
         // row through `get_edge_properties_mut` is superseded, so it goes.
-        self.edge_columns.set_property(edge_id.as_u64() as usize, &key, value);
+        self.edge_columns.set_property(edge_id.as_u64() as usize, key, value);
         if let Some(props) = self.edge_properties.get_mut(&edge_id) {
-            props.remove(&key);
+            props.remove(key);
         }
     }
 
@@ -4975,11 +5014,13 @@ NodeDeleted { id, .. } => {
                 matches!(e, NodeUndo::Property { key: k, .. } if k.as_str() == key)
             }) {
                 if let Some(old) = self.node_property(node_id, key) {
-                    let at = self.current_version;
-                    self.push_node_undo(
-                        node_id,
-                        NodeUndo::Property { at, key: key.to_string(), old: Some(old) },
-                    );
+                    if let Ok(key_id) = self.intern_property_key(key) {
+                        let at = self.current_version;
+                        self.push_node_undo(
+                            node_id,
+                            NodeUndo::Property { at, key: key_id, old: Some(old) },
+                        );
+                    }
                 }
             }
         }
@@ -7024,9 +7065,9 @@ NodeDeleted { id, .. } => {
             for entry in entries {
                 match entry {
                     NodeUndo::Property { key, old: Some(value), .. } => {
-                        let _ = self.set_node_property("default", id, key, value);
+                        let _ = self.set_node_property("default", id, key.as_str(), value);
                     }
-                    NodeUndo::Property { key, old: None, .. } => self.remove_node_property(id, &key),
+                    NodeUndo::Property { key, old: None, .. } => self.remove_node_property(id, key.as_str()),
                     NodeUndo::Label { label, had: true, .. } => {
                         let _ = self.add_label_to_node_inner("default", id, label, false);
                     }
@@ -7047,9 +7088,9 @@ NodeDeleted { id, .. } => {
             for entry in entries {
                 match entry {
                     EdgeUndo::Property { key, old: Some(value), .. } => {
-                        self.set_edge_property_sparse(id, key, value)
+                        self.set_edge_property_sparse(id, key.as_str(), value)
                     }
-                    EdgeUndo::Property { key, old: None, .. } => self.remove_edge_property(id, &key),
+                    EdgeUndo::Property { key, old: None, .. } => self.remove_edge_property(id, key.as_str()),
                     EdgeUndo::Map { old, .. } => {
                         let now: Vec<String> = self.edge_properties_merged(id).into_keys().collect();
                         for key in now {
@@ -7167,10 +7208,10 @@ NodeDeleted { id, .. } => {
             for (key, value) in writes {
                 match value {
                     Some(v) => {
-                        node.properties.insert(key.clone(), v.clone());
+                        node.properties.insert(key.as_str().to_string(), v.clone());
                     }
                     None => {
-                        node.properties.remove(key);
+                        node.properties.remove(key.as_str());
                     }
                 }
             }
@@ -7224,17 +7265,18 @@ NodeDeleted { id, .. } => {
         &mut self,
         txn_id: TxnId,
         node_id: NodeId,
-        key: impl Into<String>,
+        key: impl AsRef<str>,
         value: impl Into<PropertyValue>,
     ) -> GraphResult<()> {
-        let key = key.into();
+        let key_ref = key.as_ref();
         let value = value.into();
         if !property_is_storable(&value) {
             return Err(GraphError::ConstraintViolation(format!(
-                "InvalidPropertyType: `{key}` cannot hold a map inside a list. \
+                "InvalidPropertyType: `{key_ref}` cannot hold a map inside a list. \
                  A property is a scalar or a list of scalars."
             )));
         }
+        let key_id = self.intern_property_key(key_ref)?;
         let txn = self.active_txn(txn_id)?;
         let created_here = txn.created_nodes.iter().any(|(id, _)| *id == node_id);
         if !created_here && self.get_node(node_id).is_none() {
@@ -7242,7 +7284,7 @@ NodeDeleted { id, .. } => {
         }
         let txn = self.active_transactions.get_mut(&txn_id).expect("checked above");
         let value = (!matches!(value, PropertyValue::Null)).then_some(value);
-        txn.node_writes.entry(node_id).or_default().insert(key, value);
+        txn.node_writes.entry(node_id).or_default().insert(key_id, value);
         txn.node_write_set.insert(node_id);
         Ok(())
     }
@@ -7272,23 +7314,24 @@ NodeDeleted { id, .. } => {
     fn apply_txn_writes(
         &mut self,
         created: Vec<(NodeId, Vec<Label>)>,
-        writes: HashMap<NodeId, HashMap<String, Option<PropertyValue>>>,
+        writes: HashMap<NodeId, HashMap<PropertyKeyId, Option<PropertyValue>>>,
     ) -> GraphResult<()> {
         let mut inserted: Vec<NodeId> = Vec::new();
         for (id, labels) in created {
             self.insert_node_with_labels(id, labels);
             inserted.push(id);
         }
-        let mut replaced: Vec<(NodeId, String, Option<PropertyValue>)> = Vec::new();
+        let mut replaced: Vec<(NodeId, PropertyKeyId, Option<PropertyValue>)> = Vec::new();
         let mut result = Ok(());
         'apply: for (id, props) in writes {
             for (key, value) in props {
-                let old = self.node_property(id, &key);
+                let key_str = key.as_str();
+                let old = self.node_property(id, key_str);
                 let step = match value {
-                    Some(v) => self.set_node_property("default", id, key.clone(), v),
+                    Some(v) => self.set_node_property("default", id, key_str, v),
                     None if self.get_node(id).is_none() => Err(GraphError::NodeNotFound(id)),
                     None => {
-                        self.remove_node_property(id, &key);
+                        self.remove_node_property(id, key_str);
                         Ok(())
                     }
                 };
@@ -7303,9 +7346,9 @@ NodeDeleted { id, .. } => {
             for (id, key, old) in replaced.into_iter().rev() {
                 match old {
                     Some(v) => {
-                        let _ = self.set_node_property("default", id, key, v);
+                        let _ = self.set_node_property("default", id, key.as_str(), v);
                     }
-                    None => self.remove_node_property(id, &key),
+                    None => self.remove_node_property(id, key.as_str()),
                 }
             }
             for id in inserted.into_iter().rev() {
@@ -7560,7 +7603,7 @@ NodeDeleted { id, .. } => {
     fn apply_property_set(
         &self,
         id: NodeId,
-        labels: &std::collections::HashSet<Label>,
+        labels: &NodeLabelSet,
         key: &str,
         old_value: Option<&PropertyValue>,
         new_value: &PropertyValue,
@@ -7602,7 +7645,7 @@ NodeDeleted { id, .. } => {
     fn apply_property_set_readback(
         &self,
         id: NodeId,
-        labels: &std::collections::HashSet<Label>,
+        labels: &NodeLabelSet,
         key: &str,
         old_value: Option<&PropertyValue>,
         new_value: &PropertyValue,

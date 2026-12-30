@@ -1,7 +1,7 @@
 # ADR-028: Label and Property-Key Interning
 
 ## Status
-**Shipped** (v1.0.0, 2026-04-11) — files the gap surfaced in §2.3 of the Engineering Compendium.
+**Implemented** (v1.20.0, #2419 — correcting an earlier erroneous `Shipped (v1.0.0)` header; `LabelId(u16)`, inline `[LabelId; 2]` `NodeLabelSet`, and MVCC/setter `PropertyKeyId(u16)` shipped in v1.20.0; legacy fallback `PropertyMap` row maps remain `HashMap<String, PropertyValue>` until full row-map retirement).
 
 ## Date
 2026-05-05
