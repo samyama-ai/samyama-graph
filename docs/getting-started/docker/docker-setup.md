@@ -11,25 +11,13 @@ file yourself.
 
 ## Step 1: Download the Docker Compose file
 
-Create a new, empty folder and download the ready-to-use
-[`docker-compose.yml`](docker-compose.yml) into it.
+**[⬇ Download docker-compose.yml](https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/docker/docker-compose.yml)**
 
-Linux and macOS:
+Save it in a new, empty folder. If your browser opens the file instead of
+saving it, right-click the link and choose **Save link as**.
 
-```bash
-mkdir samyama-graph && cd samyama-graph
-curl -fsSLO https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/docker/docker-compose.yml
-```
-
-Windows (PowerShell):
-
-```powershell
-mkdir samyama-graph; cd samyama-graph
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/docker/docker-compose.yml -OutFile docker-compose.yml
-```
-
-Run all the commands below **in this same folder**, the one that contains
-`docker-compose.yml`.
+Open a terminal in that folder and run all the commands below **there**, in the
+folder that contains `docker-compose.yml`.
 
 The file contains this configuration:
 
