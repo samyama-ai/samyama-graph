@@ -30,7 +30,7 @@ the targets. This page owns what the engine does about them.
 | Server tier | binary ≤50 MB | not measured as a gate | HW-05, #1623 |
 | Server tier | four algorithms at 1B edges, each inside its [budget](./ALGORITHM-SCALE.md) | not measured; 250M edges is the largest run | ALGO-07, #1685 |
 | Workstation tier | 100M edges on 16–64 GB | not measured | — |
-| Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured; no Pi reachable, no query set yet | HW-03, #1678 |
+| Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured on a Pi: none is reachable. The 1M-edge graph, the 50-query set and the harness exist ([EDGE-TIER.md](./EDGE-TIER.md)) | HW-03, #1678 |
 | Edge tier | feature-minimal build ≤15 MB | no such build exists | HW-05, #1623 |
 | Micro tier | 100K edges read-only in 512 MB on one core, no swap | floor measured: 83 MB peak at 100K edges, `0f082e12`, Intel Core i9-9880H, in a container held to 512 MB and one core ([MICRO-TIER.md](./MICRO-TIER.md)); not measured on a device | HW-04, #1679 |
 | Browser tier | a `.sgsnap` queried in a tab | no WASM build exists; deferred to H2 by the spec | HW-14, #1692 |

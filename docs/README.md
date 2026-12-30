@@ -74,6 +74,7 @@ eight of eighteen documents (#1450).
 - **[DATA-HANDLING.md](./DATA-HANDLING.md)** — what leaves the machine and when; the authentication, TLS, audit and at-rest-encryption surfaces.
 - **[CRYPTOGRAPHY.md](./CRYPTOGRAPHY.md)** — the primitives in use (TLS 1.3 with hybrid X25519MLKEM768, ChaCha20-Poly1305 snapshots, Argon2id, SHA-256, Ed25519), the test behind each, and what is not claimed.
 - **[DATA-PROVENANCE.md](./DATA-PROVENANCE.md)** — how model-generated and ingested data are kept apart.
+- **[BIOMEDICAL-EVIDENCE-COMPLIANCE.md](./BIOMEDICAL-EVIDENCE-COMPLIANCE.md)** — default dataset licensing assumptions (CC0, CC-BY, NC-restricted isolation), stated as defaults to review and not as legal advice; edge-level citation provenance; incremental sync discipline (#1280, #1286).
 - **[SUPPLY-CHAIN.md](./SUPPLY-CHAIN.md)** — verifying a downloaded release: which artifacts carry signed build provenance and SBOMs, the `gh attestation verify` command and policy for each, and what provenance does not prove.
 - **[REPRODUCIBLE-DATASETS.md](./REPRODUCIBLE-DATASETS.md)** — exports addressable by (snapshot hash, query, seed), and rebuilding them byte for byte.
 - **[pii-waivers.json](./pii-waivers.json)** — findings from the published-snapshot PII scan that have been reviewed and accepted, each with its reason.
@@ -93,6 +94,7 @@ eight of eighteen documents (#1450).
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
 - **[SIMD-KERNELS.md](./SIMD-KERNELS.md)** — the vectorized distance, filter, aggregation and scan kernels (AVX2 / NEON / scalar, chosen at run time), what "the same answer" means for each, the measured speedups, and why the query engine does not call them yet (HW-12).
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
+- **[EDGE-TIER.md](./EDGE-TIER.md)** — HW-03's measurement: the deterministic 1M-edge knowledge graph, the defined 50-query set (Cypher and vector search), `scripts/edge_tier_p95.py`, and how to run it on a Raspberry Pi 5.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
 - **[COST.md](./COST.md)** — dollars per million queries, and the smallest machine for 10 million relationships: how each is measured, what it includes, and why no figure is published yet (COST-02, COST-05).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
