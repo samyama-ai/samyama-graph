@@ -7,6 +7,9 @@ import type {
   NlqResponse,
   CsvImportResult,
   JsonImportResult,
+  SignalIngestRequest,
+  SignalIngestResult,
+  SignalDeltaFrame,
   CatalogImportResult,
   CatalogListResult,
   CatalogEntryDetail,
@@ -647,5 +650,26 @@ export class HttpTransport {
       { params, graph },
       opts,
     );
+  }
+
+  /** Ingest batch telemetry signals & 1D kinematics via POST /api/signals/ingest (#2646) */
+  async ingestSignals(
+    payload: SignalIngestRequest,
+    opts?: RequestOptions,
+  ): Promise<SignalIngestResult> {
+    return this.post<SignalIngestResult>("/api/signals/ingest", payload, opts);
+  }
+
+  /** Poll coalesced dirty-entity telemetry & kinematic delta frame via GET /api/signals/delta (#2646) */
+  async signalDelta(
+    sinceSeq: number = 0,
+    graph: string = "default",
+    opts?: RequestOptions,
+  ): Promise<SignalDeltaFrame> {
+    const qs = new URLSearchParams({
+      since_seq: String(sinceSeq),
+      graph,
+    });
+    return this.json<SignalDeltaFrame>(`/api/signals/delta?${qs}`, {}, opts, "safe");
   }
 }
