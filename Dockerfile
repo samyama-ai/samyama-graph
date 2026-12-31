@@ -69,6 +69,13 @@ EXPOSE 8080
 # Set environment variables
 ENV RUST_LOG=info
 
+# Let the hosted Insight at graph.samyama.cloud call this server from the
+# user's browser, so a plain `docker run` connects without extra flags
+# (samyama-insight#546). Only our own origin, not every site: the binary's
+# default stays empty (#1328). `--cors-origin` adds to this list; to turn it
+# off, run with `-e SAMYAMA_CORS_ORIGINS=` (empty).
+ENV SAMYAMA_CORS_ORIGINS=https://graph.samyama.cloud
+
 # Healthcheck from the binary itself (#2202): no shell, no curl. Unlike
 # `curl -sf`, it counts a 401 from a server with --auth-file as up, and a
 # server degraded by a failed write as down. Set SAMYAMA_HEALTHCHECK_TOKEN to

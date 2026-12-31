@@ -892,6 +892,16 @@ pub fn export_with(
     writer: impl Write,
     include_agent_memory: bool,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
+    export_with_catalog(store, writer, include_agent_memory, None)
+}
+
+/// [`export_with`], also embedding `catalog` into the manifest's header (#2680).
+pub fn export_with_catalog(
+    store: &GraphStore,
+    writer: impl Write,
+    include_agent_memory: bool,
+    catalog: Option<&super::verify::QueryCatalog>,
+) -> Result<ExportStats, Box<dyn std::error::Error>> {
     use rayon::prelude::*;
 
     let memory = super::MemoryFilter::new(store, include_agent_memory);
@@ -1055,6 +1065,7 @@ pub fn export_with(
         sources,
         structures: store.structure_registry.list(),
         icons: store.icon_style().cloned(),
+        catalog: catalog.cloned(),
     };
     let manifest = Manifest {
         layout: LAYOUT.to_string(),
@@ -1616,8 +1627,30 @@ pub fn edit_header(
         return Err(format!("invalid snapshot format: expected \"sgsnap\", got {format}").into());
     }
     edit(obj)?;
-    let header: SnapshotHeader = serde_json::from_value(serde_json::Value::Object(obj.clone()))?;
-    let manifest_json = serde_json::to_vec(&manifest)?;
+    let (header, header_json) = super::serialize_header_preserving_unknown(obj)?;
+    let (header, manifest_json) = match serde_json::from_value::<Manifest>(manifest.clone()) {
+        Ok(mut typed) if manifest.as_object().is_some_and(|m| {
+            m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "layout" | "header" | "index_catalog" | "hierarchies" | "files"
+                )
+            })
+        }) =>
+        {
+            typed.header = header;
+            // Splice `header_json` into the typed manifest when unknown header
+            // keys were preserved; otherwise `serde_json::to_vec(&typed)` matches
+            // `export_with` byte-for-byte.
+            let plain_header = serde_json::to_string(&typed.header)?;
+            let mut bytes = serde_json::to_string(&typed)?;
+            if header_json != plain_header {
+                bytes = bytes.replacen(&plain_header, &header_json, 1);
+            }
+            (typed.header, bytes.into_bytes())
+        }
+        _ => (header, serde_json::to_vec(&manifest)?),
+    };
 
     let mut out = io::BufWriter::new(writer);
     tar::write_member(

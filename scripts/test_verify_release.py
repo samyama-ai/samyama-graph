@@ -30,6 +30,7 @@ ASSETS = [
     "samyama_1.19.0-1_amd64.deb", "samyama_1.19.0-1_amd64.deb.sha256",
     "samyama-1.19.0-1.x86_64.rpm", "samyama-1.19.0-1.x86_64.rpm.sha256",
     "sbom-source.spdx.json",
+    "cbom.cyclonedx.json",
 ]
 
 
@@ -77,9 +78,14 @@ def all_published(name: str, version: str) -> bool:
     return True
 
 
-def main_rc(argv: list[str], fake: Fake, published=all_published, summary: Path | None = None) -> int:
+def docs_all_built(name: str, version: str) -> bool:
+    return True
+
+
+def main_rc(argv: list[str], fake: Fake, published=all_published, summary: Path | None = None,
+            docs=docs_all_built) -> int:
     extra = ["--summary", str(summary)] if summary else []
-    return v.main(["--version", "1.19.0", *argv, *extra], runner=fake, published=published)
+    return v.main(["--version", "1.19.0", *argv, *extra], runner=fake, published=published, docs=docs)
 
 
 def test_only_installable_assets_are_subjects():
@@ -117,9 +123,9 @@ def test_everything_verified_exits_zero_and_writes_the_summary():
         text = summary.read_text()
     assert "0 failed" in text and "✅" in text, text
     subjects = fake.verified()
-    # 3 installable x (provenance + release gate) + source SBOM
+    # 3 installable x (provenance + release gate) + source SBOM + CBOM
     # + image provenance + image SBOM + 7 crates
-    assert len(subjects) == 16, subjects
+    assert len(subjects) == 17, subjects
     assert not any(s.endswith(".sha256") for s in subjects), subjects
 
 
@@ -149,6 +155,38 @@ def test_unpublished_crate_does_not_hide_a_failed_one():
     rc = main_rc(["--only", "crates"], Fake(failing={"samyama-gpu"}),
                  published=lambda n, ver: n != "samyama-cli")
     assert rc == 1, rc
+
+
+def test_docs_rs_failing_to_build_a_crate_fails_the_run():
+    # #1757: samyama, samyama-cli and samyama-sdk published, attested, and with
+    # no docs page, because docs.rs could not compile RocksDB. That is a release
+    # a user cannot read the API of, so it is a red row, not a note.
+    with tempfile.TemporaryDirectory() as td:
+        summary = Path(td) / "s.md"
+        rc = main_rc(["--only", "crates"], Fake(), summary=summary,
+                     docs=lambda n, ver: n not in {"samyama", "samyama-sdk"})
+        text = summary.read_text()
+    assert rc == 1, rc
+    assert "docs.rs samyama 1.19.0" in text and "could not build the docs" in text, text
+    assert "2 failed" in text, text
+
+
+def test_docs_not_built_yet_is_reported_not_failed():
+    # Right after a publish docs.rs has usually not built yet; that is a wait,
+    # not a failure, and the weekly run sees the outcome.
+    with tempfile.TemporaryDirectory() as td:
+        summary = Path(td) / "s.md"
+        rc = main_rc(["--only", "crates"], Fake(), summary=summary, docs=lambda n, ver: None)
+        text = summary.read_text()
+    assert rc == 0, rc
+    assert "has not built the docs yet" in text, text
+
+
+def test_docs_rs_is_not_asked_about_an_unpublished_crate():
+    asked = []
+    main_rc(["--only", "crates"], Fake(), published=lambda n, ver: n != "samyama-cli",
+            docs=lambda n, ver: asked.append(n) or True)
+    assert "samyama-cli" not in asked and "samyama" in asked, asked
 
 
 def test_only_image_touches_nothing_else():
@@ -219,6 +257,30 @@ def test_unreadable_verify_output_fails():
             return (0, "not json") if v.RELEASE_GATE in cmd else super().__call__(cmd)
     ch = v.Check("release", "/tmp/a.deb", "a.deb", "tag-release.yml", v.RELEASE_GATE)
     assert v.verify_subject(ch, COMMIT, Garbage()).status == "failed"
+
+
+def test_the_cbom_is_verified_as_cyclonedx():
+    fake = Fake()
+    assert main_rc(["--only", "release"], fake) == 0
+    cbom = [c for c in fake.calls if c[:3] == ["gh", "attestation", "verify"] and c[3].endswith(v.CBOM)]
+    assert len(cbom) == 1, cbom
+    assert cbom[0][cbom[0].index("--predicate-type") + 1] == v.CYCLONEDX, cbom
+    assert "tag-release.yml" in " ".join(cbom[0]), cbom
+
+
+def test_an_unattested_cbom_fails_the_run():
+    assert main_rc(["--only", "release"], Fake(failing={"cbom"})) == 1
+
+
+def test_a_release_before_the_cbom_still_verifies():
+    global ASSETS
+    saved, ASSETS = ASSETS, [a for a in ASSETS if a != v.CBOM]
+    try:
+        fake = Fake()
+        assert main_rc(["--only", "release"], fake) == 0
+        assert not any(c[3].endswith(v.CBOM) for c in fake.calls if c[:3] == ["gh", "attestation", "verify"])
+    finally:
+        ASSETS = saved
 
 
 def test_bad_version_is_usage_error():

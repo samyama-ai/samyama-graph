@@ -30,11 +30,27 @@
 ///
 /// Keep this list short, and prefer installing the extra to excusing it: an entry
 /// here means the suites that need it are collected on a tag without it.
-const NOT_IN_THE_RELEASE_LANE: &[(&str, &str)] = &[(
-    "mcp-legacy",
-    "the deprecated Python MCP server (#2523); its suites importorskip fastmcp \
-     rather than re-raising, so collection succeeds without it",
-)];
+const NOT_IN_THE_RELEASE_LANE: &[(&str, &str)] = &[
+    (
+        "mcp-legacy",
+        "the deprecated Python MCP server (#2523); its suites importorskip fastmcp \
+         rather than re-raising, so collection succeeds without it",
+    ),
+    (
+        "torch",
+        "samyama_torch imports torch inside the functions that need it, so \
+         `from samyama_torch import GraphDataset` collects without it; \
+         test_torch_dataset.py importorskips numpy at module level and torch in \
+         each of the four tests that take a training step. Installing it would \
+         pull gigabytes onto all five wheel platforms to skip the same tests",
+    ),
+    (
+        "hf",
+        "samyama_hf raises only inside _datasets(), and test_hf_loader.py \
+         importorskips `datasets` at module level, so the whole suite skips \
+         rather than failing collection",
+    ),
+];
 
 fn repo_path(rel: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)

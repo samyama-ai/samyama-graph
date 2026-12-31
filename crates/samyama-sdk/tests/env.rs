@@ -509,3 +509,36 @@ fn a_replay_refuses_another_snapshot_an_unknown_task_and_actions_after_the_end()
     let err = parse_trace("{\"task_id\": \"x\"}\n").unwrap_err();
     assert!(err.starts_with("trace line 1:"), "{err}");
 }
+
+/// #2131: a verified score becomes the teleprompter's outcome for an agent
+/// run, and lands on that run's telemetry in the graph the run lives in.
+#[test]
+fn a_verified_score_is_written_onto_the_agent_runs_telemetry() {
+    use samyama::agent::optimizer::{record_outcome_in, run_edges, question_node, RewardSource};
+    use samyama::graph::PropertyValue;
+
+    let mut e = env(vec![knows()], 0);
+    e.reset(Some("knows")).unwrap();
+    let half = e.verify(&[json!("Bob"), json!("Dan")]).unwrap();
+    let outcome = half.outcome("q1", "t1", Some(vec![0]));
+    assert_eq!((outcome.reward, outcome.source), (half.reward, RewardSource::Verifier));
+    assert_eq!(outcome.used_slots, Some(vec![0]));
+
+    // The agent's graph, with one run's telemetry as the executor writes it.
+    let mut g = GraphStore::new();
+    QueryEngine::new()
+        .execute_mut(
+            "CREATE (q:AgentQuestion {qid: 'q1', text: 'Who does Alice know?'}), \
+                    (t:AgentTool {tid: 'graph_query'}), \
+                    (q)-[:USED_TOOL {slot: 0, trace_id: 't1', hit_rate: 1.0}]->(t)",
+            &mut g,
+            "default",
+        )
+        .unwrap();
+    let done = record_outcome_in(&mut g, &outcome, 1).unwrap();
+    assert_eq!((done.used, done.attested), (1, false), "a verifier never attests");
+    let q = question_node(&g, "q1").unwrap();
+    let (_, edge) = run_edges(&g, q, "t1")[0];
+    let reward = g.get_edge(edge).unwrap().properties.get("reward").cloned();
+    assert_eq!(reward, Some(PropertyValue::Float(half.reward)));
+}

@@ -140,6 +140,12 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("DELETE", "/api/subgraphs/{name}") => vec![bare("unknown name", "/api/subgraphs/nope")],
         ("GET", "/api/algorithms/catalog") => vec![bare("catalog", "/api/algorithms/catalog")],
+        ("POST", "/api/planner/diagram") => vec![
+            json("default json diagram", "/api/planner/diagram", r#"{"grid_size": 8}"#),
+            json("svg diagram", "/api/planner/diagram", r#"{"grid_size": 8, "format": "svg"}"#),
+            json("invalid grid size", "/api/planner/diagram", r#"{"grid_size": 1}"#),
+            json("broken JSON", "/api/planner/diagram", BROKEN),
+        ],
         ("POST", "/api/import/csv") => vec![
             raw("not multipart", "/api/import/csv", "application/json", "{}"),
             raw(
@@ -203,6 +209,11 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
+        ("GET", "/api/memory/estimate") => vec![
+            bare("default estimate", "/api/memory/estimate"),
+            bare("parametric estimate", "/api/memory/estimate?nodes=1000&edges=5000"),
+            bare("invalid snapshot path", "/api/memory/estimate?snapshot=/nonexistent/missing.sgsnap"),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
@@ -227,6 +238,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("GET", "/api/changes") => vec![
             bare("no token", "/api/changes"),
             bare("a token that does not parse", "/api/changes?since=nope"),
+        ],
+        ("GET", "/api/subscribe") => vec![
+            bare("bounded subgraph snapshot", "/api/subscribe?node_ids=1&max_frames=1"),
+            bare("empty watch_subgraph", "/api/subscribe"),
+            bare("interval out of range", "/api/subscribe?node_ids=1&frame_interval_ms=5"),
+        ],
+        ("POST", "/api/subscribe") => vec![
+            json(
+                "bounded query snapshot",
+                "/api/subscribe",
+                r#"{"mode": "watch_query", "query": "MATCH (n) RETURN n LIMIT 1", "max_frames": 1}"#,
+            ),
+            json(
+                "write query refused",
+                "/api/subscribe",
+                r#"{"mode": "watch_query", "query": "CREATE (:Hack)"}"#,
+            ),
+            json("broken JSON", "/api/subscribe", BROKEN),
         ],
         ("GET", "/api/cdc/events") => vec![
             bare("no data directory", "/api/cdc/events"),
@@ -259,6 +288,19 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("a sample", "/api/sample", r#"{}"#),
             json("broken JSON", "/api/sample", BROKEN),
         ],
+        ("POST", "/mcp") => vec![
+            json("a ping", "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+            json("tools/list", "/mcp", r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#),
+            json(
+                "a tool call",
+                "/mcp",
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"graph_query_readonly","arguments":{"cypher":"MATCH (n) RETURN count(n) AS c"}}}"#,
+            ),
+            json("a notification", "/mcp", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+            json("an unknown method", "/mcp", r#"{"jsonrpc":"2.0","id":4,"method":"nope"}"#),
+            json("broken JSON", "/mcp", BROKEN),
+        ],
+        ("DELETE", "/mcp") => vec![bare("no session header", "/mcp")],
         ("GET", "/api/vector/indexes") => vec![bare("list", "/api/vector/indexes")],
         ("POST", "/api/vector/indexes") => vec![
             json("no fields", "/api/vector/indexes", r#"{}"#),
@@ -322,6 +364,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/retract") => vec![
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
+        ],
+        ("POST", "/api/evidence/query") => vec![
+            json("read query", "/api/evidence/query", r#"{"query": "MATCH (n) RETURN n LIMIT 1"}"#),
+            json("write refused", "/api/evidence/query", r#"{"query": "CREATE (:X)"}"#),
+            json("broken JSON", "/api/evidence/query", BROKEN),
+        ],
+        ("GET", "/api/evidence/compliance") => vec![
+            bare("default mode", "/api/evidence/compliance"),
+            bare("commercial mode", "/api/evidence/compliance?mode=commercial_saas"),
+            bare("invalid mode", "/api/evidence/compliance?mode=nope"),
+        ],
+        ("POST", "/api/evidence/sync") => vec![
+            json(
+                "empty sync batch",
+                "/api/evidence/sync",
+                r#"{"source_system":"clinicaltrials.gov","source_version":"2026-06","license":"Public-Domain-NLM","redistributable":true,"synced_at":"2026-06-01T00:00:00Z"}"#,
+            ),
+            json("broken JSON", "/api/evidence/sync", BROKEN),
         ],
         // #1716. The router these probes run against has no credentials and no
         // audit log, which is the state each of these routes refuses in: the

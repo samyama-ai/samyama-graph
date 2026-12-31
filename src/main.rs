@@ -30,6 +30,261 @@ usage: samyama healthcheck [--url <url>] [--timeout <seconds>] [--token <token>]
     code
 }
 
+/// `samyama estimate-memory` — version-pinned graph memory sizing estimator (#2524).
+///
+/// Accepts parametric graph shape flags (`--nodes N --edges E ...`) or probes an
+/// unloaded `.sgsnap` header and sample stream (`--snapshot path.sgsnap`).
+fn cmd_estimate_memory(argv: &[String]) -> i32 {
+    use samyama::memory_estimator::{
+        estimate, probe_snapshot_file, MemoryEstimateInput, VectorDtype,
+    };
+    use samyama::persistence::budget::RuntimeProfile;
+    use std::str::FromStr;
+
+    const USAGE: &str = "\
+usage: samyama estimate-memory --nodes <N> --edges <E> [options]\n       \
+       samyama estimate-memory --snapshot <path.sgsnap> [options]\n\
+options:\n  \
+  --avg-props-per-node <F>   average non-vector properties per node (default: 2.0)\n  \
+  --avg-string-bytes <F>     average UTF-8 bytes per string property (default: 24.0)\n  \
+  --string-prop-ratio <F>    fraction of properties that are strings 0..1 (default: 0.5)\n  \
+  --vector-count <N>         vectors indexed in HNSW (default: 0)\n  \
+  --vector-dim <D>           vector dimensions (default: 0)\n  \
+  --vector-dtype <T>         f32 | fp16 | int8 (default: f32)\n  \
+  --vector-property          also count PropertyValue::Vector stored on nodes\n  \
+  --btree-indexes <K>        B-tree / unique-constraint indexed properties (default: 0)\n  \
+  --hierarchies <H>          OEH hierarchy index count (default: 0)\n  \
+  --edge-types <T>           distinct relationship types (default: 4)\n  \
+  --profile <P>              server | workstation | edge | micro (default: server)\n  \
+  --include-rocksdb          include RocksDB memtable + block-cache ceiling\n  \
+  --reserved                 assume reserve_nodes/reserve_edges pre-allocation\n  \
+  --sample-nodes <S>         records to sample with --snapshot (default: 4096)\n  \
+  --json                     emit JSON only";
+
+    let mut input = MemoryEstimateInput::default();
+    let mut nodes_set = false;
+    let mut edges_set = false;
+    let mut snapshot_path: Option<String> = None;
+    let mut sample_nodes: usize = 4096;
+    let mut json_only = false;
+
+    let mut i = 2usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        let next_val = |i: &mut usize, flag: &str| -> Result<String, i32> {
+            *i += 1;
+            match argv.get(*i) {
+                Some(v) => Ok(v.clone()),
+                None => {
+                    eprintln!("estimate-memory: {flag} requires a value\n{USAGE}");
+                    Err(64)
+                }
+            }
+        };
+        match arg {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return 0;
+            }
+            "--json" => json_only = true,
+            "--include-rocksdb" => input.include_rocksdb_budget = true,
+            "--reserved" => input.reserved_capacity = true,
+            "--vector-property" => input.vector_stored_as_property = true,
+            "--snapshot" => match next_val(&mut i, arg) {
+                Ok(v) => snapshot_path = Some(v),
+                Err(c) => return c,
+            },
+            "--sample-nodes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => sample_nodes = n,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --sample-nodes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--nodes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.replace('_', "").parse::<u64>() {
+                    Ok(n) => {
+                        input.nodes = n;
+                        nodes_set = true;
+                    }
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --nodes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--edges" => match next_val(&mut i, arg) {
+                Ok(v) => match v.replace('_', "").parse::<u64>() {
+                    Ok(n) => {
+                        input.edges = n;
+                        edges_set = true;
+                    }
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --edges {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--avg-props-per-node" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(x) if x.is_finite() && x >= 0.0 => input.avg_props_per_node = x,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --avg-props-per-node {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--avg-string-bytes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(x) if x.is_finite() && x >= 0.0 => input.avg_string_bytes = x,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --avg-string-bytes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--string-prop-ratio" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<f64>() {
+                    Ok(x) if x.is_finite() && (0.0..=1.0).contains(&x) => {
+                        input.string_prop_ratio = x
+                    }
+                    _ => {
+                        eprintln!("estimate-memory: --string-prop-ratio must be in 0.0..=1.0");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--vector-count" => match next_val(&mut i, arg) {
+                Ok(v) => match v.replace('_', "").parse::<u64>() {
+                    Ok(n) => input.vector_count = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --vector-count {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--vector-dim" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => input.vector_dim = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --vector-dim {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--vector-dtype" => match next_val(&mut i, arg) {
+                Ok(v) => match VectorDtype::from_str(&v) {
+                    Ok(dt) => input.vector_dtype = dt,
+                    Err(e) => {
+                        eprintln!("estimate-memory: {e}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--btree-indexes" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => input.btree_indexed_props = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --btree-indexes {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--hierarchies" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => input.hierarchy_count = n,
+                    Err(_) => {
+                        eprintln!("estimate-memory: invalid --hierarchies {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--edge-types" => match next_val(&mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) if n > 0 => input.edge_types_count = n,
+                    _ => {
+                        eprintln!("estimate-memory: invalid --edge-types {v:?}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            "--profile" => match next_val(&mut i, arg) {
+                Ok(v) => match RuntimeProfile::from_str(&v) {
+                    Ok(p) => input.profile = p,
+                    Err(e) => {
+                        eprintln!("estimate-memory: {e}");
+                        return 64;
+                    }
+                },
+                Err(c) => return c,
+            },
+            other => {
+                eprintln!("estimate-memory: unknown option {other:?}\n{USAGE}");
+                return 64;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(path) = snapshot_path {
+        if nodes_set || edges_set {
+            eprintln!("estimate-memory: --snapshot cannot be combined with --nodes/--edges");
+            return 64;
+        }
+        let summary = match probe_snapshot_file(
+            &path,
+            sample_nodes,
+            input.profile,
+            input.include_rocksdb_budget,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("estimate-memory: could not probe {path}: {e}");
+                return 66;
+            }
+        };
+        if json_only {
+            println!("{}", serde_json::to_string_pretty(&summary.estimate).unwrap());
+        } else {
+            print!("{}", summary.estimate.render_text());
+            println!(
+                "  Probed snapshot:        {path} (v{}, sampled {} nodes, {} edges)",
+                summary.version, summary.sampled_nodes, summary.sampled_edges
+            );
+            println!("{}", serde_json::to_string(&summary.estimate).unwrap());
+        }
+        return 0;
+    }
+
+    if !nodes_set && !edges_set {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+
+    let est = estimate(&input);
+    if json_only {
+        println!("{}", serde_json::to_string_pretty(&est).unwrap());
+    } else {
+        print!("{}", est.render_text());
+        println!("{}", serde_json::to_string(&est).unwrap());
+    }
+    0
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     // `--sandbox` (#2218) confines the process before the async runtime
@@ -62,6 +317,12 @@ fn main() {
 }
 
 async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Applied>) {
+    // Before the logger: over stdio, stdout *is* the MCP channel, and text
+    // logs go to stdout. One log line there would be a malformed message to
+    // the client. With no subscriber installed, tracing writes nothing.
+    if argv.get(1).map(String::as_str) == Some("mcp") {
+        std::process::exit(cmd_mcp(&argv));
+    }
     match samyama::logging::LogFormat::from_args_and_env(&argv) {
         Ok(format) => samyama::logging::init(format),
         Err(e) => {
@@ -87,6 +348,9 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("catalog-gate") => std::process::exit(cmd_catalog_gate(&argv)),
         Some("auth-token") => std::process::exit(cmd_auth_token(&argv)),
         Some("snapshot-key") => std::process::exit(cmd_snapshot_key()),
+        Some("snapshot-keygen") => std::process::exit(cmd_snapshot_keygen(&argv)),
+        Some("snapshot-encrypt") => std::process::exit(cmd_snapshot_encrypt(&argv)),
+        Some("snapshot-decrypt") => std::process::exit(cmd_snapshot_decrypt(&argv)),
         Some("grant-key") => std::process::exit(cmd_grant_key()),
         Some("grant-attenuate") => std::process::exit(cmd_grant_attenuate(&argv)),
         Some("schema") => std::process::exit(cmd_schema(&argv)),
@@ -95,8 +359,10 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
         Some("queries") => std::process::exit(cmd_queries(&argv)),
         Some("snapshot-read-only") => std::process::exit(cmd_snapshot_read_only(&argv)),
         Some("snapshot-icons") => std::process::exit(cmd_snapshot_icons(&argv)),
+        Some("snapshot-catalog") => std::process::exit(cmd_snapshot_catalog(&argv)),
         Some("results-build") => std::process::exit(cmd_results_build(&argv)),
         Some("convert") => std::process::exit(cmd_convert(&argv)),
+        Some("estimate-memory") => std::process::exit(cmd_estimate_memory(&argv)),
         Some("healthcheck") => std::process::exit(cmd_healthcheck(&argv).await),
         _ => {}
     }
@@ -116,8 +382,13 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     println!("==========================================");
     println!();
 
-    demo_property_graph();
-    demo_cypher_queries();
+    // Not when serving a snapshot (#1679): each demo builds a graph of its
+    // own, and on a 512 MB device the memory a run measures should be what
+    // serving costs.
+    if !argv.iter().any(|a| a == "--serve-snapshot") {
+        demo_property_graph();
+        demo_cypher_queries();
+    }
 
     println!("\n=== Starting RESP Server ===");
     println!("Connect with: redis-cli");
@@ -127,6 +398,113 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     start_server(budget).await;
     // Spans still waiting in the export batch (#2077).
     samyama::logging::shutdown();
+}
+
+/// `samyama mcp --snapshot <g.sgsnap> [--catalog <queries.json>]
+/// [--tool-mode lazy|progressive|eager|auto] [--max-rows N]
+/// [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N]`
+///
+/// Serves the snapshot read-only over MCP's stdio transport (#2215): one
+/// JSON-RPC message per line on stdin, one reply per line on stdout,
+/// diagnostics on stderr. Exits when stdin closes.
+fn cmd_mcp(argv: &[String]) -> i32 {
+    // The BSD sysexits codes, as docs/MCP.md documents them.
+    /// The command line is wrong.
+    const EX_USAGE: i32 = 64;
+    /// The snapshot or catalogue could not be read.
+    const EX_DATAERR: i32 = 65;
+    /// stdin or stdout failed while serving.
+    const EX_IOERR: i32 = 74;
+    const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
+        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N] \
+        [--injection-guard off|flag|wrap|wrap-all]";
+    // The process is the caller's own, so its slow-query log is too.
+    let mut config = samyama::mcp::McpConfig { diagnostics: true, ..samyama::mcp::McpConfig::default() };
+    let mut snapshot: Option<String> = None;
+    let mut it = argv.iter().skip(2);
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| -> Result<String, i32> {
+            it.next().cloned().ok_or_else(|| {
+                eprintln!("{name} needs a value\n{USAGE}");
+                EX_USAGE
+            })
+        };
+        let number = |name: &str, v: String| -> Result<usize, i32> {
+            v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                eprintln!("{name} takes a positive integer, not {v:?}");
+                EX_USAGE
+            })
+        };
+        let step = match a.as_str() {
+            "--snapshot" => value(a).map(|v| snapshot = Some(v)),
+            "--catalog" => value(a).and_then(|path| {
+                std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+                    .map(|c| config.catalog = Some(c))
+                    .map_err(|e| {
+                        eprintln!("could not read catalogue {path}: {e}");
+                        EX_DATAERR
+                    })
+            }),
+            "--tool-mode" => value(a).and_then(|v| {
+                samyama::mcp::ToolMode::parse(&v).map(|m| config.tool_mode = m).map_err(|e| {
+                    eprintln!("{e}\n{USAGE}");
+                    64
+                })
+            }),
+            "--max-rows" => value(a).and_then(|v| number(a, v)).map(|n| config.max_rows = n),
+            "--inline-budget-bytes" => {
+                value(a).and_then(|v| number(a, v)).map(|n| config.inline_budget_bytes = n)
+            }
+            "--max-row-bytes" => value(a).and_then(|v| number(a, v)).map(|n| config.max_row_bytes = n),
+            "--injection-guard" => value(a).and_then(|v| {
+                samyama::mcp::guard::GuardMode::parse(&v).map(|m| config.injection_guard = m).map_err(|e| {
+                    eprintln!("{e}\n{USAGE}");
+                    EX_USAGE
+                })
+            }),
+            "--timeout-ms" => value(a)
+                .and_then(|v| number(a, v))
+                .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),
+            other => {
+                eprintln!("unknown argument {other}\n{USAGE}");
+                Err(EX_USAGE)
+            }
+        };
+        if let Err(code) = step {
+            return code;
+        }
+    }
+    let Some(path) = snapshot else {
+        eprintln!("{USAGE}");
+        return EX_USAGE;
+    };
+    let mut store = samyama::GraphStore::new();
+    let loaded = std::fs::File::open(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| samyama::snapshot::import_tenant(&mut store, f).map_err(|e| e.to_string()));
+    if let Err(e) = loaded {
+        eprintln!("could not load {path}: {e}");
+        return EX_DATAERR;
+    }
+    let mode = config.tool_mode.unwrap_or_else(|| samyama::mcp::auto_mode(&store));
+    eprintln!(
+        "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges, {} tools)",
+        store.node_count(),
+        store.edge_count(),
+        mode.as_str()
+    );
+    let server = samyama::mcp::McpServer::new(config);
+    let engine = samyama::query::QueryEngine::new();
+    let stdin = std::io::stdin();
+    match samyama::mcp::serve_stdio(&server, &store, &engine, stdin.lock(), std::io::stdout().lock()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("samyama mcp: {e}");
+            EX_IOERR
+        }
+    }
 }
 
 /// `samyama queries list <catalog>`
@@ -549,6 +927,103 @@ fn cmd_snapshot_icons(argv: &[String]) -> i32 {
     }
 }
 
+/// `samyama snapshot-catalog <snapshot.sgsnap> --from <catalog.sgqueries> | --clear`
+///
+/// Embeds a query catalog (`samyama.queries/1`, #2680) into `snapshot`'s
+/// header, or removes one (`--clear`), rewriting only the header as
+/// `snapshot-icons` does. Refuses a catalog over 8 MiB as compact JSON,
+/// a catalog with writing or non-parameterized entries, or a snapshot whose
+/// header already links a separate `queries` sidecar.
+fn cmd_snapshot_catalog(argv: &[String]) -> i32 {
+    use samyama::http::queries::parse_catalog;
+    const USAGE: &str =
+        "usage: samyama snapshot-catalog <snapshot.sgsnap> --from <catalog.sgqueries> | --clear";
+    let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let clear = argv.iter().any(|a| a == "--clear");
+    let from = argv
+        .iter()
+        .position(|a| a == "--from")
+        .map(|i| argv.get(i + 1));
+    if usize::from(clear) + usize::from(from.is_some()) != 1 {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let given = match from {
+        None => None,
+        Some(None) => {
+            eprintln!("{USAGE}");
+            return 64;
+        }
+        Some(Some(path)) if path.starts_with("--") => {
+            eprintln!("{USAGE}");
+            return 64;
+        }
+        Some(Some(path)) => {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 66;
+                }
+            };
+            let catalog = match parse_catalog(&bytes) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{path} is not a valid query catalog; nothing was written: {e}");
+                    return 65;
+                }
+            };
+            let canonical = match samyama::snapshot::verify::embedded_catalog_bytes(&catalog) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not serialise {path}: {e}");
+                    return 65;
+                }
+            };
+            let sha = samyama::snapshot::verify::queries_sha256(&canonical);
+            Some((catalog, sha))
+        }
+    };
+
+    let rewritten = rewrite_header(snapshot, |h| {
+        match &given {
+            None => {
+                h.remove("catalog");
+            }
+            Some((cat, _)) => {
+                if h.get("queries").is_some_and(|v| !v.is_null()) {
+                    return Err(
+                        "snapshot header already links a `queries` sidecar; unlink it \
+                         before embedding a catalog"
+                            .into(),
+                    );
+                }
+                h.insert("catalog".into(), serde_json::to_value(cat)?);
+            }
+        }
+        Ok(())
+    });
+    match rewritten {
+        Ok(_) => {
+            match given {
+                None => println!("{snapshot}: embedded catalog removed"),
+                Some((cat, sha)) => println!(
+                    "{snapshot}: embedded catalog ({} entries, sha256 {sha})",
+                    cat.entries.len()
+                ),
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("could not rewrite {snapshot}: {e}");
+            74
+        }
+    }
+}
+
 /// `samyama results-build <snapshot.sgsnap> --queries <catalog> --out <file.sgresults>
 ///  [--max-result-bytes N] [--max-total-bytes N] [--max-total-pct P] [--link]`
 ///
@@ -901,6 +1376,225 @@ fn cmd_snapshot_key() -> i32 {
             eprintln!("{e}");
             1
         }
+    }
+}
+
+/// Write a file that must not exist yet, readable as `mode` says on Unix.
+///
+/// Refusing an existing path is the point for a key: replacing a private key
+/// makes every archive sealed to the old one unreadable.
+fn write_new_file(path: &str, contents: &str, mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = opts.open(path)?;
+    let written = file.write_all(contents.as_bytes()).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Ours: `create_new` made it a moment ago.
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+/// Produce `output` from `input` through a temporary file beside `output`,
+/// renamed into place once it is complete and synced. A failure leaves whatever
+/// was at `output` as it was. `input` and `output` may not be the same file.
+fn transform_file(
+    cmd: &str,
+    input: &str,
+    output: &str,
+    transform: impl FnOnce(BufReader<File>, &mut std::io::BufWriter<File>) -> Result<u64, String>,
+) -> Result<u64, i32> {
+    let src = File::open(input).map_err(|e| {
+        eprintln!("{cmd}: could not open {input}: {e}");
+        66
+    })?;
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+        if a == b {
+            eprintln!("{cmd}: the input and the output are the same file: {input}");
+            return Err(64);
+        }
+    }
+    let parent = std::path::Path::new(output)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let could_not_create = |e: std::io::Error| {
+        eprintln!("{cmd}: could not create {output}: {e}");
+        73
+    };
+    // Removed on drop, so every early return below cleans up after itself.
+    let staging = tempfile::Builder::new()
+        .prefix(".samyama-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(could_not_create)?;
+    let (file, staged) = staging.into_parts();
+    let mut out = std::io::BufWriter::new(file);
+    let bytes = transform(BufReader::new(src), &mut out).map_err(|e| {
+        eprintln!("{cmd}: {e}");
+        1
+    })?;
+    let file = out.into_inner().map_err(|e| could_not_create(e.into_error()))?;
+    file.sync_all().map_err(could_not_create)?;
+    staged.persist(output).map_err(|e| could_not_create(e.error))?;
+    Ok(bytes)
+}
+
+/// `samyama snapshot-keygen [--hybrid-pqc] [--out-public <pub.key> --out-private <priv.key>]`
+///
+/// Generates a hybrid `X25519 + ML-KEM-768` (FIPS 203) public/private keypair
+/// via `aws-lc-rs` (#2458) so CI/export pipelines can seal archival snapshots
+/// using only `--encrypt-pubkey` without holding decryption authority.
+fn cmd_snapshot_keygen(argv: &[String]) -> i32 {
+    const USAGE: &str = "usage: samyama snapshot-keygen --hybrid-pqc \
+        [--out-public <pub.key> --out-private <priv.key>]";
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
+    let hybrid = argv.iter().any(|a| a == "--hybrid-pqc");
+    if !hybrid {
+        eprintln!("{USAGE}");
+        return 64;
+    }
+    let out_pub = flag("--out-public");
+    let out_priv = flag("--out-private");
+    if out_pub.is_some() != out_priv.is_some() {
+        eprintln!("snapshot-keygen: pass both --out-public and --out-private (or neither)\n{USAGE}");
+        return 64;
+    }
+    let (pub_key, priv_key) = match samyama::snapshot::encryption::generate_hybrid_keypair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("snapshot-keygen: {e}");
+            return 1;
+        }
+    };
+    if let (Some(pub_path), Some(priv_path)) = (out_pub, out_priv) {
+        // The private key first: it is the one that must not be overwritten.
+        if let Err(e) = write_new_file(priv_path, &priv_key.to_hex_file(), 0o600) {
+            eprintln!("snapshot-keygen: could not create {priv_path}: {e}");
+            return 73;
+        }
+        if let Err(e) = write_new_file(pub_path, &pub_key.to_hex_file(), 0o644) {
+            // Ours: `write_new_file` made it a moment ago.
+            let _ = std::fs::remove_file(priv_path);
+            eprintln!("snapshot-keygen: could not create {pub_path}: {e}");
+            return 73;
+        }
+        println!("wrote hybrid X25519+ML-KEM-768 public key to {pub_path} and private key to {priv_path}");
+    } else {
+        print!("{}", pub_key.to_hex_file());
+        print!("{}", priv_key.to_hex_file());
+    }
+    0
+}
+
+/// `samyama snapshot-encrypt <in.sgsnap> <out.sgsnap.enc> (--encrypt-pubkey <pub.key> | --key <sym.key>) [--aead chacha20-poly1305|aes-256-gcm]`
+fn cmd_snapshot_encrypt(argv: &[String]) -> i32 {
+    use samyama::snapshot::encryption::{
+        encrypt_stream_v2, read_hybrid_public_key, read_key, AeadAlgorithm,
+        SnapshotEncryptionRecipient,
+    };
+    use std::str::FromStr;
+
+    const USAGE: &str = "usage: samyama snapshot-encrypt <in.sgsnap> <out.sgsnap.enc> \
+        (--encrypt-pubkey <pub.key> | --key <sym.key>) [--aead chacha20-poly1305|aes-256-gcm]";
+    let (Some(input), Some(output)) = (
+        argv.get(2).filter(|s| !s.starts_with("--")),
+        argv.get(3).filter(|s| !s.starts_with("--")),
+    ) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
+    let pubkey_path = flag("--encrypt-pubkey");
+    let symkey_path = flag("--key");
+    if pubkey_path.is_some() == symkey_path.is_some() {
+        eprintln!("snapshot-encrypt: specify exactly one of --encrypt-pubkey or --key\n{USAGE}");
+        return 64;
+    }
+    let aead = match flag("--aead") {
+        None => AeadAlgorithm::ChaCha20Poly1305,
+        Some(raw) => match AeadAlgorithm::from_str(raw) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 64;
+            }
+        },
+    };
+    let recipient = if let Some(p) = pubkey_path {
+        match read_hybrid_public_key(std::path::Path::new(p)) {
+            Ok(pk) => SnapshotEncryptionRecipient::HybridPublic(pk),
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 66;
+            }
+        }
+    } else if let Some(p) = symkey_path {
+        match read_key(std::path::Path::new(p)) {
+            Ok(k) => SnapshotEncryptionRecipient::Symmetric(k),
+            Err(e) => {
+                eprintln!("snapshot-encrypt: {e}");
+                return 66;
+            }
+        }
+    } else {
+        unreachable!()
+    };
+
+    let done = transform_file("snapshot-encrypt", input, output, |src, dst| {
+        encrypt_stream_v2(src, dst, aead, &recipient)
+    });
+    match done {
+        Ok(bytes) => {
+            println!("encrypted {input} -> {output} (SGSNAPENC v2, {}, {bytes} plaintext bytes)", aead.as_str());
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+/// `samyama snapshot-decrypt <in.sgsnap.enc> <out.sgsnap> --decrypt-key <priv_or_sym.key>`
+fn cmd_snapshot_decrypt(argv: &[String]) -> i32 {
+    use samyama::snapshot::encryption::{decrypt_stream, read_decryption_key};
+
+    const USAGE: &str =
+        "usage: samyama snapshot-decrypt <in.sgsnap.enc> <out.sgsnap> --decrypt-key <key>";
+    let (Some(input), Some(output)) = (
+        argv.get(2).filter(|s| !s.starts_with("--")),
+        argv.get(3).filter(|s| !s.starts_with("--")),
+    ) else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let Some(key_path) = argv
+        .iter()
+        .position(|a| a == "--decrypt-key" || a == "--snapshot-key")
+        .and_then(|i| argv.get(i + 1))
+    else {
+        eprintln!("{USAGE}");
+        return 64;
+    };
+    let cred = match read_decryption_key(std::path::Path::new(key_path)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("snapshot-decrypt: {e}");
+            return 66;
+        }
+    };
+    let done = transform_file("snapshot-decrypt", input, output, |src, dst| {
+        decrypt_stream(src, dst, &cred)
+    });
+    match done {
+        Ok(bytes) => {
+            println!("decrypted {input} -> {output} ({bytes} plaintext bytes)");
+            0
+        }
+        Err(code) => code,
     }
 }
 
@@ -1491,15 +2185,24 @@ fn cmd_verify(argv: &[String]) -> i32 {
         }
     };
 
-    let (catalog_path, catalog_bytes) = match (explicit, &header.queries) {
-        (Some(pair), _) => pair,
-        (None, None) => {
+    let (catalog_path, catalog_bytes) = match (explicit, &header.queries, &header.catalog) {
+        (Some(pair), _, _) => pair,
+        (None, None, Some(embedded)) => match samyama::snapshot::verify::embedded_catalog_bytes(
+            embedded,
+        ) {
+            Ok(b) => (format!("{snapshot} (embedded)"), b),
+            Err(e) => {
+                eprintln!("could not read embedded catalog in {snapshot}: {e}");
+                return 65;
+            }
+        },
+        (None, None, None) => {
             eprintln!(
                 "verify needs --queries <catalog>: {snapshot} names no catalog in its header"
             );
             return 64;
         }
-        (None, Some(link)) => {
+        (None, Some(link), _) => {
             let beside = std::path::Path::new(snapshot)
                 .parent()
                 .unwrap_or(std::path::Path::new(""))
@@ -1523,6 +2226,14 @@ fn cmd_verify(argv: &[String]) -> i32 {
     };
     if let Some(link) = &header.queries {
         if let Err(e) = samyama::snapshot::verify::check_queries_ref(link, &catalog_bytes) {
+            eprintln!("refusing catalog {catalog_path}: {e}");
+            return 1;
+        }
+    }
+    if let Some(embedded) = &header.catalog {
+        if let Err((_, _, e)) =
+            samyama::snapshot::verify::check_embedded_catalog(embedded, &catalog_bytes)
+        {
             eprintln!("refusing catalog {catalog_path}: {e}");
             return 1;
         }
@@ -1569,7 +2280,7 @@ fn cmd_verify(argv: &[String]) -> i32 {
         );
     }
     println!("  catalog {catalog_path}: {total} entries");
-    if header.queries.is_some() {
+    if header.queries.is_some() || header.catalog.is_some() {
         println!("  catalog sha256 matches the snapshot header");
     }
     for r in &failed {
@@ -1735,7 +2446,7 @@ fn cmd_eval_gen(argv: &[String]) -> i32 {
     0
 }
 
-/// `samyama catalog-build <snapshot.sgsnap> --queries <queries.json> --out <catalog> [--link] [--release]`
+/// `samyama catalog-build <snapshot.sgsnap> --queries <queries.json> --out <catalog> [--link | --embed] [--release]`
 ///
 /// Runs a list of queries against a snapshot and records what they returned, so
 /// the snapshot can later prove it still returns it.
@@ -1746,18 +2457,28 @@ fn cmd_eval_gen(argv: &[String]) -> i32 {
 /// release is decided here, explicitly, never inferred from the tenant's name.
 ///
 /// `--link` then rewrites the snapshot's header to name the catalog and its
-/// SHA-256 (#1154), so `verify` can find it and refuse any other. Only line 0
-/// changes; the snapshot is rewritten beside itself and renamed into place.
-/// Rebuild with `--link` whenever the catalog changes -- the old digest no
-/// longer matches, which is the point.
+/// SHA-256 (#1154), while `--embed` writes the catalog directly into the
+/// snapshot's `catalog` header field (#2680) so data, style and queries travel
+/// in one file. Only line 0 changes; the snapshot is rewritten beside itself
+/// and renamed into place.
+/// Rebuild with `--link` or `--embed` whenever the catalog changes -- the old
+/// digest no longer matches, which is the point.
 fn cmd_catalog_build(argv: &[String]) -> i32 {
     let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1));
     let Some(snapshot) = argv.get(2).filter(|s| !s.starts_with("--")) else {
         eprintln!("usage: samyama catalog-build <snapshot.sgsnap> --queries <queries.json> \
-                   --out <catalog.sgqueries> [--link] [--release]");
+                   --out <catalog.sgqueries> [--link | --embed] [--release]");
         return 64;
     };
     let link = argv.iter().any(|a| a == "--link");
+    let embed = argv.iter().any(|a| a == "--embed");
+    if link && embed {
+        eprintln!(
+            "catalog-build: --link and --embed are mutually exclusive; a snapshot \
+             carries either an embedded catalog or a link to a separate file"
+        );
+        return 64;
+    }
     let release = argv.iter().any(|a| a == "--release");
     let (Some(queries_path), Some(out)) = (flag("--queries"), flag("--out")) else {
         eprintln!("catalog-build needs --queries <queries.json> and --out <catalog.json>");
@@ -1815,6 +2536,12 @@ fn cmd_catalog_build(argv: &[String]) -> i32 {
             catalog.tenant = tenant;
             catalog.publishable = Some(release);
             let json = serde_json::to_string_pretty(&catalog).expect("serialize");
+            if embed {
+                if let Err(e) = samyama::snapshot::check_embedded_catalog_limits(&catalog) {
+                    eprintln!("could not embed catalog into {snapshot}: {e}");
+                    return 65;
+                }
+            }
             if let Err(e) = std::fs::write(out, &json) {
                 eprintln!("could not write {out}: {e}");
                 return 74;
@@ -1830,6 +2557,9 @@ fn cmd_catalog_build(argv: &[String]) -> i32 {
             );
             if link {
                 return link_catalog(snapshot, out, json.as_bytes());
+            }
+            if embed {
+                return embed_built_catalog(snapshot, &catalog, json.as_bytes());
             }
             0
         }
@@ -1910,7 +2640,42 @@ fn link_catalog(snapshot: &str, catalog: &str, bytes: &[u8]) -> i32 {
     }
 }
 
-/// `samyama catalog-gate <catalog> [--allow-observed --signoff <text>] [--kg08] [--snapshot <snapshot.sgsnap>]`
+/// Embed `catalog` directly into `snapshot`'s `catalog` header field (#2680).
+fn embed_built_catalog(
+    snapshot: &str,
+    catalog: &samyama::snapshot::verify::QueryCatalog,
+    bytes: &[u8],
+) -> i32 {
+    let sha = samyama::snapshot::verify::queries_sha256(bytes);
+    let tmp = format!("{snapshot}.embed.tmp");
+    let result = std::fs::File::open(snapshot)
+        .map_err(|e| e.to_string())
+        .and_then(|src| {
+            let dst = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut dst = std::io::BufWriter::new(dst);
+            samyama::snapshot::embed_catalog(BufReader::new(src), &mut dst, Some(catalog))
+                .map_err(|e| e.to_string())?;
+            use std::io::Write;
+            dst.flush().map_err(|e| e.to_string())
+        })
+        .and_then(|()| std::fs::rename(&tmp, snapshot).map_err(|e| e.to_string()));
+    match result {
+        Ok(()) => {
+            println!(
+                "embedded catalog into {snapshot} ({} entries, sha256 {sha})",
+                catalog.entries.len()
+            );
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("could not embed catalog into {snapshot}: {e}");
+            74
+        }
+    }
+}
+
+/// `samyama catalog-gate [<catalog>] [--allow-observed --signoff <text>] [--kg08] [--snapshot <snapshot.sgsnap>]`
 ///
 /// Refuses to publish a catalog drawn from traffic without an explicit flag,
 /// and scans every question and every parameter sample for personal data
@@ -1930,11 +2695,7 @@ fn link_catalog(snapshot: &str, catalog: &str, bytes: &[u8]) -> i32 {
 /// is one whose mismatch nothing downstream can detect.
 fn cmd_catalog_gate(argv: &[String]) -> i32 {
     use samyama::snapshot::publish_gate::gate;
-    let Some(path) = argv.get(2).filter(|s| !s.starts_with("--")) else {
-        eprintln!("usage: samyama catalog-gate <catalog> [--allow-observed --signoff <text>] \
-                   [--kg08] [--snapshot <snapshot.sgsnap>]");
-        return 64;
-    };
+    let explicit_path = argv.get(2).filter(|s| !s.starts_with("--"));
     let allow_observed = argv.iter().any(|a| a == "--allow-observed");
     let signoff_arg = argv
         .iter()
@@ -1964,20 +2725,66 @@ fn cmd_catalog_gate(argv: &[String]) -> i32 {
         return 64;
     }
 
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("could not read {path}: {e}");
-            return 65;
+    let (shown_path, bytes, catalog) = match (explicit_path, snapshot) {
+        (Some(path), _) => {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not read {path}: {e}");
+                    return 65;
+                }
+            };
+            let catalog: samyama::snapshot::verify::QueryCatalog =
+                match serde_json::from_slice(&bytes) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("could not read {path}: {e}");
+                        return 65;
+                    }
+                };
+            (path.clone(), bytes, catalog)
+        }
+        (None, Some(Some(snap))) => {
+            let header = match std::fs::File::open(snap) {
+                Ok(f) => samyama::snapshot::peek_header(f),
+                Err(e) => {
+                    eprintln!("could not open {snap}: {e}");
+                    return 66;
+                }
+            };
+            let header = match header {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("cannot read the header of {snap}: {e}");
+                    return 1;
+                }
+            };
+            let Some(embedded) = header.catalog else {
+                eprintln!(
+                    "catalog-gate needs a catalog file or an embedded catalog in {snap}\n\
+                     usage: samyama catalog-gate [<catalog>] [--allow-observed --signoff <text>] \
+                     [--kg08] [--snapshot <snapshot.sgsnap>]"
+                );
+                return 64;
+            };
+            let bytes = match samyama::snapshot::verify::embedded_catalog_bytes(&embedded) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("could not read embedded catalog in {snap}: {e}");
+                    return 65;
+                }
+            };
+            (format!("{snap} (embedded)"), bytes, embedded)
+        }
+        _ => {
+            eprintln!(
+                "usage: samyama catalog-gate [<catalog>] [--allow-observed --signoff <text>] \
+                 [--kg08] [--snapshot <snapshot.sgsnap>]"
+            );
+            return 64;
         }
     };
-    let catalog: samyama::snapshot::verify::QueryCatalog = match serde_json::from_slice(&bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("could not read {path}: {e}");
-            return 65;
-        }
-    };
+    let path = &shown_path;
 
     let mut texts: Vec<(String, String)> = Vec::new();
     for e in &catalog.entries {
@@ -2061,12 +2868,22 @@ fn cmd_catalog_gate(argv: &[String]) -> i32 {
         }
         let linked = match header {
             Err(e) => Err(format!("cannot read the header of {snap}: {e}")),
-            Ok(h) => match h.queries {
-                None => Err(format!(
-                    "{snap} names no catalog in its header, so a mismatched pair would go \
-                     undetected. Link them with `samyama catalog-build ... --link`."
+            Ok(h) => match (&h.queries, &h.catalog) {
+                (Some(_), Some(_)) => Err(format!(
+                    "{snap} carries both `catalog` (embedded) and `queries` (linked sidecar); \
+                     only one is allowed"
                 )),
-                Some(link) => samyama::snapshot::verify::check_queries_ref(&link, &bytes),
+                (Some(link), None) => samyama::snapshot::verify::check_queries_ref(link, &bytes),
+                (None, Some(embedded)) => {
+                    samyama::snapshot::verify::check_embedded_catalog(embedded, &bytes)
+                        .map(|_| ())
+                        .map_err(|(_, _, e)| e)
+                }
+                (None, None) => Err(format!(
+                    "{snap} names no catalog in its header, so a mismatched pair would go \
+                     undetected. Link them with `samyama catalog-build ... --link`, or embed \
+                     one with `samyama catalog-build ... --embed`."
+                )),
             },
         };
         match linked {
@@ -2728,6 +3545,35 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         config.data_path = Some(path);
     }
 
+    // `--serve-snapshot <file.sgsnap>` (HW-04, #1679): load the snapshot into
+    // memory and serve it read-only. Nothing is written anywhere -- no data
+    // directory, no WAL, no RocksDB -- and every request that would change the
+    // graph is refused, over HTTP and RESP. What a Micro-tier device (one core,
+    // 512 MB) runs: docs/HARDWARE-TIERS.md.
+    let serve_snapshot: Option<String> = if std::env::args().any(|a| a == "--serve-snapshot") {
+        let path = std::env::args()
+            .position(|a| a == "--serve-snapshot")
+            .and_then(|pos| std::env::args().nth(pos + 1))
+            .filter(|p| !p.starts_with("--"));
+        let Some(path) = path else {
+            eprintln!("FATAL: --serve-snapshot needs a .sgsnap file");
+            std::process::exit(2);
+        };
+        for clash in ["--data-path", "--demo"] {
+            if std::env::args().any(|a| a == clash) {
+                eprintln!(
+                    "FATAL: --serve-snapshot serves {path} read-only from memory, so {clash} \
+                     has nothing to do; leave one of them out"
+                );
+                std::process::exit(2);
+            }
+        }
+        config.data_path = None;
+        Some(path)
+    } else {
+        None
+    };
+
     // Parse --import-dir <dir>: the directory `LOAD CSV` and `LOAD PARQUET` may read
     // under (LANG-09).
     //
@@ -2932,6 +3778,28 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         }
     }
 
+    if let Some(path) = &serve_snapshot {
+        let loaded = std::fs::File::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                samyama::snapshot::import_tenant_maybe_encrypted(
+                    &mut graph,
+                    std::io::BufReader::new(f),
+                    snapshot_key.as_deref(),
+                )
+                .map_err(|e| e.to_string())
+            });
+        match loaded {
+            Ok(stats) => println!(
+                "Serving {path} read-only: {} nodes, {} edges",
+                stats.node_count, stats.edge_count
+            ),
+            Err(e) => {
+                eprintln!("FATAL: cannot load {path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     // The agent_memory/ folder (#2244): a file a crash left without its
     // `.committed` marker is removed before anything reads the folder. It is
     // not created here -- only by the first file written to it -- and
@@ -3194,6 +4062,7 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     let http_tls = tls_pem.clone();
     let http_audit = audit_log.clone();
     let http_snapshot_key = snapshot_key.clone();
+    let http_read_only = serve_snapshot.clone();
     tokio::spawn(async move {
         let mut http_server = HttpServer::new(http_store, http_port)
             .with_data_path(http_data_path)
@@ -3210,6 +4079,9 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         }
         if let Some(log) = http_audit {
             http_server = http_server.with_audit_log(log);
+        }
+        if let Some(what) = http_read_only {
+            http_server = http_server.with_read_only(what);
         }
         if let Some(k) = http_snapshot_key {
             http_server = http_server.with_snapshot_key(k);
@@ -3235,6 +4107,9 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     }
     if let Some(log) = audit_log {
         server = server.with_audit_log(log);
+    }
+    if let Some(what) = serve_snapshot {
+        server = server.with_read_only(what);
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");

@@ -25,7 +25,7 @@ cypher_option = { cypher_option_key ~ "=" ~ cypher_option_value }
 cypher_option_key = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 cypher_option_value = @{ (ASCII_ALPHANUMERIC | "_" | "-" | ".")+ }
 union_clause = { ^"UNION" ~ ^"ALL"? }
-statement = { analyze_stmt | show_graph_projections_stmt | create_graph_projection_stmt | refresh_graph_projection_stmt | drop_graph_projection_stmt | show_hierarchy_indexes_stmt | show_structure_indexes_stmt | show_indexes_stmt | show_constraints_stmt | drop_hierarchy_index_stmt | drop_structure_index_stmt | drop_fulltext_index_stmt | drop_index_stmt | create_constraint_stmt | create_fulltext_index_stmt | create_point_index_stmt | drop_point_index_stmt | create_vector_index_stmt | create_hierarchy_index_stmt | create_structure_index_stmt | create_index_stmt | rebuild_hierarchy_index_stmt | rebuild_structure_index_stmt | call_stmt | foreach_stmt | merge_stmt | load_csv_stmt | load_parquet_stmt | unwind_stmt | match_stmt | create_stmt | with_return_stmt | return_stmt }
+statement = { analyze_stmt | show_graph_projections_stmt | create_graph_projection_stmt | refresh_graph_projection_stmt | drop_graph_projection_stmt | show_hierarchy_indexes_stmt | show_structure_indexes_stmt | show_indexes_stmt | show_constraints_stmt | exclusive_temporal_stmt | drop_hierarchy_index_stmt | drop_structure_index_stmt | drop_fulltext_index_stmt | drop_index_stmt | create_constraint_stmt | create_fulltext_index_stmt | create_point_index_stmt | drop_point_index_stmt | create_vector_index_stmt | create_hierarchy_index_stmt | create_structure_index_stmt | create_index_stmt | rebuild_hierarchy_index_stmt | rebuild_structure_index_stmt | call_stmt | foreach_stmt | merge_stmt | load_csv_stmt | load_parquet_stmt | unwind_stmt | match_stmt | create_stmt | with_return_stmt | return_stmt }
 
 // A query as what Cypher actually is: an ordered sequence of clauses.
 //
@@ -100,9 +100,9 @@ rebuild_hierarchy_index_stmt = { ^"REBUILD" ~ ^"HIERARCHY" ~ ^"INDEX" ~ variable
 // `ManifoldSpec`, so the grammar cannot express a convention the index cannot
 // build.
 create_structure_index_stmt = { ^"CREATE" ~ ^"STRUCTURE" ~ ^"INDEX" ~ variable ~ ^"ON" ~ ":" ~ label ~ sgi_coords ~ sgi_metric? ~ sgi_backbone? ~ sgi_contact_radius? ~ sgi_measure? }
-sgi_coords = { "(" ~ property_key ~ ("," ~ property_key){1,2} ~ ")" }
+sgi_coords = { "(" ~ property_key ~ ("," ~ property_key){1,3} ~ ")" }
 sgi_metric = { ^"METRIC" ~ sgi_metric_name }
-sgi_metric_name = @{ ^"euclidean" | ^"geospherical" | ^"geo" | ^"spherical" }
+sgi_metric_name = @{ ^"spatiotemporal4d" | ^"spatiotemporal" | ^"euclidean" | ^"geospherical" | ^"geo" | ^"spherical" }
 sgi_backbone = { ^"BACKBONE" ~ property_key ~ sgi_group_by? }
 sgi_group_by = { ^"GROUP" ~ ^"BY" ~ property_key }
 sgi_contact_radius = { ^"CONTACT_RADIUS" ~ (float | integer) }
@@ -152,6 +152,20 @@ show_indexes_stmt = { ^"SHOW" ~ (^"INDEXES" | ^"INDEX") }
 // recomputes the same statistics and reports the part that describes Label.
 analyze_stmt = { ^"ANALYZE" ~ (":" ~ label)? }
 show_constraints_stmt = { ^"SHOW" ~ ^"CONSTRAINTS" }
+// Declarative bi-temporal exclusivity & atomic contradiction superseding (NDS-03 / EVAL-08, #2653):
+//   EXCLUSIVE TEMPORAL [STRICT | SUPERSEDE] ON (:Person)-[:PRIMARY_EMPLOYER]->(:Company)
+//   CREATE EXCLUSIVE TEMPORAL [RULE] [STRICT | SUPERSEDE] ON (:Person)-[:PRIMARY_EMPLOYER]->(:Company)
+exclusive_temporal_stmt = {
+    ((^"CREATE" ~ ^"EXCLUSIVE" ~ ^"TEMPORAL" ~ ^"RULE"?) | (^"EXCLUSIVE" ~ ^"TEMPORAL")) ~
+    bt_exclusivity_mode? ~ ^"ON" ~
+    "(" ~ variable? ~ (":" ~ bt_src_label)? ~ ")" ~
+    "-" ~ "[" ~ variable? ~ ":" ~ bt_rel_type ~ "]" ~ "->" ~
+    "(" ~ variable? ~ (":" ~ bt_dst_label)? ~ ")"
+}
+bt_exclusivity_mode = @{ (^"STRICT" | ^"SUPERSEDE") ~ !(ASCII_ALPHANUMERIC | "_") }
+bt_src_label = { label }
+bt_rel_type = { label }
+bt_dst_label = { label }
 create_constraint_stmt = { ^"CREATE" ~ ^"CONSTRAINT" ~ (constraint_modern | constraint_legacy) }
 // Neo4j 4+/5 form. The optional name must not swallow the `IF` or `FOR` keyword, and is
 // kept in its own rule so it is not mistaken for the pattern variable.
@@ -236,7 +250,66 @@ optional_match_clause = { ^"OPTIONAL" ~ ^"MATCH" ~ pattern ~ as_of_clause? ~ usi
 // `MATCH (n:N) AS OF <time>` (NDS-03, #1663): keep what the pattern binds only
 // if its valid-time period holds `<time>`. Lowered in the parser to a WHERE
 // over `valid_from` / `valid_to`; see `as_of_predicate`.
-as_of_clause = { ^"AS" ~ ^"OF" ~ expression }
+// Bi-temporal `AS OF` and `VALID BETWEEN` (NDS-03 H1/H2/H3, #1663, #2653):
+// - `MATCH (n:N) AS OF <expr>`
+// - `MATCH (p)-[r:WORKS_AT]->(c) AS OF VALID <expr> [SYSTEM <expr>]`
+// - `MATCH (p)-[r:WORKS_AT]->(c) AS OF SYSTEM <expr>`
+// - `MATCH (p)-[r:WORKS_AT]->(c) VALID BETWEEN <t1> AND <t2> [SYSTEM <expr>]`
+as_of_clause = { bt_valid_between | bt_as_of }
+bt_valid_between = { bt_valid_kw ~ bt_between_kw ~ bt_valid_start ~ bt_and_kw ~ bt_valid_end ~ (bt_system_kw ~ bt_system_at)? }
+bt_as_of = {
+    ^"AS" ~ ^"OF" ~ (
+        (bt_valid_kw ~ !bt_was_a_name ~ bt_valid_at ~ (bt_system_kw ~ bt_system_at)?) |
+        (bt_system_kw ~ !bt_was_a_name ~ bt_system_at) |
+        bt_legacy_at
+    )
+}
+// What can follow a variable but not open a time: `AS OF valid RETURN n` and
+// `AS OF valid - 5` read a variable called `valid`, as they did before `VALID`
+// was a word here. A negative time is written `VALID (-5)`. Each word carries its
+// own boundary because the keyword trie in parser.rs reads it from there.
+bt_was_a_name = @{
+    "." | "[" | "+" | "-" | "*" | "/" | "%" | "^" | "=" | "<" | ">" | "}" | ")" | "," | ";" | EOI |
+    ^"RETURN" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"WHERE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"WITH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"MATCH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"OPTIONAL" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"UNWIND" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"CREATE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"MERGE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"SET" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"DELETE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"DETACH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"REMOVE" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"CALL" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"FOREACH" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"LOAD" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"USING" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"UNION" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"ORDER" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"SKIP" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"LIMIT" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"AND" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"OR" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"XOR" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"IN" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"IS" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"STARTS" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"ENDS" ~ !(ASCII_ALPHANUMERIC | "_") |
+    ^"CONTAINS" ~ !(ASCII_ALPHANUMERIC | "_")
+}
+bt_valid_kw = @{ ^"VALID" ~ !(ASCII_ALPHANUMERIC | "_") }
+bt_system_kw = @{ ^"SYSTEM" ~ !(ASCII_ALPHANUMERIC | "_") }
+bt_between_kw = @{ ^"BETWEEN" ~ !(ASCII_ALPHANUMERIC | "_") }
+bt_and_kw = @{ ^"AND" ~ !(ASCII_ALPHANUMERIC | "_") }
+bt_arith_op = { "+" | "-" }
+bt_instant_expr = { term ~ (bt_arith_op ~ term)* }
+bt_valid_at = { bt_instant_expr }
+bt_valid_start = { bt_instant_expr }
+bt_valid_end = { bt_instant_expr }
+bt_system_at = { bt_instant_expr }
+bt_legacy_at = { expression }
 // Planner hints (LANG-13, #1675), Neo4j's spelling, after the pattern and
 // before its WHERE: `MATCH (n:N) USING INDEX n:N(x) WHERE n.x = 1`.
 using_hint = { ^"USING" ~ (using_index_hint | using_scan_hint | using_join_hint) }
