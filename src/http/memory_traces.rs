@@ -27,6 +27,31 @@ fn default_graph() -> String {
     "default".into()
 }
 
+/// A whole number written as `40` or `40.0`: JSON Schema calls both an
+/// integer, so the spec cannot refuse the second and the server must take it.
+/// Exact within the spec's bound of 2^53 - 1 either side of zero.
+fn whole(n: &serde_json::Number) -> Option<i64> {
+    n.as_i64().or_else(|| {
+        n.as_f64()
+            .filter(|f| f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0)
+            .map(|f| f as i64)
+    })
+}
+
+fn count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let n = serde_json::Number::deserialize(d)?;
+    n.as_u64()
+        .or_else(|| whole(&n).and_then(|v| u64::try_from(v).ok()))
+        .ok_or_else(|| serde::de::Error::custom(format!("expected a whole number of 0 or more, got {n}")))
+}
+
+fn epoch_millis<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let n = serde_json::Number::deserialize(d)?;
+    whole(&n)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(format!("expected epoch milliseconds, got {n}")))
+}
+
 fn refused(status: StatusCode, error: impl Into<String>) -> Response {
     (status, Json(json!({ "error": error.into() }))).into_response()
 }
@@ -44,9 +69,9 @@ pub struct Scope {
 #[serde(deny_unknown_fields)]
 pub struct TraceCallBody {
     pub tool: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "count")]
     pub latency_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "count")]
     pub token_cost: u64,
     #[serde(default)]
     pub error: Option<String>,
@@ -64,7 +89,7 @@ pub struct TraceRequest {
     pub reward: Option<f64>,
     #[serde(default)]
     pub outcome: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "epoch_millis")]
     pub observed_at: Option<i64>,
     #[serde(default)]
     pub visibility: Option<String>,

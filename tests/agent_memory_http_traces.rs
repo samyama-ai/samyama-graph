@@ -108,6 +108,8 @@ async fn a_bad_trace_is_refused_and_writes_nothing() {
         json!({"scope": {"session_id": "s"}, "question": "q", "reward": 2, "calls": [{"tool": "t"}]}),
         json!({"scope": {"session_id": "s"}, "question": "q", "visibility": "everyone", "calls": [{"tool": "t"}]}),
         json!({"graph": "other", "scope": {"session_id": "s"}, "question": "q", "calls": [{"tool": "t"}]}),
+        json!({"scope": {"session_id": "s"}, "question": "q", "calls": [{"tool": "t", "latency_ms": 40.5}]}),
+        json!({"scope": {"session_id": "s"}, "question": "q", "observed_at": 10.5, "calls": [{"tool": "t"}]}),
     ] {
         let (status, reply) = post(&app, body.clone(), None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {reply}");
@@ -142,4 +144,20 @@ async fn it_needs_a_writer_of_this_tenant() {
     );
     let (status, reply) = post(&app, trace("s1"), Some("writer-token")).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+#[tokio::test]
+async fn a_whole_number_written_with_a_decimal_point_is_taken() {
+    // JSON Schema calls `40.0` an integer, so a client the spec accepts may send it.
+    let shared = Arc::new(RwLock::new(GraphStore::new()));
+    let app = HttpServer::new(Arc::clone(&shared), 0).router();
+    let body = json!({
+        "scope": {"session_id": "s"},
+        "question": "q",
+        "observed_at": 1000.0,
+        "calls": [{"tool": "t", "latency_ms": 40.0, "token_cost": 300.0}]
+    });
+    let (status, reply) = post(&app, body, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["tool_calls"], 1, "{reply}");
 }
