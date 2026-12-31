@@ -77,7 +77,7 @@ query (`falkordb` 1.8.0, `graph.py`) and parses the three-part reply, so it
 does not work against Samyama unchanged. Assume the same of FalkorDB's other
 clients until you have checked them. Use a plain
 Redis client and send `GRAPH.QUERY default <query> [name value …]` yourself, or
-use the Python, TypeScript or Rust SDK over HTTP (see the [README](../README.md#clients)).
+use the Python, TypeScript or Rust SDK over HTTP (see the [SDK guide](getting-started/setup/sdk.md)).
 
 ## 3. What to rewrite in your Cypher
 
