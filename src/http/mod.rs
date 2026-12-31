@@ -2,10 +2,12 @@
 
 pub mod server;
 pub mod cdc;
+pub mod evidence;
 pub mod grants;
 pub mod handler;
 pub mod optimize;
 pub mod queries;
+pub mod signals;
 pub mod tenants;
 pub mod transactions;
 pub mod uc_problems;
@@ -14,6 +16,7 @@ pub mod structure;
 pub mod subgraphs;
 pub mod sparql;
 pub mod subscribe;
+pub mod sql;
 pub mod mcp;
 pub mod icons;
 

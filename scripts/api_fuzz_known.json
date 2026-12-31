@@ -9,6 +9,9 @@
   "GET /api/icons": [
     "ST202"
   ],
+  "GET /api/memory/estimate": [
+    "ST202"
+  ],
   "GET /api/structure": [
     "ST103",
     "ST202"
@@ -27,6 +30,12 @@
   ],
   "POST /api/enrich/policy": [
     "ST201"
+  ],
+  "POST /api/evidence/query": [
+    "ST202"
+  ],
+  "POST /api/evidence/sync": [
+    "ST202"
   ],
   "POST /api/hierarchies/{name}/cues": [
     "ST202"
@@ -63,6 +72,9 @@
     "ST202"
   ],
   "POST /api/sparql": [
+    "ST202"
+  ],
+  "POST /api/sql": [
     "ST202"
   ],
   "POST /api/structure/cues": [

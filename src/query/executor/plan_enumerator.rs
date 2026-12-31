@@ -12,7 +12,7 @@ use crate::graph::types::{Label, EdgeType};
 use crate::index::manager::IndexManager;
 use crate::index::sketch::CorrelationSketchSet;
 use crate::query::ast::{WhereClause, Expression, BinaryOp};
-use super::cost_model::{estimate_plan_cost_with_diagnostics, CostModelContext};
+use super::cost_model::{estimate_plan_cost_with_diagnostics, estimate_plan_work, CostModelContext};
 use super::logical_plan::{LogicalPlanNode, PatternGraph, PatternEdge, ExpandDirection};
 use super::logical_optimizer::optimize;
 
@@ -103,23 +103,97 @@ pub fn enumerate_plans_with_context(
     }
 
     // For each node as a potential starting point
+    let variables = pattern_variables(pattern);
+    let mut ranked: Vec<(f64, String, LogicalPlanNode, f64)> = Vec::new();
     for var_name in node_names {
-        if candidates.len() >= config.max_candidate_plans {
+        if ranked.len() >= config.max_candidate_plans {
             break;
         }
 
         let plan = build_plan_from_start(var_name, pattern, &predicates, ctx.catalog, index);
         let optimized = optimize(plan);
-        let (cost, _) = estimate_plan_cost_with_diagnostics(&optimized, ctx);
-        candidates.push((optimized, cost));
+        let (rows, _) = estimate_plan_cost_with_diagnostics(&optimized, ctx);
+        let work = estimate_plan_work(&optimized, ctx);
+        let key = canonical_signature(&optimized, &variables);
+        ranked.push((work, key, optimized, rows));
     }
 
-    // Sort by cost (cheapest first)
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Cheapest work first (#2807). Every candidate returns the same result, so
+    // their output rows are the same in truth and differ only by estimation
+    // error; the rows each operator produces on the way is what separates
+    // them. Ties go to the plan's shape with its variables renamed, never to
+    // the variable names themselves: renaming `a` to `z` must not change the
+    // plan. The returned number stays the row estimate, which callers read
+    // as rows (the NLQ row budget, EXPLAIN).
+    ranked.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    candidates.extend(ranked.into_iter().map(|(_, _, plan, rows)| (plan, rows)));
 
     // Trim to max
     candidates.truncate(config.max_candidate_plans);
     candidates
+}
+
+/// Every node and relationship variable the pattern names.
+fn pattern_variables(pattern: &PatternGraph) -> HashSet<String> {
+    let mut vars: HashSet<String> = pattern.nodes.keys().cloned().collect();
+    for e in &pattern.edges {
+        vars.insert(e.source_var.clone());
+        vars.insert(e.target_var.clone());
+        if let Some(v) = &e.edge_var {
+            vars.insert(v.clone());
+        }
+    }
+    vars
+}
+
+/// The plan's shape with every pattern variable renamed by first appearance
+/// (`v0`, `v1`, ...), so two plans that differ only in what the query called
+/// its variables have the same signature (#2807). Identifiers inside quotes
+/// (labels, string literals) are left alone.
+pub fn canonical_signature(plan: &LogicalPlanNode, variables: &HashSet<String>) -> String {
+    let text = plan.display_plan(0);
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_quote {
+            out.push(c);
+            if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            in_quote = Some(c);
+            out.push(c);
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let mut word = String::from(c);
+            while let Some(&n) = chars.peek() {
+                if n.is_alphanumeric() || n == '_' {
+                    word.push(n);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if variables.contains(&word) {
+                let next = names.len();
+                out.push_str(names.entry(word).or_insert_with(|| format!("v{next}")));
+            } else {
+                out.push_str(&word);
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Build a logical plan starting from a specific pattern node.

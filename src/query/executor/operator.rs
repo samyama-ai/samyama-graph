@@ -614,7 +614,7 @@ pub mod statement_rng {
 /// duplication that produced most of this cycle's defects. It also matches
 /// Cypher, where a write is eager anyway; and `next_mut` is only reached when
 /// the query writes, so a read-only plan still streams (#870).
-fn drain_input_for_write(
+pub(crate) fn drain_input_for_write(
     input: &mut OperatorBox,
     store: &mut GraphStore,
     tenant_id: &str,
@@ -637,7 +637,7 @@ fn drain_input_for_write(
 /// the whole property map, and four sites called it to read these three
 /// fields -- so a query that binds relationships and reads none of their
 /// properties paid for all of them (#1190).
-fn edge_ref(store: &GraphStore, id: crate::graph::EdgeId) -> Option<Value> {
+pub(crate) fn edge_ref(store: &GraphStore, id: crate::graph::EdgeId) -> Option<Value> {
     let (source, target) = store.get_edge_endpoints(id)?;
     let edge_type = store.get_edge_type(id)?;
     Some(Value::EdgeRef(id, source, target, edge_type))
@@ -699,6 +699,11 @@ pub trait PhysicalOperator: Send {
     }
 
     fn try_push_limit(&mut self, _n: usize) -> bool {
+        false
+    }
+
+    /// Enable factorized bag-multiplicity tuple emission (#2596).
+    fn enable_factorized_multiplicity(&mut self) -> bool {
         false
     }
 
@@ -1323,7 +1328,7 @@ pub fn restrict_plan_to_subgraph(slot: &mut OperatorBox, scope: &SubgraphScopeRe
 /// empty is left as it was: an empty list means "any type" to the operators,
 /// and the per-edge check already rejects every edge of a type outside the
 /// view.
-fn scoped_edge_types(requested: &mut Vec<String>, scope: &SubgraphScopeRef) {
+pub(crate) fn scoped_edge_types(requested: &mut Vec<String>, scope: &SubgraphScopeRef) {
     let scoped = &scope.definition().edge_types;
     if scoped.is_empty() {
         return;
@@ -3774,8 +3779,55 @@ mod tests {
 
     #[test]
     fn test_unary_op_minus_type_error() {
-        let result = eval_unary_op(&UnaryOp::Minus, Value::Property(PropertyValue::String("x".to_string())));
-        assert!(result.is_err());
+        let store = GraphStore::new();
+        for (operand, expected) in [
+            (PropertyValue::String("a".to_string()), "String"),
+            (PropertyValue::Boolean(true), "Boolean"),
+            (
+                PropertyValue::Array(vec![PropertyValue::Integer(1)]),
+                "Array",
+            ),
+        ] {
+            let expr = Expression::Unary {
+                op: UnaryOp::Minus,
+                expr: Box::new(Expression::Literal(operand)),
+            };
+            let filter = FilterOperator::new(Box::new(SingleRowOperator::new()), expr.clone());
+            let record = Record::new();
+            let message = format!("Negation requires a number, got {expected}");
+            for result in [
+                eval_expression(&expr, &record, &store),
+                filter.evaluate_expression(&expr, &record, &store),
+            ] {
+                match result.unwrap_err() {
+                    ExecutionError::TypeError(actual) => assert_eq!(actual, message),
+                    error => panic!("expected a type error, got {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unary_op_minus_null() {
+        for operand in [Value::Null, Value::Property(PropertyValue::Null)] {
+            let result = eval_unary_op(&UnaryOp::Minus, operand).unwrap();
+            assert_eq!(result, Value::Property(PropertyValue::Null));
+        }
+    }
+
+    #[test]
+    fn test_unary_op_minus_overflow() {
+        let operand = Value::Property(PropertyValue::Integer(i64::MIN));
+        let error = eval_unary_op(&UnaryOp::Minus, operand).unwrap_err();
+        match error {
+            ExecutionError::RuntimeError(message) => {
+                assert_eq!(
+                    message,
+                    "numeric value out of range: -(-9223372036854775808)"
+                );
+            }
+            error => panic!("expected a runtime error, got {error}"),
+        }
     }
 
     // ========== eval_index + eval_list_slice tests ==========

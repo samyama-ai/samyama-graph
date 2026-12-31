@@ -50,7 +50,12 @@ fn main() {
         .unwrap();
     let nodes_json: serde_json::Value = serde_json::from_str(&s).expect("nodes json");
     s.clear();
-    File::open(&spec_path).expect("spec").read_to_string(&mut s).unwrap();
+    File::open(&spec_path)
+        .unwrap_or_else(|e| {
+            missing_data::skip("supply-chain spec file", &spec_path, &e, "--spec")
+        })
+        .read_to_string(&mut s)
+        .unwrap();
     let spec: serde_json::Value = serde_json::from_str(&s).expect("spec json");
 
     let ports_json = nodes_json["ports"].as_array().expect("ports[]");

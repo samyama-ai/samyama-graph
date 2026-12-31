@@ -9,3 +9,4 @@ sending anything, so the body is sent as the plain text it is.
 import schemathesis
 
 schemathesis.serializer.alias("application/sparql-query", "text/plain")
+schemathesis.serializer.alias("application/sql", "text/plain")
