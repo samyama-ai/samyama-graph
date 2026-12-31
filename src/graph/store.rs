@@ -5476,6 +5476,32 @@ NodeDeleted { id, .. } => {
         ids.into_iter().filter_map(|id| self.get_edge(id)).collect()
     }
 
+    /// The `limit` lowest edge ids of `edge_type`, without copying the type.
+    ///
+    /// For schema sampling, which runs once per SQL statement: `get_edges_by_type`
+    /// clones and sorts every edge of the type to hand back the first few. A small
+    /// type is read from its index; a large one by walking ids upward and stopping
+    /// at the `limit`th hit.
+    pub(crate) fn sample_edge_ids_by_type(&self, edge_type: &EdgeType, limit: usize) -> Vec<EdgeId> {
+        const SMALL: usize = 4096;
+        let indexed = self.edge_type_index.get(edge_type).filter(|ids| ids.len() <= SMALL);
+        if let Some(ids) = indexed.filter(|_| self.edge_type_index_is_complete()) {
+            let mut ids: Vec<EdgeId> = ids.iter().copied().collect();
+            ids.sort_unstable_by_key(|id| id.as_u64());
+            ids.truncate(limit);
+            return ids;
+        }
+        let Some(wanted) = self.edge_type_id(edge_type) else {
+            return Vec::new();
+        };
+        (0..self.edge_type_ids.len())
+            .filter(|&idx| self.edge_type_ids[idx] == wanted)
+            .map(|idx| EdgeId::new(idx as u64))
+            .filter(|&id| self.has_edge(id))
+            .take(limit)
+            .collect()
+    }
+
     /// The ids of every live edge of `edge_type`, ascending, without
     /// materialising the edges: [`Self::get_edges_by_type`] for a caller that
     /// reads a few properties per edge (#2131).

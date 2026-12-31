@@ -297,6 +297,35 @@ pub struct StreamedResult {
     pub plan_hash: Option<u64>,
 }
 
+/// `SAMYAMA_QUERY_TIMEOUT` in seconds, 120 unless set. `0` is no limit.
+pub(crate) fn configured_timeout_secs() -> u64 {
+    std::env::var("SAMYAMA_QUERY_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120)
+}
+
+/// The shorter of a server timeout of `server_secs` (0 is none) and `time_limit`.
+fn limit_from(
+    server_secs: u64,
+    time_limit: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    let server = (server_secs > 0).then(|| std::time::Duration::from_secs(server_secs));
+    match (server, time_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The deadline of a statement that starts now, under a server timeout of
+/// `server_secs` and a tenant's `time_limit`: the shorter of the two (#1593).
+pub(crate) fn deadline_from(
+    server_secs: u64,
+    time_limit: Option<std::time::Duration>,
+) -> Option<std::time::Instant> {
+    Some(std::time::Instant::now() + limit_from(server_secs, time_limit)?)
+}
+
 impl QueryEngine {
     /// Create a new query engine with the default cache capacity (1024 entries)
     pub fn new() -> Self {
@@ -309,8 +338,7 @@ impl QueryEngine {
         Self {
             ast_cache: Mutex::new(LruCache::new(cap)),
             stats: CacheStats::new(),
-            query_timeout_secs: std::env::var("SAMYAMA_QUERY_TIMEOUT")
-                .ok().and_then(|s| s.parse().ok()).unwrap_or(120),
+            query_timeout_secs: configured_timeout_secs(),
             slow_query_ms: std::env::var("SLOW_QUERY_MS")
                 .ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SLOW_QUERY_MS),
             row_budget: executor::budget::configured_budget(),
@@ -1071,7 +1099,7 @@ impl QueryEngine {
     /// until a tenant is given one, and the default tenant's can be set with
     /// `--max-query-time-ms` (#2046).
     fn deadline(&self, time_limit: Option<std::time::Duration>) -> Option<std::time::Instant> {
-        Some(std::time::Instant::now() + self.effective_time_limit(time_limit)?)
+        deadline_from(self.query_timeout_secs, time_limit)
     }
 
     /// The shorter of the server's `SAMYAMA_QUERY_TIMEOUT` and `time_limit`; `None` when
@@ -1080,12 +1108,7 @@ impl QueryEngine {
         &self,
         time_limit: Option<std::time::Duration>,
     ) -> Option<std::time::Duration> {
-        let server = (self.query_timeout_secs > 0)
-            .then(|| std::time::Duration::from_secs(self.query_timeout_secs));
-        match (server, time_limit) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        limit_from(self.query_timeout_secs, time_limit)
     }
 
     /// Drop every cached result. For tests and for an operator who wants the

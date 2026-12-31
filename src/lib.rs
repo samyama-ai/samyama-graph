@@ -165,6 +165,7 @@ pub mod crosswalk;
 pub mod idempotency;
 pub mod rdf;
 pub mod sparql;
+pub mod sql;
 pub mod vector;
 pub mod algo;
 pub mod index;
