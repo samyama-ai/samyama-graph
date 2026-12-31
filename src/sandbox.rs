@@ -84,6 +84,11 @@ pub fn plan(argv: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Pla
             .map_err(|e| format!("--sandbox: cannot create the data path {data}: {e}"))?;
         p.read_write.push(PathBuf::from(data));
     }
+    if let Some(cold) = pick("--cold-path", "SAMYAMA_COLD_PATH") {
+        std::fs::create_dir_all(&cold)
+            .map_err(|e| format!("--sandbox: cannot create the cold path {cold}: {e}"))?;
+        p.read_write.push(PathBuf::from(cold));
+    }
     p.read_write.push(std::env::temp_dir());
     if let Some(log) = pick("--audit-log", "SAMYAMA_AUDIT_LOG") {
         let dir = Path::new(&log).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));

@@ -628,7 +628,10 @@ pub(super) fn eval_unary_op(op: &UnaryOp, val: Value) -> ExecutionResult<Value> 
             Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(-f))),
             // -null is null, matching NOT above and the binary arithmetic ops (#457).
             Value::Null | Value::Property(PropertyValue::Null) => Ok(Value::Property(PropertyValue::Null)),
-            _ => Err(ExecutionError::TypeError("Negation requires numeric type".to_string())),
+            other => Err(ExecutionError::TypeError(format!(
+                "Negation requires a number, got {}",
+                type_name_of(&other)
+            ))),
         },
     }
 }
@@ -962,9 +965,62 @@ pub(super) fn borrowed_str_comparison(
     if !borrowable(left) || !borrowable(right) {
         return None;
     }
+    // Only with tiering on: otherwise no column can be cold, and this would
+    // repeat the lookups below for every row of every string filter.
+    if store.cold_string_cache().is_some() {
+        if let Some(ans) = cold_str_literal_comparison(op, left, right, record, store) {
+            return Some(ans);
+        }
+    }
     let l = borrowed_str(left, record, store)?;
     let r = borrowed_str(right, record, store)?;
     str_comparison(op, l, r)
+}
+
+/// Fast-path evaluation of `<prop> <op> <string-literal>` (or `<string-literal> <op> <prop>`)
+/// when `<prop>` lives in a `Column::ColdString` column (`#2420`).
+///
+/// Uses the 16-byte German-string prefix header to reject mismatches in RAM
+/// with zero `pread` disk I/O, and streams any required full-string scan reads
+/// without polluting `HotStringCache`.
+fn cold_str_literal_comparison(
+    op: &BinaryOp,
+    left: &Expression,
+    right: &Expression,
+    record: &Record,
+    store: &GraphStore,
+) -> Option<bool> {
+    let (prop_expr, lit, prop_on_left) = match (left, right) {
+        (
+            p @ Expression::Property { .. },
+            Expression::Literal(PropertyValue::String(s)),
+        ) => (p, s.as_str(), true),
+        (
+            Expression::Literal(PropertyValue::String(s)),
+            p @ Expression::Property { .. },
+        ) => (p, s.as_str(), false),
+        _ => return None,
+    };
+    let Expression::Property { variable, property } = prop_expr else {
+        return None;
+    };
+    match record.get(variable)? {
+        Value::NodeRef(id) | Value::Node(id, _) => {
+            store.get_node(*id)?;
+            let col_id = store.node_columns.column_id(property)?;
+            let cold = store.node_columns.cold_str_column(col_id)?;
+            cold.compare_with_literal(id.as_u64() as usize, prop_on_left, op, lit)
+        }
+        Value::EdgeRef(id, ..) | Value::Edge(id, _) => {
+            if !store.has_edge(*id) {
+                return None;
+            }
+            let col_id = store.edge_columns.column_id(property)?;
+            let cold = store.edge_columns.cold_str_column(col_id)?;
+            cold.compare_with_literal(id.as_u64() as usize, prop_on_left, op, lit)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn read_property(
@@ -2530,7 +2586,9 @@ pub const KNOWN_FUNCTIONS: &[&str] = &[
     "ltrim", "nodes", "percentilecont", "percentiledisc", "pi", "point",
     "point.distance", "point.withinbbox", "properties", "radians", "rand", "randomuuid",
     "range", "relationships", "rels", "replace", "reverse", "right", "round", "rtrim",
-    "sign", "sin", "sinh", "size", "split", "sqrt", "startnode", "stdev", "stdevp",
+    "series.avg", "series.last", "series.max", "series.min", "series.slope",
+    "sign", "signal.kinematic", "signal.last", "signal.lasttimestamp", "signal.series",
+    "signal.window", "sin", "sinh", "size", "split", "sqrt", "startnode", "stdev", "stdevp",
     "substring", "subsumes", "tail", "tan", "tanh", "temporal.within", "time", "time.truncate",
     "timestamp", "toboolean", "tobooleanornull", "tofloat", "tofloatornull", "toint",
     "tointeger", "tointegerornull", "tolower", "tolowercase", "tostring",
@@ -2730,6 +2788,16 @@ pub(super) const MIN_ARITY: &[(&str, usize)] = &[
     ("point.withinbbox", 3),
     ("feature.value", 2),
     ("feature.vector", 2),
+    ("series.avg", 2),
+    ("series.last", 1),
+    ("series.max", 2),
+    ("series.min", 2),
+    ("series.slope", 2),
+    ("signal.kinematic", 1),
+    ("signal.last", 2),
+    ("signal.lasttimestamp", 2),
+    ("signal.series", 2),
+    ("signal.window", 4),
     ("temporal.within", 2),
     ("vector.similarity.cosine", 2),
     ("vector.similarity.euclidean", 2),
