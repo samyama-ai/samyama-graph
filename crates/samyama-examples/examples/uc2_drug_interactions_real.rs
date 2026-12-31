@@ -92,6 +92,7 @@ fn as_f(v: &serde_json::Value) -> f64 {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let explicit_url = std::env::var("SAMYAMA_URL").is_ok();
     let url = std::env::var("SAMYAMA_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
     println!("UC2-real — Drug-Combination Dosing on live DI KG @ {url}");
     println!("=========================================================\n");
@@ -105,11 +106,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
          RETURN d.name AS drug, count(DISTINCT g) AS n_genes \
          ORDER BY n_genes DESC LIMIT {NUM_DRUGS}"
     );
-    let r = client.query_readonly(GRAPH, &q).await?;
+    let r = match client.query_readonly(GRAPH, &q).await {
+        Ok(r) => r,
+        Err(e) if !explicit_url => {
+            eprintln!("SKIP: uc2_drug_interactions_real needs a running Samyama server at {url} loaded with the Drug Interactions KG (set SAMYAMA_URL): {e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let drugs: Vec<Drug> = r.records.iter().map(|row| Drug {
         name: as_str(&row[0]),
         gene_targets: as_f(&row[1]),
     }).collect();
+    if drugs.is_empty() {
+        eprintln!("SKIP: uc2_drug_interactions_real needs the Drug Interactions KG loaded in graph '{GRAPH}' at {url}");
+        return Ok(());
+    }
     println!("[probe] {} drugs indicated for \"{INDICATION}\":", drugs.len());
     for (i, d) in drugs.iter().enumerate() {
         println!("  {:>3} {:<22} gene_targets={}", i, d.name, d.gene_targets);
