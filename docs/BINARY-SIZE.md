@@ -39,13 +39,15 @@ Both with the repository's own release profile (`lto = true`,
 |---|---|---|---|---|---|
 | x86_64-apple-darwin | 42.90 MiB | 34.64 MiB | 8.26 MiB (19%) | within | **over, by 19.6 MiB** |
 | x86_64-apple-darwin, `strip`ped | 36.30 MiB | 29.21 MiB | 7.09 MiB | within | **over, by 14.2 MiB** |
-| x86_64-unknown-linux-gnu | **51.57 MiB** (CI gates, 2026-12-24) | not measured | — | **over, by 1.57 MiB** | — |
-| aarch64-unknown-linux-gnu | 45.37 MiB (CI gates, 2026-12-24) | not measured | — | within | — |
+| x86_64-unknown-linux-gnu | **56.90 MiB** (CI gates, 2026-12-31, `8eb304df`) | not measured | — | **over, by 6.90 MiB** | — |
+| aarch64-unknown-linux-gnu | **50.16 MiB** (CI gates, 2026-12-31, `8eb304df`) | not measured | — | **over, by 0.16 MiB** | — |
 
 The Linux server figures are the release binaries `ci.yml`'s gates job builds
 (#1623), and they are the baselines in `scripts/binary_size_baseline.json`. The
-**x86_64 server binary is over its 50 MiB budget** (it was 37 MB in CH-HW-SIZE's
-September run). No Linux edge build has been weighed yet; `binary-size.yml`'s
+**server binary is over its 50 MiB budget on both architectures** (x86_64 was
+37 MB in CH-HW-SIZE's September run). The baselines were 51.57 MiB (x86_64) and
+45.37 MiB (aarch64) on 2026-12-24; they were re-recorded a week later, 10.3% and
+10.6% larger, and the reason is kept beside the numbers. No Linux edge build has been weighed yet; `binary-size.yml`'s
 first run records one. A macOS binary is larger than a Linux one built from the same
 source, so the platforms are never compared with each other.
 

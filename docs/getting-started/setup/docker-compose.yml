@@ -1,0 +1,18 @@
+services:
+  samyama-graph:
+    image: ghcr.io/samyama-ai/samyama-graph:latest
+    container_name: samyama-graph
+    restart: unless-stopped
+    ports:
+      - "6379:6379"   # RESP (Redis protocol)
+      - "8080:8080"   # HTTP API
+    environment:
+      EMBED_ENABLED: "${EMBED_ENABLED:-false}"
+      EMBED_PROVIDER: openai
+      EMBED_MODEL: text-embedding-3-small
+      EMBED_API_KEY: "${EMBED_API_KEY:-}"
+      EMBED_DIMENSION: 1024
+    volumes:
+      - samyama-data:/data
+volumes:
+  samyama-data:
