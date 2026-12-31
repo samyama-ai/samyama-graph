@@ -214,6 +214,15 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             bare("parametric estimate", "/api/memory/estimate?nodes=1000&edges=5000"),
             bare("invalid snapshot path", "/api/memory/estimate?snapshot=/nonexistent/missing.sgsnap"),
         ],
+        ("GET", "/api/tiers") => vec![bare("tiers", "/api/tiers")],
+        ("POST", "/api/tiers") => vec![
+            json(
+                "update hot budget",
+                "/api/tiers",
+                r#"{"hot_budget_bytes": 65536, "evict": true}"#,
+            ),
+            json("broken JSON", "/api/tiers", BROKEN),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
