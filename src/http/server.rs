@@ -18,7 +18,7 @@ use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 use super::handler::{
-    query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
+    query_handler, export_handler, import_parquet_handler, status_handler, changes_handler, memory_handler, memory_estimate_handler, get_tiers_handler, post_tiers_handler, metrics_handler, slowlog_handler, slowlog_reset_handler, running_algorithms_handler, cancel_running_algorithm_handler, schema_handler, sample_handler,
     import_csv_handler, import_json_handler,
     export_snapshot_handler, restore_snapshot_handler,
     set_enrich_policy_handler, tenant_enrich_handler, verify_handler, retract_handler,
@@ -214,6 +214,9 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         || path == "/api/retract"
         || path.starts_with("/api/agent/changes")
         || path == "/api/slowlog"
+        // Storage tiering is one setting for the whole process: enabling it moves
+        // every tenant's strings to disk, and reading it names a server directory.
+        || path == "/api/tiers"
         || path.starts_with("/api/algorithms/running")
     {
         return Role::Admin;
@@ -228,7 +231,9 @@ pub(crate) fn required_role(method: &axum::http::Method, path: &str) -> crate::a
         && (path.starts_with("/api/import/")
             || path == "/api/enrich"
             || path == "/api/verify"
+            || path == "/api/evidence/sync"
             || path == "/api/vector/indexes"
+            || path == "/api/signals/ingest"
             || path == "/api/queries/import")
     {
         return Role::Write;
@@ -1447,6 +1452,9 @@ impl HttpServer {
             .route("/api/enrich", post(tenant_enrich_handler))
             .route("/api/verify", post(verify_handler))
             .route("/api/retract", post(retract_handler))
+            .route("/api/evidence/query", post(super::evidence::evidence_query_handler))
+            .route("/api/evidence/compliance", get(super::evidence::evidence_compliance_handler))
+            .route("/api/evidence/sync", post(super::evidence::evidence_sync_handler))
             .route("/api/agent/changes/:id", get(super::handler::get_agent_change_handler))
             .route("/api/agent/changes/:id/revert", post(super::handler::revert_agent_change_handler))
             .route("/api/agent/schema/proposals", post(super::handler::propose_agent_schema_handler))
@@ -1454,9 +1462,12 @@ impl HttpServer {
             .route("/api/nlq", post(tenant_nlq_handler))
             .route("/api/status", get(status_handler))
             .route("/api/sparql", post(super::sparql::sparql_handler))
+            .route("/api/sql", post(super::sql::sql_handler))
             .route("/api/changes", get(changes_handler))
             .route("/api/cdc/events", get(super::cdc::events_handler))
             .route("/api/memory", get(memory_handler))
+            .route("/api/memory/estimate", get(memory_estimate_handler))
+            .route("/api/tiers", get(get_tiers_handler).post(post_tiers_handler))
             .route("/metrics", get(metrics_handler))
             .route("/api/slowlog", get(slowlog_handler).delete(slowlog_reset_handler))
             .route("/api/schema", get(schema_handler))
@@ -1493,6 +1504,12 @@ impl HttpServer {
             .route("/api/algorithms/running", get(running_algorithms_handler))
             .route("/api/algorithms/running/:id/cancel", post(cancel_running_algorithm_handler))
             .route("/api/sample", post(sample_handler))
+            .route(
+                "/api/signals/ingest",
+                post(super::signals::ingest_signals_handler)
+                    .layer(DefaultBodyLimit::max(self.import_body_limit)),
+            )
+            .route("/api/signals/delta", get(super::signals::delta_signals_handler))
             .route(
                 "/api/import/csv",
                 post(import_csv_handler).layer(DefaultBodyLimit::max(self.import_body_limit)),
@@ -1851,6 +1868,8 @@ mod role_tests {
             (Method::PUT, "/api/enrich/policy"),
             (Method::POST, "/api/retract"),
             (Method::GET, "/api/slowlog"),
+            (Method::GET, "/api/tiers"),
+            (Method::POST, "/api/tiers"),
             (Method::GET, "/api/algorithms/running"),
             (Method::POST, "/api/algorithms/running/7/cancel"),
             (Method::POST, "/api/auth/grants"),

@@ -26,6 +26,15 @@ on:
     - cron: '17 3 * * 1'
   workflow_dispatch:
 
+concurrency:
+  # #2767: a burst of merges into dev queued one CodeQL run per push, each
+  # holding an ubuntu runner that merge-queue CI was waiting for. A newer push
+  # or PR update supersedes the scan in flight for the same branch or PR.
+  # Scheduled and manual runs are never cancelled, and the event name in the
+  # group keeps a push from cancelling one of them on the same ref.
+  group: codeql-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -47,6 +56,8 @@ jobs:
             path: sdk/typescript
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:

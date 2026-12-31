@@ -41,6 +41,10 @@ const INNER_ONLY: &str = "MATCH (reply:Comment)-[:HAS_TAG]->(t:Tag) RETURN count
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: bi11_explain needs --data-dir <LDBC SNB BI directory>");
+        return Ok(());
+    }
     let data_dir = args
         .iter()
         .position(|a| a == "--data-dir")
