@@ -75,6 +75,7 @@ fn initialize_declares_resources_with_subscriptions_and_prompts() {
     assert_eq!(caps["prompts"], json!({"listChanged": false}));
 }
 
+const BACKENDS: &str = "samyama://default/diagnostics/backends";
 const TOOLS_D_TS: &str = "samyama://default/sdk/tools.d.ts";
 
 #[test]
@@ -84,17 +85,42 @@ fn resources_list_shows_the_schema_and_only_what_this_server_serves() {
         let (r, _) = rpc(s, session, &store, &engine, "resources/list", json!({}));
         r["result"]["resources"].as_array().unwrap().iter().map(|x| x["uri"].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(uris(&server(), &mut Session::default()), [SCHEMA_URI, TOOLS_D_TS]);
+    assert_eq!(uris(&server(), &mut Session::default()), [SCHEMA_URI, TOOLS_D_TS, BACKENDS]);
     let diag = McpServer::new(McpConfig { diagnostics: true, ..McpConfig::default() });
-    assert_eq!(uris(&diag, &mut Session::default()), [SCHEMA_URI, TOOLS_D_TS, "samyama://default/diagnostics/slowlog"]);
+    assert_eq!(uris(&diag, &mut Session::default()), [SCHEMA_URI, TOOLS_D_TS, BACKENDS, "samyama://default/diagnostics/slowlog"]);
 
     // A cut answer's cursor joins the list for its session.
     let s = server();
     let mut session = Session::persistent();
     let (_, out) = call(&s, &mut session, &store, &engine, "graph_query_readonly", json!({"cypher": ALL_ITEMS}));
     let listed = uris(&s, &mut session);
-    assert_eq!(listed.len(), 3);
-    assert_eq!(listed[2], out["resource_uri"].as_str().unwrap());
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed[3], out["resource_uri"].as_str().unwrap());
+}
+
+#[test]
+fn the_backends_resource_names_a_provider_that_is_down_and_not_its_address() {
+    let (store, engine) = graph();
+    let address = "http://user:pw@provider.example:1?key=s3cret";
+    let breaker = crate::breaker::for_backend("embedding (resource test)", address);
+    let read = || {
+        let (r, _) = rpc(&server(), &mut Session::default(), &store, &engine, "resources/read", json!({"uri": BACKENDS}));
+        let text = r["result"]["contents"][0]["text"].as_str().unwrap().to_string();
+        assert!(!text.contains("provider.example") && !text.contains("s3cret"), "{text}");
+        let all: J = serde_json::from_str(&text).unwrap();
+        all["backends"].as_array().unwrap().iter().find(|b| b["backend"] == "embedding (resource test)").cloned()
+    };
+    assert_eq!(read(), None, "nothing is known of it yet");
+    breaker.report_for_test(false);
+    assert_eq!(read().unwrap()["alive"], true, "one failure is not an outage");
+    for _ in 1..crate::breaker::FAILURES_TO_OPEN {
+        breaker.report_for_test(false);
+    }
+    let down = read().unwrap();
+    assert_eq!((&down["alive"], &down["reason"]), (&json!(false), &json!("test")));
+    assert!(down["retry_after_ms"].as_u64().unwrap() > 0);
+    breaker.report_for_test(true);
+    assert_eq!(read().unwrap(), json!({"backend": "embedding (resource test)", "alive": true}));
 }
 
 #[test]

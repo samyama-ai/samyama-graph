@@ -264,6 +264,10 @@ fn typed_str_order<'s>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().len() == 1 {
+        eprintln!("SKIP: sort_cost_decompose needs --data-dir <LDBC SF1> or --synthetic");
+        return Ok(());
+    }
     bench_setup::init();
     let _calibration = bench_setup::report_calibration();
     println!("allocator: {}", samyama::allocator::NAME);

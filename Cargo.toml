@@ -25,7 +25,7 @@ exclude = ["sdk/python", "fuzz", "soundness/miri"]
 # check. sdk/python is its own workspace (excluded above) and is kept in
 # lockstep by hand — the same guard covers it.
 [workspace.package]
-version = "1.20.0"
+version = "1.21.0"
 # The minimum supported Rust version (API-11, #1757): the oldest compiler the
 # whole workspace builds with, which is where the dependencies put it. It was
 # 1.88 (arrow 60 declares 1.88); roaring 0.12 declares 1.90, so it is 1.90.
@@ -59,6 +59,25 @@ exclude = [
     "*.png",
     "*.cast",
 ]
+
+# `cargo binstall samyama` (#2200): downloads the server tarball the GitHub
+# Release already carries for the host's target, instead of compiling the
+# engine and RocksDB's C++ from source (about 15 minutes). The names are the
+# ones tag-release.yml uploads: samyama-v{version}-{target}.tar.gz, holding
+# samyama-v{version}-{target}/samyama. scripts/test_binstall_metadata.py
+# checks the two agree for every target the release builds.
+#
+# binstall reads this table from the crate on crates.io, so it takes effect
+# from the first published version that carries it.
+#
+# QuickInstall is turned off: it is a third-party build service, and its
+# binaries carry none of the release's attestations (docs/SUPPLY-CHAIN.md). A
+# target the release does not build compiles from source instead.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
 
 # docs.rs (#1757): its build image's GCC 15 rejects RocksDB 8.10's C++
 # (librocksdb-sys 0.16: "'uint64_t' has not been declared"), so docs.rs built no
@@ -213,16 +232,16 @@ chacha20poly1305 = "0.10"
 rayon = "1.10"
 
 # Optimization Engine (Phase 7)
-samyama-optimization = { path = "crates/samyama-optimization", version = "1.20.0" }
+samyama-optimization = { path = "crates/samyama-optimization", version = "1.21.0" }
 uuid = { version = "1.8", features = ["v4"] }
 tokio-stream = "0.1"
 futures = "0.3"
-samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.20.0" }
+samyama-graph-algorithms = { path = "crates/samyama-graph-algorithms", version = "1.21.0" }
 ndarray = "0.15"
 reqwest = { version = "0.13.1", features = ["json"] }
 
 # GPU acceleration (optional; pulls the wgpu/cudarc dep tree only under --features gpu)
-samyama-gpu = { path = "crates/samyama-gpu", version = "1.20.0", optional = true }
+samyama-gpu = { path = "crates/samyama-gpu", version = "1.21.0", optional = true }
 probe = "0.5.2"
 # Fault injection (#2208). Optional and off by default: without the
 # `failpoints` feature this crate is not compiled and every `failpoint!` in the
@@ -311,6 +330,10 @@ required-features = ["failpoints"]
 
 [[test]]
 name = "net_fault_simulation"
+required-features = ["failpoints"]
+
+[[test]]
+name = "failpoints_env"
 required-features = ["failpoints"]
 
 # These examples carry `#[cfg(test)]` tests. Cargo defaults an example target to
@@ -478,6 +501,10 @@ harness = false
 
 [[bench]]
 name = "late_materialization_bench"
+harness = false
+
+[[bench]]
+name = "teleprompter_select_benchmark"
 harness = false
 
 [[bench]]

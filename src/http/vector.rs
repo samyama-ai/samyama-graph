@@ -287,6 +287,9 @@ pub async fn search_handler(
                         .into_response()
                 }
                 Err(e) => {
+                    if let Some(u) = pipeline.unavailable() {
+                        return crate::http::handler::backend_unavailable(&u, None);
+                    }
                     return (
                         axum::http::StatusCode::BAD_REQUEST,
                         Json(json!({ "error": format!("Embedding generation failed: {}", e) })),
@@ -701,6 +704,35 @@ mod tests {
             let err = body["error"].as_str().unwrap();
             assert!(err.contains("model-a") && err.contains("model-b"), "{}", err);
         }
+    }
+
+    /// #2220.
+    #[tokio::test]
+    async fn a_dead_embedder_is_a_503_that_names_no_address() {
+        let config = crate::persistence::tenant::AutoEmbedConfig {
+            provider: crate::persistence::tenant::LLMProvider::Gemini,
+            embedding_model: "m".to_string(),
+            api_key: Some("s3cret-key".to_string()),
+            api_base_url: Some(crate::nlq::test_http::dead_base_url()),
+            chunk_size: 1000,
+            chunk_overlap: 0,
+            vector_dimension: 64,
+            embedding_policies: HashMap::new(),
+            embedding_property: "embedding".to_string(),
+        };
+        let mut state = test_state();
+        state.embed_pipeline = Some(Arc::new(EmbedPipeline::new(config).unwrap()));
+        let mut statuses = Vec::new();
+        for _ in 0..crate::breaker::FAILURES_TO_OPEN + 1 {
+            let (status, body) = text_search(&state, None).await;
+            assert!(!body.to_string().contains("s3cret"), "{body}");
+            assert!(body["error"].is_string(), "{body}");
+            if status == 503 {
+                assert_eq!((&body["alive"], &body["backend"]), (&json!(false), &json!("embedding (Gemini)")));
+            }
+            statuses.push(status.as_u16());
+        }
+        assert_eq!(statuses, [400, 400, 503, 503]);
     }
 
     #[tokio::test]

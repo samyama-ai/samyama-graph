@@ -63,6 +63,18 @@ impl EmbedPipeline {
         &self.config.embedding_model
     }
 
+    /// For work nobody waits on, such as embedding nodes as they load: calls
+    /// go out even while the provider is known to be failing.
+    pub fn for_background(mut self) -> Self {
+        self.client = self.client.for_background();
+        self
+    }
+
+    /// Why calls are being refused without being sent, if they are.
+    pub fn unavailable(&self) -> Option<crate::breaker::Unavailable> {
+        self.client.unavailable()
+    }
+
     /// Process text into one or more chunks with embeddings
     pub async fn process_text(&self, text: &str) -> EmbedResult<Vec<TextChunk>> {
         // 1. Split text into chunks

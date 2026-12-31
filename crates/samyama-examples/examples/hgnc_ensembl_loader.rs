@@ -29,6 +29,10 @@ type Error = Box<dyn std::error::Error>;
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: hgnc_ensembl_loader needs --hgnc <hgnc_complete_set.txt>");
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!("Usage: cargo run --release --example hgnc_ensembl_loader [OPTIONS]");

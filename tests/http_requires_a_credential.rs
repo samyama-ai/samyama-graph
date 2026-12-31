@@ -442,9 +442,11 @@ async fn every_mutating_route_needs_more_than_read() {
         "/api/snapshot/import",
         "/api/enrich",
         "/api/enrich/policy",
+        "/api/evidence/sync",
         "/api/vector/indexes",
         "/api/tenants",
         "/api/subgraphs",
+        "/api/tiers",
     ] {
         let s = status_of(app(creds.clone()), post_json(path, serde_json::json!({}))).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{path} let a read credential through");
@@ -482,6 +484,25 @@ async fn watching_and_cancelling_running_algorithms_is_admin_only() {
     // Admin reaches the handler: no such call, so 404, not 403.
     let s = status_of(app(admin), post_json("/api/algorithms/running/999999999/cancel", serde_json::json!({}))).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// Storage tiering is process-wide: the route is an operator's, and the
+/// procedures that change it are refused to a read credential.
+#[tokio::test]
+async fn storage_tiering_is_not_a_readers_to_change() {
+    let write = role_credentials(":roles=write");
+    let s = status_of(app(write.clone()), post_json("/api/tiers", serde_json::json!({"evict": true}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(status_of(app(write.clone()), get("/api/tiers", Some(TOKEN))).await, StatusCode::FORBIDDEN);
+    let admin = role_credentials(":roles=admin");
+    assert_eq!(status_of(app(admin), get("/api/tiers", Some(TOKEN))).await, StatusCode::OK);
+
+    let read = role_credentials(":roles=read");
+    for q in ["CALL db.evict()", "CALL db.setHotBudget(0)", "CALL db.sethotbudget(0) YIELD cache_bytes RETURN cache_bytes"] {
+        assert_eq!(status_of(app(read.clone()), query(q)).await, StatusCode::FORBIDDEN, "{q}");
+    }
+    assert_eq!(status_of(app(write), query("CALL db.evict()")).await, StatusCode::OK);
+    assert_eq!(status_of(app(read), query("CALL db.tier()")).await, StatusCode::OK);
 }
 
 #[tokio::test]
