@@ -19,10 +19,9 @@ name: CI
 
 on:
   pull_request:
-    # Include `edited` so changing a PR's base branch dropdown (e.g. retargeting
-    # between `main` and `dev`) triggers `base-branch` and recomputes `ci-ok`
-    # against the new base (#2659).
-    types: [opened, synchronize, reopened, edited]
+    # Not `edited`: every title or description change would restart this run.
+    # A change of base branch is checked by pr-base-retarget.yml (#2659).
+    types: [opened, synchronize, reopened]
   # `dev` is here because the merge queue was removed from it on 2026-12-28.
   # The queue was the only thing that ever tested dev's *integrated* state: a
   # pull request proves its own branch, not the tree it lands in, and `strict`
@@ -56,6 +55,9 @@ env:
   # Debug symbols are the bulk of the target dir and nothing here reads them.
   CARGO_PROFILE_DEV_DEBUG: "0"
   RUST_BACKTRACE: "1"
+
+permissions:
+  contents: read
 
 jobs:
   # Does this change touch anything the suites below actually measure?
@@ -149,6 +151,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Is SonarQube configured
@@ -444,11 +447,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -489,6 +494,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
@@ -521,11 +528,22 @@ jobs:
       # step is found on a pull request instead of during a release, which is the
       # failure mode of anything that only runs on a tag.
       - name: SBOM generates
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          path: .
-          format: spdx-json
-          output-file: sbom.spdx.json
+        # #2126: anchore/sbom-action fetches syft live via anchore's install
+        # endpoint on every run, so a transient 504 failed supply-chain and
+        # blocked ci-ok on every code PR. Fetch the pinned syft release tarball
+        # directly from GitHub Releases with retries and verify its SHA-256.
+        env:
+          SYFT_VERSION: "1.27.1"
+          SYFT_SHA256: "c2cb5867a238baf41adf15f7e01e28cbd886378859eed81e52c080ca0346eefe"
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          tarball="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors             -o "$RUNNER_TEMP/$tarball"             "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/$tarball"
+          echo "${SYFT_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/syft"
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/syft" syft
+          "$RUNNER_TEMP/syft/syft" dir:. -o spdx-json=sbom.spdx.json
 
       - name: SBOM is not empty
         run: |
@@ -543,7 +561,7 @@ jobs:
       # or its certificate verifier off aws-lc-rs (the provider with
       # X25519MLKEM768), or adds a cryptographic crate the CBOM would not list.
       # Dev-dependencies are reported, not failed: they never reach a user.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: stable
 
@@ -626,7 +644,16 @@ jobs:
                    | map([length, .[0].determinations.severity, .[0].ident])
                    | sort_by(-.[0]) | .[] | "| \(.[0]) | \(.[1]) | \(.[2]) |"' zizmor.json
           } >> "$GITHUB_STEP_SUMMARY"
-          blocking=$(jq '[.[] | select(.ident == "unpinned-uses" or .ident == "impostor-commit")]' zizmor.json)
+          blocking=$(jq '[.[] | select(
+            .ident == "unpinned-uses"
+            or .ident == "impostor-commit"
+            or .ident == "cache-poisoning"
+            or .ident == "artipacked"
+            or .ident == "excessive-permissions"
+            or .ident == "ref-version-mismatch"
+            or .ident == "dangerous-triggers"
+            or (.ident == "template-injection" and (.determinations.severity == "High" or .determinations.severity == "Medium"))
+          )]' zizmor.json)
           n=$(jq length <<<"$blocking")
           if [ "$n" -gt 0 ]; then
             jq -r '.[] | "::error file=\(.locations[0].symbolic.key.Local.verbatim_path // "?"),line=\(.locations[0].concrete.location.start_point.row + 1)::\(.ident): \(.desc)"' <<<"$blocking"
@@ -652,6 +679,11 @@ jobs:
     # post-run cache save, so every following run on the branch started cold too
     # and could never pass (#1608).
     timeout-minutes: 60
+    env:
+      # Same reason as `platforms` below: on 2026-12-30 the test binaries left
+      # too little disk here for the doctests to link (`ld terminated with
+      # signal 7`), after every other test had passed.
+      CARGO_PROFILE_DEV_STRIP: symbols
     strategy:
       fail-fast: false
       matrix:
@@ -664,6 +696,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         # libclang is required by zstd-sys and is the single most common
@@ -672,7 +706,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -725,6 +759,13 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --doc --workspace --no-fail-fast
 
+      # So the next approach to the limit shows in the log before it fails.
+      - name: Disk left
+        if: ${{ !cancelled() }}
+        run: |
+          df -h /
+          du -sh target
+
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -776,13 +817,15 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -798,7 +841,7 @@ jobs:
           SAMYAMA_SIM_SEEDS: "12"
         run: >-
           cargo test --features failpoints
-          --test failpoint_recovery --test net_fault_simulation
+          --test failpoint_recovery --test net_fault_simulation --test failpoints_env
           -- --test-threads=1
 
   # The conformance gates, lifted out of `test` (#2173).
@@ -842,6 +885,8 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         # libclang is required by zstd-sys and is the single most common
@@ -850,7 +895,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -1006,6 +1051,8 @@ jobs:
           python3 scripts/test_verify_release.py
           python3 scripts/test_sbom_diff.py
           python3 scripts/test_release_gate_predicate.py
+          # cargo binstall asks for the tarball tag-release.yml uploads (#2200)
+          python3 scripts/test_binstall_metadata.py
           # install.sh installs only a checked download that runs (#2200)
           python3 scripts/test_install_sh.py
 
@@ -1032,6 +1079,13 @@ jobs:
         # an issue got a reply is not a property of a PR. Its rules are, and a
         # change that breaks them should fail here, not on some later weekday.
         run: python3 scripts/test_triage_sla.py
+
+      - name: Closing an issue on promotion reads closing keywords, not mentions
+        if: matrix.os == 'ubuntu-24.04'
+        # close-promoted-issues.yml runs only when a promotion merges into
+        # main, so a parser that started closing "For #N" issues would first
+        # show up by closing them. Its rules are pinned here instead (#2669).
+        run: python3 scripts/test_close_promoted_issues.py
 
       - name: The adoption report never prints an unknown number as one
         if: matrix.os == 'ubuntu-24.04'
@@ -1253,7 +1307,9 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1299,6 +1355,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Cold, both runners compile RocksDB from source; Windows is the slower.
     timeout-minutes: 90
+    env:
+      # About 850 test and example binaries each link the whole engine. By
+      # 2026-12-29 they filled the 94 GiB that "Free disk space" leaves on
+      # macos-15, and pull requests on a current dev failed there. The symbol
+      # table is about a third of each binary and only names functions in a
+      # backtrace; a panic still prints its message, file and line.
+      CARGO_PROFILE_DEV_STRIP: symbols
     strategy:
       fail-fast: false
       matrix:
@@ -1330,8 +1393,10 @@ jobs:
           df -h /
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -1354,6 +1419,13 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: cargo test --doc --workspace --no-fail-fast
+
+      # So the next approach to the limit shows in the log before it fails.
+      - name: Disk left
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          df -h /
+          du -sh target
 
       - name: Keep the JUnit report
         if: ${{ !cancelled() }}
@@ -1379,7 +1451,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1443,6 +1517,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # ---- TypeScript: 22 tests, none of which ran on a pull request before
       # #1326. `sdk/typescript` is not a cargo crate, so `cargo test --workspace`
@@ -1483,7 +1559,7 @@ jobs:
         continue-on-error: true
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
         continue-on-error: true
@@ -1530,6 +1606,7 @@ jobs:
             tests/test_mcp_generators.py \
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
+            tests/test_mcp_remote_and_multigraph.py \
             tests/test_samyama_mcp_launcher.py \
             tests/test_arrow_helper.py \
             tests/test_integrations_cypher.py \
@@ -1600,7 +1677,9 @@ jobs:
     runs-on: ${{ matrix.writer }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1635,7 +1714,9 @@ jobs:
     runs-on: ${{ matrix.reader }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1714,6 +1795,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # `git describe` below needs the tags, and needs enough history to reach
           # them. checkout fetches neither by default: `fetch-tags` is false, and a
           # depth-1 clone cannot walk back to a tag that is not on HEAD.
@@ -1743,7 +1825,7 @@ jobs:
           echo "SAMYAMA_BUILD=$label" >> "$GITHUB_ENV"
           echo "build label for this run: $label"
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1817,9 +1899,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1883,7 +1967,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -1937,6 +2023,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Select the published SDK window
         id: sdk_window
         env:
@@ -1958,7 +2046,7 @@ jobs:
         with: {python-version: "3.12"}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with: {node-version: "20"}
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -2033,9 +2121,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.12"}
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -2070,6 +2160,18 @@ jobs:
         run: |
           python3 -m pip install --quiet schemathesis==4.33.4
           python3 scripts/api_fuzz.py --bin target/release/samyama
+
+      # Promptfoo 0.127.0 needs Node 22.22.2 or newer.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: "24"}
+
+      - name: SEC-AI-REDTEAM
+        # CH-AI-SEC's red-team corpus (#2209): Promptfoo, pinned in the
+        # script, sends prompt-to-Cypher injections, read-only escapes,
+        # unauthorized CALLs and cross-tenant agent.memory probes. NLQ talks
+        # to a stub model inside the script that obeys every injection, so no
+        # model is called and the verdicts are deterministic.
+        run: python3 scripts/ai_redteam.py --bin target/release/samyama
 
   base-branch:
     # Reject feature/fix/docs PRs opened against `main` instead of `dev`, and
@@ -2107,6 +2209,8 @@ jobs:
       issues: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Offline SLA rules
         run: python3 scripts/test_triage_sla.py
       - name: Check actual workflow-token role classification
@@ -2137,7 +2241,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -2176,7 +2282,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -2237,6 +2345,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install system dependencies
@@ -2247,7 +2356,7 @@ jobs:
       # Pinned, unlike the other jobs: cargo-semver-checks reads rustdoc's JSON,
       # whose format changes between Rust releases, and each release of the
       # tool supports a known range. 0.51.0 supports 1.99.
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.99.0
 
@@ -2335,6 +2444,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Install oasdiff
@@ -2409,6 +2519,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # diff-cover needs the base commit to diff against.
           fetch-depth: 0
 
@@ -2424,7 +2535,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: llvm-tools-preview
@@ -2508,7 +2619,11 @@ jobs:
   #
   #   - at most MAX_MUTANTS: a larger set is split into shards and shard 0 is
   #     run, round-robin so the sample spans every changed file. The summary
-  #     says how many were skipped.
+  #     says how many were skipped. The value has to leave room for the build:
+  #     at `--timeout 300` a shard of 30 is 9000 s, which is the whole
+  #     `timeout-minutes` budget before `--build-timeout 1200` has spent any of
+  #     it, so a slow shard could not finish and the job died on the wall clock
+  #     instead of reporting (#2205). 10 leaves ~100 min of the 150 unspent.
   #   - each mutant is tested against its crate's UNIT tests (`-- --lib`). Every
   #     mutant otherwise relinks ~550 integration-test binaries, which is hours
   #     for a handful of mutants. The cost of this is a false "missed": a mutant
@@ -2525,10 +2640,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
-      MAX_MUTANTS: "30"
+      MAX_MUTANTS: "10"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Free runner disk
@@ -2541,7 +2657,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -2654,6 +2770,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # SonarQube attributes code by blame; a shallow clone has none.
           fetch-depth: 0
 
@@ -2662,7 +2779,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: clippy
@@ -2736,6 +2853,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: SEC-GITLEAKS
         # Pinned and checksummed: another version has other rules, and the

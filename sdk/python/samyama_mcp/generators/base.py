@@ -51,6 +51,20 @@ def bounded(value, default: int, most: int) -> int:
     return max(1, min(n, most))
 
 
+def is_embedded_client(client, required_method: str) -> bool:
+    """Whether *client* can run *required_method* in this process (#2292).
+
+    ``SamyamaClient`` has ``page_rank``, ``vector_search`` and the like in both
+    modes and raises when a remote client calls one, so ``hasattr`` alone does
+    not answer it. A client without a boolean ``is_embedded`` is judged by
+    ``hasattr``.
+    """
+    flag = getattr(client, "is_embedded", None)
+    if isinstance(flag, bool) and not flag:
+        return False
+    return hasattr(client, required_method)
+
+
 def register_tool(mcp, fn):
     """Register *fn* on *mcp* as a read-only tool; return it."""
     mcp.tool(annotations=READ_ONLY)(fn)

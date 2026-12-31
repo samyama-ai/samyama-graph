@@ -46,6 +46,7 @@ eight of eighteen documents (#1450).
 
 - **[CYPHER-COMPATIBILITY.md](./CYPHER-COMPATIBILITY.md)** — OpenCypher coverage against the TCK, with the pass rate quoted beside its coverage.
 - **[GQL-GAP-ANALYSIS.md](./GQL-GAP-ANALYSIS.md)** — a historical planning analysis of possible GQL gaps, explicitly not a GQL conformance claim.
+- **[SQL-PGQ-SUBSET.md](./SQL-PGQ-SUBSET.md)** — the read-only SQL/PGQ (`ISO/IEC 9075-16` `GRAPH_TABLE`) and virtual relational-view subset served by `/api/sql` (#2383, #2384).
 - **[FULL-TEXT-SEARCH.md](./FULL-TEXT-SEARCH.md)** — the full-text index and how it is queried.
 - **[HYBRID-RETRIEVAL.md](./HYBRID-RETRIEVAL.md)** — `db.hybrid.search`: BM25 and vector search fused, a bounded graph expansion around the hits, a rerank, and per-stage timings.
 - **[INDEX-CONTRACT.md](./INDEX-CONTRACT.md)** — the six clauses every index structure implements (build, maintain under MVCC, cost, plan, persist, snapshot), and how to add one.
@@ -93,6 +94,7 @@ eight of eighteen documents (#1450).
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
 - **[SIMD-KERNELS.md](./SIMD-KERNELS.md)** — the vectorized distance, filter, aggregation and scan kernels (AVX2 / NEON / scalar, chosen at run time), what "the same answer" means for each, the measured speedups, and why the query engine does not call them yet (HW-12).
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
+- **[EDGE-TIER.md](./EDGE-TIER.md)** — HW-03's measurement: the deterministic 1M-edge knowledge graph, the defined 50-query set (Cypher and vector search), `scripts/edge_tier_p95.py`, and how to run it on a Raspberry Pi 5.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
 - **[COST.md](./COST.md)** — dollars per million queries, and the smallest machine for 10 million relationships: how each is measured, what it includes, and why no figure is published yet (COST-02, COST-05).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
