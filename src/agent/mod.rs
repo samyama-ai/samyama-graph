@@ -14,6 +14,7 @@ pub mod planner;
 pub mod schema_induction;
 pub mod signature;
 pub mod smriti;
+pub mod trace;
 pub mod context;
 pub mod ingest;
 pub mod tools;

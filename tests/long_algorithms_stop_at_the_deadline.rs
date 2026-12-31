@@ -86,22 +86,40 @@ fn a_page_rank_out_of_time_before_it_starts_does_no_work() {
 }
 
 /// A deadline that falls part-way through. It is set to a quarter of the time
-/// the same call takes without one, measured here, so it lands inside the run
-/// on any host. The old behaviour -- finish, then report `Query timed out after
-/// N rows` -- fails this test by its message.
+/// the same call takes without one, measured here, so it usually lands inside
+/// the run. The old behaviour -- finish, then report `Query timed out after N
+/// rows` -- fails this test by its message.
+///
+/// The measured run is warm. The first call in the process is the slowest
+/// (cold caches and allocator): on `ubuntu-24.04` it took 1.17 s, and the run
+/// with a quarter of that as its deadline finished PageRank and only timed out
+/// while streaming rows (#2621). So one untimed call warms up first.
+///
+/// A warm run is still a measurement, and on a busy host the run being stopped
+/// can be faster than the one measured. If it finishes PageRank before the
+/// deadline, it ends with `Ok` or with a timeout outside the algorithm, which
+/// shows the deadline was too late: the deadline is halved and the call made
+/// again, until a deadline lands inside PageRank. Before the fix no deadline
+/// stopped PageRank at all, so the halving runs out and the test still fails.
 #[test]
 fn a_page_rank_that_runs_out_of_time_part_way_stops_there() {
     let store = graph();
     let engine = QueryEngine::new();
+    assert_eq!(run(&engine, store, PAGE_RANK, None), Ok(NODES as usize));
     let started = Instant::now();
     assert_eq!(run(&engine, store, PAGE_RANK, None), Ok(NODES as usize));
     let full = started.elapsed();
 
-    let err = run(&engine, store, PAGE_RANK, Some(full / 4)).unwrap_err();
-    assert!(
-        err.contains("Query timed out: algo.pageRank stopped"),
-        "the run was not stopped part-way (the full run took {full:?}): {err}"
-    );
+    let mut limit = full / 4;
+    let err = loop {
+        match run(&engine, store, PAGE_RANK, Some(limit)) {
+            Err(err) if err.contains("Query timed out: algo.pageRank stopped") => break err,
+            outcome if limit < Duration::from_millis(1) => panic!(
+                "no deadline stopped PageRank part-way (a warm run took {full:?}, the last deadline was {limit:?}): {outcome:?}"
+            ),
+            _ => limit /= 2,
+        }
+    };
     let (done, total) = stopped_at(&err);
     assert!(done < total, "stopped after {done} of {total}: that is the end, not part-way");
 }

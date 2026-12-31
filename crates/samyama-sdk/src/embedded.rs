@@ -211,6 +211,24 @@ impl EmbeddedClient {
         Ok(stats)
     }
 
+    /// [`Self::export_snapshot`], writing agent memory too when
+    /// `include_agent_memory` (#2134): a full backup of an agent's state,
+    /// such as the LangGraph checkpoints a saver keeps. Memory is left out
+    /// by default because it can hold user conversations (#2242).
+    pub async fn export_snapshot_with_memory(
+        &self,
+        _tenant: &str,
+        path: &std::path::Path,
+        include_agent_memory: bool,
+    ) -> Result<samyama::snapshot::format::ExportStats, Box<dyn std::error::Error>> {
+        let store_guard = self.store.read().await;
+        let file = std::fs::File::create(path)?;
+        let writer = std::io::BufWriter::new(file);
+        let opts = samyama::snapshot::WriteOptions { include_agent_memory, ..Default::default() };
+        let stats = samyama::snapshot::export_tenant_with_options(&store_guard, writer, &opts)?;
+        Ok(stats)
+    }
+
     /// Import a snapshot into the current graph store from a file.
     pub async fn import_snapshot(
         &self,
@@ -415,6 +433,34 @@ impl EmbeddedClient {
             samyama::graph::GraphError::RollbackConflict(c) => RollbackError::Conflict(c),
             e => RollbackError::Other(SamyamaError::QueryError(e.to_string())),
         })
+    }
+
+    /// Ingest batch scalar telemetry ticks and 1D barycentric kinematic updates
+    /// into the Entity Signal & Kinematic Overlay Store (`NDS-03b`, #2646)
+    /// without mutating CSR topology segments.
+    pub async fn ingest_signals(
+        &self,
+        graph: &str,
+        signals: &[samyama::graph::SignalTickInput],
+        kinematics: &[samyama::graph::KinematicTickInput],
+    ) -> SamyamaResult<samyama::graph::SignalIngestReport> {
+        reject_foreign_graph(graph)?;
+        let guard = self.store.read().await;
+        guard
+            .ingest_signals(signals, kinematics)
+            .map_err(|e| SamyamaError::QueryError(e.to_string()))
+    }
+
+    /// Poll a coalesced dirty-entity telemetry and kinematic delta frame since
+    /// `since_seq` (`VIS-14`, #2646).
+    pub async fn signal_delta(
+        &self,
+        graph: &str,
+        since_seq: u64,
+    ) -> SamyamaResult<samyama::graph::SignalDeltaFrame> {
+        reject_foreign_graph(graph)?;
+        let guard = self.store.read().await;
+        Ok(guard.signals.drain_delta_frame(since_seq))
     }
 }
 

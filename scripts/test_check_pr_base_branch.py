@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -135,6 +136,25 @@ class CheckPrBaseBranchTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("Base branch is **`dev`**", pr_template)
+
+
+class WorkflowTriggerTests(unittest.TestCase):
+    """A base change is checked; a title or body edit does not restart CI."""
+
+    WORKFLOWS = pathlib.Path(__file__).resolve().parent.parent / ".github" / "workflows"
+
+    def test_an_edit_does_not_start_the_full_ci_run(self) -> None:
+        text = (self.WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        types = re.search(r"^    types: \[([^\]]*)\]", text, re.MULTILINE)
+        if types:
+            self.assertNotIn("edited", types.group(1))
+        self.assertIn("scripts/check_pr_base_branch.py", text)
+
+    def test_a_base_change_runs_the_guard(self) -> None:
+        text = (self.WORKFLOWS / "pr-base-retarget.yml").read_text(encoding="utf-8")
+        self.assertIn("types: [edited]", text)
+        self.assertIn("github.event.changes.base", text)
+        self.assertIn("run: python3 scripts/check_pr_base_branch.py", text)
 
 
 if __name__ == "__main__":
