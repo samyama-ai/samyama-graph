@@ -1,0 +1,45 @@
+name: PR base retarget
+
+# Changing a pull request's base branch does not push a commit, so ci.yml does
+# not run for it. This checks the new base (#2659).
+#
+# It is not an `edited` trigger on ci.yml: GitHub sends `edited` for every title
+# and description change too, and each one would cancel the CI run in progress and
+# start a new one. Here an edit that leaves the base alone skips the job and takes
+# no runner.
+#
+# This does not recompute `ci-ok`. After a retarget, push the rebased branch (or
+# close and reopen the pull request) to run CI against the new base.
+
+on:
+  pull_request:
+    types: [edited]
+
+concurrency:
+  # Only another base change replaces a check in progress; a later title edit
+  # must not cancel it.
+  group: pr-base-retarget-${{ github.ref }}-${{ github.event.changes.base && 'base' || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  base-branch:
+    name: PR base branch guard (retarget)
+    if: github.event.changes.base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the new base branch
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check_pr_base_branch.py

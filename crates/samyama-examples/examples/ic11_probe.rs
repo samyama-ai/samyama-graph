@@ -38,6 +38,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().len() == 1 {
+        eprintln!("SKIP: ic11_probe needs --data-dir <LDBC SF1>, --person-id <id>, and --org-name <name>");
+        return Ok(());
+    }
     // A probe that shares the machine with a build measures the build: this one
     // reported IC11 at 16.9 ms next to a `cargo test --workspace` and 8.0 ms on
     // a quiet host (#715). The calibration line makes the host part of the
