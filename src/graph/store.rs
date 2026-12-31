@@ -82,6 +82,7 @@ use super::edge::{Edge, EdgeView};
 use super::node::Node;
 use super::node_id_set::NodeIdSet;
 use super::property::{PropertyMap, PropertyValue};
+use super::signals::{SignalEntity, SignalIngestError};
 use super::types::{EdgeId, EdgeType, Label, NodeId};
 use crate::vector::{VectorIndexManager, DistanceMetric, VectorResult};
 use crate::index::IndexManager;
@@ -1481,6 +1482,9 @@ struct SessionTxn {
     /// Relationships it deleted that had superseded beliefs. Dropped on COMMIT,
     /// when their ids can be reused.
     deleted_beliefs: Vec<EdgeId>,
+    /// What it deleted that may have signals. They are dropped on COMMIT and
+    /// kept on ROLLBACK: the overlay has no undo of its own.
+    deleted_signals: Vec<SignalEntity>,
 }
 
 #[derive(Debug)]
@@ -1646,6 +1650,9 @@ pub struct GraphStore {
     /// R-tree point indexes (NDS-04, #1618), maintained on the same paths as
     /// the full-text indexes.
     pub point_index: crate::index::point::PointIndexes,
+    /// Shard-striped ring-buffered scalar telemetry and 1D barycentric
+    /// kinematic overlay column (NDS-03b, #2646).
+    pub signals: Arc<super::signals::SignalOverlayStore>,
 
     /// Property indices manager
     pub property_index: Arc<IndexManager>,
@@ -1855,6 +1862,7 @@ impl GraphStore {
             vector_index: Arc::new(VectorIndexManager::new()),
             fulltext: Default::default(),
             point_index: Default::default(),
+            signals: Arc::new(super::signals::SignalOverlayStore::new()),
             property_index: Arc::new(IndexManager::new()),
             index_catalog_dirty: std::sync::atomic::AtomicBool::new(false),
             idempotency: Default::default(),
@@ -3567,6 +3575,7 @@ NodeDeleted { id, .. } => {
         // The id is reused: a materialized feature must not answer for the
         // next node that takes it (ML-13).
         self.features.forget_node(id);
+        self.forget_signals(SignalEntity::Node(id));
         // The history goes with the node. The id is reused, and the next node
         // to take it must not answer for this one's earlier states. A death
         // version is not recorded yet, so a snapshot loses a node deleted after
@@ -4455,6 +4464,7 @@ NodeDeleted { id, .. } => {
                 None => self.bitemporal.forget_edge(id),
             }
         }
+        self.forget_signals(SignalEntity::Edge(id));
 
         // Remove from edge type index
         if let Some(edge_set) = self.edge_type_index.get_mut(&edge.edge_type) {
@@ -6898,6 +6908,52 @@ NodeDeleted { id, .. } => {
         self.session_txn.as_ref().map(|txn| txn.version)
     }
 
+    /// Check that every node and relationship a batch names exists, then hand
+    /// it to the signal overlay. The caller holds the store's lock, so none can
+    /// be deleted in between.
+    pub fn ingest_signals(
+        &self,
+        signals: &[super::signals::SignalTickInput],
+        kinematics: &[super::signals::KinematicTickInput],
+    ) -> Result<super::signals::SignalIngestReport, SignalIngestError> {
+        let node = |id: u64| match self.has_node(NodeId::new(id)) {
+            true => Ok(()),
+            false => Err(SignalIngestError::NotFound(format!("there is no node {id}"))),
+        };
+        let edge = |id: u64| match self.has_edge(EdgeId::new(id)) {
+            true => Ok(()),
+            false => Err(SignalIngestError::NotFound(format!("there is no relationship {id}"))),
+        };
+        // A malformed batch is that first, whatever it names.
+        super::signals::check_batch(signals, kinematics).map_err(SignalIngestError::Invalid)?;
+        for tick in signals {
+            match SignalEntity::parse(&tick.entity_type, tick.entity_id)
+                .map_err(SignalIngestError::Invalid)?
+            {
+                SignalEntity::Node(id) => node(id.as_u64())?,
+                SignalEntity::Edge(id) => edge(id.as_u64())?,
+            }
+        }
+        for tick in kinematics {
+            node(tick.entity_id)?;
+            edge(tick.carrier_edge_id)?;
+        }
+        self.signals.ingest_batch(signals, kinematics).map_err(SignalIngestError::Invalid)
+    }
+
+    /// Drop what a deleted entity recorded, now or when the open transaction
+    /// commits. Its id is reused.
+    fn forget_signals(&mut self, entity: SignalEntity) {
+        if !self.signals.is_used() {
+            return;
+        }
+        self.bump_epoch();
+        match &mut self.session_txn {
+            Some(txn) => txn.deleted_signals.push(entity),
+            None => self.signals.forget(entity),
+        }
+    }
+
     /// COMMIT: keep everything the transaction wrote and stop recording.
     pub fn commit_session_transaction(&mut self) -> GraphResult<u64> {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
@@ -6906,6 +6962,9 @@ NodeDeleted { id, .. } => {
         self.free_edge_ids.extend(txn.freed_edge_ids);
         for id in txn.deleted_beliefs {
             self.bitemporal.forget_edge(id);
+        }
+        for entity in txn.deleted_signals {
+            self.signals.forget(entity);
         }
         Ok(txn.version)
     }
@@ -7115,6 +7174,17 @@ NodeDeleted { id, .. } => {
                 .collect();
             for id in dead {
                 self.edge_history.remove(&id);
+            }
+        }
+
+        // What the transaction both created and deleted is not coming back.
+        for entity in txn.deleted_signals {
+            let exists = match entity {
+                SignalEntity::Node(id) => self.has_node(id),
+                SignalEntity::Edge(id) => self.has_edge(id),
+            };
+            if !exists {
+                self.signals.forget(entity);
             }
         }
 
@@ -7537,6 +7607,7 @@ NodeDeleted { id, .. } => {
         // Rules go with the constraints, and beliefs name relationships that
         // are gone.
         self.bitemporal = Arc::new(super::bitemporal::BiTemporalStore::new());
+        self.signals.clear();
         self.retention.clear();
         self.subgraphs.clear();
         self.node_columns = ColumnStore::new();
