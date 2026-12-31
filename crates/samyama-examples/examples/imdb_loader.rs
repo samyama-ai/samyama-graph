@@ -39,6 +39,10 @@ type Error = Box<dyn std::error::Error>;
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: imdb_loader needs --data-dir <IMDB TSV directory>");
+        return Ok(());
+    }
 
     let data_dir = if let Some(pos) = args.iter().position(|a| a == "--data-dir") {
         PathBuf::from(

@@ -395,6 +395,10 @@ fn parse_extra_snaps(args: &[String]) -> Result<Vec<(String, PathBuf)>, String> 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: unified_benchmark needs at least one KG snapshot or data flag (e.g. --pubmed-snap, --ct-snap, --pw-snap)");
+        return Ok(());
+    }
 
     let pubmed_snap = get_arg(&args, "--pubmed-snap");
     let ct_snap = get_arg(&args, "--ct-snap");
