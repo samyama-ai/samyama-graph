@@ -5,7 +5,7 @@
     <strong>99.9% of the openCypher TCK's evaluated scenarios pass · LDBC SNB Interactive 21/21 and BI 20/20, no timeouts · 1B edges on one machine</strong>
   </p>
   <p align="center">
-    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.21.0-blue" alt="Version"></a>
+    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.22.0-blue" alt="Version"></a>
     <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
@@ -32,7 +32,7 @@ below are the short version of why.
 ### Docker
 
 The image is public on GitHub Container Registry and needs no registry account.
-`latest` is the newest release; pin a version such as `:1.21.0` for a
+`latest` is the newest release; pin a version such as `:1.22.0` for a
 reproducible setup.
 
 **1 — Write `docker-compose.yml`** in an empty folder:
@@ -121,7 +121,7 @@ samyama    # RESP on :6379, HTTP on :8080
 this machine, checks it against the release's `.sha256` before unpacking, checks
 it runs, and puts `samyama` in `~/.local/bin`. Linux x86_64 and arm64; macOS
 x86_64 and Apple Silicon from the first release after #2200. Set
-`SAMYAMA_VERSION=1.21.0` for a particular release, or `SAMYAMA_INSTALL_DIR` for
+`SAMYAMA_VERSION=1.22.0` for a particular release, or `SAMYAMA_INSTALL_DIR` for
 another directory. The checksum proves the download is intact; who built it is
 checked with the release's [signed provenance](docs/SUPPLY-CHAIN.md).
 
@@ -158,7 +158,7 @@ GRAPH.QUERY mydb "MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name"
 |----------|---------|---------|
 | Python | `pip install samyama` | `SamyamaClient.connect("http://localhost:8080")`, or `SamyamaClient.embedded()` to run the engine in-process |
 | TypeScript | `npm install samyama-sdk` | `SamyamaClient.connectHttp("http://localhost:8080")` (ESM, Node 18+) |
-| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.21.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
+| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.22.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
 
 Any Redis client also works over RESP on port 6379. Details:
 [Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
@@ -172,12 +172,12 @@ Any Redis client also works over RESP on port 6379. Details:
 
 ### Verify what you downloaded
 
-From v1.21.0, every release tarball, `.deb`, `.rpm` and Docker image carries a
+From v1.22.0, every release tarball, `.deb`, `.rpm` and Docker image carries a
 signed build provenance: which workflow in this repository built it, from which
 commit. Check it with the [GitHub CLI](https://cli.github.com/) before you run it:
 
 ```bash
-V=1.21.0
+V=1.22.0
 COMMIT=$(gh api repos/samyama-ai/samyama-graph/commits/v$V --jq .sha)
 
 # a tarball, .deb or .rpm from the GitHub Release
