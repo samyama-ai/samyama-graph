@@ -92,8 +92,11 @@ jobs:
           path: ${{ runner.temp }}/sweep/results/
           retention-days: 30
 
-      - name: Upload logs on failure
-        if: failure()
+      - name: Upload logs
+        # Always upload stage logs (#2187): skip reasons and per-item diagnostics
+        # live in sweep/logs/, and an unexplained SKIP or classification drift on
+        # a green run cannot be audited if logs are discarded on success.
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sweep-logs-${{ matrix.stage }}
@@ -194,7 +197,7 @@ jobs:
           SAMYAMA_SIM_SEED_BASE: ${{ github.run_id }}
         run: >-
           cargo test --features failpoints
-          --test failpoint_recovery --test net_fault_simulation
+          --test failpoint_recovery --test net_fault_simulation --test failpoints_env
           -- --test-threads=1
 
       - name: Corrupted WAL and .sgsnap files, five thousand cases a shape

@@ -80,10 +80,10 @@ fn routes(state: AppState) -> Router {
         .route("/api/import/csv", post(import_csv_handler))
         .route("/api/import/json", post(import_json_handler))
         .route("/api/enrich/policy", post(set_enrich_policy_handler))
-        .route("/api/enrich", post(enrich_handler))
+        .route("/api/enrich", post(tenant_enrich_handler))
         .route("/api/verify", post(verify_handler))
         .route("/api/retract", post(retract_handler))
-        .route("/api/nlq", post(nlq_handler))
+        .route("/api/nlq", post(tenant_nlq_handler))
         .route("/api/status", get(status_handler))
         .route("/api/memory", get(memory_handler))
         .route("/metrics", get(metrics_handler))
@@ -497,6 +497,34 @@ async fn a_credential_bound_to_another_tenant_cannot_query() {
     let app = routes_as(state(), &format!("b:{D}:tenant=acme"));
     let r = post_json(app, "/api/query", json!({ "query": "RETURN 1" })).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("bound to tenant 'acme'"));
+}
+
+/// NLQ runs no query, but it reads the graph's schema and sends it to the
+/// model, so another tenant's credential is refused before that (#2209).
+/// No NLQ provider is configured here: the refusal must come first, or the
+/// reply would be the missing-provider 400 instead.
+#[tokio::test]
+async fn a_credential_bound_to_another_tenant_cannot_ask_nlq() {
+    let app = routes_as(state(), &format!("b:{D}:tenant=acme"));
+    let r = post_json(app, "/api/nlq", json!({ "question": "what is here?" })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
+    assert!(r.json()["error"]
+        .as_str()
+        .unwrap()
+        .contains("bound to tenant 'acme'"));
+}
+
+/// Enrichment writes the default graph, so a writer bound to another tenant
+/// is refused before the statement runs (#2209).
+#[tokio::test]
+async fn a_credential_bound_to_another_tenant_cannot_enrich() {
+    let app = routes_as(state(), &format!("b:{D}:tenant=acme:roles=write"));
+    let r = post_json(app, "/api/enrich", json!({ "query": "MATCH (n) RETURN n" })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.json());
     assert!(r.json()["error"]
         .as_str()
         .unwrap()
