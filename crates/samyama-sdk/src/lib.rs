@@ -77,6 +77,9 @@ pub use samyama::graph::{
     PropertyValue, PropertyMap,
     GraphError, GraphResult,
     GraphDiff, RollbackStats, RollbackConflict, PropertyChange, LabelChange, EntityRef,
+    DirtyKinematicDelta, DirtySignalDelta, KinematicState, KinematicTickInput,
+    SignalDeltaFrame, SignalEntity, SignalIngestReport, SignalOverlayStore,
+    SignalSample, SignalScalar, SignalTickInput, SignalWindowOp,
 };
 pub use samyama::query::{QueryEngine, RecordBatch, CacheStats};
 
