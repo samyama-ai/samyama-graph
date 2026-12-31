@@ -77,6 +77,9 @@ impl Default for Args {
     }
 }
 
+#[path = "common/missing_data.rs"]
+mod missing_data;
+
 fn parse_args() -> Args {
     let mut a = Args::default();
     let argv: Vec<String> = std::env::args().collect();
@@ -94,6 +97,7 @@ fn parse_args() -> Args {
             "--out" => { a.out = PathBuf::from(&argv[i + 1]); i += 2; }
             "--export-spec" => { a.export_spec = Some(PathBuf::from(&argv[i + 1])); i += 2; }
             "--export-snapshot" => { a.export_snapshot = Some(PathBuf::from(&argv[i + 1])); i += 2; }
+            "--require-data" => { i += 1; }
             other => { eprintln!("unknown arg: {}", other); std::process::exit(2); }
         }
     }
@@ -118,11 +122,7 @@ fn parse_osm(path: &std::path::Path)
     -> (GraphStore, Vec<OsmNode>, HashMap<i64, usize>)
 {
     let mut file = File::open(path).unwrap_or_else(|e| {
-        eprintln!("Error: cannot read an OSM JSON extract: {}", path.display());
-        eprintln!("       {e}");
-        eprintln!("       this example needs data that is not part of this repository;");
-        eprintln!("       pass --osm PATH to point at your own copy.");
-        std::process::exit(1);
+        missing_data::skip("OSM JSON extract", path, &e, "--osm")
     });
     let mut buf = String::new();
     file.read_to_string(&mut buf).expect("read");
