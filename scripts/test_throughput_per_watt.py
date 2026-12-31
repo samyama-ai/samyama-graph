@@ -2,10 +2,12 @@
 
     python3 -m unittest scripts/test_throughput_per_watt.py
 """
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import throughput_per_watt as t  # noqa: E402
@@ -18,6 +20,35 @@ class Rapl(unittest.TestCase):
     def test_a_wrapped_counter_is_undone(self):
         # The counter went past max_energy_range_uj and restarted at 0.
         self.assertEqual(t.rapl_delta(9_900, 300, 10_000), 400)
+
+    def powercap(self, **domains):
+        """A /sys/class/powercap with these {directory: name} domains, 1 J each."""
+        root = Path(tempfile.mkdtemp())
+        for d, name in domains.items():
+            z = root / d.replace("_", ":").replace("rapl", "intel-rapl")
+            z.mkdir()
+            (z / "name").write_text(name + "\n")
+            (z / "energy_uj").write_text("1000000\n")
+            (z / "max_energy_range_uj").write_text("9000000\n")
+        return root
+
+    def test_psys_is_not_added_to_the_package_it_includes(self):
+        root = self.powercap(rapl_0="package-0", rapl_1="psys", rapl_0_0="core")
+        source = t.Rapl(root)
+        self.assertEqual([d.name for d in source.domains], ["intel-rapl:0"])
+
+        def spend():  # 2 J in the package; psys sees it too, and 1 J more
+            (root / "intel-rapl:0" / "energy_uj").write_text("3000000\n")
+            (root / "intel-rapl:1" / "energy_uj").write_text("4000000\n")
+        self.assertEqual(source.window(spend), 2.0)
+
+    def test_every_cpu_package_is_counted(self):
+        root = self.powercap(rapl_0="package-0", rapl_1="package-1", rapl_10="package-10")
+        self.assertEqual(len(t.rapl_domains(root)), 3)
+
+    def test_psys_alone_is_refused(self):
+        with self.assertRaises(RuntimeError):
+            t.Rapl(self.powercap(rapl_0="psys"))
 
     def test_no_rapl_here_is_an_error_not_a_zero(self):
         if t.rapl_domains():
@@ -65,6 +96,17 @@ class Sources(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.energy_source("guess")
 
+    def test_a_missing_meter_log_stops_before_the_run(self):
+        # The binary does not exist either: exit 2 shows the server was not tried.
+        code = t.main(["--tier", "edge", "--binary", "/nonexistent", "--snapshot", "/nonexistent",
+                       "--energy", "meter:/nonexistent.csv"])
+        self.assertEqual(code, 2)
+
+    def test_powermetrics_without_a_sample_is_refused(self):
+        silent = subprocess.CompletedProcess([], 1, stdout="", stderr="must be invoked as the superuser")
+        with mock.patch.object(t.subprocess, "run", return_value=silent), self.assertRaises(RuntimeError):
+            t.energy_source("powermetrics")
+
     def test_main_writes_no_figure_without_a_readable_source(self):
         if t.rapl_domains():
             self.skipTest("this host has RAPL")
@@ -76,7 +118,7 @@ class Sources(unittest.TestCase):
 
 
 class Summary(unittest.TestCase):
-    def test_per_joule_whole_host_and_above_idle(self):
+    def test_per_joule_in_total_and_above_idle(self):
         # Idle 2 W for 10 s; load 6 W for 100 s answering 3,000 queries.
         s = t.summarise("edge", idle_j=20.0, idle_s=10.0, load_j=600.0, load_s=100.0, answered=3000)
         self.assertEqual(s["idle_watts"], 2.0)
@@ -103,9 +145,10 @@ class Summary(unittest.TestCase):
 
     def test_a_table_row_names_the_tier_and_host(self):
         s = t.summarise("edge", 20.0, 10.0, 600.0, 100.0, 3000)
+        s["energy_covers"] = t.Meter.covers
         s["host"] = {"model": "Raspberry Pi 5 Model B Rev 1.0", "machine": "aarch64"}
         row = t.table_row(s)
-        self.assertTrue(row.startswith("| edge | Raspberry Pi 5"), row)
+        self.assertTrue(row.startswith("| edge | Raspberry Pi 5 Model B Rev 1.0 | whole machine | 30.0 |"), row)
         self.assertIn("| 5.0 | 7.5 | 200.0 | 133.333 |", row)
 
 

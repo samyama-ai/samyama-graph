@@ -20,29 +20,36 @@ import and 50-query set), then:
    `--seconds`, counting the queries that answered 200 with rows.
 
 It reports queries/s, average watts under load, **queries per joule**
-(= queries/s per watt) for the whole host, and the same above idle, and
-**joules per 1,000 queries** (COST-08, #1791: the same measurement turned
-round, 1000 / queries per joule). Both are
-published because they answer different questions: whole-host is what a
-power budget pays for, above-idle is what the engine adds.
+(= queries/s per watt) in total, and the same above idle, and **joules per
+1,000 queries** (COST-08, #1791: the same measurement turned round, 1000 /
+queries per joule). Both are published because they answer different
+questions: the total is what a power budget pays for, above-idle is what the
+run adds. The clients run on the same host as the server, so what they use is
+in both.
+
+**The sources do not cover the same parts of the machine**, so every record and
+table row says what its source covers (`energy_covers`). Only a meter sees the
+whole machine; compare rows that cover the same thing.
 
 Energy sources (`--energy`):
 
-- `rapl`: Linux powercap (`/sys/class/powercap/intel-rapl:*/energy_uj`, the
-  package domains). Usually needs root. The counter wraps at
-  `max_energy_range_uj`; a wrap is undone.
+- `rapl`: Linux powercap (`/sys/class/powercap/intel-rapl:*/energy_uj`), the
+  CPU packages only. Some hosts also have a `psys` domain for the platform,
+  which already includes the packages, so it is not added. Usually needs root.
+  The counter wraps at `max_energy_range_uj`; a wrap is undone.
 - `meter:FILE`: an external meter's log, CSV `unix_seconds,watts` (a USB power
   meter or a smart plug). Integrated over each window by the trapezoid rule;
   the log must cover the whole window.
-- `powermetrics`: macOS `powermetrics` (root), the `Combined Power` lines.
+- `powermetrics`: macOS `powermetrics` (root), the `Combined Power` lines: CPU,
+  GPU and neural engine.
 
-With no readable source the script exits 2 and writes no figure: a
+With no readable source the script exits 2, before the server starts when that
+can be known, and writes no figure: a
 throughput-per-watt number without an energy measurement is not a number.
 """
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import re
 import subprocess
@@ -60,21 +67,30 @@ TIERS = ("server", "workstation", "edge", "micro", "browser")
 
 # ─────────────────────────────────────────────── energy sources
 
+POWERCAP = Path("/sys/class/powercap")
+
+
 def rapl_delta(before: int, after: int, max_range: int) -> int:
     """Microjoules between two readings of a counter that wraps at `max_range`."""
     return after - before if after >= before else after + max_range - before
 
 
-def rapl_domains() -> List[Path]:
-    """Top-level package domains (intel-rapl:N, not their :N:M subzones)."""
-    return sorted(Path(p) for p in glob.glob("/sys/class/powercap/intel-rapl:[0-9]") if Path(p, "energy_uj").exists())
+def rapl_domains(root: Path = POWERCAP) -> List[Path]:
+    """The CPU package domains: `intel-rapl:N` named `package-*`, not their
+    `:N:M` subzones. A `psys` domain sits beside them and already includes
+    them, so adding it would count the same energy twice."""
+    return sorted(d for d in root.glob("intel-rapl:*")
+                  if re.fullmatch(r"intel-rapl:\d+", d.name) and Path(d, "energy_uj").exists()
+                  and Path(d, "name").read_text().startswith("package"))
 
 
 class Rapl:
-    def __init__(self) -> None:
-        self.domains = rapl_domains()
+    covers = "CPU package"
+
+    def __init__(self, root: Path = POWERCAP) -> None:
+        self.domains = rapl_domains(root)
         if not self.domains:
-            raise RuntimeError("no RAPL package domain under /sys/class/powercap")
+            raise RuntimeError(f"no RAPL package domain under {root}")
         self.max = [int(Path(d, "max_energy_range_uj").read_text()) for d in self.domains]
         self.read()  # fails here, not mid-run, when the counter is root-only
 
@@ -122,7 +138,11 @@ def read_meter_csv(path: Path) -> List[Tuple[float, float]]:
 
 
 class Meter:
+    covers = "whole machine"
+
     def __init__(self, path: Path) -> None:
+        if not path.is_file():
+            raise RuntimeError(f"no meter log at {path}; start the meter first")
         self.path = path
 
     def window(self, run: Callable[[], None]) -> float:
@@ -142,6 +162,17 @@ def parse_powermetrics(text: str) -> List[float]:
 
 
 class PowerMetrics:
+    covers = "CPU, GPU and ANE"
+
+    def __init__(self) -> None:
+        try:
+            probe = subprocess.run(["powermetrics", "--samplers", "cpu_power", "-i", "100", "-n", "1"],
+                                   capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError(f"powermetrics did not run: {e}") from e
+        if not parse_powermetrics(probe.stdout):
+            raise RuntimeError(f"powermetrics gave no power sample (needs root): {probe.stderr.strip()[:200]}")
+
     def window(self, run: Callable[[], None]) -> float:
         proc = subprocess.Popen(["powermetrics", "--samplers", "cpu_power", "-i", "500"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -190,7 +221,7 @@ def summarise(tier: str, idle_j: float, idle_s: float, load_j: float, load_s: fl
 def table_row(r: Dict[str, Any]) -> str:
     h = r.get("host", {})
     where = h.get("model") or h.get("cpu") or h.get("machine", "?")
-    return (f"| {r['tier']} | {where} | {r['queries_per_second']} | {r['load_watts']} | {r['idle_watts']} | "
+    return (f"| {r['tier']} | {where} | {r['energy_covers']} | {r['queries_per_second']} | {r['load_watts']} | {r['idle_watts']} | "
             f"{r['queries_per_joule']} | {r['queries_per_joule_above_idle']} | "
             f"{r['joules_per_1000_queries']} | {r['joules_per_1000_queries_above_idle']} |")
 
@@ -257,17 +288,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             box["t"] = time.time() - box["t"]
 
         load_j = source.window(run)
+    except (RuntimeError, ValueError, OSError) as e:
+        print(f"no energy measurement: {e}", file=sys.stderr)
+        return 2
     finally:
         p95.stop(server)
     if box["failures"]:
         print(f"{len(box['failures'])} failures, e.g. {box['failures'][0]}", file=sys.stderr)
         return 1
-    rec = {"requirement": "HW-15", "energy": args.energy, "clients": args.clients, "host": p95.host(),
+    rec = {"requirement": "HW-15", "energy": args.energy, "energy_covers": source.covers, "clients": args.clients, "host": p95.host(),
            **summarise(args.tier, idle_j, args.idle_seconds, load_j, box["t"], box["answered"])}
     if args.json:
         args.json.write_text(json.dumps(rec, indent=2) + "\n")
-    print("| tier | host | queries/s | load W | idle W | queries/J | queries/J above idle | J/1,000 queries | J/1,000 above idle |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    print("| tier | host | energy covers | queries/s | load W | idle W | queries/J | queries/J above idle | J/1,000 queries | J/1,000 above idle |")
+    print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
     print(table_row(rec))
     return 0
 
