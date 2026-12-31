@@ -748,6 +748,12 @@ impl SamyamaClient {
         })
     }
 
+    /// True when backed by an in-process `EmbeddedClient`, false for `connect(url)` (#2292).
+    #[getter]
+    fn is_embedded(&self) -> bool {
+        matches!(&*self.inner, ClientInner::Embedded(_))
+    }
+
     /// Connect to a running Samyama server via HTTP.
     ///
     /// `timeout_seconds` bounds a whole request and `connect_timeout_seconds`
@@ -774,10 +780,7 @@ impl SamyamaClient {
     /// applied once. Turn it off for a server older than #2176, which ignores
     /// the header: writes then carry no key, and a write that times out is
     /// sent once and raises `RequestTimeoutError` (#2175).
-    #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0,
-                        max_retries=2, retry_base_delay_ms=100,
-                        pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0,
-                        idempotency_keys=true))]
+    #[pyo3(signature = (url, timeout_seconds=30.0, connect_timeout_seconds=5.0, max_retries=2, retry_base_delay_ms=100, pool_max_idle_per_host=8, pool_idle_timeout_seconds=90.0, idempotency_keys=true, token=None))]
     #[allow(clippy::too_many_arguments)]
     fn connect(
         url: &str,
@@ -788,6 +791,7 @@ impl SamyamaClient {
         pool_max_idle_per_host: usize,
         pool_idle_timeout_seconds: Option<f64>,
         idempotency_keys: bool,
+        token: Option<String>,
     ) -> PyResult<Self> {
         let secs = |v: Option<f64>| -> PyResult<Option<std::time::Duration>> {
             match v {
@@ -810,7 +814,13 @@ impl SamyamaClient {
             pool_idle_timeout: secs(pool_idle_timeout_seconds)?,
             ..Default::default()
         };
-        let client = RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
+        let mut client =
+            RemoteClient::with_config(url, config).with_idempotency_keys(idempotency_keys);
+        if let Some(tok) = token {
+            if !tok.is_empty() {
+                client = client.with_bearer_token(tok);
+            }
+        }
         Ok(SamyamaClient {
             inner: Arc::new(ClientInner::Remote(client)),
         })
@@ -1187,8 +1197,18 @@ impl SamyamaClient {
     /// -- what the format does not carry, one `{what, count, detail}` per
     /// kind, empty when nothing was lost. An existing file at `path` is
     /// replaced.
-    #[pyo3(signature = (path, graph="default"))]
-    fn export_snapshot(&self, py: Python<'_>, path: &str, graph: &str) -> PyResult<Py<PyAny>> {
+    ///
+    /// Agent memory -- Smriti's nodes, LangGraph checkpoints -- is left out
+    /// unless `include_agent_memory=True` (#2242, #2134), and counted in
+    /// `dropped` when it is.
+    #[pyo3(signature = (path, graph="default", include_agent_memory=false))]
+    fn export_snapshot(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        graph: &str,
+        include_agent_memory: bool,
+    ) -> PyResult<Py<PyAny>> {
         require_default_graph("export_snapshot", graph)?;
         let client = self.embedded_for_snapshot("export_snapshot")?;
         let path = std::path::PathBuf::from(path);
@@ -1196,7 +1216,7 @@ impl SamyamaClient {
         let stats = py
             .detach(|| {
                 get_runtime()
-                    .block_on(client.export_snapshot("default", &path))
+                    .block_on(client.export_snapshot_with_memory("default", &path, include_agent_memory))
                     .map_err(|e| e.to_string())
             })
             .map_err(|e| {
@@ -1470,6 +1490,63 @@ impl SamyamaClient {
         let results = py.detach(|| rt.block_on(client.vector_search(label, property, &query_vector, k)))
             .map_err(|e| sdk_err(e))?;
         Ok(results.into_iter().map(|(nid, dist)| (nid.0, dist)).collect())
+    }
+
+    /// Ingest batch scalar telemetry ticks and 1D barycentric kinematic updates
+    /// (`NDS-03b`, #2646). Works in both embedded and remote HTTP modes.
+    #[pyo3(signature = (signals=None, kinematics=None, graph="default"))]
+    fn ingest_signals(
+        &self,
+        py: Python<'_>,
+        signals: Option<&Bound<'_, PyAny>>,
+        kinematics: Option<&Bound<'_, PyAny>>,
+        graph: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let json_mod = py.import("json")?;
+        let sig_vec: Vec<samyama_sdk::SignalTickInput> = match signals {
+            None => Vec::new(),
+            Some(obj) => {
+                let dumped: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
+                serde_json::from_str(&dumped)
+                    .map_err(|e| PyValueError::new_err(format!("invalid signals list: {e}")))?
+            }
+        };
+        let kin_vec: Vec<samyama_sdk::KinematicTickInput> = match kinematics {
+            None => Vec::new(),
+            Some(obj) => {
+                let dumped: String = json_mod.call_method1("dumps", (obj,))?.extract()?;
+                serde_json::from_str(&dumped)
+                    .map_err(|e| PyValueError::new_err(format!("invalid kinematics list: {e}")))?
+            }
+        };
+        let report = match &*self.inner {
+            ClientInner::Embedded(c) => wait(py, None, c.ingest_signals(graph, &sig_vec, &kin_vec))?,
+            ClientInner::Remote(c) => wait(py, None, c.ingest_signals(graph, &sig_vec, &kin_vec))?,
+        }
+        .map_err(sdk_err)?;
+        let raw = serde_json::to_string(&report)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(json_mod.call_method1("loads", (raw,))?.unbind())
+    }
+
+    /// Poll a coalesced dirty-entity telemetry and kinematic delta frame since
+    /// `since_seq` (`VIS-14`, #2646). Works in both embedded and remote HTTP modes.
+    #[pyo3(signature = (since_seq=0, graph="default"))]
+    fn signal_delta(
+        &self,
+        py: Python<'_>,
+        since_seq: u64,
+        graph: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let frame = match &*self.inner {
+            ClientInner::Embedded(c) => wait(py, None, c.signal_delta(graph, since_seq))?,
+            ClientInner::Remote(c) => wait(py, None, c.signal_delta(graph, since_seq))?,
+        }
+        .map_err(sdk_err)?;
+        let json_mod = py.import("json")?;
+        let raw = serde_json::to_string(&frame)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(json_mod.call_method1("loads", (raw,))?.unbind())
     }
 
     /// Pin the graph's current version and return it (#2093). Every change

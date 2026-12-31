@@ -14,8 +14,10 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut saw_input = false;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
+        saw_input = true;
         if line.trim().is_empty() {
             let _ = writeln!(out, "skip");
             continue;
@@ -25,5 +27,8 @@ fn main() {
             Err(_) => "fail",
         };
         let _ = writeln!(out, "{verdict}");
+    }
+    if !saw_input {
+        eprintln!("SKIP: parse_check needs Cypher queries on stdin (one per line)");
     }
 }
