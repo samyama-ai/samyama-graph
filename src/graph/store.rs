@@ -82,6 +82,7 @@ use super::edge::{Edge, EdgeView};
 use super::node::Node;
 use super::node_id_set::NodeIdSet;
 use super::property::{PropertyMap, PropertyValue};
+use super::signals::{SignalEntity, SignalIngestError};
 use super::types::{EdgeId, EdgeType, Label, NodeId};
 use crate::vector::{VectorIndexManager, DistanceMetric, VectorResult};
 use crate::index::IndexManager;
@@ -1384,6 +1385,12 @@ pub struct MemoryReport {
     pub label_index: usize,
     /// `edge type -> edges`.
     pub edge_type_index: usize,
+    /// In-RAM directory bytes of `Column::ColdString` columns (subset of `node_columns + edge_columns`, #2420).
+    pub cold_string_index_bytes: usize,
+    /// Resident RAM bytes currently held inside the shared `HotStringCache` LRU (#2420).
+    pub cold_string_cache_bytes: usize,
+    /// On-disk `.strblob` bytes held outside RAM by `Column::ColdString` columns (#2420).
+    pub cold_string_disk_bytes: u64,
 }
 
 impl MemoryReport {
@@ -1404,6 +1411,7 @@ impl MemoryReport {
             + self.adjacency_frozen
             + self.label_index
             + self.edge_type_index
+            + self.cold_string_cache_bytes
     }
 
     /// Named lines, largest first — the order someone reading it wants.
@@ -1422,6 +1430,9 @@ impl MemoryReport {
             ("label index", self.label_index),
             ("edge type index", self.edge_type_index),
         ];
+        if self.cold_string_cache_bytes > 0 {
+            v.push(("cold string hot cache", self.cold_string_cache_bytes));
+        }
         v.sort_by(|a, b| b.1.cmp(&a.1));
         v
     }
@@ -1481,6 +1492,9 @@ struct SessionTxn {
     /// Relationships it deleted that had superseded beliefs. Dropped on COMMIT,
     /// when their ids can be reused.
     deleted_beliefs: Vec<EdgeId>,
+    /// What it deleted that may have signals. They are dropped on COMMIT and
+    /// kept on ROLLBACK: the overlay has no undo of its own.
+    deleted_signals: Vec<SignalEntity>,
 }
 
 #[derive(Debug)]
@@ -1646,6 +1660,9 @@ pub struct GraphStore {
     /// R-tree point indexes (NDS-04, #1618), maintained on the same paths as
     /// the full-text indexes.
     pub point_index: crate::index::point::PointIndexes,
+    /// Shard-striped ring-buffered scalar telemetry and 1D barycentric
+    /// kinematic overlay column (NDS-03b, #2646).
+    pub signals: Arc<super::signals::SignalOverlayStore>,
 
     /// Property indices manager
     pub property_index: Arc<IndexManager>,
@@ -1709,6 +1726,9 @@ pub struct GraphStore {
 
     /// Columnar storage for edge properties
     pub edge_columns: ColumnStore,
+
+    /// Shared hot/cold string tiering cache (`#1656`, `#2420`, `PERF-11` / `HW-01`).
+    cold_string_cache: Option<Arc<crate::graph::storage::HotStringCache>>,
 
     /// Async index event sender
     pub index_sender: Option<UnboundedSender<crate::graph::event::IndexEvent>>,
@@ -1855,6 +1875,7 @@ impl GraphStore {
             vector_index: Arc::new(VectorIndexManager::new()),
             fulltext: Default::default(),
             point_index: Default::default(),
+            signals: Arc::new(super::signals::SignalOverlayStore::new()),
             property_index: Arc::new(IndexManager::new()),
             index_catalog_dirty: std::sync::atomic::AtomicBool::new(false),
             idempotency: Default::default(),
@@ -1869,6 +1890,7 @@ impl GraphStore {
             subgraphs: Default::default(),
             node_columns: ColumnStore::new(),
             edge_columns: ColumnStore::new(),
+            cold_string_cache: None,
             index_sender: None,
             write_log: None,
             admission: None,
@@ -2285,6 +2307,16 @@ impl GraphStore {
                 + set.capacity() * (std::mem::size_of::<EdgeId>() + 1);
         }
 
+        let cold_string_index_bytes = self.node_columns.cold_string_index_bytes()
+            + self.edge_columns.cold_string_index_bytes();
+        let cold_string_cache_bytes = self
+            .cold_string_cache
+            .as_ref()
+            .map(|c| c.cached_bytes())
+            .unwrap_or(0);
+        let cold_string_disk_bytes = self.node_columns.cold_string_disk_bytes()
+            + self.edge_columns.cold_string_disk_bytes();
+
         MemoryReport {
             node_columns: self.node_columns.heap_bytes(),
             edge_columns: self.edge_columns.heap_bytes(),
@@ -2298,7 +2330,37 @@ impl GraphStore {
             adjacency_frozen: frozen,
             label_index,
             edge_type_index,
+            cold_string_index_bytes,
+            cold_string_cache_bytes,
+            cold_string_disk_bytes,
         }
+    }
+
+    /// Configure hybrid RAM/disk columnar string tiering (`#1656`, `#2420`, `PERF-11`).
+    pub fn configure_tiering(
+        &mut self,
+        config: &crate::graph::storage::TieringConfig,
+        fallback_base_dir: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
+        if !config.is_enabled() {
+            self.cold_string_cache = None;
+            self.node_columns.set_cold_cache(None);
+            self.edge_columns.set_cold_cache(None);
+            return Ok(());
+        }
+        let cache = Arc::new(crate::graph::storage::HotStringCache::new(
+            config,
+            fallback_base_dir,
+        )?);
+        self.node_columns.set_cold_cache(Some(Arc::clone(&cache)));
+        self.edge_columns.set_cold_cache(Some(Arc::clone(&cache)));
+        self.cold_string_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Access the store's shared [`crate::graph::storage::HotStringCache`], if tiering is enabled.
+    pub fn cold_string_cache(&self) -> Option<&Arc<crate::graph::storage::HotStringCache>> {
+        self.cold_string_cache.as_ref()
     }
 
     /// Create a new GraphStore with async indexing enabled
@@ -3567,6 +3629,7 @@ NodeDeleted { id, .. } => {
         // The id is reused: a materialized feature must not answer for the
         // next node that takes it (ML-13).
         self.features.forget_node(id);
+        self.forget_signals(SignalEntity::Node(id));
         // The history goes with the node. The id is reused, and the next node
         // to take it must not answer for this one's earlier states. A death
         // version is not recorded yet, so a snapshot loses a node deleted after
@@ -4455,6 +4518,7 @@ NodeDeleted { id, .. } => {
                 None => self.bitemporal.forget_edge(id),
             }
         }
+        self.forget_signals(SignalEntity::Edge(id));
 
         // Remove from edge type index
         if let Some(edge_set) = self.edge_type_index.get_mut(&edge.edge_type) {
@@ -5466,6 +5530,32 @@ NodeDeleted { id, .. } => {
         ids.into_iter().filter_map(|id| self.get_edge(id)).collect()
     }
 
+    /// The `limit` lowest edge ids of `edge_type`, without copying the type.
+    ///
+    /// For schema sampling, which runs once per SQL statement: `get_edges_by_type`
+    /// clones and sorts every edge of the type to hand back the first few. A small
+    /// type is read from its index; a large one by walking ids upward and stopping
+    /// at the `limit`th hit.
+    pub(crate) fn sample_edge_ids_by_type(&self, edge_type: &EdgeType, limit: usize) -> Vec<EdgeId> {
+        const SMALL: usize = 4096;
+        let indexed = self.edge_type_index.get(edge_type).filter(|ids| ids.len() <= SMALL);
+        if let Some(ids) = indexed.filter(|_| self.edge_type_index_is_complete()) {
+            let mut ids: Vec<EdgeId> = ids.iter().copied().collect();
+            ids.sort_unstable_by_key(|id| id.as_u64());
+            ids.truncate(limit);
+            return ids;
+        }
+        let Some(wanted) = self.edge_type_id(edge_type) else {
+            return Vec::new();
+        };
+        (0..self.edge_type_ids.len())
+            .filter(|&idx| self.edge_type_ids[idx] == wanted)
+            .map(|idx| EdgeId::new(idx as u64))
+            .filter(|&id| self.has_edge(id))
+            .take(limit)
+            .collect()
+    }
+
     /// The ids of every live edge of `edge_type`, ascending, without
     /// materialising the edges: [`Self::get_edges_by_type`] for a caller that
     /// reads a few properties per edge (#2131).
@@ -6237,7 +6327,7 @@ NodeDeleted { id, .. } => {
             // -- which is where #545 is taking every property -- would be skipped,
             // and its index never registered. Nothing would error: vector search
             // would just return nothing for that label.
-            let props = self.node_properties_full(node.id);
+            let props = self.node_properties_full_no_cache(node.id);
             for (k, v) in props.iter() {
                 // Discovery *registers* indices, so it must not treat every
                 // numeric list as an embedding -- `{scores: [1, 2, 3]}` would
@@ -6329,7 +6419,7 @@ NodeDeleted { id, .. } => {
                 // index lookup look more expensive than scanning a smaller label, and the
                 // planner anchored on the wrong end of the pattern and scanned it (#303).
                 {
-                    let props = self.node_properties_full(node_id);
+                    let props = self.node_properties_full_no_cache(node_id);
                     for (key, val) in &props {
                         *property_presence.entry(key.clone()).or_insert(0) += 1;
 
@@ -6370,7 +6460,11 @@ NodeDeleted { id, .. } => {
                     let observed = *count as f64;
                     if observed > 0.0 {
                         let mut ranked: Vec<&(PropertyValue, usize)> = counts.values().collect();
-                        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+                        // Ties by value: `counts` is hash-ordered, so ranking by
+                        // count alone put tied values in a different order on
+                        // every build, and `db.schema.forLLM` showed different
+                        // samples for one graph (#1509, #2095).
+                        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                         most_common = ranked
                             .into_iter()
                             .take(MAX_MCV)
@@ -6894,6 +6988,52 @@ NodeDeleted { id, .. } => {
         self.session_txn.as_ref().map(|txn| txn.version)
     }
 
+    /// Check that every node and relationship a batch names exists, then hand
+    /// it to the signal overlay. The caller holds the store's lock, so none can
+    /// be deleted in between.
+    pub fn ingest_signals(
+        &self,
+        signals: &[super::signals::SignalTickInput],
+        kinematics: &[super::signals::KinematicTickInput],
+    ) -> Result<super::signals::SignalIngestReport, SignalIngestError> {
+        let node = |id: u64| match self.has_node(NodeId::new(id)) {
+            true => Ok(()),
+            false => Err(SignalIngestError::NotFound(format!("there is no node {id}"))),
+        };
+        let edge = |id: u64| match self.has_edge(EdgeId::new(id)) {
+            true => Ok(()),
+            false => Err(SignalIngestError::NotFound(format!("there is no relationship {id}"))),
+        };
+        // A malformed batch is that first, whatever it names.
+        super::signals::check_batch(signals, kinematics).map_err(SignalIngestError::Invalid)?;
+        for tick in signals {
+            match SignalEntity::parse(&tick.entity_type, tick.entity_id)
+                .map_err(SignalIngestError::Invalid)?
+            {
+                SignalEntity::Node(id) => node(id.as_u64())?,
+                SignalEntity::Edge(id) => edge(id.as_u64())?,
+            }
+        }
+        for tick in kinematics {
+            node(tick.entity_id)?;
+            edge(tick.carrier_edge_id)?;
+        }
+        self.signals.ingest_batch(signals, kinematics).map_err(SignalIngestError::Invalid)
+    }
+
+    /// Drop what a deleted entity recorded, now or when the open transaction
+    /// commits. Its id is reused.
+    fn forget_signals(&mut self, entity: SignalEntity) {
+        if !self.signals.is_used() {
+            return;
+        }
+        self.bump_epoch();
+        match &mut self.session_txn {
+            Some(txn) => txn.deleted_signals.push(entity),
+            None => self.signals.forget(entity),
+        }
+    }
+
     /// COMMIT: keep everything the transaction wrote and stop recording.
     pub fn commit_session_transaction(&mut self) -> GraphResult<u64> {
         let txn = self.session_txn.take().ok_or(GraphError::TransactionNotFound(0))?;
@@ -6902,6 +7042,9 @@ NodeDeleted { id, .. } => {
         self.free_edge_ids.extend(txn.freed_edge_ids);
         for id in txn.deleted_beliefs {
             self.bitemporal.forget_edge(id);
+        }
+        for entity in txn.deleted_signals {
+            self.signals.forget(entity);
         }
         Ok(txn.version)
     }
@@ -7111,6 +7254,17 @@ NodeDeleted { id, .. } => {
                 .collect();
             for id in dead {
                 self.edge_history.remove(&id);
+            }
+        }
+
+        // What the transaction both created and deleted is not coming back.
+        for entity in txn.deleted_signals {
+            let exists = match entity {
+                SignalEntity::Node(id) => self.has_node(id),
+                SignalEntity::Edge(id) => self.has_edge(id),
+            };
+            if !exists {
+                self.signals.forget(entity);
             }
         }
 
@@ -7533,6 +7687,7 @@ NodeDeleted { id, .. } => {
         // Rules go with the constraints, and beliefs name relationships that
         // are gone.
         self.bitemporal = Arc::new(super::bitemporal::BiTemporalStore::new());
+        self.signals.clear();
         self.retention.clear();
         self.subgraphs.clear();
         self.node_columns = ColumnStore::new();
@@ -9230,6 +9385,24 @@ NodeDeleted { id, .. } => {
     }
 
     pub fn node_properties_full(&self, id: NodeId) -> HashMap<String, PropertyValue> {
+        self.node_properties_full_inner(id, true)
+    }
+
+    /// Merged property view that bypasses [`HotStringCache`] population on
+    /// `Column::ColdString` columns (`#2420`: planner statistics sampling and
+    /// background vector discovery must not evict hot working sets).
+    pub(crate) fn node_properties_full_no_cache(
+        &self,
+        id: NodeId,
+    ) -> HashMap<String, PropertyValue> {
+        self.node_properties_full_inner(id, false)
+    }
+
+    fn node_properties_full_inner(
+        &self,
+        id: NodeId,
+        populate_cache: bool,
+    ) -> HashMap<String, PropertyValue> {
         let mut out: HashMap<String, PropertyValue> = HashMap::new();
         if let Some(node) = self.get_node(id) {
             for (k, v) in &node.properties {
@@ -9240,7 +9413,11 @@ NodeDeleted { id, .. } => {
         // for the same key is one a store write has since superseded (#1188).
         let idx = id.as_u64() as usize;
         for key in self.node_columns.get_property_keys(idx) {
-            let value = self.node_columns.get_property(idx, &key);
+            let value = if populate_cache {
+                self.node_columns.get_property(idx, &key)
+            } else {
+                self.node_columns.get_property_no_cache(idx, &key)
+            };
             if !value.is_null() {
                 out.insert(key, value);
             }
@@ -9564,6 +9741,7 @@ mod tests {
             ("record_snapshot_sources", "records where the data came from, for the next export's header; no query reads it, and it must not bump: it records the current epoch to tell later writes apart (#1911)"),
             ("set_icon_style", "replaces the graph's display style, which only GET /api/icons and a snapshot export read; no query returns it, so no cached result can go stale (#2029)"),
             ("idempotency_mut", "hands out the log of replies remembered for keyed writes; no query reads it, and the write a key guards bumps on its own path (#2176)"),
+            ("configure_tiering", "attaches or detaches the physical hot/cold string tiering LRU cache without changing any logical node or edge value (#1656, #2420)"),
         ];
 
         let src = std::fs::read_to_string(concat!(
