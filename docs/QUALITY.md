@@ -127,6 +127,9 @@ passes:
 - **Cold start** with 10M edges takes 8.1 s. The target is 2 s.
 - **Diff coverage and mutation testing** report but do not gate.
 
+The metrics behind this page, grouped as runtime, build/CI and hygiene, with a
+baseline for each: [QUALITY-METRICS-TRIFECTA.md](./QUALITY-METRICS-TRIFECTA.md).
+
 ## How these numbers were made
 
 The v1.18.0 measurement ran on AWS:
