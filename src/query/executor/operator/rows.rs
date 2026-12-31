@@ -112,6 +112,11 @@ impl PhysicalOperator for EagerOperator {
         false
     }
 
+    /// Enable factorized bag-multiplicity tuple emission (#2596).
+    fn enable_factorized_multiplicity(&mut self) -> bool {
+        false
+    }
+
     fn reset(&mut self) {
         self.input.reset();
         self.buffered.clear();
@@ -1861,7 +1866,7 @@ impl WithBarrierOperator {
                         }
                         let val = Self::evaluate_expression(&agg.expr, &record, store)?;
                         if track {
-                            agg_heap = agg_heap.saturating_add(states[i].update_charged(&val));
+                            agg_heap = agg_heap.saturating_add(states[i].update_charged(&val, 1));
                         } else {
                             states[i].update(&val);
                         }
