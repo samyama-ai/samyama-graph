@@ -102,6 +102,10 @@ fn build_ensembl_gene_index(graph: &samyama_sdk::GraphStore) -> HashMap<String, 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: phase1b_smoke needs --hgnc <hgnc_complete_set.txt>");
+        return Ok(());
+    }
 
     let imports: Vec<PathBuf> = args
         .iter()

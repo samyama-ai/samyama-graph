@@ -2050,6 +2050,21 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         "Resident bytes attributed to the graph. An estimate from a walk of the structures, and a floor: allocator slack is not counted, and the indexes are reported separately in samyama_index_memory_bytes.",
         r.attributed().to_string(),
     );
+    gauge(
+        "samyama_cold_string_index_bytes",
+        "In-RAM offset and German-string prefix directory bytes for Column::ColdString columns (PERF-11).",
+        r.cold_string_index_bytes.to_string(),
+    );
+    gauge(
+        "samyama_cold_string_cache_bytes",
+        "Resident RAM bytes held in the bounded HotStringCache LRU for Column::ColdString columns (PERF-11).",
+        r.cold_string_cache_bytes.to_string(),
+    );
+    gauge(
+        "samyama_cold_string_disk_bytes",
+        "On-disk .strblob bytes stored in the cold tier for Column::ColdString columns (PERF-11).",
+        r.cold_string_disk_bytes.to_string(),
+    );
     // What the OS says the process holds, so the estimates above have something
     // to be compared against (#2080). Absent, not zero, where there is no
     // procfs to read it from: a zero would plot as a process using no memory.
@@ -2251,6 +2266,9 @@ pub async fn memory_handler(State(state): State<AppState>) -> impl IntoResponse 
                 "adjacency_frozen": r.adjacency_frozen,
                 "label_index": r.label_index,
                 "edge_type_index": r.edge_type_index,
+                "cold_string_index_bytes": r.cold_string_index_bytes,
+                "cold_string_cache_bytes": r.cold_string_cache_bytes,
+                "cold_string_disk_bytes": r.cold_string_disk_bytes,
             },
         },
         "index_memory_bytes": index_bytes,
@@ -2407,6 +2425,144 @@ pub async fn memory_estimate_handler(
     }
 
     Json(estimate(&input)).into_response()
+}
+
+/// Request body for `POST /api/tiers` (`#1656`, `#2420`, `PERF-11`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierUpdateRequest {
+    #[serde(default, deserialize_with = "whole_number")]
+    pub hot_budget_bytes: Option<usize>,
+    #[serde(default)]
+    pub evict: bool,
+}
+
+/// A whole number from 0 to 2^53 - 1, written as `65536` or `65536.0`.
+///
+/// JSON Schema counts both as an `integer`, and some clients have only one
+/// number type. Read as plain `usize` the second was a 400 for a request the
+/// spec allows, and anything above the spec's maximum was a 200 for one it does
+/// not (ST202 and ST201 in SEC-API-FUZZ). The field may be left out; `null` is
+/// a 400, as the spec says.
+fn whole_number<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const MAX: u64 = 9_007_199_254_740_991;
+    let n = serde_json::Number::deserialize(d)?;
+    let whole = n.as_u64().or_else(|| {
+        n.as_f64()
+            .filter(|f| f.fract() == 0.0 && (0.0..=MAX as f64).contains(f))
+            .map(|f| f as u64)
+    });
+    whole
+        .filter(|&v| v <= MAX)
+        .and_then(|v| usize::try_from(v).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!("expected a whole number from 0 to {MAX}, got {n}"))
+        })
+}
+
+/// `GET /api/tiers` — inspect hot/cold storage tiering state (`PERF-11`).
+pub async fn get_tiers_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let store_guard = crate::store_lock::read(&state.store).await;
+    let r = store_guard.memory_report();
+    match store_guard.cold_string_cache() {
+        Some(cache) => {
+            let s = cache.stats();
+            Json(json!({
+                "enabled": true,
+                "mode": s.mode.as_str(),
+                "header_mode": s.header_mode.as_str(),
+                "hot_budget_bytes": s.hot_budget_bytes,
+                "min_cold_string_bytes": s.min_cold_string_bytes,
+                "cold_path": s.cold_path.display().to_string(),
+                "hot_resident_bytes": r.attributed(),
+                "cold_string_index_bytes": r.cold_string_index_bytes,
+                "cold_string_cache_bytes": s.cached_bytes,
+                "cold_string_cached_entries": s.cached_entries,
+                "cold_string_disk_bytes": r.cold_string_disk_bytes,
+                "cache_hits": s.hits,
+                "cache_misses": s.misses,
+                "evictions": s.evictions,
+                "disk_reads": s.disk_reads,
+            }))
+        }
+        None => Json(json!({
+            "enabled": false,
+            "mode": "hot",
+            "header_mode": null,
+            "hot_budget_bytes": 0,
+            "min_cold_string_bytes": null,
+            "cold_path": null,
+            "hot_resident_bytes": r.attributed(),
+            "cold_string_index_bytes": 0,
+            "cold_string_cache_bytes": 0,
+            "cold_string_cached_entries": 0,
+            "cold_string_disk_bytes": 0,
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "evictions": 0,
+            "disk_reads": 0,
+        })),
+    }
+}
+
+/// `POST /api/tiers` — dynamically adjust `hot_budget_bytes`, enable hybrid tiering,
+/// or evict the hot `ColdString` LRU cache (`PERF-11`).
+pub async fn post_tiers_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TierUpdateRequest>,
+) -> impl IntoResponse {
+    // persistence: runtime hot-cache LRU budget / eviction tunes ephemeral RAM residency only; startup flags configure persistent tiering (#1656, #2420).
+    let mut store_guard = crate::store_lock::write(&state.store).await;
+    if store_guard.cold_string_cache().is_none() {
+        if let Some(budget) = req.hot_budget_bytes.filter(|&b| b > 0) {
+            let cfg = crate::graph::storage::TieringConfig {
+                mode: crate::graph::storage::TieringMode::Hybrid,
+                header_mode: crate::graph::storage::ColdHeaderMode::Prefix16,
+                hot_budget_bytes: budget,
+                min_cold_string_bytes: 32,
+                cold_path: None,
+            };
+            if let Err(e) = store_guard.configure_tiering(
+                &cfg,
+                state.data_path.as_deref().map(std::path::Path::new),
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("failed to initialize cold string tiering: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let mut evicted_bytes = 0usize;
+    if let Some(cache) = store_guard.cold_string_cache() {
+        if let Some(budget) = req.hot_budget_bytes {
+            cache.set_budget_bytes(budget);
+        }
+        if req.evict {
+            evicted_bytes = cache.evict_all();
+        }
+    }
+    drop(store_guard);
+    let store_guard = crate::store_lock::read(&state.store).await;
+    let r = store_guard.memory_report();
+    let (enabled, budget, cached) = match store_guard.cold_string_cache() {
+        Some(c) => (true, c.budget_bytes(), c.cached_bytes()),
+        None => (false, 0, 0),
+    };
+    Json(json!({
+        "enabled": enabled,
+        "hot_budget_bytes": budget,
+        "cold_string_cache_bytes": cached,
+        "cold_string_index_bytes": r.cold_string_index_bytes,
+        "cold_string_disk_bytes": r.cold_string_disk_bytes,
+        "evicted_bytes": evicted_bytes,
+    }))
+    .into_response()
 }
 
 /// The server process's resident set size in bytes, from `/proc/self/status`.
@@ -6446,8 +6602,30 @@ pub async fn tenant_nlq_handler(
             )
                 .into_response()
         }
-        Err(failure) => nlq_error_response(&failure.error, failure.cypher.as_deref()),
+        // Refused because the provider is down: say when to try again (#2220).
+        Err(failure) => match (&failure.error, pipeline.unavailable()) {
+            (crate::nlq::NLQError::NetworkError(_) | crate::nlq::NLQError::ApiError(_), Some(u)) => {
+                backend_unavailable(&u, Some(failure.error.error_kind()))
+            }
+            _ => nlq_error_response(&failure.error, failure.cypher.as_deref()),
+        },
     }
+}
+
+/// 503 for a provider that is not answering: which, why, and when to try
+/// again, in the body and in `Retry-After` (#2220). `kind` is the `error_kind`
+/// of a route that has one.
+pub(crate) fn backend_unavailable(
+    u: &crate::breaker::Unavailable,
+    kind: Option<&str>,
+) -> axum::response::Response {
+    let mut body = u.to_json();
+    body["error"] = json!(u.to_string());
+    if let Some(kind) = kind {
+        body["error_kind"] = json!(kind);
+    }
+    let retry = [(axum::http::header::RETRY_AFTER, u.retry_after_secs().to_string())];
+    (StatusCode::SERVICE_UNAVAILABLE, retry, Json(body)).into_response()
 }
 
 /// Map [`crate::nlq::NLQError`] variants to proper HTTP status codes (#2692)
