@@ -2,16 +2,18 @@
   "aarch64-unknown-linux-gnu": {
     "profiles": {
       "server": {
-        "bytes": 47573893,
-        "commit": "5a3aa3b3"
+        "bytes": 52598064,
+        "commit": "8eb304df",
+        "reason": "Cumulative growth from the 2026-12-28 to 2026-12-31 merges, no single cause: each pull request was under 10% alone. Largest steps seen: change-feed subscriptions (#2746) and SQL/PGQ (#2724), about 0.5 MiB each. The size is over HW-05's 50 MiB budget."
       }
     }
   },
   "x86_64-unknown-linux-gnu": {
     "profiles": {
       "server": {
-        "bytes": 54070856,
-        "commit": "5a3aa3b3"
+        "bytes": 59659832,
+        "commit": "8eb304df",
+        "reason": "Cumulative growth from the 2026-12-28 to 2026-12-31 merges, no single cause: each pull request was under 10% alone. Largest steps seen: change-feed subscriptions (#2746) and SQL/PGQ (#2724), about 0.5 MiB each. The size is over HW-05's 50 MiB budget."
       }
     }
   }
