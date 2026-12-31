@@ -399,7 +399,11 @@ impl RagRetrieveOperator {
                     "edges" => PropertyValue::Integer(withheld.edges.len() as i64),
                     "properties" => PropertyValue::Integer(withheld.properties as i64),
                     "rules" => withheld.rules_map(),
-                    _ => unreachable!("checked in build"),
+                    _ => {
+                        return Err(ExecutionError::RuntimeError(format!(
+                            "unsupported RAG summary column: {column}"
+                        )))
+                    }
                 };
                 record.bind(var.clone(), Value::Property(value));
             }
@@ -427,7 +431,11 @@ impl RagRetrieveOperator {
                     "hop_sequence" => Value::Property(hop_sequence(store, &e.edges)),
                     "properties" => Value::Property(PropertyValue::Map(props.clone())),
                     "withheld" => Value::Property(summary.clone()),
-                    _ => unreachable!("checked in build"),
+                    _ => {
+                        return Err(ExecutionError::RuntimeError(format!(
+                            "unsupported RAG result column: {column}"
+                        )))
+                    }
                 };
                 record.bind(var.clone(), value);
             }

@@ -63,7 +63,15 @@ impl CorrelatedIndexLookupOperator {
             Value::Property(PropertyValue::Null) | Value::Null => Vec::new(),
             Value::Property(v) if !equals_itself(&v) => Vec::new(),
             Value::Property(v) => match store.property_index.get_index(&self.label, &self.property) {
-                Some(index) => index.read().unwrap().get(&v),
+                Some(index) => index
+                    .read()
+                    .map_err(|_| {
+                        ExecutionError::GraphError(format!(
+                            "property index lock poisoned for :{}({})",
+                            self.label, self.property
+                        ))
+                    })?
+                    .get(&v),
                 None => Vec::new(),
             },
             // A node, relationship or list is never equal to a stored
@@ -242,14 +250,19 @@ impl IndexScanOperator {
         }
     }
 
-    fn initialize(&mut self, store: &GraphStore) {
+    fn initialize(&mut self, store: &GraphStore) -> ExecutionResult<()> {
         if !self.node_ids.is_empty() {
-            return;
+            return Ok(());
         }
 
         if let Some(index_lock) = store.property_index.get_index(&self.label, &self.property) {
             use std::ops::Bound::{Excluded, Included, Unbounded};
-            let index = index_lock.read().unwrap();
+            let index = index_lock.read().map_err(|_| {
+                ExecutionError::GraphError(format!(
+                    "property index lock poisoned for :{}({})",
+                    self.label, self.property
+                ))
+            })?;
             let v = self.value.clone();
             // The scan's own bound -- exact, or inclusive across the numeric
             // tie when the filter above decides -- and the other end when a
@@ -266,7 +279,7 @@ impl IndexScanOperator {
                 (BinaryOp::Eq, _) => {
                     self.node_ids =
                         if equals_itself(&self.value) { index.get(&self.value) } else { Vec::new() };
-                    return;
+                    return Ok(());
                 }
                 (BinaryOp::Gt, Some(OtherEnd::AtMost(hi))) => (own_low(Excluded(v)), Included(hi.clone())),
                 (BinaryOp::Gt, _) => (own_low(Excluded(v)), Unbounded),
@@ -278,7 +291,7 @@ impl IndexScanOperator {
                 (BinaryOp::Le, _) => (Unbounded, own_high(Included(v))),
                 _ => {
                     self.node_ids = Vec::new();
-                    return;
+                    return Ok(());
                 }
             };
             // `BTreeMap::range` panics on a start past its end, which is what
@@ -291,6 +304,7 @@ impl IndexScanOperator {
             };
             self.node_ids = if inverted { Vec::new() } else { index.range((lower, upper)) };
         }
+        Ok(())
     }
 }
 
@@ -336,7 +350,7 @@ impl PhysicalOperator for IndexScanOperator {
     }
 
     fn next(&mut self, store: &GraphStore) -> ExecutionResult<Option<Record>> {
-        self.initialize(store);
+        self.initialize(store)?;
 
         while self.current < self.node_ids.len() {
             let node_id = self.node_ids[self.current];
@@ -353,7 +367,7 @@ impl PhysicalOperator for IndexScanOperator {
     }
 
     fn next_batch(&mut self, store: &GraphStore, batch_size: usize) -> ExecutionResult<Option<RecordBatch>> {
-        self.initialize(store);
+        self.initialize(store)?;
 
         if self.current >= self.node_ids.len() {
             return Ok(None);
@@ -569,7 +583,17 @@ impl VectorSearchOperator {
             .scope
             .as_ref()
             .and_then(|scope| store.hierarchy_index.usable_named(&scope.index).map(|e| (scope.root, e)));
-        let guard = entry.as_ref().map(|(root, e)| (*root, e.read().unwrap()));
+        let guard = entry
+            .as_ref()
+            .map(|(root, entry)| {
+                entry
+                    .read()
+                    .map(|index| (*root, index))
+                    .map_err(|_| {
+                        ExecutionError::RuntimeError("hierarchy index lock is poisoned".into())
+                    })
+            })
+            .transpose()?;
         let hierarchy = guard.as_ref().and_then(|(root, g)| {
             let index = g.index.as_ref()?;
             Some((index, index.poset().idx(*root)?))
@@ -732,5 +756,38 @@ impl PhysicalOperator for VectorSearchOperator {
             details,
             children: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_index_scan_returns_an_error_when_its_lock_is_poisoned() {
+        let mut store = GraphStore::new();
+        let label = Label::new("P");
+        store.create_property_index(&label, "age");
+        let index = store.property_index.get_index(&label, "age").unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = index.write().unwrap();
+            panic!("poison property index for regression test");
+        }));
+
+        let mut scan = IndexScanOperator::new(
+            "p".to_string(),
+            label,
+            "age".to_string(),
+            BinaryOp::Eq,
+            PropertyValue::Integer(1),
+        );
+        let err = scan
+            .next(&store)
+            .err()
+            .expect("poisoned index must return a query error");
+        assert!(matches!(
+            err,
+            ExecutionError::GraphError(message) if message.contains("lock poisoned")
+        ));
     }
 }
