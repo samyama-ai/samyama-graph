@@ -354,6 +354,7 @@ async fn cli_flags_env_cypher_procedures_and_http_tiers_endpoint_all_work() {
 
     // POST /api/tiers verifies updated 65536 budget & 0 cache bytes after eviction!
     let post_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
@@ -372,6 +373,38 @@ async fn cli_flags_env_cypher_procedures_and_http_tiers_endpoint_all_work() {
         serde_json::from_slice(&post_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(post_body["hot_budget_bytes"], 131072);
     assert_eq!(post_body["cold_string_cache_bytes"], 0);
+
+    // JSON Schema calls `262144.0` an integer, so the spec allows it. The
+    // others are outside the spec, and must leave the budget as it was.
+    for (body, status, budget) in [
+        (r#"{"hot_budget_bytes": 262144.0}"#, 200, 262_144),
+        (r#"{"hot_budget_bytes": 131072.5}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": -1}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": -1.0}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": 1e300}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": 9007199254740992}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": "131072"}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": null}"#, 400, 262_144),
+        (r#"{"hot_budget_bytes": 131072}"#, 200, 131_072),
+        (r#"{"evict": true}"#, 200, 131_072),
+    ] {
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/api/tiers")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let resp = app.clone().oneshot(post).await.unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{body}");
+        let get = Request::builder()
+            .uri("/api/tiers")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get).await.unwrap();
+        let state: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(state["hot_budget_bytes"], budget, "after {body}");
+    }
 }
 
 fn cold_store(dir: &std::path::Path, header_mode: ColdHeaderMode) -> GraphStore {

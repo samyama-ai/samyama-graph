@@ -2431,9 +2431,37 @@ pub async fn memory_estimate_handler(
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierUpdateRequest {
+    #[serde(default, deserialize_with = "whole_number")]
     pub hot_budget_bytes: Option<usize>,
     #[serde(default)]
     pub evict: bool,
+}
+
+/// A whole number from 0 to 2^53 - 1, written as `65536` or `65536.0`.
+///
+/// JSON Schema counts both as an `integer`, and some clients have only one
+/// number type. Read as plain `usize` the second was a 400 for a request the
+/// spec allows, and anything above the spec's maximum was a 200 for one it does
+/// not (ST202 and ST201 in SEC-API-FUZZ). The field may be left out; `null` is
+/// a 400, as the spec says.
+fn whole_number<'de, D>(d: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const MAX: u64 = 9_007_199_254_740_991;
+    let n = serde_json::Number::deserialize(d)?;
+    let whole = n.as_u64().or_else(|| {
+        n.as_f64()
+            .filter(|f| f.fract() == 0.0 && (0.0..=MAX as f64).contains(f))
+            .map(|f| f as u64)
+    });
+    whole
+        .filter(|&v| v <= MAX)
+        .and_then(|v| usize::try_from(v).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!("expected a whole number from 0 to {MAX}, got {n}"))
+        })
 }
 
 /// `GET /api/tiers` — inspect hot/cold storage tiering state (`PERF-11`).
