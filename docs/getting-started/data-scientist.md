@@ -12,7 +12,7 @@ the build fails before you notice.
 ## Before you start
 
 Start a server with Docker or from source, as in the
-[README quickstart](../../README.md#quickstart), and start on an empty graph:
+[README quickstart](../../README.md#getting-started), and start on an empty graph:
 the steps build on each other.
 
 ## 1. Load rows
