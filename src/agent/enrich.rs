@@ -995,7 +995,7 @@ fn worker_from_config(mut config: crate::persistence::tenant::NLQConfig) -> Resu
          and follow the requested output format exactly."
             .to_string(),
     );
-    let client = NLQClient::new(&config).map_err(|e| e.to_string())?;
+    let client = NLQClient::new(&config).map_err(|e| e.to_string())?.for_background();
     Ok(EnrichmentWorker::new(client, model))
 }
 

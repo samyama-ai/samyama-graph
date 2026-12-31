@@ -64,6 +64,14 @@ Each override replaces one figure of the chosen profile and leaves the rest.
 | `--rocksdb-block-cache-mb <n>` | `SAMYAMA_ROCKSDB_BLOCK_CACHE_MB` | 1–1048576 | the shared block cache (on `server`, replaces the per-family default with one shared cache) |
 | `--rocksdb-max-bg-jobs <n>` | `SAMYAMA_ROCKSDB_MAX_BG_JOBS` | 1–256 | flush and compaction threads |
 
+| `--tier <mode>` | `SAMYAMA_STORAGE_TIER` | `hot`, `hybrid`, `cold` | which strings leave RAM: none, those of 32 B or more, or all |
+| `--hot-budget <size>` | `SAMYAMA_HOT_BUDGET` | 64 KiB or more | the hot string cache; turns `hybrid` on |
+| `--max-memory <size>` | `SAMYAMA_MAX_MEMORY` | 64 KiB or more | the hot string cache, at a quarter of the figure; turns `hybrid` on |
+| `--cold-path <dir>` | `SAMYAMA_COLD_PATH` | a directory | where cold strings are written; turns `hybrid` on |
+
+`server` keeps every string in RAM unless one of these is given. `workstation` and
+`edge` start in `hybrid`, `micro` in `cold`.
+
 A flag beats its environment variable, which beats the profile. Flags take
 `--flag value` or `--flag=value`. An empty environment variable counts as unset.
 
@@ -82,11 +90,10 @@ line says the budget does not apply.
 
 ## What a profile does not do yet
 
-- **`--max-memory` and `--hot-budget` are refused.** A process-wide memory cap and a
-  hot-set budget need hot/cold tiering of properties and vectors (#1656), which is
-  not built. The server exits with an error naming #1656 rather than accept a cap
-  it cannot enforce. The per-tenant quota `--max-memory-bytes` is unrelated and
-  unchanged.
+- **`--max-memory` does not cap the process.** It turns string tiering on and sets
+  the hot string cache to a quarter of the figure. Topology, numbers, indexes and
+  query working memory can still exceed it; the start-up line says so. The
+  per-tenant quota `--max-memory-bytes` is unrelated and unchanged.
 - **No RSS cap is enforced.** The profiles bound RocksDB's memtables and block
   cache. The in-memory graph, vector indexes and query working memory are not
   bounded by a profile, so `edge`'s target of 2.0 GB (#2217) and `micro`'s 256 MB
@@ -96,5 +103,6 @@ line says the budget does not apply.
 - **No compaction rate limit.** `edge` and `micro` smooth writes with
   `bytes_per_sync`; a rate limiter on compaction I/O is not set, because no figure
   for it has been measured.
-- **Column store string tiering per profile** (#2417–#2420) is specified in the
-  issue's comment and not implemented here.
+- **Cold string files are not compacted.** An overwritten or deleted string's bytes
+  stay on disk until its column is dropped or the server stops. If the disk fills,
+  further strings stay in RAM and an error is logged.
