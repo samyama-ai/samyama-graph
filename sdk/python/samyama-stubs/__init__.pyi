@@ -45,9 +45,9 @@ class QueryResult:
         """Rows, each a list positionally aligned with `columns`."""
         ...
     @property
-    def nodes(self) -> list[dict[str, Any]]: ...
+    def nodes(self) -> list[Any]: ...
     @property
-    def edges(self) -> list[dict[str, Any]]: ...
+    def edges(self) -> list[Any]: ...
     def __len__(self) -> int:
         """The number of records, not of nodes."""
         ...
@@ -72,7 +72,7 @@ class RollbackConflict(Exception):
     entities since the checkpoint (#2093). The graph is unchanged."""
 
     checkpoint: int
-    entities: list[dict[str, Any]]
+    entities: list[Any]
     diff: dict[str, Any]
 
 class Branch:
@@ -323,6 +323,17 @@ class SamyamaClient:
         self, label: str, property: str, query_vector: list[float], k: int = 10
     ) -> list[tuple[int, float]]: ...
 
+    # Entity Signal & Kinematic Overlay (NDS-03b, #2646).
+    def ingest_signals(
+        self,
+        signals: list[Any] | None = None,
+        kinematics: list[Any] | None = None,
+        graph: str = "default",
+    ) -> dict[str, Any]: ...
+    def signal_delta(
+        self, since_seq: int = 0, graph: str = "default"
+    ) -> dict[str, Any]: ...
+
     # Checkpoints (#2093). Embedded only; not durable.
     def checkpoint(self) -> int:
         """Pin the current version. Release it, or roll back to it, when done."""
@@ -355,6 +366,7 @@ class SamyamaEnv:
         seed: int = 0,
         turn_timeout_ms: int | None = None,
         max_steps: int | None = None,
+        schema_budget: int | None = None,
     ) -> None:
         """Open a snapshot and a JSON-lines tasks file.
 
@@ -364,21 +376,25 @@ class SamyamaEnv:
         ...
     def reset(self, task_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         """`(observation, info)`. The observation has `task_id`, `prompt` and
-        `schema`; info has `snapshot_sha256` and `restores`. An unknown
-        `task_id` raises `KeyError`."""
+        `schema`; info has `snapshot_sha256`, `rollbacks` (resets that rolled
+        the last episode back) and `restores` (resets that re-imported the
+        snapshot). An unknown `task_id` raises `KeyError`."""
         ...
     def step(
         self, action: str | dict[str, Any]
     ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         """`(observation, reward, terminated, truncated, info)`.
 
-        `action` is a Cypher string, `{"query": "..."}` or `{"answer": [...]}`.
+        `action` is a Cypher string, `{"query": "..."}`, `{"answer": [...]}`
+        or `{"cited_answer": [{"value": ..., "node": id}, ...]}`.
         The observation's `kind` is `rows` (with `columns` and `rows`),
-        `error` (with `message`) or `done`.
+        `error` (with `message` and the error's `code`) or `done`. `info`
+        carries `latency_ms`, `observation_tokens` and `episode_tokens`.
         """
         ...
     def verify(self, prediction: list[Any]) -> dict[str, Any]:
-        """Score `prediction` without ending the episode."""
+        """Score `prediction` without ending the episode. A list of
+        `{"value": ..., "node": id}` dicts is scored as a cited answer."""
         ...
     def record_outcome(
         self,
@@ -394,15 +410,17 @@ class SamyamaEnv:
         `unused` and `attested`."""
         ...
     @property
-    def trajectory(self) -> list[dict[str, Any]]:
+    def trajectory(self) -> list[Any]:
         """This episode's actions, in the form `step` accepts."""
         ...
     @property
-    def tasks(self) -> list[dict[str, Any]]: ...
+    def tasks(self) -> list[Any]: ...
     @property
     def snapshot_sha256(self) -> str: ...
     @property
     def seed(self) -> int: ...
     @property
     def restores(self) -> int: ...
+    @property
+    def rollbacks(self) -> int: ...
     def __repr__(self) -> str: ...
