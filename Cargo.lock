@@ -4293,7 +4293,7 @@ dependencies = [
 
 [[package]]
 name = "samyama"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4380,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-cli"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "axum",
  "clap",
@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-convert"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "samyama",
  "samyama-observability",
@@ -4411,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-examples"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4431,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-gpu"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "bytemuck",
  "cudarc",
@@ -4443,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-graph-algorithms"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "fail",
  "ndarray",
@@ -4457,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-observability"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "chrono",
  "serde",
@@ -4467,7 +4467,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-optimization"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "criterion",
  "ndarray",
@@ -4481,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-sdk"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "arrow",
  "async-trait",

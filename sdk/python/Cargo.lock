@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "samyama"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3305,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-graph-algorithms"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "ndarray",
  "rand 0.8.8",
@@ -3316,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-optimization"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "ndarray",
  "rand 0.8.8",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-python"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "pyo3",
  "samyama-sdk",
@@ -3338,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "samyama-sdk"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "async-trait",
  "ndarray",
