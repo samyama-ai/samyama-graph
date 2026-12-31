@@ -1,114 +1,105 @@
 <p align="center">
-  <h1 align="center">Samyama Graph</h1>
-  <p align="center">A Rust-native graph-vector database for GraphRAG, knowledge graphs, and billion-edge analytics.</p>
-  <p align="center">
-    <strong>99.9% of the openCypher TCK's evaluated scenarios pass · LDBC SNB Interactive 21/21 and BI 20/20, no timeouts · 1B edges on one machine</strong>
-  </p>
-  <p align="center">
-    <a href="https://github.com/samyama-ai/samyama-graph/releases"><img src="https://img.shields.io/badge/version-1.22.0-blue" alt="Version"></a>
-    <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml"><img src="https://github.com/samyama-ai/samyama-graph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="docs/QUALITY.md"><img src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen" alt="Quality card"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-blue" alt="License"></a>
-    <a href="https://graph.samyama.cloud/book/"><img src="https://img.shields.io/badge/book-read_the_docs-orange" alt="Book"></a>
-    <a href="https://chat.whatsapp.com/Jjjkb3uWRDi1YMdfffaD9d"><img src="https://img.shields.io/badge/community-WhatsApp-25D366?logo=whatsapp&logoColor=white" alt="WhatsApp Community"></a>
-  </p>
+  <a href="https://samyama.dev/">
+    <img src="docs/assets/samyama-logo.png" width="96" height="96" alt="Samyama logo" />
+  </a>
+</p>
+
+<h1 align="center">Samyama Graph</h1>
+
+<p align="center"><strong>Where graphs meet vectors.</strong></p>
+
+<p align="center">
+  A Rust-native graph-vector database for knowledge graphs, GraphRAG, graph analytics, and AI applications.
+</p>
+
+<p align="center">
+  <a href="https://github.com/samyama-ai/samyama-graph/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.22.0-blue?style=flat-square" /></a>
+  <a href="https://github.com/samyama-ai/samyama-graph/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/samyama-ai/samyama-graph?sort=semver&amp;style=flat-square" /></a>
+  <a href="https://github.com/samyama-ai/samyama-graph/actions/workflows/publish-docker.yml"><img alt="Docker publish workflow" src="https://github.com/samyama-ai/samyama-graph/actions/workflows/publish-docker.yml/badge.svg" /></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/samyama-ai/samyama-graph?style=flat-square" /></a>
+  <a href="docs/QUALITY.md"><img alt="Quality card" src="https://img.shields.io/badge/quality-tests_%C2%B7_coverage_%C2%B7_QA-brightgreen?style=flat-square" /></a>
+  <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/Rust-engine-000000?logo=rust&amp;style=flat-square" /></a>
+  <a href="#quickstart-with-docker-recommended"><img alt="Docker" src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&amp;logoColor=white&amp;style=flat-square" /></a>
+</p>
+
+<p align="center">
+  <a href="https://samyama.dev/">Website</a> ·
+  <a href="https://graph.samyama.cloud/book">Documentation</a> ·
+  <a href="https://samyama.dev/videos">Demo Videos</a> ·
+  <a href="https://samyama.dev/use-cases">Use Cases</a> ·
+  <a href="https://github.com/samyama-ai/samyama-graph/releases">Releases</a>
 </p>
 
 ---
 
-## What it is
+## Why Samyama Graph?
 
-Samyama Graph stores, queries, searches and analyses connected data in one
-system: graph traversal, openCypher-style querying, HNSW vector search, graph
-algorithms and Redis-compatible access, with no separate vector store to keep in
-sync.
+Samyama Graph brings connected data, semantic retrieval, and graph analytics together in one database. Build applications that understand both what data means and how it relates to other data.
 
-People use it for GraphRAG, knowledge graphs, AI-agent memory, biomedical and
-clinical graphs, and fraud, investigation and dependency analysis. The two demos
-below are the short version of why.
+- **Unified retrieval:** Use openCypher, HNSW vector search, full-text search, and graph algorithms against the same connected data.
+- **Flexible deployment:** Run the Rust-native engine as a server or embed it directly into supported applications.
+- **AI-ready:** Build knowledge graphs, GraphRAG applications, and agent workflows using native graph capabilities and MCP integration.
 
-## Quickstart
+[Try the live browser demo](https://samyama.dev/demo) or follow the Quickstart below to run your own instance.
 
-### Docker
+## Getting Started
 
-The image is public on GitHub Container Registry and needs no registry account.
-`latest` is the newest release; pin a version such as `:1.22.0` for a
-reproducible setup.
+### Quickstart with Docker (Recommended)
 
-**1 — Write `docker-compose.yml`** in an empty folder:
+Start a local Samyama Graph instance and execute your first Cypher query in four simple steps.
 
-```yaml
-services:
-  samyama-graph:
-    image: ghcr.io/samyama-ai/samyama-graph:latest
-    container_name: samyama-graph
-    restart: unless-stopped
-    ports:
-      - "6379:6379"   # RESP (Redis protocol)
-      - "8080:8080"   # HTTP API
-    environment:
-      # Lets the hosted visualizer (step 4) call this server from your browser.
-      SAMYAMA_CORS_ORIGINS: https://graph.samyama.cloud
-    volumes:
-      - samyama-data:/data
-volumes:
-  samyama-data:
-```
+**Prerequisite:** Docker Desktop or Docker Engine with Docker Compose installed and running.
 
-The image runs as a non-root user (UID 65532) with no shell, and keeps its data
-in `/data`. **Upgrading from an image that ran as root** (1.18 and earlier, whose
-data lived in `/app/samyama_data`): point the volume at `/data` as above and hand
-its files to that user once, or the server refuses to start with
-`cannot open the data directory /data ... Permission denied`:
+#### 1. Download the Docker Compose file
 
-```bash
-docker volume ls | grep samyama-data   # compose prefixes the folder name: <folder>_samyama-data
-docker run --rm -v <that-volume>:/data busybox chown -R 65532:65532 /data
-```
+**[⬇ Download docker-compose.yml](https://raw.githubusercontent.com/samyama-ai/samyama-graph/main/docs/getting-started/setup/docker-compose.yml)**
 
-**2 — Start it**
+Save the file in a new folder. The basic setup does not require an external embedding or LLM API key or manual Compose configuration.
+
+#### 2. Start Samyama Graph
+
+Open a terminal in that folder:
 
 ```bash
 docker compose up -d
-docker logs -f samyama-graph     # Ctrl-C to stop following the log
 ```
 
-**3 — Run your first query**
+#### 3. Verify the server
 
 ```bash
-curl -X POST http://localhost:8080/api/query \
-  -H 'content-type: application/json' \
-  -d '{"query":"CREATE (a:Person {name: \"Alice\"})-[:KNOWS]->(b:Person {name: \"Bob\"}) RETURN a.name, b.name","graph":"default"}'
+docker compose ps
+curl -f http://localhost:8080/api/status
 ```
 
-```json
-{"columns":["a.name","b.name"],"edges":[],"nodes":[],"records":[["Alice","Bob"]]}
+On Windows PowerShell, use `curl.exe` instead of `curl`.
+
+Continue once the container is running and the API returns a successful status response.
+
+#### 4. Execute your first graph query
+
+Open [Samyama Insights](https://graph.samyama.cloud/), sign up or sign in, and select **Home**. Enter `http://localhost:8080`, click **Connect**, and open the query console. Run:
+
+```cypher graph=people
+CREATE (a:Person {name: 'Alice'})
+-[:KNOWS]->(b:Person {name: 'Bob'})
+RETURN a.name AS person, b.name AS knows
 ```
 
-Runtime values go in `params`, never in the query text — they are bound, so a
-value is never re-read as Cypher:
+**Expected output:**
+
+| person | knows |
+| ------ | ----- |
+| Alice  | Bob   |
+
+To query without a hosted visualizer account, or if the browser cannot connect to the local server, use the [REST API Quickstart](docs/getting-started/setup/rest-api.md). For browser connection troubleshooting, see the [Docker guide](docs/getting-started/setup/docker-setup.md).
+
+#### Stop the server
 
 ```bash
-curl -X POST http://localhost:8080/api/query \
-  -H 'content-type: application/json' \
-  -d '{"query":"MATCH (p:Person) WHERE p.name = $name RETURN p.name","params":{"name":"Alice"}}'
+docker compose down
 ```
 
-**4 — Explore it visually (optional).** Open <https://graph.samyama.cloud/>,
-click **Home**, enter `http://localhost:8080` and **Connect**. Chrome asks to
-allow local network access for the site; allow it. The Docker image allows
-graph.samyama.cloud by default, and the `SAMYAMA_CORS_ORIGINS` line above makes
-that explicit. No other site is allowed, because `/api/query` runs arbitrary
-Cypher including `DELETE`
-([#1328](https://github.com/samyama-ai/samyama-graph/issues/1328)). To turn it
-off, set `SAMYAMA_CORS_ORIGINS` to an empty value; `--cors-origin` adds to the
-list and does not remove graph.samyama.cloud from it.
-
-**5 — Stop or reset.** `docker compose down` stops it; `docker compose down -v`
-also deletes the graph data in the volume.
-
-The server needs no credential by default. For a bearer token, TLS or
-auto-embedding, see [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md).
+The configured named volume preserves persisted graph data. See the [Docker Getting Started guide](docs/getting-started/setup/docker-setup.md) for configuration, troubleshooting, and deployment guidance.
 
 ### Install the prebuilt server (no sudo)
 
@@ -124,51 +115,6 @@ x86_64 and Apple Silicon from the first release after #2200. Set
 `SAMYAMA_VERSION=1.22.0` for a particular release, or `SAMYAMA_INSTALL_DIR` for
 another directory. The checksum proves the download is intact; who built it is
 checked with the release's [signed provenance](docs/SUPPLY-CHAIN.md).
-
-### Build from source
-
-`zstd-sys` generates its bindings with `bindgen`, which needs libclang; without
-it the build fails part-way with a misleading `'stddef.h' file not found`.
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y build-essential cmake pkg-config libssl-dev clang libclang-dev
-# Fedora / RHEL
-sudo dnf install -y gcc gcc-c++ cmake pkgconf-pkg-config openssl-devel clang clang-devel
-# macOS — the Xcode Command Line Tools already provide clang
-xcode-select --install
-```
-
-Then, with a stable Rust toolchain from [rustup](https://rustup.rs/):
-
-```bash
-git clone https://github.com/samyama-ai/samyama-graph && cd samyama-graph
-cargo build --release
-./target/release/samyama    # RESP on :6379, HTTP on :8080
-
-# Connect with any Redis client
-redis-cli -p 6379
-GRAPH.QUERY mydb "CREATE (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person {name: 'Bob'})"
-GRAPH.QUERY mydb "MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name"
-```
-
-### Clients
-
-| Language | Install | Connect |
-|----------|---------|---------|
-| Python | `pip install samyama` | `SamyamaClient.connect("http://localhost:8080")`, or `SamyamaClient.embedded()` to run the engine in-process |
-| TypeScript | `npm install samyama-sdk` | `SamyamaClient.connectHttp("http://localhost:8080")` (ESM, Node 18+) |
-| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.22.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
-
-Any Redis client also works over RESP on port 6379. Details:
-[Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
-[Rust](crates/samyama-sdk/README.md).
-
-**Next, a path for your role** — each a short tutorial whose every query CI runs:
-[application developer](docs/getting-started/application-developer.md) ·
-[data scientist](docs/getting-started/data-scientist.md) ·
-[AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
-[DBA](docs/getting-started/dba.md).
 
 ### Verify what you downloaded
 
@@ -197,262 +143,202 @@ No output and exit code 0 means it verified. The crates, SBOMs, the record of
 the checks a release passed, and what provenance does not prove are in
 [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
 
-## Two demos
+### Choose Your Development Path
 
-### 1. Four public datasets, one graph, one query
+| Guide | Use it when you want to |
+| ----- | ----------------------- |
+| [Python Embedded Mode](docs/getting-started/setup/python-embedded.md) | Run directly in Python, without Docker or a separate server. |
+| [CLI](docs/getting-started/setup/cli.md) | Query a running server from the terminal. |
+| [SDKs](docs/getting-started/setup/sdk.md) | Develop applications in Python, TypeScript/JavaScript, or Rust. |
+| [REST API](docs/getting-started/setup/rest-api.md) | Integrate through HTTP without an SDK. |
 
-We loaded the entire PubMed corpus plus ClinicalTrials.gov, Reactome pathways and
-DrugBank into **one graph** — 74M nodes, 1B edges on a single machine — then
-asked *"what drugs are most tested in cancer clinical trials?"*
+### Clients
 
-```cypher graph=pubmed-sample
-MATCH (m:MeSHTerm)<-[:ANNOTATED_WITH]-(a:Article)
-      -[:REFERENCED_IN]->(t:ClinicalTrial)-[:TESTS]->(i:Intervention)
-WHERE m.name = 'Neoplasms'
-RETURN i.name, count(DISTINCT t) AS trials
-ORDER BY trials DESC LIMIT 5
-```
+| Language | Install | Connect |
+|----------|---------|---------|
+| Python | `pip install samyama` | `SamyamaClient.connect("http://localhost:8080")`, or `SamyamaClient.embedded()` to run the engine in-process |
+| TypeScript | `npm install samyama-sdk` | `SamyamaClient.connectHttp("http://localhost:8080")` (ESM, Node 18+) |
+| Rust | `samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.22.0" }` — `samyama-sdk` is not on crates.io yet | `RemoteClient` over HTTP, or `EmbeddedClient::new()` in-process |
 
-| Drug | Trials |
-|------|--------|
-| **Placebo** | **521** |
-| Pembrolizumab | 137 |
-| Carboplatin | 106 |
-| Paclitaxel | 106 |
-| Cyclophosphamide | 98 |
+Any Redis client also works over RESP on port 6379. Details:
+[Python](sdk/python/README.md) · [TypeScript](sdk/typescript/README.md) ·
+[Rust](crates/samyama-sdk/README.md).
 
-**10.3 seconds.** One query. Four databases. No ETL between the four sources —
-they are joined at query time on shared identifiers.
+**Next, a path for your role** — each a short tutorial whose every query CI runs:
+[application developer](docs/getting-started/application-developer.md) ·
+[data scientist](docs/getting-started/data-scientist.md) ·
+[AI / agent developer](docs/getting-started/ai-agent-developer.md) ·
+[DBA](docs/getting-started/dba.md).
 
-That is query `XK02`: 10,250.2 ms in
-[`verified-results.csv`](https://graph.samyama.cloud/book/data/benchmark/verified-results.csv),
-measured 2026-04-02 on one r6a.8xlarge and not re-measured since. 96 of the 100
-queries in that suite return real data. Per-row provenance and caveats are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md#biomedical-scale-and-cross-kg-queries).
+### Explore More
 
-| ID | Query | Time | First row (CSV) |
-|----|-------|------|-----------------|
+| Guide | What you will learn |
+| ----- | ------------------- |
+| [Load and Explore a Knowledge Graph](docs/getting-started/setup/knowledge-graphs.md) | Import an existing knowledge graph, such as DBMS Research, and explore it using Cypher and Samyama Insights. |
+| [Vector Search](docs/getting-started/setup/vector-search.md) | Create vector indexes and run similarity searches, without requiring an external API key for basic numeric-vector operations. |
+
+## Core Capabilities
+
+| Capability | What it enables |
+| ---------- | --------------- |
+| Graph database | Model entities and relationships, traverse paths, and query connected data using openCypher. |
+| Vector search | Compare embeddings with native HNSW indexes and retrieve similar nodes. |
+| Full-text search | Retrieve graph data by textual relevance. |
+| Hybrid retrieval | Combine graph patterns, vector similarity, and text retrieval for contextual results. |
+| Graph algorithms | Analyze paths, connectivity, ranking, and communities. |
+| GraphRAG and AI agents | Ground application and agent responses in connected data; integrate with MCP tools. |
+| Embedded and client access | Develop in-process or connect a running server through HTTP and RESP, using supported SDKs and clients. |
+| Database operations | Work with persistent storage, transactions, and operational monitoring. |
+
+For detailed specifications and examples, see the [engine documentation](docs/README.md) and [Cypher compatibility guide](docs/CYPHER-COMPATIBILITY.md).
+
+## Samyama Insights
+
+[Samyama Insights](https://graph.samyama.cloud/) is the browser-based console for connecting to a Samyama Graph server, exploring its schema and relationships, and executing Cypher queries.
+
+- Query connected data and inspect results.
+- Explore graph structure and schema.
+- Import supported datasets and snapshots.
+- Access additional analysis, vector search, and natural-language tools when available for the connected deployment and edition.
+
+<p align="center">
+  <a href="https://samyama.dev/videos">
+    <img src="https://i.ytimg.com/vi/wYP3JfAGf4U/sddefault.jpg" width="560" alt="Official DBMS Research Knowledge Graph demonstration preview" />
+  </a>
+</p>
+<p align="center"><em>Official DBMS Research Knowledge Graph demo preview — explore a real research graph in Samyama Insights.</em></p>
+
+[Open Samyama Insights](https://graph.samyama.cloud/) · [Explore the Insights features](https://samyama.dev/insight) · [Watch the demo videos](https://samyama.dev/videos)
+
+## Demos, Use Cases and Knowledge Graphs
+
+Explore practical examples of Samyama Graph across domains:
+
+| Domain | Example applications |
+| ------ | -------------------- |
+| Banking and financial services | Transaction analysis, connected risk models, and market structure. |
+| Healthcare and life sciences | Clinical trials, drug interactions, biomedical discovery, and evidence graphs. |
+| Cybersecurity | Threat intelligence, infrastructure relationships, and connected investigations. |
+| Research and computer science | Database research, publications, and open research problems. |
+| Enterprise and industry | Supply-chain dependencies, assets, customer relationships, and operational intelligence. |
+| AI and agentic systems | GraphRAG applications, graph-grounded retrieval, and MCP-based agents. |
+
+- [Demo Videos](https://samyama.dev/videos) — watch recorded workflows and explore domain demonstrations.
+- [Use Cases](https://samyama.dev/use-cases) — discover applications across industries.
+- [Knowledge Graph Catalog](docs/KG-CATALOG.md) — find published graphs, sources, downloads, and starter queries.
+- [Case Studies](case_studies/) — explore reproducible demonstrations on real data.
+- [Examples](examples/README.md) — find runnable programs, loaders, and query examples.
+
+To get hands-on with an existing graph, follow the [Knowledge Graph Loading and Exploration guide](docs/getting-started/setup/knowledge-graphs.md).
+
+## Benchmarks and Quality
+
+Samyama Graph publishes workload-specific results with methodology and reproducibility details.
+
+### Engine conformance
+
+| Suite | Published result |
+| ----- | ---------------- |
+| openCypher TCK | 3,845 / 3,847 evaluated scenarios pass (99.9%; 98.7% corpus coverage, measured 15 September 2026). |
+| LDBC SNB Interactive (SF1) | 21 / 21 queries completed and returned rows. |
+| LDBC SNB BI (SF1) | 20 / 20 queries completed, with no timeouts. |
+| HIER (subsumption and roll-up) | Latest: **108/108 agree** — `benches/hier/results/PROVENANCE.json`, engine commit `30d0731` with `"dirty": true`, so it is not a reproducible commit; 4 further corpus queries are specified but uncontrolled and are not in that denominator. |
+| Cross-KG biomedical | 96 / 100 queries return real data, measured 2026-04-02. |
+
+These are in-repository measurements, not a claim of formal LDBC certification. See the [benchmark report](docs/BENCHMARKS.md) for the recorded versions, environments, and caveats.
+
+### Cross-KG query
+
+**10.3 seconds.** One query. Four databases. The cross-KG query `XK02` joins PubMed, ClinicalTrials.gov, Reactome and DrugBank in one graph (74M nodes, 1B edges, one machine): 10,250.2 ms in [`verified-results.csv`](https://graph.samyama.cloud/book/data/benchmark/verified-results.csv), measured 2026-04-02 and not re-measured since.
+
+| ID | Query | Time | First row |
+| -- | ----- | ---- | --------- |
 | XK02 | Cancer → Trial interventions | 10.3s | Placebo (521 trials) |
-| XK07 | Cancer trial sites by country | 4.2s | United States (4,062) |
-| XK08 | NCI-funded → Trial interventions | 20.5s | Placebo (933) |
 
-[See all 100 queries →](https://graph.samyama.cloud/book/biomedical_benchmark.html)
+### Published single-node scale results
 
-### 2. A real knowledge graph in one command
+| Workload | Dataset scale | Release / environment |
+| -------- | ------------- | --------------------- |
+| OpenAlex citation graph bulk load | 153.97M nodes / 2.05B edges | v1.13.0, November 2026; AWS r6i.24xlarge (96 vCPU, 743 GiB RAM). |
+| Federation from 24 sources | 328.13M nodes / 1.44B edges | v1.14.0, November 2026; AWS r7i.24xlarge (96 vCPU, 768 GiB RAM). |
 
-[`case_studies/`](case_studies) downloads a public knowledge graph, imports it,
-runs showcase Cypher and renders the session as a narrated GIF. Every showcase
-query is gated to return real rows
-([Definition of Done](case_studies/DEFINITION_OF_DONE.md)).
+Source: [Published Samyama benchmarks](https://samyama.dev/benchmarks). These are historical platform benchmark runs on the specified infrastructure, not capacity or performance guarantees for a local Quickstart or every edition.
 
-```bash
-cargo build --release && pip install rich requests
-cd case_studies/cricket && ./run.sh      # fetch snapshot → import → validate → demo
-```
+[Full Benchmarks](docs/BENCHMARKS.md) · [Quality Metrics](docs/QUALITY.md) · [Benchmark Dashboard](https://samyama.dev/benchmarks)
 
-> Cricket KG — 36,619 nodes, 1,392,017 edges, live graph simulation
+## Research and Publications
 
-[![Samyama Graph Simulation](https://github.com/samyama-ai/samyama-graph/releases/download/kg-snapshots-v2/simulation-preview.gif)](https://github.com/samyama-ai/samyama-graph/releases/download/kg-snapshots-v2/samyama-cricket-demo.mp4)
+Selected research on the engine, knowledge graph federation, graph-grounded optimization, and applications:
 
-*Click for the full demo (1:56).*
+| Publication | Topic |
+| ----------- | ----- |
+| [Samyama: A Unified Graph-Vector Database](https://arxiv.org/abs/2603.08036) | Database architecture, optimization, enrichment, and hardware acceleration. |
+| [Open Biomedical Knowledge Graphs at Scale](https://arxiv.org/abs/2603.15080) | Knowledge graph construction, federation, and AI-agent access. |
+| [Knowledge Graphs as the Missing Data Layer for LLM-Based Industrial Asset Operations](https://arxiv.org/abs/2605.26874) | Grounding industrial asset workflows in connected data. |
+| [Graph-Grounded Optimization](https://arxiv.org/abs/2605.12204) | Optimization methods and formulation over knowledge graphs. |
 
-Ten more ship the same way — drug interactions, pathways, vector search over
-DBMS research, IMDB, surveillance, health determinants, health systems, legal
-judgments, bank model risk and football.
-[Browse the catalogue →](case_studies)
+See the [publication tracker](https://graph.samyama.cloud/book/publication_tracker.html) for current revisions, venue status, and related work. For citation information, see [CITATION.cff](CITATION.cff).
 
-## What it can do
+## Ecosystem and Integrations
 
-**Cypher** — MATCH, CREATE, MERGE, aggregations, path finding, 30+ functions.
-99.9% of the openCypher TCK's evaluated scenarios pass (3,845 of 3,847, at 98.7%
-coverage of the 3,897-scenario corpus, measured 2026-09-15) —
-[docs/CYPHER-COMPATIBILITY.md](docs/CYPHER-COMPATIBILITY.md).
-
-```cypher graph=people
-MATCH p = shortestPath((a:Person)-[:KNOWS*1..3]->(b:Person))
-WHERE a.name = 'Alice'
-RETURN b.name, length(p)
-```
-
-**Vector search** — HNSW indexing for semantic search and GraphRAG, in the same
-query language as the traversal. `quantization: 'fp16'` halves the index's
-memory.
-
-```cypher graph=papers
-// `dimensions` is your embeddings' width (384 for a typical sentence model);
-// the query vector must have the same width. 3 keeps the example short.
-CREATE VECTOR INDEX paper_idx FOR (p:Paper) ON (p.embedding)
-  OPTIONS {dimensions: 3, similarity: 'cosine'}
-
-CALL db.index.vector.queryNodes('Paper', 'embedding', [0.1, 0.2, 0.3], 10)
-  YIELD node, score
-```
-
-**Graph algorithms** — PageRank, WCC, SCC, BFS, Dijkstra, LCC, CDLP, triangle
-count. PageRank, LCC, CDLP and triangle counting are Rayon-parallel and scale
-with cores; WCC, betweenness and closeness run on one thread.
-
-```cypher graph=people
-CALL pagerank('Person', 'KNOWS') YIELD node, score
-RETURN node.name, score ORDER BY score DESC LIMIT 10
-```
-
-**Natural language and AI agents** — `NLQ "Who are Alice's friends of friends
-that work at Google?"` translates English to Cypher through an LLM. For agents,
-MCP servers are generated from your graph schema: `pip install samyama[mcp]`,
-then `samyama-mcp-serve --demo cricket`.
-
-**Operational basics** — `BEGIN` / `COMMIT` / `ROLLBACK` over RESP and HTTP with
-a published isolation table ([docs/ACID-GUARANTEES.md](docs/ACID-GUARANTEES.md));
-any read query out as Arrow or Parquet via `POST /api/query/export`
-([docs/BI-CONNECTIVITY.md](docs/BI-CONNECTIVITY.md)); Prometheus metrics at
-`/metrics` with a [Grafana dashboard](ops/grafana/); GPU acceleration via wgpu or
-CUDA (`--features gpu` / `--features cuda`).
-
-## Measured results
-
-Every headline number is re-measured on a schedule by a conformance harness that
-publishes `SCORECARD.json`, and a regression gate blocks the release tag on a
-stale or red verdict. Run the suites yourself with `cargo bench --bench <name>`
-([`benches/`](benches)); the vector, optimization and micro/MVCC suites are
-self-contained, LDBC needs a data download.
-
-| Suite | Result |
-|-------|--------|
-| openCypher TCK | 3,845 / 3,847 evaluated scenarios, 98.7% corpus coverage (2026-09-15) |
-| LDBC SNB Interactive (SF1) | 21/21 complete, 21/21 return rows (`CH-BENCH-LDBC`) |
-| LDBC SNB BI (SF1) | 20/20 complete, 0 timeouts (`CH-BENCH-LDBC`) |
-| LDBC Graphalytics | 22/22 agree with the LDBC reference at S and M, up to 129M edges (`CH-BENCH-GALX`; see docs/BENCHMARKS.md) |
-| HIER (subsumption and roll-up) | Latest: **108/108 agree** — `benches/hier/results/PROVENANCE.json`, engine commit `30d0731` with `"dirty": true`, so it is not a reproducible commit; 4 further corpus queries are specified but uncontrolled and are not in that denominator. Covers ground LDBC and FinBench do not |
-| Memory | 200 resident bytes per edge on SNB SF10, 176M edges (`CH-MEM-01`, against a 256 B/edge target) |
-| Cross-KG biomedical | 96 / 100 queries return real data, measured 2026-04-02 — the first demo above |
-
-These run in-tree; LDBC certification is a formal third-party process we have not
-been through. Full results, provenance and caveats:
-**[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**. Tests, coverage, CI gates and
-fault injection on one page: **[docs/QUALITY.md](docs/QUALITY.md)**.
-
-## Knowledge graphs
-
-Twenty-six public knowledge graphs are built for Samyama, each in its own
-repository with its loader and source-data notes. They are what the demos above
-and the research below are measured on.
-
-| How to get one | Count |
-|---|---|
-| Prebuilt download — HuggingFace dataset and/or `.sgsnap` snapshot | 17 |
-| Build it yourself from the repository's loader | 8 |
-| Not published yet | 1 |
-
-The biomedical set — `pubmed-kg` (66M nodes / 1.04B edges), `clinicaltrials-kg`,
-`pathways-kg`, `druginteractions-kg`, `surveillance-kg`,
-`health-determinants-kg`, `health-systems-kg` and more — is what the federation
-demo composes. Beyond biomedicine there are security and IT-ops graphs
-(`mitre-attack-kg`, `nvd-cve-kg`, `d3fend-kg`), industrial and financial ones
-(`assetops-kg`, `bank-model-risk-kg`, `powergrid-kg`, `telecom-kg`), and demo
-graphs (`cricket-kg`, `imdb-kg`, `football-kg`).
-
-**[docs/KG-CATALOG.md](docs/KG-CATALOG.md)** has every graph with its scale, data
-licence, download link and a query to start with. Each figure there is taken from
-that graph's own repository rather than restated, and every download link is
-checked on the date the page records.
-
-## Papers
-
-Samyama's design and results are written up in eighteen arXiv preprints —
-fourteen `cs.DB`, two `cs.CL`, one `cs.LG` — under one
-[author listing](https://arxiv.org/a/mandarapu_m_1.html). Four describe the
-system and its applications directly:
-
-| Paper | arXiv |
-|---|---|
-| Samyama: A Unified Graph-Vector Database with In-Database Optimization, Agentic Enrichment, and Hardware Acceleration | [2603.08036](https://arxiv.org/abs/2603.08036) |
-| Open Biomedical Knowledge Graphs at Scale: Construction, Federation, and AI Agent Access | [2603.15080](https://arxiv.org/abs/2603.15080) |
-| Knowledge Graphs as the Missing Data Layer for LLM-Based Industrial Asset Operations | [2605.26874](https://arxiv.org/abs/2605.26874) |
-| Graph-Grounded Optimization: Rao-Family Metaheuristics, Classical OR, and SLM-Driven Formulation over Knowledge Graphs | [2605.12204](https://arxiv.org/abs/2605.12204) |
-
-The rest are focused results that came out of building the engine — when q-error
-predicts plan regret, filtered ANN as a phase transition, when to repair a graph
-ANN index (a matched-budget negative result), LSM bloom-filter tuning, a
-decode-throughput law for columnar scans, and a reference semantics for GQL and
-SQL/PGQ path patterns.
-
-Two agent-access results are worth calling out, because they compare MCP tools
-against text-to-Cypher on the same questions: **BiomedQA** (40 questions) scores
-MCP 98% · text-to-Cypher 85% · GPT-4o 75%, and **AssetOpsBench** (139 scenarios)
-scores MCP 99% · text-to-Cypher 83% · GPT-4 65%.
-
-**[Publication tracker →](https://graph.samyama.cloud/book/publication_tracker.html)**
-for the full list with revisions and venue status, and
-[a plain-language summary →](https://graph.samyama.cloud/book/research_paper_summary.html).
-Reproduction packages live in one repository per paper under the
-[`samyama-ai`](https://github.com/orgs/samyama-ai/repositories) organization.
-
-## The ecosystem
-
-This repository is the engine. Around it:
-
-| | What it is |
-|---|---|
-| **The Book** | [graph.samyama.cloud/book](https://graph.samyama.cloud/book/) — the long-form documentation, benchmarks, KG catalog and papers |
-| **Visualizer** | [graph.samyama.cloud](https://graph.samyama.cloud/) — hosted browser UI; point it at your own server |
-| **Knowledge graphs** | 26 repositories, one per graph — [catalog](docs/KG-CATALOG.md) |
-| **[graphrag-rs](https://github.com/samyama-ai/graphrag-rs)** | Ingests a folder of docs, extracts entities and relationships with an LLM, then serves the result as an MCP server. **Builds** a graph, where `samyama[mcp]` **serves** one that exists |
-| **[biomedqa](https://github.com/samyama-ai/biomedqa)** | The 40-question pharmacology benchmark above, across three KGs |
-| **[optimization_algorithms](https://github.com/samyama-ai/optimization_algorithms)** | Rao-family metaheuristics, on PyPI as `rao-algorithms` — the optimizers behind `algo.or.solve` |
-| **Samyama Enterprise** | [samyama.dev](https://samyama.dev) — see below |
-
-A fuller map, including the private repositories and how versions are kept in
-step, is in
-[ecosystem architecture](https://graph.samyama.cloud/book/ecosystem_architecture.html).
-
-## Enterprise Edition
-
-Everything in this repository is open source (Apache 2.0) — including GPU
-acceleration, Prometheus metrics and the request audit log (`--audit-log`).
-[Samyama Enterprise](https://samyama.dev) adds OpenTelemetry OTLP metrics, backup
-and disaster recovery, ADMIN commands, and Ed25519 signed license tokens.
-[Contact us →](https://samyama.dev/contact)
+| Component | Purpose |
+| --------- | ------- |
+| [Samyama Graph](https://github.com/samyama-ai/samyama-graph) | The open-source database engine. |
+| [Samyama Insights](https://graph.samyama.cloud/) | Browser-based querying and exploration. |
+| [GraphRAG](https://github.com/samyama-ai/graphrag-rs) | Document ingestion and graph-based retrieval workflows. |
+| [Knowledge Graphs](docs/KG-CATALOG.md) | Published domain-specific data and graph examples. |
+| [MCP and agent integration](https://samyama.dev/mcp) | Graph access for compatible AI-agent workflows. |
+| [The Book](https://graph.samyama.cloud/book) | Architecture, guides, research, and benchmarks. |
 
 ## Documentation
 
 | Resource | Link |
-|----------|------|
-| **The Book** | [graph.samyama.cloud/book](https://graph.samyama.cloud/book/) |
-| All documentation | [docs/README.md](docs/README.md) |
-| Getting started, by role | [docs/getting-started/](docs/getting-started/README.md) |
-| Examples and loaders — 127 programs, 19 domain demos, 15 data loaders | [examples/README.md](examples/README.md) |
-| Cypher compatibility | [docs/CYPHER-COMPATIBILITY.md](docs/CYPHER-COMPATIBILITY.md) |
-| Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
-| Quality card — tests, coverage, CI gates, QA results | [docs/QUALITY.md](docs/QUALITY.md) |
-| Knowledge graph catalog | [docs/KG-CATALOG.md](docs/KG-CATALOG.md) |
-| Security, auth, TLS and data handling | [docs/DATA-HANDLING.md](docs/DATA-HANDLING.md) |
-| Verifying a release — signed provenance, SBOMs, release gate | [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md) |
-| Migrating from Neo4j | [docs/MIGRATING-FROM-NEO4J.md](docs/MIGRATING-FROM-NEO4J.md) |
-| Migrating from FalkorDB or RedisGraph | [docs/MIGRATING-FROM-FALKORDB.md](docs/MIGRATING-FROM-FALKORDB.md) |
-| Failure modes | [docs/FAILURE-MODES.md](docs/FAILURE-MODES.md) |
-| Release notes | [docs/release-notes/](docs/release-notes/) |
-| Project layout | [CONTRIBUTING.md](CONTRIBUTING.md#project-layout) |
-| API spec | [openapi/openapi.yaml](openapi/openapi.yaml) |
-| Troubleshooting | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
+| -------- | ---- |
+| Getting Started | [Getting Started guides](docs/getting-started/README.md) |
+| Cypher compatibility | [CYPHER-COMPATIBILITY.md](docs/CYPHER-COMPATIBILITY.md) |
+| API specification | [OpenAPI](openapi/openapi.yaml) |
+| Architecture and documentation index | [docs/README.md](docs/README.md) |
+| Data handling and authentication | [DATA-HANDLING.md](docs/DATA-HANDLING.md) |
+| Migration | [Neo4j](docs/MIGRATING-FROM-NEO4J.md) · [FalkorDB/RedisGraph](docs/MIGRATING-FROM-FALKORDB.md) |
+| Troubleshooting and failure modes | [Troubleshooting](docs/TROUBLESHOOTING.md) · [Failure modes](docs/FAILURE-MODES.md) |
+| Release verification | [Supply chain and signed provenance](docs/SUPPLY-CHAIN.md) |
+| Release notes | [Release notes](docs/release-notes/) |
 
 ## Contributing
 
-Contributions are welcome — bug reports, docs, tests and code. See
-**[CONTRIBUTING.md](CONTRIBUTING.md)** for setup, build and test commands and the
-pull request workflow. Found a bug?
-[Open an issue](https://github.com/samyama-ai/samyama-graph/issues/new/choose).
-Questions? [Join the community chat](https://chat.whatsapp.com/Jjjkb3uWRDi1YMdfffaD9d).
-Every issue gets a first response within 2 business days
-([SUPPORT.md](SUPPORT.md)); what is accepted for a date is in
-[ROADMAP.md](ROADMAP.md).
+We welcome contributions to documentation, examples, tests, bug fixes, and features.
+
+Start with the [contributor setup guide](docs/getting-started/setup/contributing.md) to set up a development environment, build, test and submit your first pull request. The [Contributor Onboarding Guide](CONTRIBUTING.md) has the full rules.
+
+- [Browse and report issues](https://github.com/samyama-ai/samyama-graph/issues)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security Policy](SECURITY.md)
+
+## Roadmap and Releases
+
+- [Roadmap](ROADMAP.md) — review planned work and priorities.
+- [GitHub Releases](https://github.com/samyama-ai/samyama-graph/releases) — download published versions.
+- [Release notes](docs/release-notes/) — see changes and compatibility information.
+- [Verify release artifacts](docs/SUPPLY-CHAIN.md) — check signed build provenance and release details.
+
+Use a tested, supported release version for reproducible deployments.
 
 ## Canonical Repository & Release Pinning
 
 GitHub ([`samyama-ai/samyama-graph`](https://github.com/samyama-ai/samyama-graph)) is the canonical repository (`dev` for pull requests, `main` for tagged `vX.Y.Z` releases); downstream mirrors (such as `gitlab.com/samyama-ai/samyama-graph`) track `main` and `refs/tags/v*` strictly by fast-forward. Domain knowledge-graph specs and benchmark manifests should pin a released semver tag (e.g. `v1.19.0`) rather than a remote-specific commit SHA and record the server's reported engine version — see [CONTRIBUTING.md](CONTRIBUTING.md#canonical-remote-mirrors-and-spec-version-pinning).
 
+## Enterprise Edition
+
+Samyama Graph's open-source edition provides the core engine and query capabilities. The Enterprise Edition adds options for production operations, backup and disaster recovery, administration, and enterprise support.
+
+[Compare editions](https://samyama.dev/editions) · [See use cases](https://samyama.dev/use-cases)
+
+## Community and Support
+
+- Have a technical question? See the [documentation](https://graph.samyama.cloud/book) and [support guide](SUPPORT.md).
+- Found a defect or have a feature request? [Open a GitHub issue](https://github.com/samyama-ai/samyama-graph/issues).
+- Need enterprise deployment assistance? Visit [samyama.dev](https://samyama.dev/).
+
 ## License
 
-Apache License 2.0 — use it in production, contribute back if you'd like.
-
-**Samyama** (Sanskrit: संयम) — the union of focused query, sustained analysis, and unified insight.
+Samyama Graph is released under the [Apache License 2.0](LICENSE).
