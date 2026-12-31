@@ -100,6 +100,10 @@ async fn build_index(
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: property_bridge needs --snapshot <PATH> and --source-label/--source-prop/--target-label/--target-prop");
+        return Ok(());
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!(

@@ -267,7 +267,8 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.schema.visualization",
 ];
 
-/// Named procedures outside `db.*`, offered as "did you mean" beside
+/// Named procedures that are not schema procedures (including the `db.*` storage
+/// tiering ones), offered as "did you mean" beside
 /// [`KNOWN_DB_PROCEDURES`] but not listed among the schema procedures when
 /// nothing is close (#2098).
 pub const KNOWN_OTHER_PROCEDURES: &[&str] =
@@ -275,6 +276,10 @@ pub const KNOWN_OTHER_PROCEDURES: &[&str] =
         "ai.rag.retrieve",
         "ai.rag.withheld",
         "ai.rag.verify_or_refuse",
+        "db.evict",
+        "db.setHotBudget",
+        "db.storageTiers",
+        "db.tier",
         "eval.checkConsistency",
         "eval.verifyClaim",
     ];

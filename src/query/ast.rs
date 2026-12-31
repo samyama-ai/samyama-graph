@@ -1586,22 +1586,7 @@ impl Query {
             return true;
         }
         // Schema changes mutate the store too.
-        if self.create_index_clause.is_some()
-            || self.drop_index_clause.is_some()
-            || self.create_vector_index_clause.is_some()
-            || self.create_fulltext_index_clause.is_some()
-            || self.drop_fulltext_index_clause.is_some()
-            || self.point_index_ddl.is_some()
-            || self.exclusive_temporal_ddl.is_some()
-            || self.create_constraint_clause.is_some()
-            || self.create_hierarchy_index_clause.is_some()
-            || self.drop_hierarchy_index.is_some()
-            || self.rebuild_hierarchy_index.is_some()
-            || self.create_structure_index_clause.is_some()
-            || self.drop_structure_index.is_some()
-            || self.rebuild_structure_index.is_some()
-            || self.graph_projection_ddl.as_ref().is_some_and(GraphProjectionDdl::is_write)
-        {
+        if self.is_schema_change() {
             return true;
         }
         // A `CALL` to a procedure that writes. Classifying by clause alone read
@@ -1625,6 +1610,45 @@ impl Query {
             return true;
         }
         self.call_subquery.as_deref().is_some_and(|q| q.is_write())
+    }
+
+    /// Does this statement itself create, drop or rebuild an index, a
+    /// constraint or a graph projection? The DDL half of [`Query::is_write`],
+    /// kept in one place so a caller that must treat schema changes apart from
+    /// data writes reads the same list.
+    pub fn is_schema_change(&self) -> bool {
+        self.create_index_clause.is_some()
+            || self.drop_index_clause.is_some()
+            || self.create_vector_index_clause.is_some()
+            || self.create_fulltext_index_clause.is_some()
+            || self.drop_fulltext_index_clause.is_some()
+            || self.point_index_ddl.is_some()
+            || self.exclusive_temporal_ddl.is_some()
+            || self.create_constraint_clause.is_some()
+            || self.create_hierarchy_index_clause.is_some()
+            || self.drop_hierarchy_index.is_some()
+            || self.rebuild_hierarchy_index.is_some()
+            || self.create_structure_index_clause.is_some()
+            || self.drop_structure_index.is_some()
+            || self.rebuild_structure_index.is_some()
+            || self.graph_projection_ddl.as_ref().is_some_and(GraphProjectionDdl::is_write)
+    }
+
+    /// Does this statement write anything besides nodes, relationships, labels
+    /// and properties: a schema change, or a `CALL` to a procedure that writes,
+    /// here or in a UNION branch or subquery?
+    ///
+    /// A checkpoint's `rollback_to` undoes data writes only (#2093), so this is
+    /// what a caller checks before relying on one to undo a statement.
+    pub fn writes_beyond_data(&self) -> bool {
+        self.is_schema_change()
+            || self.calls_a_mutating_procedure()
+            || self.union_queries.iter().any(|(q, _all)| q.writes_beyond_data())
+            || self
+                .correlated_call
+                .as_ref()
+                .is_some_and(|c| c.body.writes_beyond_data())
+            || self.call_subquery.as_deref().is_some_and(Query::writes_beyond_data)
     }
 
     /// Does any `CALL` in this statement need write access: a procedure that
@@ -1652,6 +1676,7 @@ impl Query {
             || self.calls_a_writing_memory_procedure()
             || self.calls_lakehouse_project()
             || self.calls_a_writing_routing_procedure()
+            || self.calls_a_tier_control_procedure()
             || self.calls_a_writing_optimizer_procedure()
     }
 
@@ -1687,6 +1712,19 @@ impl Query {
         self.call_clause
             .as_ref()
             .is_some_and(|c| call_writes(&c.procedure_name))
+    }
+
+    /// `db.evict` / `db.setHotBudget` (#1656), which act on a cache every query
+    /// shares.
+    fn calls_a_tier_control_procedure(&self) -> bool {
+        use crate::query::executor::operator::storage_tier_call_writes;
+        self.call_clause
+            .as_ref()
+            .is_some_and(|c| storage_tier_call_writes(&c.procedure_name))
+            || self.clauses.iter().any(|c| match c {
+                Clause::Call(call) => storage_tier_call_writes(&call.procedure_name),
+                _ => false,
+            })
     }
 
     /// `agent.optimizer.record_outcome` (#2131), which writes a verified

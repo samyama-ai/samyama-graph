@@ -38,6 +38,10 @@ fn parse_args() -> HashMap<String, String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().len() == 1 {
+        eprintln!("SKIP: b3_runner needs --snapshots <paths>, --queries <file>, and --csv <out>");
+        return Ok(());
+    }
     let args = parse_args();
     let snapshots = args
         .get("snapshots")
