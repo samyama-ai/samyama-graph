@@ -45,6 +45,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().len() == 1 {
+        eprintln!("SKIP: query_probe needs --data-dir <LDBC SF1> and --q '<label>=<cypher>'");
+        return Ok(());
+    }
     bench_setup::init();
     let _calibration = bench_setup::report_calibration();
 
