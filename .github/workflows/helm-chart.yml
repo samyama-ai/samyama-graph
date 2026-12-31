@@ -8,10 +8,10 @@ name: Helm chart
 #
 # Called by ci.yml when ops/helm/ or this file changes; by hand for any image
 # tag. It installs a published image, not the pull request's build: the chart
-# is what is under test. With no tag it installs the newest release, not the
-# chart's appVersion: on dev, appVersion is the version of record, which lags
-# the releases (the bump lands on the release branch), and can name an image
-# older than the chart supports (the probes need v1.18.0's `samyama
+# is what is under test. With no tag it installs the newest release that has a
+# published image, not the chart's appVersion: on dev, appVersion is the
+# version of record, which lags the releases (the bump lands on the release
+# branch), and can name an image older than the chart supports (the probes need v1.18.0's `samyama
 # healthcheck`). A chart shipped with release X has appVersion X.
 #
 # kind, kubectl and helm come with GitHub's ubuntu-24.04 image, so no
@@ -66,8 +66,21 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$TAG" ]; then
-            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
-            TAG=${TAG#v}
+            # The newest release whose image is published. A release is cut
+            # before its image is pushed, so for a while the newest release
+            # names an image that does not exist yet (v1.22.0 did, and every
+            # pull request touching the chart failed with ImagePullBackOff).
+            for t in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 5 \
+                         --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'); do
+              if docker manifest inspect "ghcr.io/samyama-ai/samyama-graph:${t#v}" >/dev/null 2>&1; then
+                TAG=${t#v}; break
+              fi
+              echo "skipping $t: its image is not published yet"
+            done
+            if [ -z "$TAG" ]; then
+              echo "::error::none of the last 5 releases has a published image"
+              exit 1
+            fi
           fi
           echo "installing ghcr.io/samyama-ai/samyama-graph:$TAG"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
