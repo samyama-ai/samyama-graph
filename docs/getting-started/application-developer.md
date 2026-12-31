@@ -12,7 +12,7 @@ the build fails before you notice.
 ## Before you start
 
 Start a server with Docker or from source, as in the
-[README quickstart](../../README.md#quickstart). Run each block below in the
+[README quickstart](../../README.md#getting-started). Run each block below in the
 query console at <https://graph.samyama.cloud/> (connected to
 `http://localhost:8080`), or send it to `POST /api/query` as shown at the end.
 Start on an empty graph: the steps build on each other.
@@ -133,7 +133,7 @@ curl -X POST http://localhost:8080/api/query \
 ```
 
 The clients for Python, TypeScript and Rust wrap the same call; install lines
-are in the [README](../../README.md#clients). Any Redis client also works, over
+are in the [SDK guide](setup/sdk.md). Any Redis client also works, over
 RESP on port 6379.
 
 ## Where to go next
