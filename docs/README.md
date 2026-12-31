@@ -88,6 +88,7 @@ eight of eighteen documents (#1450).
 - **[AGENT-CHANGE-LIFECYCLE.md](./AGENT-CHANGE-LIFECYCLE.md)** — attributing a write to an agent, reading back what it changed, reverting it while the recorded state still holds, and the Admin-approved schema proposal path; all of it needs `--audit-log`.
 - **[VERSIONING.md](./VERSIONING.md)** — what a version number promises: semver for the HTTP API, RESP and the SDKs, the N-1 SDK guarantee and the CI job that checks it, and two minor releases of notice before anything is removed.
 - **[QUALITY.md](./QUALITY.md)** — the quality card: test counts, coverage by crate, the gates every change passes, fault injection, conformance and benchmark headlines, each with the release it was measured on.
+- **[QUALITY-METRICS-TRIFECTA.md](./QUALITY-METRICS-TRIFECTA.md)** — the three groups of quality metrics (runtime, build/CI and SAST, code and release hygiene): each metric's definition, source, target and owner, with a dated baseline.
 - **[CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md)** — which CI jobs block a merge and which only report: the nextest runner and its no-retry policy, the semver and OpenAPI breaking-change gates, diff coverage, mutation testing, SonarQube on the organisation's own server, and why a Community Build cannot gate a pull request.
 - **[deprecations.json](./deprecations.json)** — every deprecation: when it was announced, what replaces it, and when it was removed; checked by `tests/deprecations_follow_the_policy.rs`.
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
@@ -107,6 +108,7 @@ eight of eighteen documents (#1450).
 - **[ADR/](./ADR/)** — Architecture Decision Records. A record of why a decision was made *when it was made*; they are not refreshed, and old ones are not stale.
 - **[release-notes/](./release-notes/)** — per-release notes, current back to [1.7.0](./release-notes/1.7.0.md). Earlier tags (1.0.x, 1.1.0, 1.7.1) have none and are not back-filled.
 - **[demos/](./demos/)** — recordings used by the top-level README.
+- **[assets/](./assets/)** — images used by the top-level README (the Samyama logo).
 - **[optimization/](./optimization/)** — [CEC2017.md](./optimization/CEC2017.md): every single-objective solver on CEC2017 at D10/D30/D50 with 30 seeds, the port's check against the organisers' code, and the generated results tables; [ALGORITHM-SELECTION.md](./optimization/ALGORITHM-SELECTION.md): which solver to try first by problem shape and dimension, derived from those results (OPT-12).
 
 ### Retired
