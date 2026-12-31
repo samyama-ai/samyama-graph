@@ -30,6 +30,8 @@ const DOCUMENTED_EGRESS: &[(&str, &str)] = &[
     // `samyama healthcheck` asks the URL it is given (the local server by
     // default) for its status; it sends only the credential it was handed.
     ("src/healthcheck.rs", "healthcheck: GET <url>/api/status, the local server by default"),
+    // Compiled into the unit tests only, and calls only 127.0.0.1.
+    ("src/breaker_tests.rs", "tests of the circuit-breaker against loopback sockets"),
 ];
 
 fn repo_root() -> PathBuf {
