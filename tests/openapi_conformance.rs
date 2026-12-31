@@ -217,6 +217,20 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("broken JSON", "/api/memory/traces", BROKEN),
             raw("not JSON", "/api/memory/traces", "text/plain", "q"),
         ],
+        ("GET", "/api/memory/estimate") => vec![
+            bare("default estimate", "/api/memory/estimate"),
+            bare("parametric estimate", "/api/memory/estimate?nodes=1000&edges=5000"),
+            bare("invalid snapshot path", "/api/memory/estimate?snapshot=/nonexistent/missing.sgsnap"),
+        ],
+        ("GET", "/api/tiers") => vec![bare("tiers", "/api/tiers")],
+        ("POST", "/api/tiers") => vec![
+            json(
+                "update hot budget",
+                "/api/tiers",
+                r#"{"hot_budget_bytes": 65536, "evict": true}"#,
+            ),
+            json("broken JSON", "/api/tiers", BROKEN),
+        ],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
@@ -237,6 +251,17 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("a CONSTRUCT", "/api/sparql", r#"{"query": "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }"}"#),
             json("another graph", "/api/sparql", r#"{"query": "ASK { ?s ?p ?o }", "graph": "other"}"#),
             json("broken JSON", "/api/sparql", BROKEN),
+        ],
+        ("POST", "/api/sql") => vec![
+            json("a SELECT", "/api/sql", r#"{"query": "SELECT 1 AS x"}"#),
+            json("a CSV export", "/api/sql", r#"{"query": "SELECT 1 AS x", "format": "csv"}"#),
+            json("an Arrow export", "/api/sql", r#"{"query": "SELECT 1 AS x", "format": "arrow"}"#),
+            raw("a SQL body", "/api/sql", "application/sql", "SELECT table_name FROM INFORMATION_SCHEMA.TABLES"),
+            json("a syntax error", "/api/sql", r#"{"query": "SELEKT 1"}"#),
+            json("a DDL refusal", "/api/sql", r#"{"query": "CREATE TABLE t (x INT)"}"#),
+            json("unknown format", "/api/sql", r#"{"query": "SELECT 1", "format": "xls"}"#),
+            json("another graph", "/api/sql", r#"{"query": "SELECT 1", "graph": "other"}"#),
+            json("broken JSON", "/api/sql", BROKEN),
         ],
         ("GET", "/api/changes") => vec![
             bare("no token", "/api/changes"),
@@ -290,6 +315,20 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/sample") => vec![
             json("a sample", "/api/sample", r#"{}"#),
             json("broken JSON", "/api/sample", BROKEN),
+        ],
+        ("POST", "/api/signals/ingest") => vec![
+            json("empty batch", "/api/signals/ingest", r#"{"signals": [], "kinematics": []}"#),
+            raw(
+                "ndjson tick",
+                "/api/signals/ingest",
+                "application/x-ndjson",
+                r#"{"entity_type":"node","entity_id":1,"channel":"speed_kmh","timestamp_ms":1700000000000,"value":85.5}"#,
+            ),
+            json("broken JSON", "/api/signals/ingest", BROKEN),
+        ],
+        ("GET", "/api/signals/delta") => vec![
+            bare("from zero", "/api/signals/delta?since_seq=0"),
+            bare("bad since_seq", "/api/signals/delta?since_seq=nope"),
         ],
         ("POST", "/mcp") => vec![
             json("a ping", "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
@@ -367,6 +406,24 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/api/retract") => vec![
             json("no fields", "/api/retract", r#"{}"#),
             json("broken JSON", "/api/retract", BROKEN),
+        ],
+        ("POST", "/api/evidence/query") => vec![
+            json("read query", "/api/evidence/query", r#"{"query": "MATCH (n) RETURN n LIMIT 1"}"#),
+            json("write refused", "/api/evidence/query", r#"{"query": "CREATE (:X)"}"#),
+            json("broken JSON", "/api/evidence/query", BROKEN),
+        ],
+        ("GET", "/api/evidence/compliance") => vec![
+            bare("default mode", "/api/evidence/compliance"),
+            bare("commercial mode", "/api/evidence/compliance?mode=commercial_saas"),
+            bare("invalid mode", "/api/evidence/compliance?mode=nope"),
+        ],
+        ("POST", "/api/evidence/sync") => vec![
+            json(
+                "empty sync batch",
+                "/api/evidence/sync",
+                r#"{"source_system":"clinicaltrials.gov","source_version":"2026-06","license":"Public-Domain-NLM","redistributable":true,"synced_at":"2026-06-01T00:00:00Z"}"#,
+            ),
+            json("broken JSON", "/api/evidence/sync", BROKEN),
         ],
         // #1716. The router these probes run against has no credentials and no
         // audit log, which is the state each of these routes refuses in: the
