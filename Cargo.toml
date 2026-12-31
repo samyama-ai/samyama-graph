@@ -163,7 +163,7 @@ csv-core = "0.1"
 tempfile = "3.8"
 
 # High Availability (Phase 4)
-openraft = { version = "0.9", features = ["serde"] }
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 async-trait = "0.1"
 serde_yaml = "0.9"
 
