@@ -83,15 +83,19 @@ async fn main() {
     let book = std::env::var("BOOK_DIR").unwrap_or_else(|_|
         "../samyama-graph-book/src/data/benchmark".to_string());
 
-    test_kg("Pathways",
-        "../pathways-kg/data/pathways.sgsnap",
-        &format!("{}/pathways-queries.csv", book)).await;
+    let suites = [
+        ("Pathways", "../pathways-kg/data/pathways.sgsnap", format!("{book}/pathways-queries.csv")),
+        ("Drug Interactions", "../druginteractions-kg/data/druginteractions.sgsnap", format!("{book}/drug-interactions-queries.csv")),
+        ("Clinical Trials", "../clinicaltrials-kg/data/clinical-trials.sgsnap", format!("{book}/clinical-trials-queries.csv")),
+    ];
+    if !suites.iter().any(|(_, snap, csv)| std::path::Path::new(snap).exists() && std::path::Path::new(csv).exists()) {
+        eprintln!("SKIP: test_kg_queries needs sibling KG snapshots (../pathways-kg, ../druginteractions-kg, ../clinicaltrials-kg)");
+        return;
+    }
 
-    test_kg("Drug Interactions",
-        "../druginteractions-kg/data/druginteractions.sgsnap",
-        &format!("{}/drug-interactions-queries.csv", book)).await;
-
-    test_kg("Clinical Trials",
-        "../clinicaltrials-kg/data/clinical-trials.sgsnap",
-        &format!("{}/clinical-trials-queries.csv", book)).await;
+    for (name, snap, csv) in &suites {
+        if std::path::Path::new(snap).exists() && std::path::Path::new(csv).exists() {
+            test_kg(name, snap, csv).await;
+        }
+    }
 }
