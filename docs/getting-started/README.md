@@ -10,8 +10,23 @@ about ten minutes. Pick the one closest to what you are building:
 | An AI / agent developer | Vector, keyword and hybrid search, GraphRAG, a schema for the model, MCP | [ai-agent-developer.md](ai-agent-developer.md) |
 | A DBA or operator | Inspect the schema, read plans, add constraints, profile, check integrity | [dba.md](dba.md) |
 
-Each needs a running server first: the [README quickstart](../../README.md#quickstart)
+Each needs a running server first: the [README quickstart](../../README.md#getting-started)
 starts one with Docker or from source.
+
+## Setup guides
+
+Step-by-step guides for installing and connecting, in [setup/](setup/):
+
+| Guide | Use it when you want to |
+|---|---|
+| [Docker setup](setup/docker-setup.md) | Run a local server with Docker Compose |
+| [Python embedded mode](setup/python-embedded.md) | Run the engine inside Python, without a server |
+| [CLI](setup/cli.md) | Query a running server from the terminal |
+| [SDKs](setup/sdk.md) | Connect from Python, TypeScript/JavaScript or Rust |
+| [REST API](setup/rest-api.md) | Call the server over HTTP without an SDK |
+| [Vector search](setup/vector-search.md) | Create a vector index and run a similarity search |
+| [Load and explore a knowledge graph](setup/knowledge-graphs.md) | Import the DBMS Research snapshot and query it |
+| [Contributing](setup/contributing.md) | Build from source, run the checks and open a pull request |
 
 ## How these pages are tested
 
