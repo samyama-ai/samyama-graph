@@ -1675,6 +1675,7 @@ impl Query {
             || self.calls_a_writing_retention_procedure()
             || self.calls_a_writing_memory_procedure()
             || self.calls_a_writing_routing_procedure()
+            || self.calls_a_tier_control_procedure()
             || self.calls_a_writing_optimizer_procedure()
     }
 
@@ -1700,6 +1701,19 @@ impl Query {
             .is_some_and(|c| call_writes(&c.procedure_name))
             || self.clauses.iter().any(|c| match c {
                 Clause::Call(call) => call_writes(&call.procedure_name),
+                _ => false,
+            })
+    }
+
+    /// `db.evict` / `db.setHotBudget` (#1656), which act on a cache every query
+    /// shares.
+    fn calls_a_tier_control_procedure(&self) -> bool {
+        use crate::query::executor::operator::storage_tier_call_writes;
+        self.call_clause
+            .as_ref()
+            .is_some_and(|c| storage_tier_call_writes(&c.procedure_name))
+            || self.clauses.iter().any(|c| match c {
+                Clause::Call(call) => storage_tier_call_writes(&call.procedure_name),
                 _ => false,
             })
     }

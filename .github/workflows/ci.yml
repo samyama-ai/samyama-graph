@@ -19,10 +19,9 @@ name: CI
 
 on:
   pull_request:
-    # Include `edited` so changing a PR's base branch dropdown (e.g. retargeting
-    # between `main` and `dev`) triggers `base-branch` and recomputes `ci-ok`
-    # against the new base (#2659).
-    types: [opened, synchronize, reopened, edited]
+    # Not `edited`: every title or description change would restart this run.
+    # A change of base branch is checked by pr-base-retarget.yml (#2659).
+    types: [opened, synchronize, reopened]
   # `dev` is here because the merge queue was removed from it on 2026-12-28.
   # The queue was the only thing that ever tested dev's *integrated* state: a
   # pull request proves its own branch, not the tree it lands in, and `strict`
@@ -541,7 +540,7 @@ jobs:
       # or its certificate verifier off aws-lc-rs (the provider with
       # X25519MLKEM768), or adds a cryptographic crate the CBOM would not list.
       # Dev-dependencies are reported, not failed: they never reach a user.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: stable
 
