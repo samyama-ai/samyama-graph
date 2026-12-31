@@ -149,6 +149,10 @@ fn validate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 1 {
+        eprintln!("SKIP: entity_mapping needs a subcommand (prep or validate) and input CSVs");
+        return;
+    }
     let result = match args.get(1).map(String::as_str) {
         Some("prep") => prep(&args[2..]),
         Some("validate") => validate(&args[2..]),
