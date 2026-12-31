@@ -40,12 +40,12 @@ fn err(e: impl ToString) -> StorageError<u64> {
 }
 
 impl Applier for MemApplier {
-    fn applied(&self) -> Result<(Option<GraphLogId>, GraphMembership), StorageError<u64>> {
+    async fn applied(&self) -> Result<(Option<GraphLogId>, GraphMembership), StorageError<u64>> {
         let s = self.0.lock().map_err(err)?;
         Ok((s.applied, s.membership.clone()))
     }
 
-    fn apply(
+    async fn apply(
         &self,
         log_id: &GraphLogId,
         entry: Option<&WriteEntry>,
@@ -70,7 +70,9 @@ impl Applier for MemApplier {
     }
 
     #[allow(clippy::type_complexity)]
-    fn export(&self) -> Result<(Vec<u8>, Option<GraphLogId>, GraphMembership), StorageError<u64>> {
+    async fn export(
+        &self,
+    ) -> Result<(Vec<u8>, Option<GraphLogId>, GraphMembership), StorageError<u64>> {
         let s = self.0.lock().map_err(err)?;
         let nodes: Vec<&Node> = s.nodes.values().collect();
         Ok((
@@ -80,7 +82,7 @@ impl Applier for MemApplier {
         ))
     }
 
-    fn install(
+    async fn install(
         &self,
         data: &[u8],
         log_id: Option<&GraphLogId>,
