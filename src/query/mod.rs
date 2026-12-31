@@ -251,6 +251,10 @@ struct ResultKey {
     /// `GraphStore::features`' generation: a `feature.get` answered before
     /// the latest materialization is not served after it (ML-07).
     features: u64,
+    /// The signal overlay's generation, or 0 for a query that cannot read it.
+    /// Ticks arrive many times a second; a query that reads none of them keeps
+    /// its entry.
+    signals: u64,
     /// The user-function registry's generation (LANG-10, #1674): an answer
     /// computed before a function was replaced or removed is not served after.
     udf: u64,
@@ -293,6 +297,35 @@ pub struct StreamedResult {
     pub plan_hash: Option<u64>,
 }
 
+/// `SAMYAMA_QUERY_TIMEOUT` in seconds, 120 unless set. `0` is no limit.
+pub(crate) fn configured_timeout_secs() -> u64 {
+    std::env::var("SAMYAMA_QUERY_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120)
+}
+
+/// The shorter of a server timeout of `server_secs` (0 is none) and `time_limit`.
+fn limit_from(
+    server_secs: u64,
+    time_limit: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    let server = (server_secs > 0).then(|| std::time::Duration::from_secs(server_secs));
+    match (server, time_limit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The deadline of a statement that starts now, under a server timeout of
+/// `server_secs` and a tenant's `time_limit`: the shorter of the two (#1593).
+pub(crate) fn deadline_from(
+    server_secs: u64,
+    time_limit: Option<std::time::Duration>,
+) -> Option<crate::clock::Instant> {
+    Some(crate::clock::Instant::now() + limit_from(server_secs, time_limit)?)
+}
+
 impl QueryEngine {
     /// Create a new query engine with the default cache capacity (1024 entries)
     pub fn new() -> Self {
@@ -305,8 +338,7 @@ impl QueryEngine {
         Self {
             ast_cache: Mutex::new(LruCache::new(cap)),
             stats: CacheStats::new(),
-            query_timeout_secs: std::env::var("SAMYAMA_QUERY_TIMEOUT")
-                .ok().and_then(|s| s.parse().ok()).unwrap_or(120),
+            query_timeout_secs: configured_timeout_secs(),
             slow_query_ms: std::env::var("SLOW_QUERY_MS")
                 .ok().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SLOW_QUERY_MS),
             row_budget: executor::budget::configured_budget(),
@@ -528,6 +560,16 @@ impl QueryEngine {
         query_str: &str,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         Ok(self.cached_parse(query_str)?.is_write())
+    }
+
+    /// Does the statement write more than graph data: a schema change, or a
+    /// procedure that writes ([`ast::Query::writes_beyond_data`])? Such a
+    /// write is not undone by a checkpoint's `rollback_to`.
+    pub fn statement_writes_beyond_data(
+        &self,
+        query_str: &str,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(self.cached_parse(query_str)?.writes_beyond_data())
     }
 
     /// Parse and execute a read-only Cypher query (MATCH, RETURN, etc.)
@@ -927,12 +969,21 @@ impl QueryEngine {
         let query = self.parse_to_run(query_str)?;
         let mut effective = query.params.clone();
         effective.extend(params.clone());
+        let params_key = canonical_params(&effective);
+        // `signal.*` is the only way in. A registered procedure is handed the
+        // store and may read what it likes, so with one present nothing is
+        // assumed.
+        let mentions = |text: &str| text.to_ascii_lowercase().contains("signal");
+        let reads_signals =
+            crate::udf::generation() != 0 || mentions(query_str) || mentions(&params_key);
+        let signals_now = || if reads_signals { store.signals.generation() } else { 0 };
         let key = ResultKey {
             query: query_str.split_whitespace().collect::<Vec<_>>().join(" "),
-            params: canonical_params(&effective),
+            params: params_key,
             epoch: store.epoch(),
             projections: store.graph_projections.generation(),
             features: store.features.generation(),
+            signals: signals_now(),
             udf: crate::udf::generation(),
             rag_policy: executor::rag_policy::active_fingerprint(),
         };
@@ -963,6 +1014,7 @@ impl QueryEngine {
         if store.epoch() == key.epoch
             && store.graph_projections.generation() == key.projections
             && store.features.generation() == key.features
+            && signals_now() == key.signals
             && crate::udf::generation() == key.udf
         {
             self.insert_with_budget(key, batch.clone());
@@ -1047,7 +1099,7 @@ impl QueryEngine {
     /// until a tenant is given one, and the default tenant's can be set with
     /// `--max-query-time-ms` (#2046).
     fn deadline(&self, time_limit: Option<std::time::Duration>) -> Option<crate::clock::Instant> {
-        Some(crate::clock::Instant::now() + self.effective_time_limit(time_limit)?)
+        deadline_from(self.query_timeout_secs, time_limit)
     }
 
     /// The shorter of the server's `SAMYAMA_QUERY_TIMEOUT` and `time_limit`; `None` when
@@ -1056,12 +1108,7 @@ impl QueryEngine {
         &self,
         time_limit: Option<std::time::Duration>,
     ) -> Option<std::time::Duration> {
-        let server = (self.query_timeout_secs > 0)
-            .then(|| std::time::Duration::from_secs(self.query_timeout_secs));
-        match (server, time_limit) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        limit_from(self.query_timeout_secs, time_limit)
     }
 
     /// Drop every cached result. For tests and for an operator who wants the
