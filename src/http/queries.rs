@@ -36,15 +36,12 @@ use serde_json::{json, Value as J};
 
 use crate::http::server::AppState;
 use crate::snapshot::verify::{
-    queries_sha256, refuse_writing_entry, run_template_in, validate_entry_shape, work_ceiling,
-    CatalogEntry, QueryCatalog, RunMode, TemplateError,
+    queries_sha256, run_template_in, work_ceiling, CatalogEntry, QueryCatalog, RunMode,
+    TemplateError,
 };
-
-/// The largest catalog `POST /api/queries/import` accepts. The published
-/// surveillance catalog, 34 entries, is under 40 KB; this leaves room for
-/// catalogs hundreds of times that size without letting an upload hold
-/// unbounded memory per graph.
-pub const MAX_CATALOG_BYTES: usize = 8 << 20;
+// Beside the snapshot code, which checks an embedded catalog the same way in a
+// build without the server.
+pub use crate::snapshot::verify::{parse_catalog, MAX_CATALOG_BYTES};
 
 /// The most rows one `run` answers with. The work ceiling bounds how much a
 /// run does, not how much it returns: a template that legitimately lists a
@@ -108,48 +105,6 @@ fn status_of(e: &TemplateError) -> StatusCode {
         }
         TemplateError::Query { .. } => StatusCode::BAD_REQUEST,
     }
-}
-
-/// Parse and check a catalog file: JSON in the `QueryCatalog` shape, unique
-/// ids, every entry parameterized rather than assembled, and none that writes.
-///
-/// Every problem is found before anything is loaded, so a refused upload
-/// leaves the graph's current catalog in place.
-pub fn parse_catalog(bytes: &[u8]) -> Result<QueryCatalog, String> {
-    let catalog: QueryCatalog = serde_json::from_slice(bytes)
-        .map_err(|e| format!("not a query catalog (.sgqueries): {e}"))?;
-    check_catalog_size(&catalog)?;
-    let mut seen = std::collections::HashSet::new();
-    for entry in &catalog.entries {
-        if !seen.insert(entry.id.as_str()) {
-            return Err(format!(
-                "{}: the id appears twice; an id names one entry",
-                entry.id
-            ));
-        }
-        validate_entry_shape(&entry.id, &entry.cypher, &entry.params)?;
-        refuse_writing_entry(entry)?;
-    }
-    Ok(catalog)
-}
-
-/// Refuse a catalog over [`MAX_CATALOG_BYTES`] as compact JSON, the form a
-/// snapshot header stores.
-///
-/// Every way a catalog is loaded measures it this one way, so a catalog that
-/// was accepted can always be exported and imported again (#2680): indented
-/// JSON is larger, and an uploaded file may leave out fields that are written
-/// back with their defaults.
-pub(crate) fn check_catalog_size(catalog: &QueryCatalog) -> Result<(), String> {
-    let size = serde_json::to_vec(catalog)
-        .map_err(|e| format!("could not serialise the catalog: {e}"))?
-        .len();
-    if size > MAX_CATALOG_BYTES {
-        return Err(format!(
-            "the catalog is {size} bytes as compact JSON; at most {MAX_CATALOG_BYTES} are allowed"
-        ));
-    }
-    Ok(())
 }
 
 /// Replace `graph`'s catalog. Returns the import summary.

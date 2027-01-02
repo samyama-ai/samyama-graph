@@ -24,7 +24,7 @@
 //! [`execute_cross_paradigm_order`] runs one directly, for measuring regret.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use crate::graph::{EdgeType, GraphStore, Label, NodeId, PropertyValue};
 use crate::index::point::{geographic_box, haversine_m, point_coords, Rect};

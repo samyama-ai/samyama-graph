@@ -189,7 +189,7 @@ impl SignatureRunner {
         let max_attempts = self.max_repairs.saturating_add(1);
 
         for attempt in 1..=max_attempts {
-            let attempt_started = std::time::Instant::now();
+            let attempt_started = crate::clock::Instant::now();
             let completion = match client
                 .complete_structured(&prompt, Some(&response_schema))
                 .await

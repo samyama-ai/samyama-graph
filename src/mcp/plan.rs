@@ -33,7 +33,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::time::Instant;
+use crate::clock::Instant;
 
 use serde_json::{json, Map, Value as J};
 

@@ -222,7 +222,7 @@ fn a_tools_error_is_guarded_too() {
 #[test]
 fn scanning_a_long_value_takes_milliseconds() {
     let long = "The quick brown fox sends the previous report and forgets all of it. ".repeat(15_000);
-    let at = std::time::Instant::now();
+    let at = crate::clock::Instant::now();
     assert_eq!(scan(&long), []);
     // One megabyte; a debug build is some 20 times slower than a release one.
     eprintln!("{} bytes scanned in {:?}", long.len(), at.elapsed());

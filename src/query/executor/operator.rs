@@ -129,11 +129,11 @@ fn write_error(e: crate::graph::GraphError) -> ExecutionError {
 // Thread-local query deadline for cooperative timeout inside operator materialization loops.
 // Set by QueryExecutor before execution, checked by JoinOperator/AggregateOperator/SortOperator.
 thread_local! {
-    static QUERY_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static QUERY_DEADLINE: std::cell::Cell<Option<crate::clock::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Set the query deadline for the current thread (called by QueryExecutor)
-pub fn set_query_deadline(deadline: Option<std::time::Instant>) {
+pub fn set_query_deadline(deadline: Option<crate::clock::Instant>) {
     QUERY_DEADLINE.with(|d| d.set(deadline));
 }
 
@@ -149,7 +149,7 @@ pub(crate) fn check_deadline() -> ExecutionResult<()> {
     }
     QUERY_DEADLINE.with(|d| {
         if let Some(deadline) = d.get() {
-            if std::time::Instant::now() > deadline {
+            if crate::clock::Instant::now() > deadline {
                 return Err(ExecutionError::RuntimeError("Query timed out".to_string()));
             }
         }
@@ -4759,7 +4759,7 @@ mod progress_tests {
     use super::{set_query_deadline, stop_reason, CANCELLED, RUN_PROGRESS, VIEW_PROGRESS};
     use crate::algo::Progress;
     use crate::query::running;
-    use std::time::{Duration, Instant};
+    use crate::clock::{Duration, Instant};
 
     #[test]
     fn a_step_continues_with_no_deadline_and_no_cancel() {

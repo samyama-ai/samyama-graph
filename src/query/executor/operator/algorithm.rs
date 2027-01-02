@@ -4964,7 +4964,7 @@ impl AlgorithmOperator {
         }
         let resource_per_edge = resources.weights.as_deref().unwrap_or(&[]);
 
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let searched = crate::algo::constrained_shortest_path_search(
             &costs,
             resource_per_edge,
@@ -5153,7 +5153,7 @@ impl AlgorithmOperator {
         net.sources = sources.iter().map(|&id| place(id, "source")).collect::<ExecutionResult<_>>()?;
         net.targets = targets.iter().map(|&id| place(id, "target")).collect::<ExecutionResult<_>>()?;
 
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let cut = crate::algo::min_remediation_cut(&net, &|| check_deadline().is_err()).map_err(|e| match e {
             crate::algo::CutError::Interrupted => {
                 ExecutionError::RuntimeError(format!("Query timed out: {call} was still searching"))
@@ -5613,7 +5613,7 @@ impl AlgorithmOperator {
         // implementation wired" guard — a dispatch bug that did not exist.
         // They are implemented; they were unroutable.
         if is_multi_objective {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let res = match algorithm {
                 "MOTLBO" => solve_with_seed!(MOTLBOSolver::new(solver_config), &problem),
                 "MOBMWR" => solve_with_seed!(MOBMWRSolver::new(solver_config, MOBMWRVariant::MOBMR), &problem),
@@ -5684,7 +5684,7 @@ impl AlgorithmOperator {
             self.results.push(record);
 
         } else {
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let result = match algorithm {
                 "Rao1" => solve_with_seed!(RaoSolver::new(solver_config, RaoVariant::Rao1), &problem),
                 "Rao2" => solve_with_seed!(RaoSolver::new(solver_config, RaoVariant::Rao2), &problem),
@@ -6376,7 +6376,7 @@ impl PhysicalOperator for AlgorithmOperator {
                 self.write_back(store, tenant_id, &property, column)?;
             }
             if let Some((graph, property, column)) = mutate {
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 self.mutate(store, &graph, &property, column)?;
                 if self.gds_mutate_summary {
                     // GDS's mutate answers with a summary, not the rows: how

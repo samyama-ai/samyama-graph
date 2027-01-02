@@ -40,7 +40,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::clock::{Duration, Instant};
 
 use crate::graph::GraphStore;
 use crate::query::executor::operator::{
@@ -1248,7 +1248,7 @@ pub fn execute_monitored_with_witness(
     query: &crate::query::ast::Query,
     store: &GraphStore,
     row_budget: u64,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Result<(RecordBatch, Option<RepairWitness>), (crate::query::executor::ExecutionError, Option<RepairWitness>)> {
     use crate::query::executor::{
         budget,
@@ -1349,7 +1349,7 @@ pub fn execute_monitored_with_witness(
         while let Some(mut batch) = plan.root.next_batch(store, 1024)? {
             records.append(&mut batch.records);
             if let Some(dl) = deadline {
-                if std::time::Instant::now() > dl {
+                if crate::clock::Instant::now() > dl {
                     return Err(ExecutionError::RuntimeError(format!(
                         "Query timed out after {} rows",
                         records.len()

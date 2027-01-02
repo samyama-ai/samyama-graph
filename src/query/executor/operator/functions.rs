@@ -1934,7 +1934,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
         }
         // CY-25: randomUUID()
         "randomuuid" => {
-            use std::time::{SystemTime, UNIX_EPOCH};
+            use crate::clock::{SystemTime, UNIX_EPOCH};
             let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             // A seeded statement draws the bits from its seed, so an export
             // that mints ids rebuilds with the same ones (ML-08, #1747).

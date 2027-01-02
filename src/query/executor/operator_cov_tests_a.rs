@@ -178,7 +178,7 @@ fn write_error_classifies_quota_as_coded() {
 #[test]
 fn check_deadline_errors_once_the_deadline_has_passed() {
     set_query_deadline(Some(
-        std::time::Instant::now() - std::time::Duration::from_secs(1),
+        crate::clock::Instant::now() - std::time::Duration::from_secs(1),
     ));
     let r = check_deadline();
     set_query_deadline(None);
@@ -188,7 +188,7 @@ fn check_deadline_errors_once_the_deadline_has_passed() {
     }
     assert!(check_deadline().is_ok());
     set_query_deadline(Some(
-        std::time::Instant::now() + std::time::Duration::from_secs(3600),
+        crate::clock::Instant::now() + std::time::Duration::from_secs(3600),
     ));
     let r = check_deadline();
     set_query_deadline(None);

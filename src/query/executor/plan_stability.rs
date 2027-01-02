@@ -16,7 +16,7 @@
 //!    `ExpandInto` / `TrieJoin` (WCOJ) closure selectivity.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -1141,9 +1141,9 @@ pub fn generate_plan_diagram(cfg: &PlanDiagramConfig) -> Result<PlanDiagram, Str
 }
 
 /// `Err` once `deadline` is past, naming what to make smaller.
-fn check_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
+fn check_deadline(deadline: Option<crate::clock::Instant>) -> Result<(), String> {
     match deadline {
-        Some(d) if std::time::Instant::now() >= d => Err(
+        Some(d) if crate::clock::Instant::now() >= d => Err(
             "the plan diagram did not finish in its time limit; use a smaller grid_size or max_candidates"
                 .to_string(),
         ),
@@ -1155,7 +1155,7 @@ fn check_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
 /// Checked before every cell of the sweep and every pass of the reduction.
 pub fn generate_plan_diagram_until(
     cfg: &PlanDiagramConfig,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Result<PlanDiagram, String> {
     let g = cfg.grid_size.clamp(2, 256);
     let (pg, where_clause, catalog, index) = build_template_fixture(cfg.template)?;
@@ -1369,7 +1369,7 @@ pub fn reduce_plan_diagram_at_threshold(
 fn reduce_until(
     diagram: &PlanDiagram,
     lambda_threshold: f64,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<crate::clock::Instant>,
 ) -> Result<(Vec<Vec<usize>>, AnorexicReductionPoint), String> {
     let g = diagram.grid_size;
     let mut grid = diagram.plan_grid.clone();

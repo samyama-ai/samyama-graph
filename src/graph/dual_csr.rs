@@ -13,7 +13,7 @@
 //! 4. [`DualCsrInlineEdgeProps`]: forward and reverse CSR with one 32-byte slot per edge.
 
 use rustc_hash::FxHashMap;
-use std::time::Instant;
+use crate::clock::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -656,7 +656,7 @@ fn bench_adj_triangle(adj: &MutableAdjacencyList, ops: usize) -> (f64, u64) {
     let mut hits = 0u64;
     let mut probes = 0u64;
     for i in 0..ops.max(1) {
-        let a = i.wrapping_mul(11400714819323198485usize) % n;
+        let a = ((i as u64).wrapping_mul(11400714819323198485) % n as u64) as usize;
         let Some(&(b_u64, _, _, _)) = adj.out_lists[a].first() else {
             continue;
         };
@@ -834,7 +834,7 @@ fn bench_dual_triangle(dual: &CacheAlignedArenaDualCsr, ops: usize) -> (f64, u64
     let mut hits = 0u64;
     let mut probes = 0u64;
     for i in 0..ops.max(1) {
-        let a = i.wrapping_mul(11400714819323198485usize) % n;
+        let a = ((i as u64).wrapping_mul(11400714819323198485) % n as u64) as usize;
         let la = dual.out_neighbors(a);
         let Some(&b_u64) = la.first() else { continue };
         let lb = dual.in_neighbors((b_u64 as usize) % n);
@@ -926,7 +926,7 @@ fn bench_inline_triangle(inl: &DualCsrInlineEdgeProps, ops: usize) -> (f64, u64)
     let mut hits = 0u64;
     let mut probes = 0u64;
     for i in 0..ops.max(1) {
-        let a = i.wrapping_mul(11400714819323198485usize) % n;
+        let a = ((i as u64).wrapping_mul(11400714819323198485) % n as u64) as usize;
         let la = inl.out_slots(a);
         let Some(first) = la.first() else { continue };
         let lb = inl.in_slots((first.neighbor as usize) % n);

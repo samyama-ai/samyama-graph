@@ -3573,7 +3573,7 @@ impl PhysicalOperator for VarLengthExpandOperator {
             }
             match self.input.next(store)? {
                 Some(record) => {
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     self.expand_here(&record, store)?;
                     self.morsels.walked += 1;
                     self.morsels.spent += started.elapsed();

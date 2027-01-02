@@ -2,11 +2,11 @@
 
 use crate::nlq::{NLQError, NLQResult};
 use crate::persistence::tenant::{LLMProvider, NLQConfig};
-use reqwest::Client;
+use crate::outbound::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::clock::{Duration, Instant};
 
 use crate::breaker::{self, Breaker, Permit, Unavailable};
 
@@ -875,6 +875,14 @@ impl NLQClient {
         Ok((texts.join(""), usage))
     }
 
+    #[cfg(not(feature = "server"))]
+    async fn claude_code_generate(&self, _prompt: &str) -> NLQResult<(String, TokenUsage)> {
+        Err(NLQError::ConfigError(
+            "Claude Code runs as a process, which needs a build with the `server` feature".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "server")]
     async fn claude_code_generate(&self, prompt: &str) -> NLQResult<(String, TokenUsage)> {
         run_claude_code_subprocess(
             "claude",
@@ -1083,6 +1091,7 @@ fn extract_cli_stdout_diagnostic(stdout: &str) -> String {
     truncate_diagnostic(trimmed)
 }
 
+#[cfg(feature = "server")]
 async fn run_claude_code_subprocess(
     program: &str,
     args: &[&str],
