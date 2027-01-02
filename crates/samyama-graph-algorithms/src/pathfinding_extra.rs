@@ -335,8 +335,30 @@ pub fn article_rank(view: &GraphView, damping: f64, iterations: usize) -> Vec<f6
     if n == 0 {
         return Vec::new();
     }
-    let avg_out: f64 =
-        (0..n).map(|i| view.out_degree(i) as f64).sum::<f64>() / n as f64;
+    #[cfg(not(feature = "gpu"))]
+    crate::cpu_fallback::note_not_compiled(crate::cpu_fallback::GpuAlgorithm::ArticleRank);
+    #[cfg(feature = "gpu")]
+    match crate::gpu_dispatch::gpu_route(n) {
+        Err(reason) => crate::cpu_fallback::note_cpu_fallback(
+            crate::cpu_fallback::GpuAlgorithm::ArticleRank,
+            &reason,
+        ),
+        Ok(()) => match samyama_gpu::gpu_article_rank(
+            n,
+            &view.out_offsets,
+            &view.in_offsets,
+            &view.in_sources,
+            damping,
+            iterations,
+        ) {
+            Ok(rank) => return rank,
+            Err(e) => crate::cpu_fallback::note_cpu_fallback(
+                crate::cpu_fallback::GpuAlgorithm::ArticleRank,
+                &crate::cpu_fallback::CpuFallbackReason::KernelFailed(e.to_string()),
+            ),
+        },
+    }
+    let avg_out: f64 = (0..n).map(|i| view.out_degree(i) as f64).sum::<f64>() / n as f64;
     let mut rank = vec![1.0 / n as f64; n];
     for _ in 0..iterations {
         let mut next = vec![(1.0 - damping) / n as f64; n];

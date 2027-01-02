@@ -282,6 +282,37 @@ query without leaving the process, for tests.
 A remote client asks the server (`POST /api/nlq`), which chooses its own
 provider, so passing any of these arguments to it raises `ValueError`.
 
+## LlamaIndex chat memory
+
+`SamyamaChatMemory` is LlamaIndex's `BaseMemory`, kept in Samyama Smriti's
+episodic memory (#2134, `pip install 'samyama[llamaindex]'`):
+
+```python
+import samyama
+from llama_index.core.chat_engine import SimpleChatEngine
+from samyama_integrations.llamaindex_memory import SamyamaChatMemory
+
+memory = SamyamaChatMemory.from_defaults(
+    client=samyama.SamyamaClient.embedded(),   # or SamyamaClient.connect(url)
+    session_id="user-42",                      # or chat_store_key=...
+    agent_id="helper",                         # optional: agent_id, user_id, namespace
+)
+engine = SimpleChatEngine.from_defaults(llm=llm, memory=memory)
+```
+
+- Each message is one `(:AgentEpisode)`, written by `agent.memory.remember` in
+  the memory's session, with the message on it: `chat_index`, `chat_role` and
+  `chat_message` (the `ChatMessage` as JSON). `get_all()` reads them back in
+  order; `reset()` deletes them and no other episode.
+- `get()` returns the newest messages that fit `token_limit`, trimmed as
+  `ChatMemoryBuffer` trims. `get(input)` (what `ContextChatEngine` calls) puts
+  first one system message with the facts and procedures
+  `agent.memory.compile_context` finds for the input, read in the memory's
+  own scope (`session_id` plus `agent_id`, `user_id`, `namespace` when set),
+  within `context_token_limit` (default a quarter of `token_limit`).
+  `include_context=False` turns it off.
+- Episodes are **agent memory**: a default `export_snapshot` leaves them out.
+
 ## LangChain and LlamaIndex
 
 `samyama_integrations` plugs the graph into both frameworks. Each module
@@ -385,6 +416,36 @@ app.get_state_history({"configurable": {"thread_id": "t1"}})   # time travel by 
   out, since a checkpoint can hold a user's conversation, and
   `export_snapshot(path, include_agent_memory=True)` writes them for a full
   backup an embedded agent can resume from.
+
+## Google ADK memory
+
+`SamyamaMemoryService` is Google ADK's `BaseMemoryService`, kept in Samyama
+Smriti's episodic memory (#2134, `pip install 'samyama[adk]'`):
+
+```python
+import samyama
+from google.adk.runners import Runner
+from google.adk.tools import load_memory
+from samyama_integrations.adk_memory import SamyamaMemoryService
+
+memory = SamyamaMemoryService(samyama.SamyamaClient.embedded())  # or SamyamaClient.connect(url)
+runner = Runner(agent=agent, app_name="helpdesk",                 # agent with tools=[load_memory]
+                session_service=sessions, memory_service=memory)
+await memory.add_session_to_memory(session)                       # again as it grows: no duplicates
+await memory.search_memory(app_name="helpdesk", user_id="u1", query="refund")
+```
+
+- Each event with text is one `(:AgentEpisode)`, written by
+  `agent.memory.remember` in the ADK session's id, with `namespace` = the app,
+  `user_id` = the user and `visibility: 'user'`, and the event on it:
+  `adk_event_id`, `adk_author`, `adk_timestamp` and `adk_content` (the
+  `Content` as JSON). Events with no text (function calls alone) are not stored.
+- `search_memory` ranks by `agent.memory.recall`'s score and returns the best
+  `top_k` (default 10) with the exact `Content`, author and time, only from
+  that app and user. Re-adding a session never duplicates an event; rewound
+  events are deleted; `delete_memory` forgets one for good.
+  `add_events_to_memory` and `add_memory` are supported too.
+- Episodes are **agent memory**: a default `export_snapshot` leaves them out.
 
 ## More
 

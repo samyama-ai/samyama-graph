@@ -36,6 +36,8 @@ pub mod ctdg_sampler;
 pub mod subgraph_sampling;
 pub mod negative_sampling;
 pub mod community_detect;
+mod undirected;
+pub mod betweenness_sampled;
 pub mod metrics;
 pub mod pathfinding_extra;
 pub mod td_routing;
@@ -72,6 +74,10 @@ pub use pca::{pca, PcaConfig, PcaResult, PcaSolver};
 pub use centrality::{
     betweenness_centrality, closeness_centrality, core_number, degree_centrality,
     eigenvector_centrality, harmonic_centrality, ranked, Scores,
+};
+pub use betweenness_sampled::{
+    betweenness_centrality_sampled, betweenness_centrality_sampled_with, betweenness_sources,
+    BetweennessSources,
 };
 pub use link_prediction::{predict_links, score_one, LinkScore, PairScore};
 pub use neighbour_sampling::{

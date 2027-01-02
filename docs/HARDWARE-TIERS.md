@@ -28,8 +28,11 @@ the targets. This page owns what the engine does about them.
 | Server tier | an algorithm at 1B edges | not measured | ALGO-07, #1685 |
 | Server tier | cold start under 2 s at 10M edges | missed by about 30×: the 711 MB published clinical-trials snapshot (26.98M edges) restores in 106–156 s, and building edges is 59% of it ([RESTORE-TIME.md](./RESTORE-TIME.md)) | HW-06, #1174 |
 | Server tier | binary ≤50 MB | not measured as a gate | HW-05, #1623 |
+| Server tier | four algorithms at 1B edges, each inside its [budget](./ALGORITHM-SCALE.md) | not measured; 250M edges is the largest run | ALGO-07, #1685 |
 | Workstation tier | 100M edges on 16–64 GB | not measured | — |
 | Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured on a Pi: none is reachable. The 1M-edge graph, the 50-query set and the harness exist ([EDGE-TIER.md](./EDGE-TIER.md)) | HW-03, #1678 |
+| Every tier | sustained queries per watt, published per tier | not measured: no readable energy counter or meter on any host here. The harness exists ([EDGE-TIER.md](./EDGE-TIER.md#throughput-per-watt-hw-15)) | HW-15, #1694 |
+| Server, Edge | joules per 1,000 queries, measured on a server and a Pi | not measured, for the same reason; the same run reports it. The constrained-client pattern and sketch exist ([CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)) | COST-08, #1791 |
 | Edge tier | feature-minimal build ≤15 MB | no such build exists | HW-05, #1623 |
 | Micro tier | 100K edges read-only in 512 MB on one core, no swap | floor measured: 83 MB peak at 100K edges, `0f082e12`, Intel Core i9-9880H, in a container held to 512 MB and one core ([MICRO-TIER.md](./MICRO-TIER.md)); not measured on a device | HW-04, #1679 |
 | Browser tier | a `.sgsnap` queried in a tab | no WASM build exists; deferred to H2 by the spec | HW-14, #1692 |
@@ -47,7 +50,7 @@ Every tier runs the same binary today, built from the same features:
 | Workstation tier | `default`, plus `gpu` (wgpu) or `cuda` when a GPU is present | `cuda` needs a CUDA toolkit at build time |
 | Edge tier | `default` | the feature-minimal edge build HW-05 asks for does not exist (#1623) |
 | Micro tier | `default` | the same binary; nothing is cut down for 512 MB yet |
-| Browser tier | none | there is no `wasm32` target (#1692) |
+| Browser tier | none | there is no `wasm32` target (#1692); RocksDB can be left out, the server and its networking cannot yet |
 
 ## Feature manifest
 

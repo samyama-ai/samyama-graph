@@ -4,7 +4,7 @@
 //! Uses bitonic sort which is O(n log^2 n) but highly parallel.
 
 use crate::buffer::{
-    create_storage_buffer_rw, create_uniform_buffer, dispatch_compute, download_u32,
+    create_storage_buffer_rw, create_uniform_buffer, download_u32, try_dispatch_compute,
 };
 use crate::context::GpuContext;
 use crate::error::GpuError;
@@ -88,7 +88,7 @@ pub fn gpu_argsort_f64(ctx: &GpuContext, values: &[f64]) -> Result<Vec<u32>, Gpu
                 ],
             });
 
-            dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count);
+            try_dispatch_compute(ctx, &pipeline, &bind_group, workgroup_count)?;
 
             j /= 2;
         }
