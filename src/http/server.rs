@@ -1466,6 +1466,8 @@ impl HttpServer {
             .route("/api/changes", get(changes_handler))
             .route("/api/cdc/events", get(super::cdc::events_handler))
             .route("/api/memory", get(memory_handler))
+            // The external agent memory gateway (#2133).
+            .route("/api/memory/context", post(super::memory_gateway::context_handler))
             .route("/api/memory/estimate", get(memory_estimate_handler))
             .route("/api/tiers", get(get_tiers_handler).post(post_tiers_handler))
             .route("/metrics", get(metrics_handler))
