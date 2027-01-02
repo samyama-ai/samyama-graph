@@ -4,7 +4,8 @@ This directory holds the checks used by CI and release workflows, local
 verification tools, and dataset helpers. The automated scripts are called from
 `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`,
 `.github/workflows/tag-release.yml`, `.github/workflows/verify-release.yml`,
-`.github/workflows/triage-sla.yml`, `.github/workflows/adoption-report.yml`, and
+`.github/workflows/triage-sla.yml`, `.github/workflows/adoption-report.yml`,
+`.github/workflows/docs-site.yml`, and
 `.github/workflows/close-promoted-issues.yml`.
 
 ## Automated checks
@@ -33,6 +34,8 @@ verification tools, and dataset helpers. The automated scripts are called from
 | `release_gate_predicate.py` | Builds the release-gate in-toto predicate: the CH-REGRESS verdict `check_release_gate.py` accepted, and the release PR's `ci-ok` run. Refuses (exit 1) when either is missing or not passing. `tag-release.yml` runs it before pushing the tag and signs the result over the release files (#2513). Needs `gh`. | `python3 scripts/release_gate_predicate.py --version 1.19.0 --commit SHA --verdict RELEASE-GATE.json --gate-commit SHA -o p.json` |
 | `test_release_gate_predicate.py` | Tests the predicate builder offline, with `gh` replaced by a fake. | `python3 scripts/test_release_gate_predicate.py` |
 | `triage_sla.py` | Reports the first-response time of every issue opened from outside the maintainer team, and fails if one opened since `SUPPORT.md` was published waited more than 2 business days. `triage-sla.yml` runs it on weekdays; it needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/triage_sla.py` |
+| `build_docs_site.py` | Builds the versioned documentation site: `book` turns `docs/` at a release into an mdBook source tree with "You are reading the documentation for vX" at the top of every page and a generated `SUMMARY.md`; `index` writes `index.html`, `versions.html` and `versions.json` over the versions published so far. `docs-site.yml` runs it for each release. | `python3 scripts/build_docs_site.py book --version 1.20.0 --out book && mdbook build book` |
+| `test_build_docs_site.py` | Tests the docs-site rules offline: version parsing, the banner on every page, every page in `SUMMARY.md`, and version ordering in the index. | `python3 scripts/test_build_docs_site.py` |
 | `test_triage_sla.py` | Tests the triage-SLA rules offline: business days, explained responses, and delayed policy publication through a merge. | `python3 scripts/test_triage_sla.py` |
 | `close_promoted_issues.py` | Given a promotion PR merged into `main`, finds the dev PRs it carried and closes the open issues their bodies name with a closing keyword (`fixes #N`, not `For #N`), commenting which PR closed each and in which promotion it shipped (#2669). `close-promoted-issues.yml` runs it on every merged promotion; idempotent; `--dry-run` only reports. Needs a token. | `GITHUB_TOKEN=$(gh auth token) python3 scripts/close_promoted_issues.py --pr 2644 --dry-run` |
 | `test_close_promoted_issues.py` | Tests the closing-keyword parser and the close plan offline: mentions, code spans, other repositories, already-closed issues, pull requests, reruns. | `python3 scripts/test_close_promoted_issues.py` |
