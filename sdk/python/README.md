@@ -282,6 +282,35 @@ query without leaving the process, for tests.
 A remote client asks the server (`POST /api/nlq`), which chooses its own
 provider, so passing any of these arguments to it raises `ValueError`.
 
+## LangGraph long-term memory
+
+`SamyamaStore` is LangGraph's `BaseStore` (sync and async), kept in Samyama
+Smriti's episodic memory (#2134, `pip install 'samyama[langgraph]'`):
+
+```python
+import samyama
+from samyama_integrations.langgraph_store import SamyamaStore
+
+store = SamyamaStore(samyama.SamyamaClient.embedded())   # or SamyamaClient.connect(url)
+app = builder.compile(store=store)
+
+store.put(("users", "u1", "memories"), "m1", {"text": "prefers dark mode"})
+store.search(("users", "u1"), query="dark mode")        # best first, with a score
+store.search(("users",), filter={"type": "report", "n": {"$gt": 1}})
+```
+
+- Each item is one `(:AgentEpisode)`, written by `agent.memory.remember` in the
+  store's session (`session_id`, default `langgraph-store`), with the item on
+  it: `store_namespace`, `store_key`, `store_value` (JSON) and its times. So
+  `agent.memory.recall` finds the items too.
+- A search with a `query` is scored by `agent.memory.recall`: the share of the
+  query's words in the item and, with `index={"embed": ..., "dims": ...,
+  "fields": [...]}`, the cosine of the embeddings, averaged. Unscored items
+  follow, newest first. `filter` takes equality, nested maps and `$eq`, `$ne`,
+  `$gt`, `$gte`, `$lt`, `$lte`, as LangGraph's in-memory store does.
+- Episodes are **agent memory**: a default `export_snapshot` leaves them out.
+  TTL is not supported.
+
 ## LangChain and LlamaIndex
 
 `samyama_integrations` plugs the graph into both frameworks. Each module
