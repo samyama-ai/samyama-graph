@@ -55,6 +55,9 @@ const READ_POSTS: &[&str] = &[
     // Runs a catalogue entry; an entry whose query writes is refused at import
     // (src/http/queries.rs).
     "POST /api/queries/{id}/run",
+    // Mem0-compatible search ranks memories; it writes nothing (#2134).
+    "POST /v1/memories/search/",
+    "POST /v1/memories/search",
     // MCP's tools are read-only (#2215); listed ahead of that route landing.
     "POST /mcp",
     // Ends the caller's own MCP session. `mcp_delete_handler` takes

@@ -22,6 +22,7 @@ pub mod sql;
 pub mod mcp;
 pub mod memory_gateway;
 pub mod icons;
+pub mod mem0;
 
 pub use server::HttpServer;
 

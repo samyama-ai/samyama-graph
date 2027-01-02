@@ -4037,8 +4037,262 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  # Mem0-compatible memory on Samyama Smriti (#2134). Each route is served
+  # with and without the trailing slash.
+  /v1/memories/:
+    get:
+      operationId: mem0ListMemories
+      summary: List memories (Mem0-compatible)
+      description: >
+        The memories written through this API whose identifiers equal every one
+        given, newest first. At least one of `user_id`, `agent_id` or `run_id`
+        is required, as in Mem0.
+      parameters:
+        - $ref: '#/components/parameters/Mem0UserId'
+        - $ref: '#/components/parameters/Mem0AgentId'
+        - $ref: '#/components/parameters/Mem0RunId'
+        - $ref: '#/components/parameters/Mem0Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/Mem0Results'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+    post:
+      operationId: mem0AddMemories
+      summary: Add memories (Mem0-compatible)
+      description: >
+        Stores each `user` and `assistant` message as one Smriti episode
+        (`agent.memory.remember`); `system` messages and empty ones are skipped.
+        No model is called: there is no LLM fact extraction, so this behaves as
+        Mem0 does with `infer: false`, and every event is `ADD`. Writes go
+        through the journalled write path as one transaction. Requires write
+        access.
+      requestBody:
+        $ref: '#/components/requestBodies/Mem0Add'
+      responses:
+        '200':
+          $ref: '#/components/responses/Mem0Added'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+        '503':
+          $ref: '#/components/responses/Mem0Unavailable'
+
+  /v1/memories:
+    get:
+      operationId: mem0ListMemoriesNoSlash
+      summary: List memories (Mem0-compatible)
+      description: >
+        The memories written through this API whose identifiers equal every one
+        given, newest first. At least one of `user_id`, `agent_id` or `run_id`
+        is required, as in Mem0. Same as the trailing-slash form; Mem0's own client sends the slash.
+      parameters:
+        - $ref: '#/components/parameters/Mem0UserId'
+        - $ref: '#/components/parameters/Mem0AgentId'
+        - $ref: '#/components/parameters/Mem0RunId'
+        - $ref: '#/components/parameters/Mem0Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/Mem0Results'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+    post:
+      operationId: mem0AddMemoriesNoSlash
+      summary: Add memories (Mem0-compatible)
+      description: >
+        Stores each `user` and `assistant` message as one Smriti episode
+        (`agent.memory.remember`); `system` messages and empty ones are skipped.
+        No model is called: there is no LLM fact extraction, so this behaves as
+        Mem0 does with `infer: false`, and every event is `ADD`. Writes go
+        through the journalled write path as one transaction. Requires write
+        access. Same as the trailing-slash form; Mem0's own client sends the slash.
+      requestBody:
+        $ref: '#/components/requestBodies/Mem0Add'
+      responses:
+        '200':
+          $ref: '#/components/responses/Mem0Added'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+        '503':
+          $ref: '#/components/responses/Mem0Unavailable'
+
+  /v1/memories/search/:
+    post:
+      operationId: mem0SearchMemories
+      summary: Search memories (Mem0-compatible)
+      description: >
+        Ranks memories with Smriti's `agent.memory.recall`, scoped to the
+        caller's identifiers: a memory is returned only when every identifier
+        given (top level or in `filters`) equals its own. Matching is lexical --
+        the share of the query's words a memory contains -- and no embedding is
+        computed. A query with no word to match returns no results. Reads only.
+      requestBody:
+        $ref: '#/components/requestBodies/Mem0Search'
+      responses:
+        '200':
+          $ref: '#/components/responses/Mem0Results'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+
+  /v1/memories/search:
+    post:
+      operationId: mem0SearchMemoriesNoSlash
+      summary: Search memories (Mem0-compatible)
+      description: >
+        Ranks memories with Smriti's `agent.memory.recall`, scoped to the
+        caller's identifiers: a memory is returned only when every identifier
+        given (top level or in `filters`) equals its own. Matching is lexical --
+        the share of the query's words a memory contains -- and no embedding is
+        computed. A query with no word to match returns no results. Reads only. Same as the trailing-slash form; Mem0's own client sends the slash.
+      requestBody:
+        $ref: '#/components/requestBodies/Mem0Search'
+      responses:
+        '200':
+          $ref: '#/components/responses/Mem0Results'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+
+  /v1/memories/{id}/:
+    parameters:
+      - $ref: '#/components/parameters/Mem0MemoryId'
+    get:
+      operationId: mem0GetMemory
+      summary: Get one memory (Mem0-compatible)
+      description: >
+        A memory written through this API, by id. Any other node, including an
+        episode written through Cypher, is a 404.
+      responses:
+        '200':
+          description: The memory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mem0Memory'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+        '404':
+          $ref: '#/components/responses/Mem0NotFound'
+    delete:
+      operationId: mem0DeleteMemory
+      summary: Delete one memory (Mem0-compatible)
+      description: >
+        Deletes the episode, if it is a memory written through this API; any
+        other node is a 404 and is left alone. Requires write access.
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  message:
+                    type: string
+                    enum: [Memory deleted successfully]
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+        '404':
+          $ref: '#/components/responses/Mem0NotFound'
+        '500':
+          description: The store could not delete the node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/Mem0Unavailable'
+
+  /v1/memories/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Mem0MemoryId'
+    get:
+      operationId: mem0GetMemoryNoSlash
+      summary: Get one memory (Mem0-compatible)
+      description: >
+        A memory written through this API, by id. Any other node, including an
+        episode written through Cypher, is a 404. Same as the trailing-slash form; Mem0's own client sends the slash.
+      responses:
+        '200':
+          description: The memory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Mem0Memory'
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+        '404':
+          $ref: '#/components/responses/Mem0NotFound'
+    delete:
+      operationId: mem0DeleteMemoryNoSlash
+      summary: Delete one memory (Mem0-compatible)
+      description: >
+        Deletes the episode, if it is a memory written through this API; any
+        other node is a 404 and is left alone. Requires write access. Same as the trailing-slash form; Mem0's own client sends the slash.
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  message:
+                    type: string
+                    enum: [Memory deleted successfully]
+        '403':
+          $ref: '#/components/responses/Mem0Forbidden'
+        '404':
+          $ref: '#/components/responses/Mem0NotFound'
+        '500':
+          description: The store could not delete the node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/Mem0Unavailable'
+
 components:
   parameters:
+    Mem0UserId:
+      name: user_id
+      in: query
+      required: false
+      schema: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+    Mem0AgentId:
+      name: agent_id
+      in: query
+      required: false
+      schema: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+    Mem0RunId:
+      name: run_id
+      in: query
+      required: false
+      schema: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+    Mem0Limit:
+      name: limit
+      in: query
+      required: false
+      schema: {type: integer, minimum: 1, maximum: 1000, default: 100}
+    Mem0MemoryId:
+      name: id
+      in: path
+      required: true
+      description: The memory's id, a node id as a decimal string.
+      schema: {type: string}
     Graph:
       name: graph
       in: query
@@ -4051,6 +4305,56 @@ components:
         enum: [default]
         default: default
   responses:
+    Mem0Results:
+      description: The matching memories; search adds each one's `score`
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [results]
+            properties:
+              results:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Mem0Memory'
+    Mem0Added:
+      description: One entry per message stored
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [results]
+            properties:
+              results:
+                type: array
+                items:
+                  type: object
+                  required: [id, memory, event]
+                  properties:
+                    id: {type: string}
+                    memory: {type: string}
+                    event: {type: string, enum: [ADD]}
+                    role: {type: string}
+    Mem0Forbidden:
+      description: >
+        The credential lacks the role, is bound to another tenant, or the
+        server serves read-only
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Mem0NotFound:
+      description: No memory written through this API has that id
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Mem0Unavailable:
+      description: An earlier write did not reach disk, or this one did not
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     ProviderUnavailable:
       description: >
         The embedding or language-model provider this needs is not answering
@@ -4091,7 +4395,98 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+  requestBodies:
+    Mem0Add:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [messages]
+            anyOf:
+              - required: [user_id]
+              - required: [agent_id]
+              - required: [run_id]
+            properties:
+              messages:
+                description: A list of messages, or one string, which is a user message.
+                oneOf:
+                  - type: string
+                  - type: array
+                    items:
+                      type: object
+                      required: [content]
+                      properties:
+                        role:
+                          type: string
+                          description: '`user` when absent; `system` messages are not stored.'
+                        content: {type: string}
+              user_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+              agent_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+              run_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+              metadata:
+                type: object
+                description: Kept as sent and returned with the memory.
+              infer:
+                type: boolean
+                description: Accepted and ignored; no model is called.
+    Mem0Search:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [query]
+            anyOf:
+              - required: [user_id]
+              - required: [agent_id]
+              - required: [run_id]
+              - required: [filters]
+                properties:
+                  filters:
+                    anyOf:
+                      - required: [user_id]
+                      - required: [agent_id]
+                      - required: [run_id]
+            properties:
+              query: {type: string}
+              user_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+              agent_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+              run_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+              filters:
+                type: object
+                description: >
+                  Flat equality. `user_id`, `agent_id` and `run_id` narrow the
+                  scope; any other key must equal that key of the memory's
+                  `metadata`. Nested objects and lists are refused.
+                properties:
+                  user_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+                  agent_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+                  run_id: {type: string, minLength: 1, maxLength: 256, pattern: '\S'}
+                additionalProperties:
+                  type: [string, number, integer, boolean, 'null']
+              limit: {type: integer, minimum: 1, maximum: 1000, default: 100}
+              top_k:
+                type: integer
+                minimum: 1
+                maximum: 1000
+                description: Mem0 platform's name for `limit`; `limit` wins.
   schemas:
+    Mem0Memory:
+      type: object
+      description: A memory in Mem0's shape (#2134). `score` is on search results only.
+      required: [id, memory]
+      properties:
+        id: {type: string}
+        memory: {type: string}
+        metadata: {type: [object, 'null']}
+        user_id: {type: [string, 'null']}
+        agent_id: {type: [string, 'null']}
+        run_id: {type: [string, 'null']}
+        role: {type: [string, 'null']}
+        created_at: {type: [string, 'null'], format: date-time}
+        updated_at: {type: [string, 'null'], format: date-time}
+        score: {type: number}
     IconStyle:
       type: object
       description: >

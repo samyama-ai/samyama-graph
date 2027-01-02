@@ -446,6 +446,8 @@ async fn every_mutating_route_needs_more_than_read() {
         "/api/vector/indexes",
         "/api/tenants",
         "/api/subgraphs",
+        "/v1/memories",
+        "/v1/memories/",
         "/api/tiers",
     ] {
         let s = status_of(app(creds.clone()), post_json(path, serde_json::json!({}))).await;

@@ -208,6 +208,67 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
         ("POST", "/optimize/solve/{id}/cancel") => {
             vec![bare("unknown id", "/optimize/solve/nope/cancel")]
         }
+        // Mem0-compatible memory (#2134).
+        ("POST", "/v1/memories/") => vec![
+            json("an add", "/v1/memories/", r#"{"messages": [{"role": "user", "content": "I like tea"}], "user_id": "u"}"#),
+            json("one string", "/v1/memories/", r#"{"messages": "I like tea", "agent_id": "a"}"#),
+            json("only a system message", "/v1/memories/", r#"{"messages": [{"role": "system", "content": "x"}], "run_id": "r"}"#),
+            json("no identifier", "/v1/memories/", r#"{"messages": "I like tea"}"#),
+            json("no messages", "/v1/memories/", r#"{"user_id": "u"}"#),
+            json("broken JSON", "/v1/memories/", BROKEN),
+            raw("not JSON", "/v1/memories/", "text/plain", "I like tea"),
+        ],
+        ("GET", "/v1/memories/") => vec![
+            bare("a list", "/v1/memories/?user_id=u"),
+            bare("no identifier", "/v1/memories/"),
+            bare("a bad limit", "/v1/memories/?user_id=u&limit=0"),
+        ],
+        ("POST", "/v1/memories") => vec![
+            json("an add", "/v1/memories", r#"{"messages": [{"role": "user", "content": "I like tea"}], "user_id": "u"}"#),
+            json("one string", "/v1/memories", r#"{"messages": "I like tea", "agent_id": "a"}"#),
+            json("only a system message", "/v1/memories", r#"{"messages": [{"role": "system", "content": "x"}], "run_id": "r"}"#),
+            json("no identifier", "/v1/memories", r#"{"messages": "I like tea"}"#),
+            json("no messages", "/v1/memories", r#"{"user_id": "u"}"#),
+            json("broken JSON", "/v1/memories", BROKEN),
+            raw("not JSON", "/v1/memories", "text/plain", "I like tea"),
+        ],
+        ("GET", "/v1/memories") => vec![
+            bare("a list", "/v1/memories?user_id=u"),
+            bare("no identifier", "/v1/memories"),
+            bare("a bad limit", "/v1/memories?user_id=u&limit=0"),
+        ],
+        ("POST", "/v1/memories/search/") => vec![
+            json("a search", "/v1/memories/search/", r#"{"query": "tea", "user_id": "u"}"#),
+            json("ids in filters", "/v1/memories/search/", r#"{"query": "tea", "filters": {"user_id": "u", "topic": "x"}}"#),
+            json("no identifier", "/v1/memories/search/", r#"{"query": "tea"}"#),
+            json("a nested filter", "/v1/memories/search/", r#"{"query": "tea", "user_id": "u", "filters": {"AND": []}}"#),
+            json("no query", "/v1/memories/search/", r#"{"user_id": "u"}"#),
+            json("broken JSON", "/v1/memories/search/", BROKEN),
+        ],
+        ("POST", "/v1/memories/search") => vec![
+            json("a search", "/v1/memories/search", r#"{"query": "tea", "user_id": "u"}"#),
+            json("ids in filters", "/v1/memories/search", r#"{"query": "tea", "filters": {"user_id": "u", "topic": "x"}}"#),
+            json("no identifier", "/v1/memories/search", r#"{"query": "tea"}"#),
+            json("a nested filter", "/v1/memories/search", r#"{"query": "tea", "user_id": "u", "filters": {"AND": []}}"#),
+            json("no query", "/v1/memories/search", r#"{"user_id": "u"}"#),
+            json("broken JSON", "/v1/memories/search", BROKEN),
+        ],
+        ("GET", "/v1/memories/{id}/") => vec![
+            bare("unknown id", "/v1/memories/987654321/"),
+            bare("not an id", "/v1/memories/nope/"),
+        ],
+        ("DELETE", "/v1/memories/{id}/") => vec![
+            bare("unknown id", "/v1/memories/987654321/"),
+            bare("not an id", "/v1/memories/nope/"),
+        ],
+        ("GET", "/v1/memories/{id}") => vec![
+            bare("unknown id", "/v1/memories/987654321"),
+            bare("not an id", "/v1/memories/nope"),
+        ],
+        ("DELETE", "/v1/memories/{id}") => vec![
+            bare("unknown id", "/v1/memories/987654321"),
+            bare("not an id", "/v1/memories/nope"),
+        ],
         ("GET", "/api/memory") => vec![bare("memory", "/api/memory")],
         ("POST", "/api/memory/context") => vec![
             json("a context", "/api/memory/context", r#"{"scope": {"agent_id": "a"}, "query_text": "tea", "token_budget": 200}"#),
