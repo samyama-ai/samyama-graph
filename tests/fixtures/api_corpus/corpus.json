@@ -6252,7 +6252,7 @@
       "query": "MATCH (n) RETURN nosuchfn(n)"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.UnknownFunction] UnknownFunction: `nosuchfn` is not a function this engine implements. Check its spelling; names match regardless of case.\n --> 1:18\n  |\n1 | MATCH (n) RETURN nosuchfn(n)\n  |                  ^^^^^^^^"
+      "error": "[Samyama.ClientError.Statement.UnknownFunction] UnknownFunction: `nosuchfn` is not a function this engine implements. Check its spelling; names match regardless of case. The one function that starts with `n` is `nodes()`; use it instead if it is what you meant.\n --> 1:18\n  |\n1 | MATCH (n) RETURN nosuchfn(n)\n  |                  ^^^^^^^^"
     },
     "status": 400
   },
@@ -6276,7 +6276,7 @@
       "query": "MATCH (n) RETURN n LIMIT -1"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is Property(Integer(-1))\n --> 1:26\n  |\n1 | MATCH (n) RETURN n LIMIT -1\n  |                          ^^"
+      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is negative. Use 0 or a positive whole number instead, e.g. `SKIP 0`.\n --> 1:26\n  |\n1 | MATCH (n) RETURN n LIMIT -1\n  |                          ^^"
     },
     "status": 400
   },
@@ -6288,7 +6288,7 @@
       "query": "MATCH (n) RETURN n SKIP -1"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is Property(Integer(-1))\n --> 1:25\n  |\n1 | MATCH (n) RETURN n SKIP -1\n  |                         ^^"
+      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is negative. Use 0 or a positive whole number instead, e.g. `SKIP 0`.\n --> 1:25\n  |\n1 | MATCH (n) RETURN n SKIP -1\n  |                         ^^"
     },
     "status": 400
   },
@@ -6324,7 +6324,7 @@
       "query": "RETURN *"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.VariableNotBound] NoVariablesInScope: `RETURN *` has nothing to return. Every pattern element here is anonymous, so the query names no variable \u2014 `MATCH () RETURN *` asks for all of nothing, which is a query nobody meant to write\n --> 1:1\n  |\n1 | RETURN *\n  | ^^^^^^^^"
+      "error": "[Samyama.ClientError.Statement.VariableNotBound] NoVariablesInScope: `RETURN *` has nothing to return. Every pattern element here is anonymous, so the query names no variable \u2014 `MATCH () RETURN *` asks for all of nothing, which is a query nobody meant to write. Give the pattern a variable and return that instead, e.g. `MATCH (n) RETURN n`.\n --> 1:1\n  |\n1 | RETURN *\n  | ^^^^^^^^"
     },
     "status": 400
   },
@@ -7476,7 +7476,7 @@
       "query": "MATCH (n) RETURN nosuchfn(n)"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.UnknownFunction] UnknownFunction: `nosuchfn` is not a function this engine implements. Check its spelling; names match regardless of case.\n --> 1:18\n  |\n1 | MATCH (n) RETURN nosuchfn(n)\n  |                  ^^^^^^^^"
+      "error": "[Samyama.ClientError.Statement.UnknownFunction] UnknownFunction: `nosuchfn` is not a function this engine implements. Check its spelling; names match regardless of case. The one function that starts with `n` is `nodes()`; use it instead if it is what you meant.\n --> 1:18\n  |\n1 | MATCH (n) RETURN nosuchfn(n)\n  |                  ^^^^^^^^"
     },
     "status": 400
   },
@@ -7488,7 +7488,7 @@
       "query": "MATCH (n) RETURN n LIMIT -1"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is Property(Integer(-1))\n --> 1:26\n  |\n1 | MATCH (n) RETURN n LIMIT -1\n  |                          ^^"
+      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is negative. Use 0 or a positive whole number instead, e.g. `SKIP 0`.\n --> 1:26\n  |\n1 | MATCH (n) RETURN n LIMIT -1\n  |                          ^^"
     },
     "status": 400
   },
@@ -7500,7 +7500,7 @@
       "query": "MATCH (n) RETURN n SKIP -1"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is Property(Integer(-1))\n --> 1:25\n  |\n1 | MATCH (n) RETURN n SKIP -1\n  |                         ^^"
+      "error": "[Samyama.ClientError.Statement.SemanticError] Semantic error: SKIP/LIMIT takes a non-negative whole number; `-1` is negative. Use 0 or a positive whole number instead, e.g. `SKIP 0`.\n --> 1:25\n  |\n1 | MATCH (n) RETURN n SKIP -1\n  |                         ^^"
     },
     "status": 400
   },
@@ -7524,7 +7524,7 @@
       "query": "RETURN *"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.VariableNotBound] NoVariablesInScope: `RETURN *` has nothing to return. Every pattern element here is anonymous, so the query names no variable \u2014 `MATCH () RETURN *` asks for all of nothing, which is a query nobody meant to write\n --> 1:1\n  |\n1 | RETURN *\n  | ^^^^^^^^"
+      "error": "[Samyama.ClientError.Statement.VariableNotBound] NoVariablesInScope: `RETURN *` has nothing to return. Every pattern element here is anonymous, so the query names no variable \u2014 `MATCH () RETURN *` asks for all of nothing, which is a query nobody meant to write. Give the pattern a variable and return that instead, e.g. `MATCH (n) RETURN n`.\n --> 1:1\n  |\n1 | RETURN *\n  | ^^^^^^^^"
     },
     "status": 400
   },
@@ -7572,7 +7572,7 @@
       "query": "RETURN no_such_function(1)"
     },
     "response": {
-      "error": "[Samyama.ClientError.Statement.UnknownFunction] UnknownFunction: `no_such_function` is not a function this engine implements. Check its spelling; names match regardless of case.\n --> 1:8\n  |\n1 | RETURN no_such_function(1)\n  |        ^^^^^^^^^^^^^^^^"
+      "error": "[Samyama.ClientError.Statement.UnknownFunction] UnknownFunction: `no_such_function` is not a function this engine implements. Check its spelling; names match regardless of case. The one function that starts with `n` is `nodes()`; use it instead if it is what you meant.\n --> 1:8\n  |\n1 | RETURN no_such_function(1)\n  |        ^^^^^^^^^^^^^^^^"
     },
     "status": 400
   },

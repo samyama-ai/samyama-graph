@@ -772,8 +772,10 @@ impl QueryPlanner {
         } else if call_clause.procedure_name == "db.checkIntegrity"
             || call_clause.procedure_name == "db.checkintegrity"
         {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(crate::query::executor::operator::CheckIntegrityOperator::new()))
         } else if call_clause.procedure_name == "db.labels" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(ShowLabelsOperator::new()))
         } else if call_clause.procedure_name == "db.tier"
             || call_clause.procedure_name.eq_ignore_ascii_case("db.storageTiers")
@@ -811,10 +813,13 @@ impl QueryPlanner {
                 StorageTierAction::SetHotBudget(bytes),
             )))
         } else if call_clause.procedure_name == "db.relationshipTypes" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(ShowRelationshipTypesOperator::new()))
         } else if call_clause.procedure_name == "db.propertyKeys" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(ShowPropertyKeysOperator::new()))
         } else if call_clause.procedure_name == "db.schema.visualization" {
+            takes_no_arguments(call_clause)?;
             Ok(Box::new(SchemaVisualizationOperator::new()))
         } else if call_clause.procedure_name == "db.schema.forLLM"
             || call_clause.procedure_name == "db.schema.forllm"

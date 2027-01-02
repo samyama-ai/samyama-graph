@@ -149,9 +149,13 @@ fn an_unknown_function_suggests_the_known_one() {
         "RETURN lenght('abc')",
         &["UnknownFunction", "Did you mean `length()`?", SPAN],
     );
+    // Nothing close: no "did you mean", which would be a guess at intent. The
+    // functions that share its initial are listed as what they are (#2270).
     let err = error("RETURN frobnicate(1)");
     assert!(!err.contains("Did you mean"), "{err}");
     assert!(err.contains("Check its spelling"), "{err}");
+    assert!(err.contains("The functions that start with `f` are"), "{err}");
+    assert!(err.contains("`floor()`"), "{err}");
     assert!(
         !err.contains("Checked at compile time"),
         "developer rationale stays in the code: {err}"
