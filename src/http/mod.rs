@@ -6,7 +6,6 @@ pub mod evidence;
 pub mod grants;
 pub mod handler;
 pub mod optimize;
-pub mod plan_diagram;
 pub mod queries;
 pub mod signals;
 pub mod tenants;

@@ -34,8 +34,6 @@ const READ_POSTS: &[&str] = &[
     "POST /api/query",
     "POST /api/query/export",
     "POST /api/nlq",
-    // Plans a query at several estimates; runs nothing.
-    "POST /api/planner/diagram",
     "POST /api/sparql",
     // SELECT only; runs under the store's read lock.
     "POST /api/sql",
