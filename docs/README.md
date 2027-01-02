@@ -53,6 +53,7 @@ eight of eighteen documents (#1450).
 - **[NAMED-SUBGRAPHS.md](./NAMED-SUBGRAPHS.md)** — saved, read-only views of the tenant graph (labels, relationship types and per-label predicates), addressed by name where a graph name goes; nothing is copied.
 - **[GDS-COMPATIBILITY.md](./GDS-COMPATIBILITY.md)** — which `gds.*` names resolve here, and which deliberately do not.
 - **[ALGORITHM-CONVENTIONS.md](./ALGORITHM-CONVENTIONS.md)** — directedness, weights, self-loops, disconnected components, tie-breaking.
+- **[ALGORITHM-SCALE.md](./ALGORITHM-SCALE.md)** — the time budget for PageRank, WCC, Louvain and sampled betweenness at 1 billion edges, the command that checks it, and what has been measured (ALGO-07).
 
 ### Guarantees and behaviour under stress
 

@@ -28,6 +28,7 @@ the targets. This page owns what the engine does about them.
 | Server tier | an algorithm at 1B edges | not measured | ALGO-07, #1685 |
 | Server tier | cold start under 2 s at 10M edges | missed by about 30×: the 711 MB published clinical-trials snapshot (26.98M edges) restores in 106–156 s, and building edges is 59% of it ([RESTORE-TIME.md](./RESTORE-TIME.md)) | HW-06, #1174 |
 | Server tier | binary ≤50 MB | not measured as a gate | HW-05, #1623 |
+| Server tier | four algorithms at 1B edges, each inside its [budget](./ALGORITHM-SCALE.md) | not measured; 250M edges is the largest run | ALGO-07, #1685 |
 | Workstation tier | 100M edges on 16–64 GB | not measured | — |
 | Edge tier | Pi 5, 1M-edge KG, p95 <100 ms on a 50-query set | not measured on a Pi: none is reachable. The 1M-edge graph, the 50-query set and the harness exist ([EDGE-TIER.md](./EDGE-TIER.md)) | HW-03, #1678 |
 | Every tier | sustained queries per watt, published per tier | not measured: no readable energy counter or meter on any host here. The harness exists ([EDGE-TIER.md](./EDGE-TIER.md#throughput-per-watt-hw-15)) | HW-15, #1694 |
