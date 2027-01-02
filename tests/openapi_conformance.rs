@@ -232,6 +232,8 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             ),
             json("broken JSON", "/api/tiers", BROKEN),
         ],
+        // Started without --shard-* flags: the answer is `mode: standalone`.
+        ("GET", "/api/cluster") => vec![bare("standalone", "/api/cluster")],
         ("GET", "/api/slowlog") => vec![
             bare("slowlog", "/api/slowlog"),
             bare("a limit", "/api/slowlog?limit=1"),
