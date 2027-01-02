@@ -282,6 +282,37 @@ query without leaving the process, for tests.
 A remote client asks the server (`POST /api/nlq`), which chooses its own
 provider, so passing any of these arguments to it raises `ValueError`.
 
+## LlamaIndex chat memory
+
+`SamyamaChatMemory` is LlamaIndex's `BaseMemory`, kept in Samyama Smriti's
+episodic memory (#2134, `pip install 'samyama[llamaindex]'`):
+
+```python
+import samyama
+from llama_index.core.chat_engine import SimpleChatEngine
+from samyama_integrations.llamaindex_memory import SamyamaChatMemory
+
+memory = SamyamaChatMemory.from_defaults(
+    client=samyama.SamyamaClient.embedded(),   # or SamyamaClient.connect(url)
+    session_id="user-42",                      # or chat_store_key=...
+    agent_id="helper",                         # optional: agent_id, user_id, namespace
+)
+engine = SimpleChatEngine.from_defaults(llm=llm, memory=memory)
+```
+
+- Each message is one `(:AgentEpisode)`, written by `agent.memory.remember` in
+  the memory's session, with the message on it: `chat_index`, `chat_role` and
+  `chat_message` (the `ChatMessage` as JSON). `get_all()` reads them back in
+  order; `reset()` deletes them and no other episode.
+- `get()` returns the newest messages that fit `token_limit`, trimmed as
+  `ChatMemoryBuffer` trims. `get(input)` (what `ContextChatEngine` calls) puts
+  first one system message with the facts and procedures
+  `agent.memory.compile_context` finds for the input, read in the memory's
+  own scope (`session_id` plus `agent_id`, `user_id`, `namespace` when set),
+  within `context_token_limit` (default a quarter of `token_limit`).
+  `include_context=False` turns it off.
+- Episodes are **agent memory**: a default `export_snapshot` leaves them out.
+
 ## LangChain and LlamaIndex
 
 `samyama_integrations` plugs the graph into both frameworks. Each module
