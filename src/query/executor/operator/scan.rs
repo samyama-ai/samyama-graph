@@ -33,6 +33,12 @@ pub struct NodeScanOperator {
     tested: usize,
     /// The named subgraph this scan is confined to (#337).
     subgraph: Option<SubgraphScopeRef>,
+    /// Whether the plan allows answering from whole columns (#1688).
+    kernels: bool,
+    /// What the columns say about each node, once asked. `Some(None)`: nothing.
+    decided: Option<Option<Decided>>,
+    /// Rows a column decided, for PROFILE.
+    by_column: u64,
 }
 
 impl NodeScanOperator {
@@ -50,6 +56,9 @@ impl NodeScanOperator {
             retained: None,
             tested: 0,
             subgraph: None,
+            kernels: false,
+            decided: None,
+            by_column: 0,
         }
     }
 
@@ -145,7 +154,89 @@ impl NodeScanOperator {
     }
 }
 
+impl NodeScanOperator {
+    /// What the columns say about each node, asked for the first time once
+    /// `after` rows have been tested one at a time.
+    fn decided(&mut self, after: usize, store: &GraphStore) -> Option<&Decided> {
+        if self.decided.is_none() {
+            if self.current < after {
+                return None;
+            }
+            let filter = self.filter.as_ref().filter(|_| self.kernels && worth_it(&self.node_ids));
+            self.decided = Some(filter.and_then(|f| {
+                ColumnFilter::compile(&f.predicate, &self.variable)?.run(store, *self.node_ids.last()?)
+            }));
+        }
+        self.decided.as_ref()?.as_ref()
+    }
+}
+
 impl PhysicalOperator for NodeScanOperator {
+    fn use_column_kernels(&mut self) {
+        self.kernels = column_kernels::enabled();
+    }
+
+    fn work(&self) -> Vec<(&'static str, u64)> {
+        if self.by_column == 0 {
+            return Vec::new();
+        }
+        vec![("rows_by_column", self.by_column)]
+    }
+
+    fn select_rows(&mut self, variable: Option<&str>, store: &GraphStore) -> ExecutionResult<Option<RowMask>> {
+        let named = variable.is_none_or(|v| v == self.variable);
+        if !self.kernels || !named || self.early_limit.is_some() || self.current > 0 {
+            return Ok(None);
+        }
+        self.initialize(store);
+        if !worth_it(&self.node_ids) {
+            return Ok(None);
+        }
+        let rows = RowMask::of(&self.node_ids);
+        let all = self.node_ids.len();
+        let selected = if self.filter.is_none() {
+            self.by_column += all as u64;
+            rows
+        } else {
+            let Some(decided) = self.decided(0, store) else {
+                return Ok(None);
+            };
+            let (mut passed, undecided) = decided.split(&rows);
+            self.by_column += (all - undecided.count()) as u64;
+            let mut failure = None;
+            let mut probe = Record::new();
+            let variable: std::sync::Arc<str> = self.variable.as_str().into();
+            let filter = self.filter.as_ref().expect("checked above");
+            let mut since_check = 0;
+            undecided.for_each(|id| {
+                if failure.is_some() {
+                    return;
+                }
+                since_check += 1;
+                if since_check % AGGREGATE_BATCH_ROWS == 0 {
+                    if let Err(e) = check_deadline() {
+                        failure = Some(e);
+                        return;
+                    }
+                }
+                probe.bind(variable.clone(), Value::NodeRef(NodeId::new(id as u64)));
+                match filter.evaluate_predicate(&probe, store) {
+                    Ok(true) => passed.insert(id),
+                    Ok(false) => {}
+                    Err(e) => failure = Some(e),
+                }
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            self.tested += all;
+            passed
+        };
+        self.current = all;
+        self.produced += selected.count();
+        Ok(Some(selected))
+    }
+
     fn restrict_to_subgraph(&mut self, scope: &SubgraphScopeRef) -> bool {
         self.subgraph = Some(std::sync::Arc::clone(scope));
         self.initialized = false;
@@ -271,13 +362,25 @@ impl PhysicalOperator for NodeScanOperator {
             // reused record and cloning only the ones that pass.
             let variable: std::sync::Arc<str> = self.variable.as_str().into();
             let mut retained = filter.retain.as_ref().map(|_| Vec::new());
-            let mut records = Vec::new();
+            let mut records: Vec<Record> = Vec::new();
             let mut probe = Record::new();
             while records.len() < effective_batch && self.current < self.node_ids.len() {
                 let node_id = self.node_ids[self.current];
+                let verdict = self.decided(ROWS_BEFORE_KERNELS, store).and_then(|d| d.verdict(node_id));
                 self.current += 1;
                 self.tested += 1;
+                self.by_column += u64::from(verdict.is_some());
+                if verdict == Some(false) {
+                    continue;
+                }
                 probe.bind(variable.clone(), Value::NodeRef(node_id));
+                // A consumer that wants the value the filter read still needs
+                // the filter to read it.
+                if verdict == Some(true) && retained.is_none() {
+                    records.push(probe.clone());
+                    continue;
+                }
+                let filter = self.filter.as_ref().expect("checked above");
                 let (passed, value) = filter.admit(&probe, store)?;
                 if passed {
                     records.push(probe.clone());

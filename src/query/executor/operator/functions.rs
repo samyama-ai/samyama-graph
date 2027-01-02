@@ -394,21 +394,21 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             match &args[0] {
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Integer(i.abs()))),
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(f.abs()))),
-                _ => Err(ExecutionError::TypeError("abs() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("abs", &args[0])),
             }
         }
         "ceil" => {
             match &args[0] {
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Integer(f.ceil() as i64))),
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Integer(*i))),
-                _ => Err(ExecutionError::TypeError("ceil() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("ceil", &args[0])),
             }
         }
         "floor" => {
             match &args[0] {
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Integer(f.floor() as i64))),
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Integer(*i))),
-                _ => Err(ExecutionError::TypeError("floor() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("floor", &args[0])),
             }
         }
         "round" => {
@@ -422,7 +422,7 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                 match &args[0] {
                     Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Integer(f.round() as i64))),
                     Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Integer(*i))),
-                    _ => Err(ExecutionError::TypeError("round() requires numeric".to_string())),
+                    _ => Err(numeric_argument_error("round", &args[0])),
                 }
             }
         }
@@ -430,28 +430,28 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             match &args[0] {
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(f.sqrt()))),
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Float((*i as f64).sqrt()))),
-                _ => Err(ExecutionError::TypeError("sqrt() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("sqrt", &args[0])),
             }
         }
         "sign" => {
             match &args[0] {
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Integer(i.signum()))),
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Integer(if *f > 0.0 { 1 } else if *f < 0.0 { -1 } else { 0 }))),
-                _ => Err(ExecutionError::TypeError("sign() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("sign", &args[0])),
             }
         }
         "log" => {
             match &args[0] {
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(f.ln()))),
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Float((*i as f64).ln()))),
-                _ => Err(ExecutionError::TypeError("log() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("log", &args[0])),
             }
         }
         "exp" => {
             match &args[0] {
                 Value::Property(PropertyValue::Float(f)) => Ok(Value::Property(PropertyValue::Float(f.exp()))),
                 Value::Property(PropertyValue::Integer(i)) => Ok(Value::Property(PropertyValue::Float((*i as f64).exp()))),
-                _ => Err(ExecutionError::TypeError("exp() requires numeric".to_string())),
+                _ => Err(numeric_argument_error("exp", &args[0])),
             }
         }
         "rand" => Ok(Value::Property(PropertyValue::Float(statement_rng::next_f64()))),
@@ -585,7 +585,12 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
                     let node = s.get_node(*id).ok_or_else(|| ExecutionError::RuntimeError(format!("Node {} not found", id.as_u64())))?;
                     Ok(Value::Property(PropertyValue::Array(sorted_labels(node))))
                 }
-                _ => Err(ExecutionError::TypeError("labels() requires a node".to_string())),
+                other => Err(ExecutionError::TypeError(format!(
+                    "labels() requires a node, and was given {}{}. Use it on a node \
+                     instead, e.g. `MATCH (n) RETURN labels(n)`.",
+                    type_name_of(other),
+                    quoted_literal(other)
+                ))),
             }
         }
         "type" => {
@@ -698,7 +703,14 @@ pub fn eval_function(name: &str, args: &[Value], store: Option<&GraphStore>) -> 
             let start = extract_int(&args[0])?;
             let end = extract_int(&args[1])?;
             let step = if args.len() >= 3 { extract_int(&args[2])? } else { 1 };
-            if step == 0 { return Err(ExecutionError::bad_argument("range() step cannot be 0".to_string())); }
+            if step == 0 {
+                return Err(ExecutionError::bad_argument(
+                    "range() step cannot be 0: a list that never moves would never reach its \
+                     end. Use a non-zero step instead, e.g. `range(1, 10, 1)`, or a negative \
+                     one to count down."
+                        .to_string(),
+                ));
+            }
             let mut result = Vec::new();
             let mut i = start;
             if step > 0 {

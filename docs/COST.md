@@ -2,13 +2,16 @@
 
 Two figures and how to measure them:
 
-- [dollars per million queries](#dollars-per-million-queries), for three
-  workloads (COST-02, #1714);
-- [the smallest machine for 10 million relationships](#the-smallest-machine-for-10-million-relationships),
-  and its price a month (COST-05, #1789).
+- [Dollars per million queries](#dollars-per-million-queries) (COST-02, #1714):
+  **$0.0011** for a point read, **$0.0067** for a 3-hop traversal and **$1.00**
+  for an aggregation over the whole graph.
+- [The smallest machine for 10 million relationships](#the-smallest-machine-for-10-million-relationships)
+  (COST-05, #1789): **a `t3.medium` with 4 GB, $34.16 a month**.
 
-**No dollar figure is published yet, for either.** They need runs on hosts with
-a known price, and there have not been any. The commands below make them.
+Both were measured on 2026-12-31 on `dev` at `8eb304df`, on on-demand AWS
+instances in Mumbai (`ap-south-1`), at that day's
+[on-demand prices](https://aws.amazon.com/ec2/pricing/on-demand/). Prices differ
+by region and change; the commands below give the figure for another machine.
 
 # Dollars per million queries
 
@@ -24,6 +27,19 @@ people who each know about 10 others.
 | Analytical aggregation | `MATCH (p:Person) RETURN p.city AS city, count(*) AS people, avg(p.age) AS age ORDER BY city`, over every person |
 
 The first two ask about 1,000 different people in turn.
+
+## Results
+
+One `m7i.2xlarge` (8 vCPUs, 32 GB) at $0.4242 an hour, 5 minutes a workload:
+
+| Workload | Queries per second | p50 | p99 | Clients | Dollars per million queries |
+|---|---|---|---|---|---|
+| Point read | 111,450 | 0.14 ms | 0.24 ms | 16 | $0.0011 |
+| 3-hop traversal | 17,704 | 0.90 ms | 1.71 ms | 16 | $0.0067 |
+| Analytical aggregation | 118.2 | 67.5 ms | 75.3 ms | 8 | $0.9965 |
+
+These are for a machine kept fully busy. See
+[what the figure includes](#what-the-figure-includes).
 
 ## Measure it
 
@@ -64,7 +80,8 @@ more a workload in which all three held.
 
 ## Rates seen on a laptop
 
-These show that the measurement works. They have no price, so no cost.
+From before the priced run, to show that the measurement works. They have no
+price, so no cost.
 
 2026-12-27, 40 seconds a workload, on a laptop in normal use: Intel i9-9880H, 16
 threads, 32 GB, macOS. Built without link-time optimisation.
@@ -108,6 +125,26 @@ minutes, in this mix:
 The requirement gives the size and the p95. The rate, the graph and the
 aggregation are choices made here; change them for all machines or none.
 
+## Results
+
+10,096,571 relationships, 5 minutes on each machine. The price is 730 hours and
+a 16 GB gp3 disk ($1.46).
+
+| Instance | Memory | A month | Memory at its peak | Slowest p95 | Result |
+|---|---|---|---|---|---|
+| `t3.small` | 2 GB | $17.81 | not known | none | failed: Linux killed the server while it loaded the graph |
+| **`t3.medium`** | 4 GB | **$34.16** | 3.13 GiB | 4.8 ms | **passed** |
+| `c7i.large` | 4 GB | $66.61 | 3.07 GiB | 3.0 ms | passed |
+| `t3.large` | 8 GB | $66.87 | 3.18 GiB | 4.2 ms | passed |
+| `m7i.large` | 8 GB | $78.88 | 3.24 GiB | 3.1 ms | passed |
+
+- **Memory decides it, not speed.** Every machine that could hold the graph
+  answered about ten times faster than the 50 ms limit.
+- **4 GB leaves little to spare.** The server peaked at about 3.1 GiB, so a
+  graph that will grow, or longer strings on each person, needs 8 GB.
+- **The `t3` machines stayed within their CPU credits** at 20 queries a second.
+  A steady higher rate may not.
+
 ## Measure it
 
 Once, on a machine with plenty of memory (tried with 32 GB) and the same architecture (x86
@@ -150,7 +187,7 @@ and backups are extra.
 
 ## Seen on a laptop
 
-This shows that the measurement works, and which limit matters. It has no price
+From before the priced runs, to show that the measurement works. It has no price
 and ran for one minute, so it is not a result.
 
 2026-12-27, on the same laptop: 10,096,571 relationships, 20 queries a second.
@@ -161,7 +198,6 @@ and ran for one minute, so it is not a result.
 | 3-hop traversal | 1.5 ms | 2.4 ms |
 | Aggregation | 3.5 ms | 5.4 ms |
 
-The server took 26 seconds to load the graph and then held **4.2 GiB of
-memory**. So memory, more than speed, is likely to decide the smallest machine:
-4 GB looks too small and 8 GB is the first size to try. The peak while loading
-may be higher, and is recorded on Linux only.
+The server took 26 seconds to load the graph and then held 4.2 GiB of memory on
+macOS. **On Linux it peaks at about 3.1 GiB**, as in the results above, so do
+not size a Linux machine from the laptop figure.

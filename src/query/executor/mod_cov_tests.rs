@@ -92,7 +92,9 @@ fn every_execution_error_has_a_code() {
             codes::VARIABLE_NOT_BOUND,
         ),
         (
-            ExecutionError::EntityNotFound("Node(1)".into()),
+            ExecutionError::EntityNotFound(
+                "node 1 was deleted in this query and cannot be read".into(),
+            ),
             codes::ENTITY_DELETED,
         ),
         (
@@ -127,9 +129,11 @@ fn every_execution_error_has_a_code() {
         in_scope: "a, b".into(),
     };
     assert!(scoped.to_string().contains("v (in scope: a, b)"));
-    assert!(ExecutionError::EntityNotFound("Node(1)".into())
-        .to_string()
-        .contains("Node(1) was deleted in this query"));
+    assert!(ExecutionError::EntityNotFound(
+        "node 1 was deleted in this query and cannot be read".into()
+    )
+    .to_string()
+    .contains("node 1 was deleted in this query"));
 }
 
 // ---------------------------------------------------------------------------

@@ -81,3 +81,49 @@ says `"is_pi5": false`, and its verdict is about that host, not HW-03.
   baseline on the development machine was not recorded because that machine was
   heavily loaded by other work at the time, and a latency figure from a loaded
   host would mislead.
+
+## Throughput per watt (HW-15)
+
+HW-15 asks for sustained query throughput per watt, published for each tier.
+`scripts/throughput_per_watt.py` measures it on the same graph and query set:
+
+```text
+sudo python3 scripts/throughput_per_watt.py --tier edge \
+    --binary target/release/samyama --snapshot edge-1m.sgsnap \
+    --energy rapl --json edge-tpw.json
+```
+
+It measures idle power first (the server loaded, nothing running), then runs
+the set from `--clients` closed-loop clients for `--seconds` (5 minutes by
+default), and reports queries/s, watts under load and at idle, **queries per
+joule** in total (what a power budget pays for) and **above idle** (what the
+run adds), and the same energy as **joules per 1,000 queries**,
+the figure COST-08 (#1791) asks for per tier. One run answers both HW-15 and
+COST-08. COST-08's other half, a constrained-client pattern and reference
+sketch, is [CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md) and
+[`examples/esp32/samyama_esp32.ino`](../examples/esp32/samyama_esp32.ino).
+
+| `--energy` | covers | reads | needs |
+|---|---|---|---|
+| `rapl` | CPU package | Linux powercap `package` domains, wrap-around undone; not `psys`, which already includes them | x86 Linux, usually root |
+| `meter:FILE` | whole machine | an external meter's `unix_seconds,watts` CSV, trapezoid-integrated over each window | a USB meter or smart plug logging during the run; the only option on a Pi |
+| `powermetrics` | CPU, GPU and ANE | macOS `Combined Power` | root |
+
+**Compare only rows that cover the same thing.** A meter sees the whole machine;
+RAPL sees the CPU package and leaves out memory, disk and power supply, so a Pi
+on a meter and a server on RAPL are not comparable. The table says which it was.
+
+**The clients run on the same machine as the server**, so their CPU time and
+energy count against the engine. That matters most on a four-core Pi.
+
+**With no readable source it exits 2 and writes nothing.** A per-watt figure
+without an energy measurement is not a figure, so the script never estimates
+one. On the hosts this was written on, none is readable (no RAPL on macOS, and
+`powermetrics` needs root; the CI runners expose no counter), which is why
+HW-15 is still unmeasured.
+
+Publish one row per tier:
+
+| tier | host | energy covers | queries/s | load W | idle W | queries/J | queries/J above idle | J/1,000 queries | J/1,000 above idle |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| _no measured row yet_ | | | | | | | | | |
