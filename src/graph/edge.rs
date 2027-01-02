@@ -169,8 +169,8 @@ impl Edge {
 
     /// Get current timestamp
     fn current_timestamp() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        crate::clock::SystemTime::now()
+            .duration_since(crate::clock::UNIX_EPOCH)
             .unwrap()
             .as_millis() as i64
     }

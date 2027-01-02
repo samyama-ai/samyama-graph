@@ -39,7 +39,7 @@
 //! its time is the caller's to measure.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use crate::graph::{GraphStore, NodeId, PropertyValue};
 use crate::query::ast::Expression;

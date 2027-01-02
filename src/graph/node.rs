@@ -279,8 +279,8 @@ mod chrono {
     impl DateTime {
         pub fn timestamp_millis(&self) -> i64 {
             // Use system time for now
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            crate::clock::SystemTime::now()
+                .duration_since(crate::clock::UNIX_EPOCH)
                 .unwrap()
                 .as_millis() as i64
         }

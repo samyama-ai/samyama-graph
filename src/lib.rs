@@ -142,7 +142,14 @@ pub mod logging;
 pub mod sandbox;
 pub mod usdt;
 pub mod store_lock;
+pub(crate) mod clock;
+#[cfg(feature = "server")]
 pub mod healthcheck;
+#[cfg(feature = "server")]
+pub(crate) use reqwest as outbound;
+#[cfg(not(feature = "server"))]
+#[path = "outbound_absent.rs"]
+pub(crate) mod outbound;
 /// Circuit-breakers for embedding and language-model providers
 pub mod breaker;
 #[cfg(feature = "otel")]
@@ -150,8 +157,10 @@ pub mod otel;
 pub mod allocator;
 pub mod graph;
 pub mod query;
+#[cfg(feature = "server")]
 pub mod protocol;
 pub mod persistence;
+#[cfg(feature = "server")]
 pub mod raft;
 pub mod compat;
 // Not beside `snapshot`: samyama-graph#1392 adds `pub mod migrate;` at that
@@ -170,6 +179,7 @@ pub mod vector;
 pub mod algo;
 pub mod index;
 pub mod sharding;
+#[cfg(feature = "server")]
 pub mod http;
 pub mod embed;
 pub mod export;
@@ -195,6 +205,7 @@ pub use query::{
     QueryEngine, parse_query, Query, RecordBatch,
 };
 
+#[cfg(feature = "server")]
 pub use protocol::{
     RespServer, ServerConfig, RespValue,
 };
@@ -215,6 +226,7 @@ pub use nlq::{
     NLQPipeline, NLQError, NLQResult,
 };
 
+#[cfg(feature = "server")]
 pub use raft::{
     RaftNode, RaftNodeId, RaftError, RaftResult,
     GraphStateMachine, Request as RaftRequest, Response as RaftResponse,

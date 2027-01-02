@@ -119,20 +119,20 @@ pub fn persist_done(mutations: usize, elapsed: std::time::Duration, failed: bool
 /// `Instant::now()` (Naresh, #2219). `lock__acquired` reports the wait only
 /// when this returned a start, so attach both (`usdt:...:samyama:lock__*`).
 #[inline(always)]
-pub fn lock_wait_start(mode: LockMode) -> Option<std::time::Instant> {
+pub fn lock_wait_start(mode: LockMode) -> Option<crate::clock::Instant> {
     let enabled = probe::probe_lazy!(samyama, lock__wait_start, mode as isize);
-    enabled.then(std::time::Instant::now)
+    enabled.then(crate::clock::Instant::now)
 }
 
 /// The task got the lock, `since` after [`lock_wait_start`] said it began.
 #[inline(always)]
-pub fn lock_acquired(mode: LockMode, since: Option<std::time::Instant>) {
+pub fn lock_acquired(mode: LockMode, since: Option<crate::clock::Instant>) {
     if let Some(t0) = since {
         probe::probe_lazy!(samyama, lock__acquired, mode as isize, wait_ns(t0));
     }
 }
 
-fn wait_ns(since: std::time::Instant) -> u128 {
+fn wait_ns(since: crate::clock::Instant) -> u128 {
     since.elapsed().as_nanos().min(isize::MAX as u128)
 }
 
@@ -141,14 +141,14 @@ fn wait_ns(since: std::time::Instant) -> u128 {
 /// Returns when it started, always: an fsync takes milliseconds, so the clock
 /// read costs nothing beside it, and `wal__fsync_done` needs it.
 #[inline(always)]
-pub fn wal_fsync_start(bytes: u64) -> std::time::Instant {
+pub fn wal_fsync_start(bytes: u64) -> crate::clock::Instant {
     probe::probe_lazy!(samyama, wal__fsync_start, bytes as isize);
-    std::time::Instant::now()
+    crate::clock::Instant::now()
 }
 
 /// The fsync `wal_fsync_start` began has returned.
 #[inline(always)]
-pub fn wal_fsync_done(started: std::time::Instant) {
+pub fn wal_fsync_done(started: crate::clock::Instant) {
     probe::probe_lazy!(samyama, wal__fsync_done, ns_since(started));
 }
 
@@ -164,7 +164,7 @@ pub enum SnapshotOp {
 /// unencrypted stream when the file is encrypted), and how long the whole
 /// transfer took.
 #[inline(always)]
-pub fn snapshot_io(op: SnapshotOp, bytes: u64, started: std::time::Instant) {
+pub fn snapshot_io(op: SnapshotOp, bytes: u64, started: crate::clock::Instant) {
     probe::probe_lazy!(samyama, snapshot__io, op as isize, bytes as isize, ns_since(started));
 }
 
@@ -172,7 +172,7 @@ pub fn snapshot_io(op: SnapshotOp, bytes: u64, started: std::time::Instant) {
 /// computed when that is known -- an exact search computes one per vector --
 /// and -1 when it is not: the HNSW library does not report its count.
 #[inline(always)]
-pub fn vector_search(k: usize, ef: usize, dist_evals: Option<usize>, started: std::time::Instant) {
+pub fn vector_search(k: usize, ef: usize, dist_evals: Option<usize>, started: crate::clock::Instant) {
     probe::probe_lazy!(samyama, vector__hnsw_search, k, ef, evals(dist_evals), ns_since(started));
 }
 
@@ -180,7 +180,7 @@ fn evals(n: Option<usize>) -> isize {
     n.map_or(-1, |n| n.min(isize::MAX as usize) as isize)
 }
 
-fn ns_since(started: std::time::Instant) -> u128 {
+fn ns_since(started: crate::clock::Instant) -> u128 {
     started.elapsed().as_nanos().min(isize::MAX as u128)
 }
 

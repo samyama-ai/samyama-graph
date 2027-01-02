@@ -23,9 +23,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use crate::clock::{Duration, Instant};
 
-use reqwest::{RequestBuilder, StatusCode};
+use crate::outbound::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 
 /// Failures in a row that open the breaker.
@@ -236,7 +236,7 @@ impl Permit {
         let answer = async {
             let response = request.send().await?;
             let status = response.status();
-            Ok::<_, reqwest::Error>(Answer { status, body: response.bytes().await?.to_vec() })
+            Ok::<_, crate::outbound::Error>(Answer { status, body: response.bytes().await?.to_vec() })
         };
         match answer.await {
             Ok(a) => {
@@ -278,7 +278,7 @@ impl Drop for Permit {
 }
 
 /// What went wrong, without the address it went wrong at.
-fn describe(e: reqwest::Error) -> String {
+fn describe(e: crate::outbound::Error) -> String {
     if e.is_timeout() {
         return if e.is_connect() { "no connection in time" } else { "no answer in time" }.into();
     }

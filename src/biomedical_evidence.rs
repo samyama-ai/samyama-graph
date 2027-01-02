@@ -4,7 +4,7 @@
 //! biomedical dataset license/redistribution compliance (`#1286`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use serde::{Deserialize, Serialize};
 

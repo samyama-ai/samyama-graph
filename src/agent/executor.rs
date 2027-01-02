@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// Owns the registered tools + a writer for telemetry.
 pub struct PlanExecutor {

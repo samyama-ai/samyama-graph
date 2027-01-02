@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- A snapshot is opened in this tab and goes nowhere: the page may only talk to
+     the place it was served from. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>Samyama in a browser tab</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+<header>
+  <h1>Samyama in a browser tab</h1>
+  <p>The graph is held in this tab and queried here. There is no server, and it is read-only.</p>
+</header>
+<main>
+  <section aria-labelledby="graph-heading">
+    <h2 id="graph-heading">Graph</h2>
+    <p id="graph" role="status">Loading the sample graph…</p>
+    <label class="file">Open a <code>.sgsnap</code> file <input id="file" type="file" accept=".sgsnap"></label>
+  </section>
+  <section aria-labelledby="query-heading">
+    <h2 id="query-heading">Query</h2>
+    <form id="form">
+      <label for="example">Examples</label>
+      <select id="example"></select>
+      <label for="cypher">Cypher</label>
+      <textarea id="cypher" rows="4" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+      <div class="buttons">
+        <button id="run" type="submit" disabled>Run</button>
+        <button id="stop" type="button" disabled>Stop</button>
+        <span class="hint">Ctrl or ⌘ + Enter runs it</span>
+      </div>
+    </form>
+  </section>
+  <section aria-labelledby="answer-heading">
+    <h2 id="answer-heading">Answer</h2>
+    <p id="status" role="status">Nothing has run yet.</p>
+    <pre id="error" role="alert" hidden></pre>
+    <div id="scroll" tabindex="0" role="region" aria-label="Rows" hidden><table id="table"><thead></thead><tbody></tbody></table></div>
+  </section>
+</main>
+</body>
+</html>

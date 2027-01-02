@@ -423,7 +423,7 @@ fn export_v2_with_catalog(
     catalog: Option<&verify::QueryCatalog>,
 ) -> Result<ExportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every v2 export passes here, encrypted ones too.
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let mut counted = Counted { inner: writer, bytes: 0 };
     let memory = MemoryFilter::new(store, include_agent_memory);
     let out =
@@ -1180,7 +1180,7 @@ impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
     }
 
     fn fill(&mut self) {
-        let reading = std::time::Instant::now();
+        let reading = crate::clock::Instant::now();
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         while batch.len() < self.batch_lines && bytes < self.batch_bytes {
@@ -1201,7 +1201,7 @@ impl<I: Iterator<Item = std::io::Result<String>>> ParsedRecords<I> {
             }
         }
         self.read += reading.elapsed();
-        let parsing = std::time::Instant::now();
+        let parsing = crate::clock::Instant::now();
         let parsed: Vec<ParsedRecord> = if batch.len() >= IMPORT_PARALLEL_MIN_LINES {
             use rayon::prelude::*;
             batch.par_iter().map(|line| parse_record(line)).collect()
@@ -1366,19 +1366,19 @@ pub fn relink_queries(
 }
 
 /// Validate that an embedded [`verify::QueryCatalog`] fits within
-/// [`crate::http::queries::MAX_CATALOG_BYTES`] and passes the same shape and
+/// [`verify::MAX_CATALOG_BYTES`] and passes the same shape and
 /// read-only checks as `POST /api/queries/import` (#2680).
 pub fn check_embedded_catalog_limits(
     catalog: &verify::QueryCatalog,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let bytes = verify::embedded_catalog_bytes(catalog)?;
-    crate::http::queries::parse_catalog(&bytes)?;
+    verify::parse_catalog(&bytes)?;
     Ok(bytes)
 }
 
 /// Validate that `header` does not carry both an embedded `catalog` and a
 /// linked `queries` sidecar (#2680), and that any embedded catalog fits within
-/// [`crate::http::queries::MAX_CATALOG_BYTES`].
+/// [`verify::MAX_CATALOG_BYTES`].
 pub(crate) fn validate_header_catalog_fields(
     header: &SnapshotHeader,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1390,7 +1390,7 @@ pub(crate) fn validate_header_catalog_fields(
         );
     }
     if let Some(cat) = &header.catalog {
-        crate::http::queries::check_catalog_size(cat)?;
+        verify::check_catalog_size(cat)?;
     }
     Ok(())
 }
@@ -1497,7 +1497,7 @@ mod header_key_order {
 /// catalog when `None` (#2680).
 ///
 /// Refuses an encrypted snapshot, a catalog past
-/// [`crate::http::queries::MAX_CATALOG_BYTES`], a catalog with writing or
+/// [`verify::MAX_CATALOG_BYTES`], a catalog with writing or
 /// non-parameterized entries, and a header that already links a sidecar via
 /// `queries`.
 pub fn embed_catalog(
@@ -1816,7 +1816,7 @@ fn import_counted(
     phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
     // `snapshot__io` (#2219): every import reaches here.
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let mut counted = Counted { inner: reader, bytes: 0 };
     let out = import_with_undo(store, &mut counted, dedup_keys, allow_conflicts, merge_edges, rewrite, phases);
     crate::usdt::snapshot_io(crate::usdt::SnapshotOp::Import, counted.bytes, started);
@@ -1910,7 +1910,7 @@ fn import_tenant_inner(
     merged: &mut Vec<MergeUndo>,
     mut phases: Option<&mut ImportPhases>,
 ) -> Result<ImportStats, Box<dyn std::error::Error>> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let decoder = open_lines(reader)?;
     let mut lines = BoundedLines::new(BufReader::new(decoder), MAX_LINE_BYTES);
 
@@ -2030,7 +2030,7 @@ fn import_tenant_inner(
     // The record being applied and when it started, flushed into `phases`
     // before the next record is pulled: a `continue` inside a branch still
     // lands here, and the pull's own time (read + parse) is never counted.
-    let mut applying: Option<(RecordPhase, std::time::Instant)> = None;
+    let mut applying: Option<(RecordPhase, crate::clock::Instant)> = None;
     loop {
         if let (Some(p), Some((phase, since))) = (phases.as_deref_mut(), applying.take()) {
             match phase {
@@ -2045,8 +2045,8 @@ fn import_tenant_inner(
         }
         if phases.is_some() {
             applying = match record {
-                ParsedRecord::Node(_) => Some((RecordPhase::Node, std::time::Instant::now())),
-                ParsedRecord::Edge(_) => Some((RecordPhase::Edge, std::time::Instant::now())),
+                ParsedRecord::Node(_) => Some((RecordPhase::Node, crate::clock::Instant::now())),
+                ParsedRecord::Edge(_) => Some((RecordPhase::Edge, crate::clock::Instant::now())),
                 _ => None,
             };
         }
@@ -2482,14 +2482,14 @@ fn import_tenant_inner(
         p.read_decompress = records.read;
         p.parse = records.parse;
     }
-    let finishing = std::time::Instant::now();
+    let finishing = crate::clock::Instant::now();
     if imported_node_count > 0 || imported_edge_count > 0 {
         store.finish_bulk_load();
     }
     if let Some(p) = phases.as_deref_mut() {
         p.finish_bulk_load = finishing.elapsed();
     }
-    let indexing = std::time::Instant::now();
+    let indexing = crate::clock::Instant::now();
 
     // Derived merge shape, and the bound that would have caught #1808.
     let merge_groups = merge_group_sizes.len() as u64;

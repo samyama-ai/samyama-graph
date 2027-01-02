@@ -32,7 +32,7 @@
 
 use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use crate::clock::Instant;
 
 use crate::query::error_code;
 use crate::query::executor::{ExecutionError, ExecutionResult};
@@ -144,7 +144,11 @@ fn off_the_worker<T>(wait: impl FnOnce() -> T) -> Option<T> {
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Err(_) => Some(wait()),
         Ok(RuntimeFlavor::CurrentThread) => None,
+        #[cfg(not(target_family = "wasm"))]
         Ok(_) => Some(tokio::task::block_in_place(wait)),
+        // A browser build has only the single-threaded runtime.
+        #[cfg(target_family = "wasm")]
+        Ok(_) => None,
     }
 }
 
