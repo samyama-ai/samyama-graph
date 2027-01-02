@@ -81,6 +81,7 @@ pub mod algorithm_catalog;
 pub mod algo_cost;
 pub mod analyze_ops;
 pub mod cascade_call;
+pub mod column_kernels;
 pub mod cost_model;
 pub mod hierarchy_detector;
 pub mod hierarchy_ops;
@@ -88,6 +89,7 @@ pub mod feature_ops;
 pub mod cross_paradigm;
 pub mod retention_ops;
 pub mod routing_call;
+pub mod shard_ops;
 pub mod memory_ops;
 pub mod gsp_call;
 pub mod optimizer_ops;
@@ -176,7 +178,11 @@ pub enum ExecutionError {
     /// and a null cannot: an unset property and a deleted node both answered
     /// `null`, so a query that read a node it had already deleted looked
     /// exactly like a query reading a property nobody set.
-    #[error("[{}] {0} was deleted in this query and cannot be read", crate::query::error_code::ENTITY_DELETED)]
+    ///
+    /// Holds the whole message, which starts "node 2 was deleted in this query
+    /// and cannot be read"; [`deleted_read`](operator) adds what was read and
+    /// how to read it in time.
+    #[error("[{}] {0}", crate::query::error_code::ENTITY_DELETED)]
     EntityNotFound(String),
 
     /// A runtime fault that carries its own code.

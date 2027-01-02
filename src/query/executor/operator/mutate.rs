@@ -1101,11 +1101,19 @@ impl PhysicalOperator for DeleteOperator {
         if let Some(record) = self.input.next_mut(store, tenant_id)? {
             let mut nodes: Vec<crate::graph::types::NodeId> = Vec::new();
             let mut edges: Vec<crate::graph::types::EdgeId> = Vec::new();
+            // The variable each node was named by, so a refusal can say
+            // which one and point at it.
+            let mut named: HashMap<crate::graph::types::NodeId, String> = HashMap::new();
             for target in &self.targets {
                 // An unresolvable target is not a silent no-op here: it means
                 // the row never bound what the query named, and deleting the
                 // rest of the row while ignoring that is how #887 hid.
                 let value = eval_expression(target, &record, store)?;
+                if let (Expression::Variable(v), Value::Node(id, _) | Value::NodeRef(id)) =
+                    (target, &value)
+                {
+                    named.insert(*id, v.clone());
+                }
                 Self::collect_entities(&value, &mut nodes, &mut edges);
             }
             // Edges first: deleting a node may take its edges with it, and an
@@ -1139,12 +1147,23 @@ impl PhysicalOperator for DeleteOperator {
                     let attached = store.get_outgoing_edges(node_id).len()
                         + store.get_incoming_edges(node_id).len();
                     if attached > 0 {
-                        return Err(ExecutionError::ConstraintVerificationFailed(format!(
-                            "Cannot delete node {}, because it still has {} relationship(s). \
-                             Delete them first, or use DETACH DELETE.",
-                            node_id.as_u64(),
-                            attached
-                        )));
+                        return Err(ExecutionError::ConstraintVerificationFailed(
+                            match named.get(&node_id) {
+                                Some(v) => format!(
+                                    "Cannot delete node {}, because it still has {} \
+                                     relationship(s): `{v}` is still connected. Delete them \
+                                     first, or use DETACH DELETE, e.g. `DETACH DELETE {v}`.",
+                                    node_id.as_u64(),
+                                    attached
+                                ),
+                                None => format!(
+                                    "Cannot delete node {}, because it still has {} \
+                                     relationship(s). Delete them first, or use DETACH DELETE.",
+                                    node_id.as_u64(),
+                                    attached
+                                ),
+                            },
+                        ));
                     }
                 }
                 let _ = store.delete_node(tenant_id, node_id);
@@ -1424,7 +1443,8 @@ impl PhysicalOperator for SetPropertyOperator {
                 if !property_is_storable(val) {
                     return Err(ExecutionError::TypeError(format!(
                         "InvalidPropertyType: `{prop}` cannot hold a map inside a list. \
-                         A property is a scalar or a list of scalars."
+                         A property is a scalar or a list of scalars. Use one property per map \
+                         field instead, or store the map as a JSON string."
                     )));
                 }
             }

@@ -590,7 +590,7 @@ pub(in crate::query::executor) fn eval_binary_op(op: &BinaryOp, left: Value, rig
         BinaryOp::Contains => string_position_op(StringPositionOp::Contains, &left_prop, &right_prop),
         BinaryOp::In => match eval_in_list(&left_prop, &right_prop) {
             Some(v) => v,
-            None => return Err(ExecutionError::TypeError("IN requires a list on the right".to_string())),
+            None => return Err(in_needs_a_list(&right_prop)),
         },
         BinaryOp::RegexMatch => match (&left_prop, &right_prop) {
             (PropertyValue::String(text), PropertyValue::String(pattern)) => {
@@ -700,8 +700,10 @@ pub(super) fn eval_index(collection: Value, index: Value, store: &GraphStore) ->
         (Value::List(_), _) => Err(list_index_error(&index)),
         (Value::Property(PropertyValue::Map(_)) | Value::Map(_), _) => {
             Err(ExecutionError::TypeError(format!(
-                "a map key must be a string, not {}",
-                type_name_of(&index)
+                "a map key must be a string, not {}{}. A map is read by key name; use a \
+                 string key instead, e.g. `map['name']`, or `keys(map)` to list them.",
+                type_name_of(&index),
+                quoted_literal(&index)
             )))
         }
         // `date('2024-05-06').year` -- component access on the result of an
@@ -784,6 +786,51 @@ pub(crate) fn unresolved_parameter(name: &str) -> ExecutionError {
         "Unresolved parameter: `${name}`. Supply it with the request: as key \
          `{name}` in the `params` object over HTTP, or as `{name} <value>` after the \
          query in GRAPH.QUERY over RESP. Or replace `${name}` with a literal value."
+    ))
+}
+
+/// A property read of an entity this query already deleted (DX-06). Names the
+/// read as written, `n.name`, which is what the span points at, and shows the
+/// same read moved before the DELETE.
+pub(super) fn deleted_read(entity: &str, variable: &str, property: &str) -> ExecutionError {
+    ExecutionError::EntityNotFound(format!(
+        "{entity} was deleted in this query and cannot be read: `{variable}.{property}` \
+         comes after `{variable}` was deleted. Read what you need before the DELETE \
+         instead, e.g. `WITH {variable}, {variable}.{property} AS v DETACH DELETE \
+         {variable} RETURN v`."
+    ))
+}
+
+/// A literal value, backticked, so an error quoting it can be pointed at the
+/// place it is written. Only shapes that are spelled the same in a query; a
+/// value that came from a variable is simply not found, and gets no span.
+pub(super) fn quoted_literal(v: &Value) -> String {
+    match v {
+        Value::Property(PropertyValue::String(s)) if !s.contains('\'') => format!(" (`'{s}'`)"),
+        Value::Property(PropertyValue::Integer(i)) => format!(" (`{i}`)"),
+        Value::Property(PropertyValue::Boolean(b)) => format!(" (`{b}`)"),
+        _ => String::new(),
+    }
+}
+
+/// `IN` given something other than a list on its right (DX-06).
+pub(super) fn in_needs_a_list(right: &PropertyValue) -> ExecutionError {
+    ExecutionError::TypeError(format!(
+        "IN requires a list on the right, and got {}{}. Use a list instead, even of \
+         one value, e.g. `x IN ['a']`, or `=` to compare with a single value.",
+        right.type_name(),
+        quoted_literal(&Value::Property(right.clone()))
+    ))
+}
+
+/// A numeric function given something that is not a number (DX-06). Starts
+/// with the call, `sqrt()`, which is what the error's span points at.
+pub(super) fn numeric_argument_error(function: &str, arg: &Value) -> ExecutionError {
+    ExecutionError::TypeError(format!(
+        "{function}() requires numeric: it takes a number, and was given {}{}. Use \
+         toFloat() or toInteger() to convert it first, e.g. `{function}(toFloat(x))`.",
+        type_name_of(arg),
+        quoted_literal(arg)
     ))
 }
 
@@ -1047,10 +1094,10 @@ pub(super) fn read_property(
     // property, and reported success (#905).
     match val {
         Value::NodeRef(id) | Value::Node(id, _) if store.get_node(*id).is_none() => {
-            return Err(ExecutionError::EntityNotFound(format!("node {}", id.as_u64())));
+            return Err(deleted_read(&format!("node {}", id.as_u64()), variable, property));
         }
         Value::EdgeRef(id, ..) | Value::Edge(id, _) if !store.has_edge(*id) => {
-            return Err(ExecutionError::EntityNotFound(format!("relationship {}", id.as_u64())));
+            return Err(deleted_read(&format!("relationship {}", id.as_u64()), variable, property));
         }
         _ => {}
     }
