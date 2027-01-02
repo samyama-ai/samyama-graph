@@ -218,6 +218,14 @@ fn probes(method: &str, path: &str) -> Option<Vec<Probe>> {
             json("broken JSON", "/api/memory/context", BROKEN),
             raw("not JSON", "/api/memory/context", "text/plain", "tea"),
         ],
+        ("POST", "/api/memory/messages") => vec![
+            json("turns", "/api/memory/messages", r#"{"scope": {"session_id": "s"}, "messages": [{"role": "user", "content": "I like tea"}]}"#),
+            json("no session", "/api/memory/messages", r#"{"scope": {"agent_id": "a"}, "messages": [{"role": "user", "content": "x"}]}"#),
+            json("no messages", "/api/memory/messages", r#"{"scope": {"session_id": "s"}, "messages": []}"#),
+            json("a bad visibility", "/api/memory/messages", r#"{"scope": {"session_id": "s"}, "messages": [{"role": "user", "content": "x"}], "visibility": "everyone"}"#),
+            json("broken JSON", "/api/memory/messages", BROKEN),
+            raw("not JSON", "/api/memory/messages", "text/plain", "tea"),
+        ],
         ("GET", "/api/memory/estimate") => vec![
             bare("default estimate", "/api/memory/estimate"),
             bare("parametric estimate", "/api/memory/estimate?nodes=1000&edges=5000"),

@@ -3,9 +3,12 @@
 //! | Route | Does |
 //! |---|---|
 //! | `POST /api/memory/context` | `compile_context`: facts, procedures and recent turns within a token budget |
+//! | `POST /api/memory/messages` | extract memory from raw turns with the tenant's model, then `remember` it |
 //!
-//! The same call as `CALL agent.memory.compile_context`, for an agent that
-//! speaks HTTP rather than Cypher. The body carries the caller's `scope`
+//! `context` is the same call as `CALL agent.memory.compile_context`, for an
+//! agent that speaks HTTP rather than Cypher. `messages` has no Cypher form:
+//! it waits on a model call, which a statement transaction cannot (see
+//! `agent::ingest`). The body carries the caller's `scope`
 //! (`agent_id`, `session_id`, `user_id`, `namespace`) and an optional `graph`.
 //! A credential bound to another tenant is refused, and a graph this build
 //! does not serve is refused as on `/api/query`. `GET /api/memory`, the
@@ -21,7 +24,8 @@ use serde_json::json;
 use super::handler::reject_foreign_graph;
 use super::server::{AppState, Subject};
 use crate::agent::context::{self, ContextQuery};
-use crate::agent::smriti::MemoryScope;
+use crate::agent::ingest::{self, Message};
+use crate::agent::smriti::{self, MemoryScope, Visibility};
 
 fn default_graph() -> String {
     "default".into()
@@ -121,5 +125,80 @@ pub async fn context_handler(
             .into_response()
         }
         Err(e) => refused(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesRequest {
+    #[serde(default = "default_graph")]
+    pub graph: String,
+    pub scope: Scope,
+    pub messages: Vec<Message>,
+    /// `private`, `session`, `user` or `shared`; `remember`'s default when absent.
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+/// `POST /api/memory/messages`.
+pub async fn messages_handler(
+    State(state): State<AppState>,
+    subject: Option<Extension<Subject>>,
+    Json(req): Json<MessagesRequest>,
+) -> Response {
+    if let Some(r) = check_graph(&subject, &req.graph) {
+        return r;
+    }
+    let visibility = match req.visibility.as_deref().map(Visibility::parse).transpose() {
+        Ok(v) => v,
+        Err(e) => return refused(StatusCode::BAD_REQUEST, e),
+    };
+    let scope: MemoryScope = req.scope.into();
+    if let Err(e) = ingest::validate(&scope, &req.messages) {
+        return refused(StatusCode::BAD_REQUEST, e);
+    }
+    let config = match state.tenant_manager.as_ref() {
+        Some(tm) => crate::nlq::config_for_tenant(tm, &req.graph),
+        None => crate::nlq::config_from_env(),
+    };
+    let client = match config
+        .and_then(|c| crate::nlq::client::NLQClient::new(&c).map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return refused(
+                StatusCode::BAD_REQUEST,
+                format!("no model to extract with: {e}"),
+            )
+        }
+    };
+    // The model is asked before the store is locked: extraction is the slow part.
+    let extraction = match ingest::extract(&client, &req.messages).await {
+        Ok(x) => x,
+        Err(e) => return refused(StatusCode::BAD_GATEWAY, e),
+    };
+    let entities = extraction.entities.len();
+    let input = ingest::remember_input(&scope, visibility, &req.messages, extraction);
+    let tenant = req.graph.clone();
+    let done = state
+        .try_mutate(&req.graph, |store| {
+            smriti::remember_in(store, &tenant, &input, smriti::now_millis())
+        })
+        .await;
+    let ids = |v: &[crate::graph::NodeId]| v.iter().map(|i| i.as_u64()).collect::<Vec<_>>();
+    match done {
+        Ok(Ok(r)) => Json(json!({
+            "episode_id": r.episode_id.as_u64(),
+            "extracted_entities": entities,
+            "upserted_facts": ids(&r.fact_ids),
+            "superseded_facts": ids(&r.superseded),
+        }))
+        .into_response(),
+        Ok(Err(e)) => refused(StatusCode::BAD_REQUEST, e),
+        // Applied in memory but not on disk: not acknowledged (#2770).
+        Err((_, e)) => refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the memory did not reach disk: {e}"),
+        ),
     }
 }

@@ -16,6 +16,7 @@ pub mod signature;
 pub mod smriti;
 pub mod trace;
 pub mod context;
+pub mod ingest;
 pub mod tools;
 
 use crate::graph::GraphStore;
