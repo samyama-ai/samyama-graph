@@ -278,13 +278,19 @@ jobs:
           # release writes (#2657).
           .venv/bin/pip install --quiet maturin pytest ipython pandas langchain-core llama-index-core graphiti-core==1.0.1
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          # google-adk: SamyamaMemoryService's suite (#2134), installed for
+          # the same reason.
+          .venv/bin/pip install --quiet google-adk
 
       - name: Tests that need the compiled binding
         working-directory: sdk/python
         # `-p no:randomly` is not needed, but `--strict-markers` and a zero
         # tolerance for skips are: every suite named here must actually run.
+        # `shell: bash` is, for its pipefail: `| tee` hid a failing pytest.
+        shell: bash
         run: |
           .venv/bin/python -m pytest -q -rs \
+            tests/test_integrations_adk_memory.py \
             tests/test_embedded.py tests/test_vector.py \
             tests/test_async_client.py tests/test_notebook_magic.py \
             tests/test_connection.py tests/test_stream.py \
@@ -292,6 +298,7 @@ jobs:
             tests/test_env.py \
             tests/test_integrations_embedded.py \
             tests/test_graphiti_core_embedded.py \
+            tests/test_integrations_llamaindex_memory.py \
             | tee /tmp/pytest.out
           if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
             echo "::error::a suite skipped. These tests exist because the thing \
@@ -371,8 +378,26 @@ jobs:
         working-directory: sdk/python
         run: |
           python -m venv .venv
-          .venv/bin/pip install --quiet maturin pytest
+          .venv/bin/pip install --quiet maturin pytest fastmcp pyyaml
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+      # `samyama mcp` from the package against the native binary (#2523), and
+      # both against the Python generator (#2215). Here because this job is the
+      # one with the extension and the binary; without either they skip.
+      - name: The package's MCP server answers as the native one does
+        working-directory: sdk/python
+        env:
+          SAMYAMA_BIN: ${{ github.workspace }}/target/release/samyama
+        # Named, for its pipefail: without it `| tee` hides a failing pytest.
+        shell: bash
+        run: |
+          .venv/bin/python -m pytest -q -rs \
+            tests/test_mcp_stdio_wheel.py tests/test_mcp_parity.py \
+            | tee /tmp/mcp.out
+          if grep -qE '[0-9]+ skipped' /tmp/mcp.out; then
+            echo "::error::an MCP suite skipped, so nothing was compared"
+            exit 1
+          fi
 
       - name: Every SDK against the server
         run: |

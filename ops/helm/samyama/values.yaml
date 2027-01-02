@@ -1,0 +1,92 @@
+# Samyama Graph Database. See README.md beside this file.
+
+image:
+  repository: ghcr.io/samyama-ai/samyama-graph
+  # Empty: the chart's appVersion, which is the release the chart came from.
+  # v1.18.0 or later: the probes run `samyama healthcheck`.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# One replica, and not configurable. Writes apply only on the node that
+# receives them (Raft is scaffolding; there is no replication or quorum), so a
+# second replica would be a second, diverging database behind one Service.
+ports:
+  resp: 6379
+  http: 8080
+
+service:
+  type: ClusterIP
+  annotations: {}
+
+persistence:
+  # Off: the graph lives in an emptyDir and is lost with the pod. For a demo.
+  enabled: true
+  size: 10Gi
+  # Empty: the cluster's default StorageClass.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
+# Bearer-token authentication on every route. Without it anyone who can reach
+# the Service can read the graph and run DELETE. The Secret holds the
+# credentials file `samyama auth-token <name>` prints lines for
+# (docs/DATA-HANDLING.md), under `key`.
+auth:
+  existingSecret: ""
+  key: credentials
+
+# Appended to the server's arguments, e.g. ["--audit-log", "/data/audit.jsonl"].
+extraArgs: []
+
+# Extra environment, e.g. NLQ_PROVIDER, or an API key from a Secret.
+env: []
+
+resources: {}
+#  requests:
+#    cpu: 500m
+#    memory: 2Gi
+#  limits:
+#    memory: 8Gi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# The image runs as 65532 (distroless nonroot); fsGroup makes the volume
+# writable by it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# Both run `samyama healthcheck` in the container rather than an HTTP GET:
+# with auth on, /api/status answers 401 to a probe that carries no token, and
+# the healthcheck counts that as alive (src/healthcheck.rs). A server that
+# reports `degraded` (a write failed to reach disk) is restarted, which is the
+# documented way out of that state.
+livenessProbe:
+  initialDelaySeconds: 10
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 3
+readinessProbe:
+  initialDelaySeconds: 3
+  periodSeconds: 10
+  timeoutSeconds: 10
+  failureThreshold: 3

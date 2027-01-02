@@ -308,6 +308,54 @@ impl AggregatorState {
         Ok(())
     }
 
+    /// Fold `aggregate` over `rows` from its column, or row by row where the
+    /// column alone cannot give the row path's answer (#1688).
+    fn fold_column(
+        &mut self,
+        rows: &RowMask,
+        aggregate: &ColumnAggregate,
+        variable: Option<&str>,
+        reader: &mut RowReader,
+        store: &GraphStore,
+    ) -> ExecutionResult<()> {
+        let (func, property) = match aggregate {
+            ColumnAggregate::Rows => {
+                if let AggregatorState::Count(c) = self {
+                    *c += rows.count() as i64;
+                }
+                return Ok(());
+            }
+            ColumnAggregate::Of(func, property) => (*func, *property),
+        };
+        let Some(folded) = column_kernels::fold(store, rows, func, property) else {
+            let variable: std::sync::Arc<str> = variable.unwrap_or_default().into();
+            let mut record = Record::new();
+            let mut outcome = Ok(());
+            rows.for_each(|id| {
+                if outcome.is_ok() {
+                    record.bind(variable.clone(), Value::NodeRef(NodeId::new(id as u64)));
+                    outcome = reader.read(&record, store).map(|v| self.update(&v));
+                }
+            });
+            return outcome;
+        };
+        if folded.count == 0 {
+            return Ok(());
+        }
+        match self {
+            AggregatorState::Count(c) => *c += folded.count,
+            AggregatorState::Sum { int_acc, float_acc, int_only } => match folded.int_sum {
+                Some(sum) => *int_acc = sum,
+                None => (*float_acc, *int_only) = (folded.float_sum, false),
+            },
+            AggregatorState::Avg { sum, count } => (*sum, *count) = (folded.float_sum, folded.count),
+            AggregatorState::Min(v) => *v = folded.min_max.map(|(lo, _)| lo),
+            AggregatorState::Max(v) => *v = folded.min_max.map(|(_, hi)| hi),
+            other => debug_assert!(false, "not a column aggregate: {other:?}"),
+        }
+        Ok(())
+    }
+
     pub(super) fn update(&mut self, value: &Value) {
         match self {
             AggregatorState::Count(c) => {
@@ -673,6 +721,8 @@ pub struct AggregateOperator {
     executed: bool,
     /// Most bytes buffered, once PROFILE asks for it (#2078).
     peak_bytes: Option<usize>,
+    /// Whether the plan allows answering from whole columns (#1688).
+    kernels: bool,
 }
 
 impl AggregateOperator {
@@ -697,6 +747,7 @@ impl AggregateOperator {
         let agg_names = aggregates.iter().map(|a| std::sync::Arc::from(a.alias.as_str())).collect();
         Self {
             peak_bytes: None,
+            kernels: false,
             input,
             group_by,
             aggregates,
@@ -782,6 +833,10 @@ impl AggregateOperator {
 
 impl PhysicalOperator for AggregateOperator {
     row_operator_in_subgraph!();
+
+    fn use_column_kernels(&mut self) {
+        self.kernels = column_kernels::enabled();
+    }
 
     /// One row per group, built before the first is returned.
     fn memory_bytes(&self) -> Option<usize> {
@@ -1390,6 +1445,19 @@ impl AggregateOperator {
         let mut slot = crate::query::executor::memory_budget::MemorySlot::new("Aggregate");
         let track = slot.is_active();
         let mut state_heap = 0usize;
+
+        // From whole columns, when the input is a scan that can say which nodes
+        // it selects (#1688). It then has no rows left for the loop below.
+        if self.kernels {
+            if let Some((variable, aggregates)) = column_aggregates(&self.aggregates, store) {
+                if let Some(rows) = self.input.select_rows(variable, store)? {
+                    for ((state, aggregate), reader) in states.iter_mut().zip(&aggregates).zip(&mut readers) {
+                        check_deadline()?;
+                        state.fold_column(&rows, aggregate, variable, reader, store)?;
+                    }
+                }
+            }
+        }
 
         while let Some(batch) = self.input.next_batch(store, AGGREGATE_BATCH_ROWS)? {
             check_deadline()?;

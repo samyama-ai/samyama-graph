@@ -44,6 +44,10 @@ pub(super) enum PathKind {
     Yens,
 }
 
+/// The seed `algo.betweenness({samplingSize: k})` picks its sources by when
+/// none is given, so that the same call gives the same answer twice.
+const BETWEENNESS_SEED: u64 = 42;
+
 /// Which centrality `execute_centrality` should compute.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Centrality {
@@ -1694,10 +1698,15 @@ impl AlgorithmOperator {
         // anywhere.
         let keys: &[&str] = match which {
             Centrality::Degree => &["edgeType", "incremental", "label", "undirected"],
+            Centrality::Betweenness => &["edgeType", "label", "samplingSeed", "samplingSize", "undirected"],
             _ => &["edgeType", "label", "undirected"],
         };
         Self::reject_unknown_config_keys(&self.args, &self.name, keys)?;
         let incremental = self.incremental_requested()?;
+        let sampling = match which {
+            Centrality::Betweenness => self.betweenness_sampling()?,
+            _ => None,
+        };
         let (mut label, mut edge_type, mut undirected) = (None, None, None);
         for arg in &self.args {
             if let Expression::Literal(PropertyValue::Map(m)) = arg {
@@ -1739,7 +1748,13 @@ impl AlgorithmOperator {
         let scores = match which {
             Centrality::Degree => crate::algo::degree_centrality(&view, und),
             Centrality::Closeness => crate::algo::closeness_centrality(&view, und),
-            Centrality::Betweenness => crate::algo::betweenness_centrality(&view, und),
+            Centrality::Betweenness => match sampling {
+                None => crate::algo::betweenness_centrality(&view, und),
+                Some((sources, seed)) => {
+                    crate::algo::betweenness_centrality_sampled_with(&view, und, sources, seed, &RUN_PROGRESS)
+                        .map_err(|stopped| algorithm_stopped("algo.betweenness", "sources", stopped))?
+                }
+            },
             Centrality::Harmonic => crate::algo::harmonic_centrality(&view, und),
             Centrality::CoreNumber => {
                 crate::algo::core_number(&view, und).iter().map(|&c| c as f64).collect()
@@ -1762,6 +1777,35 @@ impl AlgorithmOperator {
         };
         self.push_centrality_rows(store, crate::algo::ranked(&view, &scores));
         Ok(())
+    }
+
+    /// `samplingSize` and `samplingSeed` from `algo.betweenness`'s config, or
+    /// `None` for the exact score (ALGO-07, #1685).
+    ///
+    /// A seed without a size is refused: it would read as a sampled run and be
+    /// an exact one, which on a large graph is the difference between minutes
+    /// and never.
+    fn betweenness_sampling(&self) -> ExecutionResult<Option<(usize, u64)>> {
+        let bad = |message: String| Err(ExecutionError::bad_argument(format!("algo.betweenness(): {message}")));
+        let (mut size, mut seed) = (None, None);
+        for arg in &self.args {
+            if let Expression::Literal(PropertyValue::Map(m)) = arg {
+                match m.get("samplingSize") {
+                    None => {}
+                    Some(PropertyValue::Integer(k)) if *k >= 1 => size = Some(*k as usize),
+                    Some(other) => return bad(format!("`samplingSize` must be an integer of at least 1, got {other:?}")),
+                }
+                match m.get("samplingSeed") {
+                    None => {}
+                    Some(PropertyValue::Integer(s)) => seed = Some(*s as u64),
+                    Some(other) => return bad(format!("`samplingSeed` must be an integer, got {other:?}")),
+                }
+            }
+        }
+        match (size, seed) {
+            (None, Some(_)) => bad("`samplingSeed` needs `samplingSize`; without it every node is a source".to_string()),
+            (size, seed) => Ok(size.map(|k| (k, seed.unwrap_or(BETWEENNESS_SEED)))),
+        }
     }
 
     /// One `(node, score)` row per entry, in the order given.

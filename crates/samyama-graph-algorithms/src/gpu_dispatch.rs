@@ -57,6 +57,39 @@ pub fn should_dispatch_gpu(n: usize) -> bool {
     gpu_route(n).is_ok()
 }
 
+/// The dispatch threshold pinned for one test, and put back when dropped.
+///
+/// `SAMYAMA_GPU_MIN_NODES` is process-wide and tests run in parallel, so a test
+/// that lowers it sends every other test's graph to the GPU too. Holding this
+/// also holds a lock, so two tests that need opposite thresholds take turns.
+#[cfg(test)]
+pub(crate) struct PinnedThreshold(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl PinnedThreshold {
+    /// No graph in this crate's tests clears it: every call stays on the CPU.
+    pub(crate) const CPU_ONLY: usize = 100_000_000;
+
+    pub(crate) fn new(min_nodes: usize) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned = Self(guard);
+        pinned.set(min_nodes);
+        pinned
+    }
+
+    pub(crate) fn set(&self, min_nodes: usize) {
+        std::env::set_var(threshold::MIN_GPU_NODES_ENV, min_nodes.to_string());
+    }
+}
+
+#[cfg(test)]
+impl Drop for PinnedThreshold {
+    fn drop(&mut self) {
+        std::env::remove_var(threshold::MIN_GPU_NODES_ENV);
+    }
+}
+
 /// What [`gpu_route`] knows about the GPU runtime before deciding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Runtime {

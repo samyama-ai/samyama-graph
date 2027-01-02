@@ -4467,6 +4467,7 @@ dependencies = [
  "axum",
  "flate2",
  "rand 0.8.8",
+ "rayon",
  "regex",
  "reqwest",
  "samyama",

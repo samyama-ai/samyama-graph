@@ -68,6 +68,9 @@ jobs:
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" sdk/python/Cargo.toml
           sed -i "0,/^version = \"[^\"]*\"/s//version = \"$V\"/" sdk/python/pyproject.toml
           sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$V\"/g" server.json
+          # The Helm chart (#1285): its own version and the image it installs.
+          sed -i -E "s/^version: .*/version: $V/; s/^appVersion: .*/appVersion: \"$V\"/" ops/helm/samyama/Chart.yaml
+          grep -q "^appVersion: \"$V\"" ops/helm/samyama/Chart.yaml || { echo "::error::Chart.yaml bump did not take"; exit 1; }
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

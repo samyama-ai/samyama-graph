@@ -63,6 +63,10 @@ const GROW_SLAB_BYTES: usize = 1024 * 1024;
 /// left to run the tasks the waiters are waiting for.
 const MAX_ADMISSION_WAITERS: usize = 128;
 
+fn poisoned_budget_lock(name: &str) -> ExecutionError {
+    ExecutionError::RuntimeError(format!("query memory budget {name} lock is poisoned"))
+}
+
 /// Parse a byte ceiling from an integer or human unit (`KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`).
 /// `0` disables the limit.
 pub fn parse_byte_limit(raw: &str) -> Option<usize> {
@@ -177,12 +181,18 @@ impl QueryMemoryPool {
 
     /// Bytes currently reserved by running queries.
     pub fn reserved_bytes(&self) -> usize {
-        self.state.lock().unwrap().reserved
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserved
     }
 
     /// Number of queries currently holding an active reservation.
     pub fn in_flight(&self) -> usize {
-        self.state.lock().unwrap().in_flight
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
     }
 
     /// Reserve an initial grant, waiting for room if there is none, or fail
@@ -198,7 +208,10 @@ impl QueryMemoryPool {
         }
         let desired = min_hint.max(MIN_ADMISSION_GRANT_BYTES);
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| poisoned_budget_lock("pool"))?;
             if let Some(grant) = st.try_admit(self.cap, desired) {
                 return Ok(lease(grant, true));
             }
@@ -210,7 +223,10 @@ impl QueryMemoryPool {
             st.waiting += 1;
         }
         let admitted = off_the_worker(|| self.wait_for_room(desired, deadline));
-        self.state.lock().unwrap().waiting -= 1;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiting -= 1;
         match admitted {
             Some(granted) => Ok(lease(granted?, true)),
             None => Err(self.no_room("a single-threaded async runtime cannot wait for it")),
@@ -218,13 +234,19 @@ impl QueryMemoryPool {
     }
 
     fn wait_for_room(&self, desired: usize, deadline: Option<Instant>) -> ExecutionResult<usize> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| poisoned_budget_lock("pool"))?;
         loop {
             if let Some(grant) = st.try_admit(self.cap, desired) {
                 return Ok(grant);
             }
             st = match deadline {
-                None => self.cv.wait(st).unwrap(),
+                None => self
+                    .cv
+                    .wait(st)
+                    .map_err(|_| poisoned_budget_lock("pool"))?,
                 Some(dl) => {
                     let left = dl.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -232,7 +254,10 @@ impl QueryMemoryPool {
                             "Query timed out waiting for in-flight memory capacity".to_string(),
                         ));
                     }
-                    self.cv.wait_timeout(st, left).unwrap().0
+                    self.cv
+                        .wait_timeout(st, left)
+                        .map_err(|_| poisoned_budget_lock("pool"))?
+                        .0
                 }
             };
         }
@@ -267,7 +292,10 @@ impl QueryMemoryPool {
             .min(self.cap);
         let add = target - *granted;
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| poisoned_budget_lock("pool"))?;
         // A single running query (`in_flight <= 1`) may grow up to 100% of `self.cap`;
         // concurrent queries (`in_flight > 1`) respect the 85% multi-query ceiling so
         // combined heap + in-flight batch lookahead never crosses `self.cap`.
@@ -297,7 +325,10 @@ impl QueryMemoryPool {
     }
 
     fn release(&self, granted: usize) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.reserved = st.reserved.saturating_sub(granted);
         st.in_flight = st.in_flight.saturating_sub(1);
         drop(st);
@@ -368,7 +399,10 @@ impl QueryTracker {
             return Ok(());
         }
 
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| poisoned_budget_lock("tracker"))?;
         let next_live = if next_scaled >= *prev_scaled {
             g.live_bytes.saturating_add(next_scaled - *prev_scaled)
         } else {
@@ -551,6 +585,13 @@ pub(crate) fn contention_retry_hint(err: &ExecutionError, last_hint: usize) -> O
 mod tests {
     use super::*;
 
+    fn poison<T>(lock: &Mutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("poison lock for regression test");
+        }));
+    }
+
     #[test]
     fn byte_limit_parser_accepts_integers_and_human_units() {
         assert_eq!(parse_byte_limit("0"), Some(0));
@@ -586,6 +627,34 @@ mod tests {
         assert_eq!(pool.state.lock().unwrap().waiting, 0);
         drop(held);
         assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn a_poisoned_pool_lock_returns_a_query_error() {
+        let pool = Arc::new(QueryMemoryPool::new(1024 * 1024));
+        poison(&pool.state);
+
+        let err = pool
+            .admit(0, None)
+            .err()
+            .expect("poisoned pool should refuse admission");
+        assert!(matches!(
+            err,
+            ExecutionError::RuntimeError(message) if message.contains("pool lock is poisoned")
+        ));
+    }
+
+    #[test]
+    fn a_poisoned_tracker_lock_returns_a_query_error() {
+        let tracker = QueryTracker::new(1024 * 1024, None);
+        poison(&tracker.inner);
+        let mut previous = 0;
+
+        let err = tracker.update_slot(&mut previous, 64, "test operator").unwrap_err();
+        assert!(matches!(
+            err,
+            ExecutionError::RuntimeError(message) if message.contains("tracker lock is poisoned")
+        ));
     }
 
     #[test]

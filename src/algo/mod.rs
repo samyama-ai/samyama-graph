@@ -30,7 +30,7 @@ pub use samyama_graph_algorithms::{
     pca, PcaConfig, PcaResult, PcaSolver,
     temporal_reachability, temporal_shortest_path, symptom_explanation,
     TemporalEdges, Explanation, TemporalPath,
-    betweenness_centrality, closeness_centrality, core_number, degree_centrality,
+    betweenness_centrality, betweenness_centrality_sampled_with, closeness_centrality, core_number, degree_centrality,
     eigenvector_centrality, harmonic_centrality, ranked,
     predict_links, score_one, LinkScore, PairScore,
     sample_neighbours, Fanout, SampleDirection, SampleError, SampleSpec, SampledEdge,
@@ -165,26 +165,29 @@ fn build_view_inner(
 
     let node_count = index_to_node.len();
 
-    // 3. Build adjacency lists (Intermediate step)
+    // 3. Read the edges straight into the outgoing half of the CSR.
+    //
+    // Nodes are visited in dense-index order and each one's edges are appended
+    // as they come, so the arrays are already in their final order. This went
+    // through a `Vec` per node for each direction first, which held every edge
+    // twice at the moment the CSR was being filled (ALGO-07, #1685).
     let filter_edge_type = edge_type.map(EdgeType::new);
 
-    // Temp storage
-    let mut temp_outgoing: Vec<Vec<usize>> = vec![Vec::new(); node_count];
-    let mut temp_incoming: Vec<Vec<usize>> = vec![Vec::new(); node_count];
-    let mut temp_weights: Option<Vec<Vec<f64>>> = if weight_property.is_some() {
-        Some(vec![Vec::new(); node_count])
-    } else {
-        None
-    };
-    let mut temp_times: Option<Vec<Vec<i64>>> = time_property.map(|_| vec![Vec::new(); node_count]);
+    let mut out_offsets = Vec::with_capacity(node_count + 1);
+    let mut out_targets: Vec<usize> = Vec::new();
+    let mut weights: Option<Vec<f64>> = weight_property.map(|_| Vec::new());
+    let mut times: Option<Vec<i64>> = time_property.map(|_| Vec::new());
+    // `in_offsets[v + 1]` counts v's incoming edges until step 4.
+    let mut in_offsets = vec![0usize; node_count + 1];
 
+    out_offsets.push(0);
     for (u_idx, &u_id) in index_to_node.iter().enumerate() {
         if u_idx % VIEW_PROGRESS_EVERY == 0 && !progress.step(u_idx, node_count) {
             return Err(Stopped { done: u_idx, total: node_count });
         }
         let u_node_id = crate::graph::NodeId::new(u_id);
         let edges = store.get_outgoing_edges(u_node_id);
-        
+
         for edge in edges {
             // Apply edge filter if present
             if let Some(ref et) = filter_edge_type {
@@ -195,63 +198,40 @@ fn build_view_inner(
 
             // If target is in our subgraph, add the connection
             if let Some(&v_idx) = node_to_index.get(&edge.target.as_u64()) {
-                temp_outgoing[u_idx].push(v_idx);
-                temp_incoming[v_idx].push(u_idx);
+                out_targets.push(v_idx);
+                in_offsets[v_idx + 1] += 1;
 
-                // Handle weights
-                if let Some(ref mut w_vec) = temp_weights {
-                    let prop_name = weight_property.unwrap();
-                    let w = match edge.get_property(prop_name) {
+                // Weights and times are pushed inside the same
+                // `if let Some(v_idx)` as the target, so an edge leaving the
+                // subgraph contributes to none of them and the arrays stay
+                // aligned slot for slot.
+                if let (Some(w), Some(prop_name)) = (&mut weights, weight_property) {
+                    w.push(match edge.get_property(prop_name) {
                         Some(PropertyValue::Integer(i)) => *i as f64,
                         Some(PropertyValue::Float(f)) => *f,
-                        _ => 1.0, 
-                    };
-                    w_vec[u_idx].push(w);
+                        _ => 1.0,
+                    });
                 }
-
-                // Pushed inside the same `if let Some(v_idx)` as the target,
-                // so an edge leaving the subgraph contributes to neither and
-                // the two arrays stay the same length.
-                if let Some(ref mut t_vec) = temp_times {
-                    t_vec[u_idx].push(edge_time(&edge, time_property.flatten()));
+                if let Some(t) = &mut times {
+                    t.push(edge_time(&edge, time_property.flatten()));
                 }
             }
         }
-    }
-
-    // 4. Convert to CSR
-    let mut out_offsets = Vec::with_capacity(node_count + 1);
-    let mut out_targets = Vec::new();
-    let mut in_offsets = Vec::with_capacity(node_count + 1);
-    let mut in_sources = Vec::new();
-    let mut weights = if temp_weights.is_some() { Some(Vec::new()) } else { None };
-    let mut times: Option<Vec<i64>> = if temp_times.is_some() { Some(Vec::new()) } else { None };
-
-    // Flatten Outgoing
-    out_offsets.push(0);
-    for (i, neighbors) in temp_outgoing.into_iter().enumerate() {
-        out_targets.extend(neighbors);
         out_offsets.push(out_targets.len());
-        
-        if let Some(ref mut w_flat) = weights {
-            if let Some(w_row) = temp_weights.as_mut().map(|w| &mut w[i]) {
-                w_flat.extend(w_row.iter());
-            }
-        }
-        // Flattened in the same loop and the same node order as the targets,
-        // which is what the alignment means.
-        if let Some(ref mut t_flat) = times {
-            if let Some(t_row) = temp_times.as_mut().map(|t| &mut t[i]) {
-                t_flat.extend(t_row.iter());
-            }
-        }
     }
 
-    // Flatten Incoming
-    in_offsets.push(0);
-    for sources in temp_incoming {
-        in_sources.extend(sources);
-        in_offsets.push(in_sources.len());
+    // 4. The incoming half, from the outgoing one: a counting sort. Sources
+    // are visited in ascending order, so each node's predecessors are too.
+    for i in 0..node_count {
+        in_offsets[i + 1] += in_offsets[i];
+    }
+    let mut next = in_offsets[..node_count].to_vec();
+    let mut in_sources = vec![0usize; out_targets.len()];
+    for u in 0..node_count {
+        for &v in &out_targets[out_offsets[u]..out_offsets[u + 1]] {
+            in_sources[next[v]] = u;
+            next[v] += 1;
+        }
     }
 
     Ok((

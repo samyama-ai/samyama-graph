@@ -260,6 +260,7 @@ changed** lists only the files you touched.
 |---|---|---|---|
 | **CI** (`ci.yml`) | every PR, push to `main` | `cargo nextest run --workspace` and `cargo test --doc --workspace` (dev profile), `cargo check --all-targets` | ~7 min |
 | **Nightly sweep** (`nightly.yml`) | 02:30 UTC, or manual dispatch | `scripts/verify-sweep.sh` — tests, every example, every bench, every case study; and the nextest stress run (the whole suite repeated for two hours, to surface flakes) | ~50 min |
+| **KG bug count** (`kg-bug-count.yml`) | 03:30 UTC on Mondays, or manual dispatch | `scripts/kg_bug_count.py` — engine issues filed from each KG build, open and closed (KG-12); fails if the `kg-build` label is missing | ~1 min |
 | **GPU CI** (`gpu-ci.yml`) | manual dispatch only | GPU-path tests on a self-hosted runner | — |
 | **Triage SLA** (`triage-sla.yml`) | 03:30 UTC on weekdays, or manual dispatch | `scripts/triage_sla.py` — fails if an outside issue waited more than 2 business days for a first response ([SUPPORT.md](SUPPORT.md)) | ~1 min |
 | **Adoption report** (`adoption-report.yml`) | 03:30 UTC on the 1st of each month, or manual dispatch | `scripts/adoption_report.py` — stars, forks, open issues and crates.io/PyPI/npm downloads, with the change since last month's report; the table is on the run's summary page and the JSON is kept as the `adoption-report` artifact (DX-14) | ~1 min |

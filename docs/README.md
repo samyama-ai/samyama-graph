@@ -53,6 +53,7 @@ eight of eighteen documents (#1450).
 - **[NAMED-SUBGRAPHS.md](./NAMED-SUBGRAPHS.md)** — saved, read-only views of the tenant graph (labels, relationship types and per-label predicates), addressed by name where a graph name goes; nothing is copied.
 - **[GDS-COMPATIBILITY.md](./GDS-COMPATIBILITY.md)** — which `gds.*` names resolve here, and which deliberately do not.
 - **[ALGORITHM-CONVENTIONS.md](./ALGORITHM-CONVENTIONS.md)** — directedness, weights, self-loops, disconnected components, tie-breaking.
+- **[ALGORITHM-SCALE.md](./ALGORITHM-SCALE.md)** — the time budget for PageRank, WCC, Louvain and sampled betweenness at 1 billion edges, the command that checks it, and what has been measured (ALGO-07).
 
 ### Guarantees and behaviour under stress
 
@@ -90,6 +91,7 @@ eight of eighteen documents (#1450).
 - **[CI-QUALITY-GATES.md](./CI-QUALITY-GATES.md)** — which CI jobs block a merge and which only report: the nextest runner and its no-retry policy, the semver and OpenAPI breaking-change gates, diff coverage, mutation testing, SonarQube on the organisation's own server, and why a Community Build cannot gate a pull request.
 - **[deprecations.json](./deprecations.json)** — every deprecation: when it was announced, what replaces it, and when it was removed; checked by `tests/deprecations_follow_the_policy.rs`.
 - **[API-PARITY.md](./API-PARITY.md)** — generated capability-by-surface matrix (HTTP, RESP, Rust / Python / TypeScript SDKs, MCP); regenerate with `cargo run --release --example feature_matrix`.
+- **[AGENT-MEMORY-BENCHMARK.md](./AGENT-MEMORY-BENCHMARK.md)** — Smriti Phase 0: agent memory's RAM per episode, `remember`/`recall`/consolidation cost, Cypher latency while memory is written, the vector index, and the `/api/memory` and `/metrics` lines and alert that watch it (#2243).
 - **[RESTORE-TIME.md](./RESTORE-TIME.md)** — restore of the snapshots we publish, phase by phase (read, parse, node build, edge build, finish), with peak memory: building edges is 59–70% of restore, and HW-06 is missed by about 30× (#1174).
 - **[BINARY-SIZE.md](./BINARY-SIZE.md)** — the server and Edge build profiles, their measured sizes against HW-05's budgets (the Edge build misses its 15 MB), what the Edge build leaves out and refuses by name, and the size and growth check in `scripts/binary_size.py`.
 - **[HARDWARE-TIERS.md](./HARDWARE-TIERS.md)** — the Server, Workstation, Edge, Micro and Browser tiers: hardware, resource targets (mostly unmeasured), each tier's feature manifest and the tests that show it, run by `scripts/tier_suite.py`; and which tiers have no CI hardware yet.
@@ -97,7 +99,7 @@ eight of eighteen documents (#1450).
 - **[CONSTRAINED-CLIENTS.md](./CONSTRAINED-CLIENTS.md)** — writing to an Edge node from an ESP32 or Arduino-class device over RESP, and why that surface has no authentication.
 - **[EDGE-TIER.md](./EDGE-TIER.md)** — HW-03's measurement: the deterministic 1M-edge knowledge graph, the defined 50-query set (Cypher and vector search), `scripts/edge_tier_p95.py`, and how to run it on a Raspberry Pi 5.
 - **[BENCHMARKS.md](./BENCHMARKS.md)** — LDBC SNB Interactive results (SF1 and SF10).
-- **[COST.md](./COST.md)** — dollars per million queries, and the smallest machine for 10 million relationships: how each is measured, what it includes, and why no figure is published yet (COST-02, COST-05).
+- **[COST.md](./COST.md)** — dollars per million queries, and the smallest machine for 10 million relationships: the measured figures, how each is measured and what it includes (COST-02, COST-05).
 - **[SUPPLY-CHAIN-GUARDIAN-DEMO.md](./SUPPLY-CHAIN-GUARDIAN-DEMO.md)** — walkthrough of `supply_chain_demo`: disruption analysis, PageRank, Jaya rerouting and vector search on built-in data, and which of its results are artefacts of that data.
 - **[LIVE-CLASSROOM-SESSIONS.md](./LIVE-CLASSROOM-SESSIONS.md)** — live classroom shared-session lifecycle (`ACTIVE` -> `HOST_DISCONNECTED` -> `STOPPED`/`EXPIRED`), 128-bit session ID + 256-bit presenter control token split, capability-grant read-only isolation, TTLs, and step-by-step presenter/participant flow (#2668).
 
