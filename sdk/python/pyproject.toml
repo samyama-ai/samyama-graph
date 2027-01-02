@@ -33,6 +33,9 @@ langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.12"]
 # The driver binds graphiti-core's own operation classes, which 1.0 introduced.
 graphiti = ["graphiti-core>=1.0.1,<2"]
+# samyama_integrations.adk_memory: SamyamaMemoryService, Google ADK's
+# memory service on Smriti (#2134).
+adk = ["google-adk>=1"]
 # Neither is needed for the client itself; each is imported by the module
 # that uses it (#1751). numpy and pyarrow are what turn a result into arrays.
 torch = ["torch", "numpy", "pyarrow"]

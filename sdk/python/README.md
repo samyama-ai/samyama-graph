@@ -386,6 +386,36 @@ app.get_state_history({"configurable": {"thread_id": "t1"}})   # time travel by 
   `export_snapshot(path, include_agent_memory=True)` writes them for a full
   backup an embedded agent can resume from.
 
+## Google ADK memory
+
+`SamyamaMemoryService` is Google ADK's `BaseMemoryService`, kept in Samyama
+Smriti's episodic memory (#2134, `pip install 'samyama[adk]'`):
+
+```python
+import samyama
+from google.adk.runners import Runner
+from google.adk.tools import load_memory
+from samyama_integrations.adk_memory import SamyamaMemoryService
+
+memory = SamyamaMemoryService(samyama.SamyamaClient.embedded())  # or SamyamaClient.connect(url)
+runner = Runner(agent=agent, app_name="helpdesk",                 # agent with tools=[load_memory]
+                session_service=sessions, memory_service=memory)
+await memory.add_session_to_memory(session)                       # again as it grows: no duplicates
+await memory.search_memory(app_name="helpdesk", user_id="u1", query="refund")
+```
+
+- Each event with text is one `(:AgentEpisode)`, written by
+  `agent.memory.remember` in the ADK session's id, with `namespace` = the app,
+  `user_id` = the user and `visibility: 'user'`, and the event on it:
+  `adk_event_id`, `adk_author`, `adk_timestamp` and `adk_content` (the
+  `Content` as JSON). Events with no text (function calls alone) are not stored.
+- `search_memory` ranks by `agent.memory.recall`'s score and returns the best
+  `top_k` (default 10) with the exact `Content`, author and time, only from
+  that app and user. Re-adding a session never duplicates an event; rewound
+  events are deleted; `delete_memory` forgets one for good.
+  `add_events_to_memory` and `add_memory` are supported too.
+- Episodes are **agent memory**: a default `export_snapshot` leaves them out.
+
 ## More
 
 - [`docs/SDK-API-CLI-ARCHITECTURE.md`](https://github.com/samyama-ai/samyama-graph/blob/main/docs/SDK-API-CLI-ARCHITECTURE.md)
