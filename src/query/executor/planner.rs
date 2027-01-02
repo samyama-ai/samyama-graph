@@ -264,6 +264,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.retention.set",
     "db.schema.forLLM",
     "db.schema.visualization",
+    "db.shards",
 ];
 
 /// Named procedures that are not schema procedures (including the `db.*` storage
@@ -282,6 +283,24 @@ pub const KNOWN_OTHER_PROCEDURES: &[&str] =
         "eval.checkConsistency",
         "eval.verifyClaim",
     ];
+
+/// Refuse arguments to a procedure that takes none (DX-06, TCK
+/// `InvalidNumberOfArguments`).
+///
+/// `CALL db.labels('Person')` used to run and return every label: the argument
+/// was dropped without a word, so a caller who meant to filter got an answer
+/// that looked filtered and was not. The same reasoning as `db.schema.forLLM`'s
+/// budget: an argument silently ignored is worse than one refused.
+fn takes_no_arguments(call: &crate::query::ast::CallClause) -> Result<(), ExecutionError> {
+    match call.arguments.len() {
+        0 => Ok(()),
+        n => Err(ExecutionError::bad_argument(format!(
+            "`{name}` takes no arguments, and was given {n}: it reads the whole \
+             schema, so there is nothing to pass. Use it as `CALL {name}()` instead.",
+            name = call.procedure_name
+        ))),
+    }
+}
 
 /// The refusal for a procedure name nothing dispatches: a likely intended
 /// name when there is one, and otherwise where the procedures are.
@@ -1090,6 +1109,9 @@ impl QueryPlanner {
         // Last, on the finished tree: every rewrite above may still be looking
         // for a `Filter` over a scan (#1615).
         crate::query::executor::operator::fuse_scan_filters(&mut plan.root);
+        if !plan.is_write {
+            crate::query::executor::operator::use_column_kernels(&mut plan.root);
+        }
         Ok(plan)
     }
 

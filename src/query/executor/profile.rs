@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::graph::GraphStore;
+use crate::query::executor::column_kernels::RowMask;
 use crate::query::executor::operator::{
     OperatorBox, OperatorDescription, PhysicalOperator,
 };
@@ -231,6 +232,20 @@ impl PhysicalOperator for ProfiledOperator {
 
     fn take_internal_rows(&mut self) -> usize {
         self.inner.take_internal_rows()
+    }
+
+    /// Forwarded, so a profiled aggregate reads columns as the unprofiled one
+    /// does (#1688), and its scan still reports the rows it selected.
+    fn select_rows(&mut self, variable: Option<&str>, store: &GraphStore) -> ExecutionResult<Option<RowMask>> {
+        let started = Instant::now();
+        let result = self.inner.select_rows(variable, store);
+        match &result {
+            Ok(Some(rows)) => {
+                let produced = rows.count();
+                self.record(started, produced, result)
+            }
+            _ => result,
+        }
     }
 
     fn reset(&mut self) {

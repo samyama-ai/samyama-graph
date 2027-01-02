@@ -442,7 +442,15 @@ pub const PARAMETERS: &[(&str, &[Param])] = &[
     ("algo.voteRank", &[at_least(pos("k", T::Integer, false), 0.0, B::Clamped), LABEL, EDGE_TYPE, at_least(key("k", T::Integer, D::Integer(10)), 0.0, B::Clamped)]),
     ("algo.degree", &[LABEL, EDGE_TYPE, UNDIRECTED, INCREMENTAL]),
     ("algo.closeness", METRIC),
-    ("algo.betweenness", METRIC),
+    // The seed's default (42) is stated in the description: it applies only
+    // beside `samplingSize`, and given alone it is refused.
+    ("algo.betweenness", &[
+        LABEL,
+        EDGE_TYPE,
+        UNDIRECTED,
+        at_least(opt("samplingSize", T::Integer), 1.0, B::Refused),
+        opt("samplingSeed", T::Integer),
+    ]),
     ("algo.harmonic", METRIC),
     ("algo.eigenvector", METRIC),
     ("algo.kCore", METRIC),
@@ -761,7 +769,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("algo.voteRank", "Elects influential nodes one at a time, weakening each winner's neighbours so the seeds are spread out; returns them in election order."),
     ("algo.degree", "Degree centrality: a node's neighbours divided by the most it could have."),
     ("algo.closeness", "Closeness centrality, with NetworkX's convention for disconnected graphs."),
-    ("algo.betweenness", "Betweenness centrality by Brandes' algorithm, normalised as NetworkX does."),
+    ("algo.betweenness", "Betweenness centrality by Brandes' algorithm, normalised as NetworkX does. With samplingSize, an estimate from that many source nodes, chosen by samplingSeed (42 when left out)."),
     ("algo.harmonic", "Harmonic centrality: the sum of reciprocal distances to every other node."),
     ("algo.eigenvector", "Eigenvector centrality by power iteration; an error if it does not converge in 1000 iterations."),
     ("algo.kCore", "Core number: the largest k for which a node is in the k-core."),

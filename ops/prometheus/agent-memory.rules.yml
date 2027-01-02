@@ -1,0 +1,22 @@
+# Agent memory over its share of RAM (#2243; Smriti spec §13, item 5).
+#
+# The engine reports agent memory -- the nodes with a memory label and the
+# relationships that touch them -- as `samyama_agent_memory_share`, against
+# the process's resident memory where it can be read (Linux) and against the
+# graph's attributed bytes otherwise. `samyama_agent_memory_over_threshold`
+# is 1 past SAMYAMA_AGENT_MEMORY_ALERT_SHARE (default 0.20).
+groups:
+  - name: samyama-agent-memory
+    rules:
+      - alert: SamyamaAgentMemoryOverShare
+        expr: samyama_agent_memory_over_threshold == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Agent memory is over its share of memory on {{ $labels.instance }}"
+          description: >-
+            Agent memory is {{ with query "samyama_agent_memory_share" }}{{ . | first | value | humanizePercentage }}{{ end }}
+            of memory, past the configured alert share. Archive or consolidate
+            episodes (agent.memory.consolidate, retention), or raise
+            SAMYAMA_AGENT_MEMORY_ALERT_SHARE if the budget is meant to be larger.
