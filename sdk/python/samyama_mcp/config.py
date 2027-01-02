@@ -23,6 +23,13 @@ class ToolConfig:
     include_edge_tools: bool = True
     include_vector_tools: bool = True
     include_algorithm_tools: bool = True
+    #: ``memory_compile_context``, which reads agent memory (#2133).
+    include_memory_tools: bool = True
+    #: ``memory_ingest_trace`` and ``memory_ingest_messages``, which write it.
+    #: Off by default: every other generated tool is read-only (#2215).
+    include_memory_write_tools: bool = False
+    #: The server's HTTP address, needed only for ``memory_ingest_messages``.
+    memory_http_url: str | None = None
     exclude_labels: list[str] = field(default_factory=list)
     custom_tools: list[CustomTool] = field(default_factory=list)
     graphs: list[str] = field(default_factory=list)
@@ -58,6 +65,9 @@ class ToolConfig:
             include_edge_tools=data.get("include_edge_tools", True),
             include_vector_tools=data.get("include_vector_tools", True),
             include_algorithm_tools=data.get("include_algorithm_tools", True),
+            include_memory_tools=data.get("include_memory_tools", True),
+            include_memory_write_tools=data.get("include_memory_write_tools", False),
+            memory_http_url=data.get("memory_http_url"),
             exclude_labels=data.get("exclude_labels", []),
             custom_tools=custom,
             graphs=[str(g).strip() for g in graphs if str(g).strip()],

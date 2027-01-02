@@ -592,6 +592,12 @@ mod contribution_tests {
 
     #[test]
     fn scores_are_bit_identical_to_the_per_edge_loop() {
+        // The CPU loop is what is bit-identical; the graphs above 1,000 nodes
+        // would otherwise go to the GPU, which works in f32.
+        #[cfg(feature = "gpu")]
+        let _cpu = crate::gpu_dispatch::PinnedThreshold::new(
+            crate::gpu_dispatch::PinnedThreshold::CPU_ONLY,
+        );
         // 500 nodes is one sum chunk, 5000 and 20000 are several; the sparse
         // graphs have dangling nodes and self-loops.
         for (n, m) in [

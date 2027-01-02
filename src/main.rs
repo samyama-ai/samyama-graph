@@ -418,111 +418,11 @@ async fn async_main(argv: Vec<String>, sandboxed: Option<samyama::sandbox::Appli
     samyama::logging::shutdown();
 }
 
-/// `samyama mcp --snapshot <g.sgsnap> [--catalog <queries.json>]
-/// [--tool-mode lazy|progressive|eager|auto] [--max-rows N]
-/// [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N]`
-///
-/// Serves the snapshot read-only over MCP's stdio transport (#2215): one
-/// JSON-RPC message per line on stdin, one reply per line on stdout,
-/// diagnostics on stderr. Exits when stdin closes.
+/// `samyama mcp --snapshot <g.sgsnap> ...`: serve snapshots read-only over
+/// MCP's stdio transport (#2215). See [`samyama::mcp::launch::USAGE`].
 fn cmd_mcp(argv: &[String]) -> i32 {
-    // The BSD sysexits codes, as docs/MCP.md documents them.
-    /// The command line is wrong.
-    const EX_USAGE: i32 = 64;
-    /// The snapshot or catalogue could not be read.
-    const EX_DATAERR: i32 = 65;
-    /// stdin or stdout failed while serving.
-    const EX_IOERR: i32 = 74;
-    const USAGE: &str = "usage: samyama mcp --snapshot <graph.sgsnap> [--catalog <queries.json>] \
-        [--tool-mode lazy|progressive|eager|auto] [--max-rows N] [--inline-budget-bytes N] [--max-row-bytes N] [--timeout-ms N] \
-        [--injection-guard off|flag|wrap|wrap-all]";
-    // The process is the caller's own, so its slow-query log is too.
-    let mut config = samyama::mcp::McpConfig { diagnostics: true, ..samyama::mcp::McpConfig::default() };
-    let mut snapshot: Option<String> = None;
-    let mut it = argv.iter().skip(2);
-    while let Some(a) = it.next() {
-        let mut value = |name: &str| -> Result<String, i32> {
-            it.next().cloned().ok_or_else(|| {
-                eprintln!("{name} needs a value\n{USAGE}");
-                EX_USAGE
-            })
-        };
-        let number = |name: &str, v: String| -> Result<usize, i32> {
-            v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
-                eprintln!("{name} takes a positive integer, not {v:?}");
-                EX_USAGE
-            })
-        };
-        let step = match a.as_str() {
-            "--snapshot" => value(a).map(|v| snapshot = Some(v)),
-            "--catalog" => value(a).and_then(|path| {
-                std::fs::read(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-                    .map(|c| config.catalog = Some(c))
-                    .map_err(|e| {
-                        eprintln!("could not read catalogue {path}: {e}");
-                        EX_DATAERR
-                    })
-            }),
-            "--tool-mode" => value(a).and_then(|v| {
-                samyama::mcp::ToolMode::parse(&v).map(|m| config.tool_mode = m).map_err(|e| {
-                    eprintln!("{e}\n{USAGE}");
-                    64
-                })
-            }),
-            "--max-rows" => value(a).and_then(|v| number(a, v)).map(|n| config.max_rows = n),
-            "--inline-budget-bytes" => {
-                value(a).and_then(|v| number(a, v)).map(|n| config.inline_budget_bytes = n)
-            }
-            "--max-row-bytes" => value(a).and_then(|v| number(a, v)).map(|n| config.max_row_bytes = n),
-            "--injection-guard" => value(a).and_then(|v| {
-                samyama::mcp::guard::GuardMode::parse(&v).map(|m| config.injection_guard = m).map_err(|e| {
-                    eprintln!("{e}\n{USAGE}");
-                    EX_USAGE
-                })
-            }),
-            "--timeout-ms" => value(a)
-                .and_then(|v| number(a, v))
-                .map(|n| config.time_limit = Some(std::time::Duration::from_millis(n as u64))),
-            other => {
-                eprintln!("unknown argument {other}\n{USAGE}");
-                Err(EX_USAGE)
-            }
-        };
-        if let Err(code) = step {
-            return code;
-        }
-    }
-    let Some(path) = snapshot else {
-        eprintln!("{USAGE}");
-        return EX_USAGE;
-    };
-    let mut store = samyama::GraphStore::new();
-    let loaded = std::fs::File::open(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|f| samyama::snapshot::import_tenant(&mut store, f).map_err(|e| e.to_string()));
-    if let Err(e) = loaded {
-        eprintln!("could not load {path}: {e}");
-        return EX_DATAERR;
-    }
-    let mode = config.tool_mode.unwrap_or_else(|| samyama::mcp::auto_mode(&store));
-    eprintln!(
-        "samyama mcp: serving {path} read-only over stdio ({} nodes, {} edges, {} tools)",
-        store.node_count(),
-        store.edge_count(),
-        mode.as_str()
-    );
-    let server = samyama::mcp::McpServer::new(config);
-    let engine = samyama::query::QueryEngine::new();
-    let stdin = std::io::stdin();
-    match samyama::mcp::serve_stdio(&server, &store, &engine, stdin.lock(), std::io::stdout().lock()) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("samyama mcp: {e}");
-            EX_IOERR
-        }
-    }
+    let args = argv.get(2..).unwrap_or_default();
+    samyama::mcp::launch::main(args, std::io::stdin().lock(), std::io::stdout().lock(), &mut std::io::stderr())
 }
 
 /// `samyama queries list <catalog>`
@@ -3333,6 +3233,25 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
         .and_then(|p| p.parse().ok())
         .unwrap_or(6379);
 
+    // Tenant sharding (PERF-13, #1661). Read before anything is opened, so a
+    // malformed topology or a guessed cluster flag (`--cluster`, `--join`, ...)
+    // stops the server instead of being ignored by it.
+    let shard_topology = {
+        let args: Vec<String> = std::env::args().collect();
+        match samyama::sharding::ShardTopology::from_args(&args, |k| std::env::var(k).ok()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    // Installed before either listener starts, so `GET /api/cluster` and
+    // `CALL db.shards()` never answer `standalone` for a sharded node.
+    if let Some(t) = &shard_topology {
+        let _ = samyama::sharding::topology::install(t.clone());
+    }
+
     // Parse --http-port (HTTP REST API port; default 8080).
     let http_port: u16 = std::env::args()
         .position(|a| a == "--http-port")
@@ -4138,6 +4057,27 @@ async fn start_server(budget: samyama::persistence::RuntimeBudget) {
     }
     if let Some(what) = serve_snapshot {
         server = server.with_read_only(what);
+    }
+    if let Some(topology) = shard_topology {
+        let cluster = match samyama::raft::ClusterManager::new(topology.cluster_config()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: tenant sharding: {e}");
+                std::process::exit(2);
+            }
+        };
+        println!(
+            "Tenant sharding: node {} of {}, {} tenant route(s); RESP GRAPH.* commands \
+             for a tenant on another node are forwarded there. No replication.",
+            topology.node_id,
+            topology.nodes.len(),
+            topology.routes.len()
+        );
+        server = server.with_sharding(
+            Arc::new(topology.router()),
+            Arc::new(samyama::sharding::Proxy::new()),
+            Arc::new(cluster),
+        );
     }
 
     println!("Server ready. Press Ctrl+C to stop.\n");

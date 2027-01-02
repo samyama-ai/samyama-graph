@@ -7,7 +7,7 @@ Holds **no MCP tool logic of its own**:
    ``Authorization: Bearer <token>`` and round-tripping ``Mcp-Session-Id``.
 2. ``samyama mcp --snapshot <g.sgsnap>`` (or ``--demo social``):
    Dispatches in-process to the PyO3 Rust MCP entrypoint
-   (``samyama._mcp_serve_stdio``) once compiled into the wheel, or delegates to
+   (``samyama._mcp_serve_stdio``) in the wheel, or, without it, delegates to
    a native ``samyama`` engine binary (``SAMYAMA_BIN`` / non-self ``PATH``).
 3. ``samyama mcp convert-config <config.yaml> [-o <catalog.sgqueries>]``:
    Migrates legacy ``samyama_mcp`` YAML ``custom_tools`` templates into a bound-
@@ -23,11 +23,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, TextIO
 from urllib.parse import urlsplit
@@ -38,6 +41,7 @@ EX_UNAVAILABLE = 69
 EX_IOERR = 74
 
 TOOL_MODES = ("auto", "lazy", "progressive", "eager")
+INJECTION_GUARDS = ("off", "flag", "wrap", "wrap-all")
 
 
 def normalize_mcp_url(raw_url: str) -> str:
@@ -300,6 +304,43 @@ def _resolve_inproc_pyo3_fn():
     return None
 
 
+def _serve_args(args: argparse.Namespace, snapshots: list[str]) -> list[str]:
+    """The engine's own ``samyama mcp`` arguments, for either way of running it.
+
+    Only what was asked for: the engine has the defaults, and an older native
+    binary does not know every option.
+    """
+    out: list[str] = []
+    for snapshot in snapshots:
+        out += ["--snapshot", snapshot]
+    for catalog in args.catalog or []:
+        out += ["--catalog", catalog]
+    for name in ("graph", "max_rows", "inline_budget_bytes", "max_row_bytes", "timeout_ms", "injection_guard"):
+        value = getattr(args, name)
+        if value is not None:
+            out += ["--" + name.replace("_", "-"), str(value)]
+    if args.tool_mode != "auto":
+        out += ["--tool-mode", args.tool_mode]
+    return out
+
+
+@contextmanager
+def _interruptible():
+    """Let Ctrl-C end the process while the engine reads stdin.
+
+    Python's own handler only sets a flag for the interpreter to see, and the
+    interpreter does not run again until the engine returns.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield  # Only the main thread may set a handler.
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def convert_custom_tools_dict_to_sgqueries(
     data: dict,
     tenant: str | None = None,
@@ -531,20 +572,40 @@ def _run_mcp(argv: list[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> 
         prog="samyama mcp",
         description="Serve the Samyama Rust MCP server over stdio or bridge stdio to POST /mcp.",
     )
-    parser.add_argument("--snapshot", default=None, help="Path to a local .sgsnap snapshot file.")
-    parser.add_argument("--catalog", default=None, help="Path to an optional .sgqueries catalog.")
+    parser.add_argument(
+        "--snapshot",
+        action="append",
+        help="A local .sgsnap snapshot file. Repeat as name=file to serve several graphs.",
+    )
+    parser.add_argument(
+        "--catalog",
+        action="append",
+        help="An optional .sgqueries catalog; name=file with several graphs.",
+    )
     parser.add_argument(
         "--tool-mode",
         choices=TOOL_MODES,
         default="auto",
         help="Tool exposure mode (default: auto).",
     )
-    parser.add_argument("--max-rows", type=int, default=20, help="Maximum rows returned inline.")
+    parser.add_argument("--max-rows", type=int, default=None, help="Maximum rows returned inline (default: 20).")
     parser.add_argument(
         "--inline-budget-bytes",
         type=int,
-        default=4096,
-        help="Maximum inline JSON byte budget per tool response.",
+        default=None,
+        help="Maximum inline JSON byte budget per tool response (default: 4096).",
+    )
+    parser.add_argument(
+        "--max-row-bytes",
+        type=int,
+        default=None,
+        help="Maximum JSON bytes of any one row (default: 4194304).",
+    )
+    parser.add_argument(
+        "--injection-guard",
+        choices=INJECTION_GUARDS,
+        default=None,
+        help="What to do with text in answers that reads like instructions (default: wrap).",
     )
     parser.add_argument(
         "--timeout-ms",
@@ -552,7 +613,7 @@ def _run_mcp(argv: list[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> 
         default=None,
         help="Per-query timeout in milliseconds.",
     )
-    parser.add_argument("--graph", default="default", help="Target graph/tenant name.")
+    parser.add_argument("--graph", default=None, help="The graph's name, when there is one snapshot (default: default).")
     parser.add_argument(
         "--demo",
         choices=["social"],
@@ -585,61 +646,35 @@ def _run_mcp(argv: list[str], stdin: TextIO, stdout: TextIO, stderr: TextIO) -> 
         )
 
     temp_snapshot: str | None = None
-    snapshot_path = args.snapshot
+    snapshots = list(args.snapshot or [])
     try:
         if args.demo:
-            if snapshot_path:
+            if snapshots:
                 print("samyama mcp: --demo cannot be combined with --snapshot", file=stderr)
                 return EX_USAGE
             try:
-                temp_snapshot = _build_demo_snapshot(args.demo, graph=args.graph)
-                snapshot_path = temp_snapshot
+                temp_snapshot = _build_demo_snapshot(args.demo, graph=args.graph or "default")
+                snapshots = [temp_snapshot]
             except Exception as exc:
                 print(f"samyama mcp: could not build --demo {args.demo} snapshot: {exc}", file=stderr)
                 return EX_UNAVAILABLE
 
-        if not snapshot_path:
+        if not snapshots:
             print(
                 "samyama mcp: specify --snapshot <file.sgsnap>, --demo social, or --url <http(s)://host>",
                 file=stderr,
             )
             return EX_USAGE
 
+        serve_args = _serve_args(args, snapshots)
         inproc_fn = _resolve_inproc_pyo3_fn()
         if inproc_fn is not None:
-            return int(
-                inproc_fn(
-                    snapshot=snapshot_path,
-                    catalog=args.catalog,
-                    tool_mode=args.tool_mode,
-                    max_rows=args.max_rows,
-                    inline_budget_bytes=args.inline_budget_bytes,
-                    timeout_ms=args.timeout_ms,
-                    graph=args.graph,
-                )
-                or 0
-            )
+            with _interruptible():
+                return int(inproc_fn(serve_args) or 0)
 
         native_bin = _find_native_samyama_binary()
         if native_bin is not None:
-            cmd = [
-                native_bin,
-                "mcp",
-                "--snapshot",
-                snapshot_path,
-                "--max-rows",
-                str(args.max_rows),
-                "--inline-budget-bytes",
-                str(args.inline_budget_bytes),
-            ]
-            if args.tool_mode and args.tool_mode != "auto":
-                cmd.extend(["--tool-mode", args.tool_mode])
-            if args.catalog:
-                cmd.extend(["--catalog", args.catalog])
-            if args.timeout_ms is not None:
-                cmd.extend(["--timeout-ms", str(args.timeout_ms)])
-            completed = subprocess.run(cmd)
-            return completed.returncode
+            return subprocess.run([native_bin, "mcp", *serve_args]).returncode
 
         print(
             "samyama mcp: local --snapshot serving requires the compiled Rust MCP entrypoint "

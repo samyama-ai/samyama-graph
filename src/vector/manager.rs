@@ -10,6 +10,10 @@ use crate::vector::index::{VectorIndex, DistanceMetric, VectorError, VectorResul
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+fn poisoned_lock(name: &str) -> VectorError {
+    VectorError::IndexError(format!("vector {name} lock is poisoned"))
+}
+
 /// Key for identifying a vector index: (Label, PropertyKey)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct IndexKey {
@@ -132,9 +136,9 @@ impl VectorIndexManager {
             label,
             property_key,
             VectorIndex::with_kind(dimensions, metric, quantization, params, kind),
-        );
+        )?;
         if let Some(name)= name.map(str::trim).filter(|n| !n.is_empty()) {
-            self.names.write().unwrap().insert(
+            self.names.write().map_err(|_| poisoned_lock("name registry"))?.insert(
                 name.to_string(),
                 IndexKey { label: label.to_string(), property_key: property_key.to_string() },
             );
@@ -144,13 +148,22 @@ impl VectorIndexManager {
 
     /// The (label, property) an index name refers to.
     pub fn resolve_name(&self, name: &str) -> Option<(String, String)> {
-        self.names.read().unwrap().get(name)
+        self.names
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
             .map(|k| (k.label.clone(), k.property_key.clone()))
     }
 
     /// Every index name known, for an error message that can be acted on.
     pub fn index_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.names.read().unwrap().keys().cloned().collect();
+        let mut v: Vec<String> = self
+            .names
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
         v.sort();
         v
     }
@@ -176,20 +189,20 @@ impl VectorIndexManager {
         quantization: Quantization,
     ) -> VectorResult<()> {
         let index = VectorIndex::with_quantization(dimensions, metric, quantization);
-        self.insert_index(label, property_key, index);
-        Ok(())
+        self.insert_index(label, property_key, index)
     }
 
-    fn insert_index(&self, label: &str, property_key: &str, index: VectorIndex) {
+    fn insert_index(&self, label: &str, property_key: &str, index: VectorIndex) -> VectorResult<()> {
         let key = IndexKey {
             label: label.to_string(),
             property_key: property_key.to_string(),
         };
-        let mut indices = self.indices.write().unwrap();
+        let mut indices = self.indices.write().map_err(|_| poisoned_lock("index registry"))?;
         // A (re)created index starts empty, so whatever model built the one it
         // replaces says nothing about it.
-        self.model_ids.write().unwrap().remove(&key);
+        self.model_ids.write().map_err(|_| poisoned_lock("model registry"))?.remove(&key);
         indices.insert(key, Arc::new(RwLock::new(index)));
+        Ok(())
     }
 
     /// Change an index's HNSW parameters (#1971). A new `m` or
@@ -204,7 +217,7 @@ impl VectorIndexManager {
         params.validate().map_err(VectorError::IndexError)?;
         match self.get_index(label, property_key) {
             Some(index) => {
-                index.write().unwrap().set_params(params);
+                index.write().map_err(|_| poisoned_lock("index"))?.set_params(params);
                 Ok(true)
             }
             None => Ok(false),
@@ -218,7 +231,7 @@ impl VectorIndexManager {
         kind.validate().map_err(VectorError::IndexError)?;
         match self.get_index(label, property_key) {
             Some(index) => {
-                index.write().unwrap().set_kind(kind);
+                index.write().map_err(|_| poisoned_lock("index"))?.set_kind(kind);
                 Ok(true)
             }
             None => Ok(false),
@@ -231,11 +244,11 @@ impl VectorIndexManager {
     /// An empty `model_id` clears the record, making the model unknown again.
     pub fn set_model_id(&self, label: &str, property_key: &str, model_id: &str) -> bool {
         let key = IndexKey { label: label.to_string(), property_key: property_key.to_string() };
-        if !self.indices.read().unwrap().contains_key(&key) {
+        if !self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&key) {
             return false;
         }
         let model_id = model_id.trim();
-        let mut ids = self.model_ids.write().unwrap();
+        let mut ids = self.model_ids.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if model_id.is_empty() {
             ids.remove(&key);
         } else {
@@ -250,11 +263,11 @@ impl VectorIndexManager {
     /// into an unbound index is the one that built it.
     pub fn bind_model_if_unset(&self, label: &str, property_key: &str, model_id: &str) -> Option<String> {
         let key = IndexKey { label: label.to_string(), property_key: property_key.to_string() };
-        if !self.indices.read().unwrap().contains_key(&key) {
+        if !self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&key) {
             return None;
         }
         let model_id = model_id.trim();
-        let mut ids = self.model_ids.write().unwrap();
+        let mut ids = self.model_ids.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if model_id.is_empty() {
             return ids.get(&key).cloned();
         }
@@ -264,14 +277,23 @@ impl VectorIndexManager {
     /// The embedding model recorded for an index, if any (#275).
     pub fn model_id(&self, label: &str, property_key: &str) -> Option<String> {
         let key = IndexKey { label: label.to_string(), property_key: property_key.to_string() };
-        self.model_ids.read().unwrap().get(&key).cloned()
+        self.model_ids
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
     }
 
     /// The metric the index on `label.property_key` was declared with, which
     /// decides how its distances become scores (#1980).
     pub fn metric(&self, label: &str, property_key: &str) -> Option<DistanceMetric> {
         self.get_index(label, property_key)
-            .map(|index| index.read().unwrap().metric())
+            .map(|index| {
+                index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .metric()
+            })
     }
 
     /// Get an index
@@ -281,7 +303,7 @@ impl VectorIndexManager {
             property_key: property_key.to_string(),
         };
         
-        let indices = self.indices.read().unwrap();
+        let indices = self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         indices.get(&key).cloned()
     }
 
@@ -295,7 +317,7 @@ impl VectorIndexManager {
     ) -> VectorResult<()> {
         match self.get_index(label, property_key) {
             Some(index_lock) => {
-                let mut index = index_lock.write().unwrap();
+                let mut index = index_lock.write().map_err(|_| poisoned_lock("index"))?;
                 index.add(node_id, vector)
             }
             // Returning Ok here made a vector added to a non-existent index indistinguishable
@@ -314,8 +336,8 @@ impl VectorIndexManager {
 
     /// Drop `node_id` from every index: the node was deleted (#1968).
     pub fn remove_node(&self, node_id: NodeId) {
-        for index in self.indices.read().unwrap().values() {
-            index.write().unwrap().remove(node_id);
+        for index in self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner).values() {
+            index.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(node_id);
         }
     }
 
@@ -323,9 +345,14 @@ impl VectorIndexManager {
     /// `property_key` when given: the node lost the label, or the property
     /// stopped holding a vector (#1968).
     pub fn remove_from(&self, label: &str, property_key: Option<&str>, node_id: NodeId) {
-        for (key, index) in self.indices.read().unwrap().iter() {
+        for (key, index) in self
+            .indices
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
             if key.label == label && property_key.is_none_or(|p| key.property_key == p) {
-                index.write().unwrap().remove(node_id);
+                index.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(node_id);
             }
         }
     }
@@ -337,10 +364,21 @@ impl VectorIndexManager {
             label: label.to_string(),
             property_key: property_key.to_string(),
         };
-        let removed = self.indices.write().unwrap().remove(&key).is_some();
+        let removed = self
+            .indices
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .is_some();
         if removed {
-            self.names.write().unwrap().retain(|_, named_key| named_key != &key);
-            self.model_ids.write().unwrap().remove(&key);
+            self.names
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, named_key| named_key != &key);
+            self.model_ids
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
         }
         removed
     }
@@ -361,7 +399,7 @@ impl VectorIndexManager {
         k: usize,
     ) -> VectorResult<Vec<(NodeId, f32)>> {
         let index_lock = self.get_index(label, property_key).ok_or_else(|| self.missing(label, property_key))?;
-        let index = index_lock.read().unwrap();
+        let index = index_lock.read().map_err(|_| poisoned_lock("index"))?;
         index.search(query, k)
     }
 
@@ -371,7 +409,7 @@ impl VectorIndexManager {
         let known: Vec<String> = self
             .indices
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
             .map(|k| format!(":{}({})", k.label, k.property_key))
             .collect();
@@ -397,11 +435,11 @@ impl VectorIndexManager {
     /// `VectorParams` record (#1971), so a catalog with none decodes as before.
     pub fn definitions(&self) -> Vec<crate::index::catalog::IndexDefinition> {
         use crate::index::catalog::IndexDefinition;
-        let names = self.names.read().unwrap();
-        let indices = self.indices.read().unwrap();
+        let names = self.names.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let indices = self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
         for (key, index_lock) in indices.iter() {
-            let index = index_lock.read().unwrap();
+            let index = index_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             out.push(IndexDefinition::Vector {
                 name: names
                     .iter()
@@ -438,19 +476,19 @@ impl VectorIndexManager {
 
     /// List all indices
     pub fn list_indices(&self) -> Vec<IndexKey> {
-        let indices = self.indices.read().unwrap();
+        let indices = self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         indices.keys().cloned().collect()
     }
 
     /// Per-index memory, one row per vector index, counting the HNSW graph as
     /// well as the vectors (NDS-14).
     pub fn index_memory(&self) -> Vec<crate::index::IndexMemory> {
-        let names = self.names.read().unwrap();
-        let indices = self.indices.read().unwrap();
+        let names = self.names.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let indices = self.indices.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         indices
             .iter()
             .map(|(key, lock)| {
-                let index = lock.read().unwrap();
+                let index = lock.read().unwrap_or_else(std::sync::PoisonError::into_inner);
                 crate::index::IndexMemory {
                     kind: "vector",
                     name: names.iter().find(|(_, k)| *k == key).map(|(n, _)| n.clone()),
@@ -495,12 +533,12 @@ impl VectorIndexManager {
         let indexes: Vec<(IndexKey, Arc<RwLock<VectorIndex>>)> = self
             .indices
             .read()
-            .unwrap()
+            .map_err(|_| poisoned_lock("index registry"))?
             .iter()
             .map(|(key, lock)| (key.clone(), Arc::clone(lock)))
             .collect();
         let one = |(key, lock): &(IndexKey, Arc<RwLock<VectorIndex>>)| {
-            let index = lock.read().unwrap();
+            let index = lock.read().map_err(|_| poisoned_lock("index"))?;
             if index.dimensions() != query.len() {
                 return Ok(Vec::new());
             }
@@ -561,7 +599,7 @@ impl VectorIndexManager {
     ) -> VectorResult<Vec<(NodeId, f32)>> {
         // No index is an error, as in [`Self::search`] (#1660).
         let index_lock = self.get_index(label, property_key).ok_or_else(|| self.missing(label, property_key))?;
-        let index = index_lock.read().unwrap();
+        let index = index_lock.read().map_err(|_| poisoned_lock("index"))?;
         widen(&index, query, k, ef, &keep)
     }
 
@@ -580,7 +618,7 @@ impl VectorIndexManager {
         keep: impl Fn(NodeId) -> bool,
     ) -> VectorResult<Vec<(NodeId, f32)>> {
         let index_lock = self.get_index(label, property_key).ok_or_else(|| self.missing(label, property_key))?;
-        let index = index_lock.read().unwrap();
+        let index = index_lock.read().map_err(|_| poisoned_lock("index"))?;
         let asked = std::cell::RefCell::new(HashMap::new());
         let keep = |id: NodeId| *asked.borrow_mut().entry(id).or_insert_with(|| keep(id));
         index.search_inline_where(query, k, ef, &keep)
@@ -631,10 +669,10 @@ impl VectorIndexManager {
         // So do the HNSW parameters (#1971), for the same reason.
         // And the kind (#1975).
         let (dims, metric, quantization, params, kind) = {
-            let indices = self.indices.read().unwrap();
+            let indices = self.indices.read().map_err(|_| poisoned_lock("index registry"))?;
             match indices.get(&key) {
                 Some(idx_lock) => {
-                    let idx = idx_lock.read().unwrap();
+                    let idx = idx_lock.read().map_err(|_| poisoned_lock("index"))?;
                     (idx.dimensions(), idx.metric(), idx.quantization(), idx.params(), idx.kind())
                 }
                 None => return Ok(()), // no index registered for this key — nothing to do
@@ -661,9 +699,9 @@ impl VectorIndexManager {
         }
         // Swap in via write lock on the existing Arc so concurrent readers see
         // the updated index without needing to re-acquire the outer map lock.
-        let indices = self.indices.read().unwrap();
+        let indices = self.indices.read().map_err(|_| poisoned_lock("index registry"))?;
         if let Some(idx_lock) = indices.get(&key) {
-            *idx_lock.write().unwrap() = new_index;
+            *idx_lock.write().map_err(|_| poisoned_lock("index"))? = new_index;
         }
         Ok(())
     }
@@ -725,12 +763,27 @@ impl VectorIndexManager {
         let staged = Self::new();
         let report = staged.read_all(&source, graphs.as_ref())?;
         // Acquire all destination locks before publishing any component.
-        let mut indices = self.indices.write().unwrap();
-        let mut names = self.names.write().unwrap();
-        let mut models = self.model_ids.write().unwrap();
-        *indices = std::mem::take(&mut *staged.indices.write().unwrap());
-        *names = std::mem::take(&mut *staged.names.write().unwrap());
-        *models = std::mem::take(&mut *staged.model_ids.write().unwrap());
+        let mut indices = self.indices.write().map_err(|_| poisoned_lock("index registry"))?;
+        let mut names = self.names.write().map_err(|_| poisoned_lock("name registry"))?;
+        let mut models = self.model_ids.write().map_err(|_| poisoned_lock("model registry"))?;
+        *indices = std::mem::take(
+            &mut *staged
+                .indices
+                .write()
+                .map_err(|_| poisoned_lock("staged index registry"))?,
+        );
+        *names = std::mem::take(
+            &mut *staged
+                .names
+                .write()
+                .map_err(|_| poisoned_lock("staged name registry"))?,
+        );
+        *models = std::mem::take(
+            &mut *staged
+                .model_ids
+                .write()
+                .map_err(|_| poisoned_lock("staged model registry"))?,
+        );
         Ok(report)
     }
 
@@ -746,12 +799,13 @@ impl VectorIndexManager {
             std::fs::create_dir_all(path)?;
         }
 
-        let indices = self.indices.read().unwrap();
-        let model_ids = self.model_ids.read().unwrap();
+        let indices = self.indices.read().map_err(|_| poisoned_lock("index registry"))?;
+        let model_ids = self.model_ids.read().map_err(|_| poisoned_lock("model registry"))?;
+        let names = self.names.read().map_err(|_| poisoned_lock("name registry"))?;
         let mut metadata = Vec::new();
 
         for (key, index_lock) in indices.iter() {
-            let index = index_lock.read().unwrap();
+            let index = index_lock.read().map_err(|_| poisoned_lock("index"))?;
             let index_filename = format!("{}_{}.hnsw", key.label, key.property_key);
             let index_path = path.join(&index_filename);
             index.dump(&index_path)?;
@@ -775,7 +829,7 @@ impl VectorIndexManager {
             if let Some(model_id) = model_ids.get(key) {
                 entry["model_id"] = serde_json::Value::String(model_id.clone());
             }
-            entry["names"] = serde_json::json!(self.names.read().unwrap().iter()
+            entry["names"] = serde_json::json!(names.iter()
                 .filter(|(_, target)| *target == key).map(|(name, _)| name.clone()).collect::<Vec<_>>());
             metadata.push(entry);
         }
@@ -817,15 +871,46 @@ impl VectorIndexManager {
         let metadata: Vec<serde_json::Value> = serde_json::from_reader(metadata_file)
             .map_err(|e| crate::vector::VectorError::IndexError(e.to_string()))?;
 
-        let mut indices = self.indices.write().unwrap();
-        let mut model_ids = self.model_ids.write().unwrap();
+        let mut indices = self
+            .indices
+            .write()
+            .map_err(|_| VectorError::IndexError("vector index registry lock is poisoned".into()))?;
+        let mut model_ids = self
+            .model_ids
+            .write()
+            .map_err(|_| VectorError::IndexError("vector model registry lock is poisoned".into()))?;
         for item in metadata {
-            let label = item["label"].as_str().unwrap();
-            let property_key = item["property_key"].as_str().unwrap();
-            let dimensions = item["dimensions"].as_u64().unwrap() as usize;
+            let field = |name: &str| {
+                item.get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        VectorError::IndexError(format!("invalid vector checkpoint field: {name}"))
+                    })
+            };
+            let label = field("label")?;
+            let property_key = field("property_key")?;
+            let dimensions = item
+                .get("dimensions")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    VectorError::IndexError("invalid vector checkpoint dimensions".into())
+                })?;
             let metric: DistanceMetric = serde_json::from_value(item["metric"].clone())
                 .map_err(|e| crate::vector::VectorError::IndexError(e.to_string()))?;
-            let filename = item["filename"].as_str().unwrap();
+            let filename = field("filename")?;
+            let mut path_components = std::path::Path::new(filename).components();
+            if !matches!(
+                path_components.next(),
+                Some(std::path::Component::Normal(_))
+            )
+                || path_components.next().is_some()
+            {
+                return Err(VectorError::IndexError(
+                    "vector checkpoint filename must be a single path component".into(),
+                ));
+            }
 
             let index_path = path.join(filename);
             // Optional: metadata written before #1971 has no `params`, and its
@@ -898,7 +983,12 @@ impl VectorIndexManager {
             }
             if let Some(names) = item.get("names").and_then(|n| n.as_array()) {
                 for name in names.iter().filter_map(|n| n.as_str()) {
-                    self.names.write().unwrap().insert(name.to_string(), key.clone());
+                    self.names
+                        .write()
+                        .map_err(|_| {
+                            VectorError::IndexError("vector name registry lock is poisoned".into())
+                        })?
+                        .insert(name.to_string(), key.clone());
                 }
             }
             indices.insert(key, Arc::new(RwLock::new(index)));
@@ -917,6 +1007,13 @@ impl Default for VectorIndexManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn poison<T>(lock: &std::sync::RwLock<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.write().unwrap();
+            panic!("poison lock for regression test");
+        }));
+    }
 
     #[test]
     fn model_ids_need_an_index_and_an_empty_one_clears() {
@@ -1100,6 +1197,71 @@ mod tests {
         std::fs::write(dir.path().join("metadata.json"), b"not json").unwrap();
         let mgr = VectorIndexManager::new();
         assert!(mgr.load_all(dir.path()).is_err());
+    }
+
+    #[test]
+    fn load_all_rejects_missing_or_invalid_checkpoint_fields() {
+        let base = serde_json::json!({
+            "label": "Doc",
+            "property_key": "embedding",
+            "dimensions": 2,
+            "metric": DistanceMetric::Cosine,
+            "filename": "vectors.hnsw"
+        });
+        let mut cases = Vec::new();
+
+        let mut missing_label = base.clone();
+        missing_label.as_object_mut().unwrap().remove("label");
+        cases.push(missing_label);
+
+        let mut missing_property = base.clone();
+        missing_property.as_object_mut().unwrap().remove("property_key");
+        cases.push(missing_property);
+
+        let mut missing_dimensions = base.clone();
+        missing_dimensions.as_object_mut().unwrap().remove("dimensions");
+        cases.push(missing_dimensions);
+
+        let mut invalid_dimensions = base.clone();
+        invalid_dimensions["dimensions"] = serde_json::json!(0);
+        cases.push(invalid_dimensions);
+
+        let mut missing_filename = base.clone();
+        missing_filename.as_object_mut().unwrap().remove("filename");
+        cases.push(missing_filename);
+
+        for filename in ["../outside.hnsw", "/tmp/outside.hnsw", "nested/index.hnsw"] {
+            let mut invalid_filename = base.clone();
+            invalid_filename["filename"] = serde_json::json!(filename);
+            cases.push(invalid_filename);
+        }
+
+        for metadata in cases {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("metadata.json"),
+                serde_json::to_vec(&vec![metadata]).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                VectorIndexManager::new().load_all(dir.path()).is_err(),
+                "malformed checkpoint metadata must return an error"
+            );
+        }
+    }
+
+    #[test]
+    fn search_returns_an_error_for_a_poisoned_index_lock() {
+        let mgr = VectorIndexManager::new();
+        mgr.create_index("Doc", "embedding", 2, DistanceMetric::Cosine)
+            .unwrap();
+        let index = mgr.get_index("Doc", "embedding").unwrap();
+        poison(&index);
+
+        let err = mgr
+            .search("Doc", "embedding", &[1.0, 0.0], 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("lock is poisoned"), "{err}");
     }
 }
 

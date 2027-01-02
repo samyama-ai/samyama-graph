@@ -321,7 +321,13 @@ def test_tool_names_are_unique_across_graphs(labels):
     # Every graph is still reached by a count tool and a custom tool of its own.
     reached = [_call(server, n, {})[0]["graph"] for n in names if "mine" in n]
     assert sorted(reached) == sorted(labels)
-    counted = [_call(server, n, {})["graph"] for n in names if "count_" in n and "mine" not in n]
+    # The graph prefix can itself end in "count" ("a_count_memory_..."), so the
+    # memory tools are left out of the count-tool match.
+    counted = [
+        _call(server, n, {})["graph"]
+        for n in names
+        if "count_" in n and "mine" not in n and "memory_" not in n
+    ]
     assert sorted(counted) == sorted(labels)
     prefixes = _call(server, "list_graphs", {})["tool_prefixes"]
     assert len(set(prefixes.values())) == len(labels)
