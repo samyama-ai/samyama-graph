@@ -4775,6 +4775,10 @@ mod cov_tests_a;
 #[path = "or_template_ops.rs"]
 mod or_template_ops;
 
+// `algo.or.lp`, an exact LP/MILP through HiGHS (OPT-05, #1766).
+#[path = "or_lp_ops.rs"]
+mod or_lp_ops;
+
 #[cfg(test)]
 #[path = "operator_cov_tests_b.rs"]
 mod cov_tests_b;
