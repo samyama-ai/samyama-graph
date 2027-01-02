@@ -84,7 +84,7 @@ pub struct SnapshotHeader {
     /// header like [`Self::icons`] so a knowledge graph ships as a single file:
     /// data, style and queries. Mutually exclusive with [`Self::queries`],
     /// which keeps the separate sidecar option for multi-GB snapshots; capped
-    /// at [`crate::http::queries::MAX_CATALOG_BYTES`] (8 MiB). Additive: absent
+    /// at [`crate::snapshot::verify::MAX_CATALOG_BYTES`] (8 MiB). Additive: absent
     /// when no catalog is embedded, so a header without it serializes
     /// byte-for-byte as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
