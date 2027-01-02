@@ -69,7 +69,7 @@ impl<A: Applier> ReplicatedStateMachine<A> {
 
 impl<A: Applier> RaftSnapshotBuilder<TypeConfig> for ReplicatedStateMachine<A> {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<u64>> {
-        let (data, last_log_id, last_membership) = self.applier.export()?;
+        let (data, last_log_id, last_membership) = self.applier.export().await?;
         let n = self.builds.fetch_add(1, Ordering::Relaxed);
         let snapshot_id = match last_log_id {
             Some(id) => format!("{}-{}-{n}", id.leader_id, id.index),
@@ -94,7 +94,7 @@ impl<A: Applier> RaftStateMachine<TypeConfig> for ReplicatedStateMachine<A> {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<GraphLogId>, GraphMembership), StorageError<u64>> {
-        self.applier.applied()
+        self.applier.applied().await
     }
 
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<WriteReply>, StorageError<u64>>
@@ -102,7 +102,7 @@ impl<A: Applier> RaftStateMachine<TypeConfig> for ReplicatedStateMachine<A> {
         I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
-        let (_, mut membership) = self.applier.applied()?;
+        let (_, mut membership) = self.applier.applied().await?;
         let mut replies = Vec::new();
         for entry in entries {
             let log_id = *entry.get_log_id();
@@ -114,7 +114,11 @@ impl<A: Applier> RaftStateMachine<TypeConfig> for ReplicatedStateMachine<A> {
                     None
                 }
             };
-            replies.push(self.applier.apply(&log_id, rows.as_ref(), &membership)?);
+            replies.push(
+                self.applier
+                    .apply(&log_id, rows.as_ref(), &membership)
+                    .await?,
+            );
         }
         Ok(replies)
     }
@@ -136,7 +140,8 @@ impl<A: Applier> RaftStateMachine<TypeConfig> for ReplicatedStateMachine<A> {
     ) -> Result<(), StorageError<u64>> {
         let data = snapshot.into_inner();
         self.applier
-            .install(&data, meta.last_log_id.as_ref(), &meta.last_membership)?;
+            .install(&data, meta.last_log_id.as_ref(), &meta.last_membership)
+            .await?;
         self.keep(meta.clone(), data);
         Ok(())
     }

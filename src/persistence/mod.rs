@@ -621,13 +621,53 @@ impl PersistenceManager {
         mutations: &[crate::graph::event::Mutation],
         keys: &crate::idempotency::PendingWrites,
     ) -> Result<usize, PersistenceError> {
+        self.apply_mutations_marked(tenant, store, mutations, keys, None)
+    }
+
+    /// [`Self::apply_mutations`] for a replicated write (#1625): `applied`,
+    /// the Raft state saying which log entry these rows are, is written in the
+    /// same RocksDB commit as the last of them, as idempotency records are.
+    /// A crash leaves either the rows and the marker, or a marker that still
+    /// names the entry before -- and since a replicated row is the whole node
+    /// or edge, re-applying a part-written entry on restart puts the same
+    /// values again rather than adding to them.
+    pub fn apply_replicated(
+        &self,
+        tenant: &str,
+        store: &GraphStore,
+        mutations: &[crate::graph::event::Mutation],
+        applied: &[u8],
+    ) -> Result<usize, PersistenceError> {
+        self.apply_mutations_marked(tenant, store, mutations, &Default::default(), Some(applied))
+    }
+
+    /// The Raft state [`Self::apply_replicated`] last committed, if any.
+    pub fn raft_applied(&self) -> Result<Option<Vec<u8>>, PersistenceError> {
+        Ok(self.storage.raft_applied()?)
+    }
+
+    /// Remove the Raft state, before a snapshot replaces the graph: a crash
+    /// part-way through the replacement must not leave a marker claiming
+    /// entries the half-built graph does not have.
+    pub fn clear_raft_applied(&self) -> Result<(), PersistenceError> {
+        Ok(self.storage.clear_raft_applied()?)
+    }
+
+    fn apply_mutations_marked(
+        &self,
+        tenant: &str,
+        store: &GraphStore,
+        mutations: &[crate::graph::event::Mutation],
+        keys: &crate::idempotency::PendingWrites,
+        applied: Option<&[u8]>,
+    ) -> Result<usize, PersistenceError> {
         // The one path auto-commit statements and transaction commits both
         // take to disk, so its USDT probes see every persist (#2219), and
         // `/metrics` counts it here so it cannot miss one (#2080). An empty
         // log is a read or a no-op write, not a persist.
         crate::usdt::persist_start(mutations.len());
         let started = std::time::Instant::now();
-        let outcome = self.apply_mutations_uncounted(tenant, store, mutations, keys);
+        let outcome = self.apply_mutations_uncounted(tenant, store, mutations, keys, applied);
         crate::usdt::persist_done(mutations.len(), started.elapsed(), outcome.is_err());
         if !mutations.is_empty() {
             health::record_persist(mutations.len(), outcome.is_ok());
@@ -641,6 +681,7 @@ impl PersistenceManager {
         store: &GraphStore,
         mutations: &[crate::graph::event::Mutation],
         keys: &crate::idempotency::PendingWrites,
+        applied: Option<&[u8]>,
     ) -> Result<usize, PersistenceError> {
         use crate::graph::event::Mutation;
         use std::collections::HashMap;
@@ -752,7 +793,7 @@ impl PersistenceManager {
         let mut usage = UsageDelta::default();
         let before = feed_on.then_some(&before);
         let result = self.write_batch(
-            tenant, store, &order, &last, &exists, before, per_row, &mut usage, keys,
+            tenant, store, &order, &last, &exists, before, per_row, &mut usage, keys, applied,
         );
         // Counted even when a row failed: every row before it is on disk.
         let flushed = usage.flush(&self.tenants, tenant);
@@ -800,6 +841,7 @@ impl PersistenceManager {
         per_row: bool,
         usage: &mut UsageDelta,
         keys: &crate::idempotency::PendingWrites,
+        applied: Option<&[u8]>,
     ) -> Result<usize, PersistenceError> {
         let mut wal = wal::lock(&self.wal);
         // The feed's position is read under the WAL lock, which every persist
@@ -820,6 +862,9 @@ impl PersistenceManager {
             )
             .and_then(|written| {
                 self.stage_idempotency(keys, &mut rows)?;
+                if let Some(a) = applied {
+                    self.storage.stage_raft_applied(&mut rows, a)?;
+                }
                 Ok(written)
             });
         // The persist is complete: its last event says so. Not on a failure,

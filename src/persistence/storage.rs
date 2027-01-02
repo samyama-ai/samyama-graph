@@ -727,6 +727,31 @@ impl PersistentStorage {
         Ok(out)
     }
 
+    /// The key of the Raft state a replicated graph has applied (#1625). One
+    /// per database: a node replicates one graph.
+    const RAFT_APPLIED: &'static [u8] = b"raft/applied";
+
+    /// Stage the Raft state beside a replicated write's last rows (#1625).
+    pub fn stage_raft_applied(&self, batch: &mut RowBatch, applied: &[u8]) -> StorageResult<()> {
+        let cf = self.default_cf()?;
+        batch.inner.put_cf(&cf, Self::RAFT_APPLIED, applied);
+        batch.rows += 1;
+        Ok(())
+    }
+
+    /// The Raft state last staged by [`Self::stage_raft_applied`], if any.
+    pub fn raft_applied(&self) -> StorageResult<Option<Vec<u8>>> {
+        let cf = self.default_cf()?;
+        Ok(self.db.get_cf(&cf, Self::RAFT_APPLIED)?)
+    }
+
+    /// Remove the Raft state, durably.
+    pub fn clear_raft_applied(&self) -> StorageResult<()> {
+        let cf = self.default_cf()?;
+        self.db.delete_cf_opt(&cf, Self::RAFT_APPLIED, &self.write_opts)?;
+        Ok(())
+    }
+
     /// Where a tenant's idempotency records start in the `indices` column
     /// family (#2176). The tenant is length-prefixed so that one tenant's name
     /// cannot be a prefix of another's range.

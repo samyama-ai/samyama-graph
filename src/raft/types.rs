@@ -10,6 +10,7 @@
 // openraft's traits return its own `StorageError`, which is large; not ours to shrink.
 #![allow(clippy::result_large_err)]
 
+use std::future::Future;
 use std::io::Cursor;
 
 use openraft::{LogId, StorageError, StoredMembership};
@@ -59,7 +60,8 @@ pub type GraphLogId = LogId<u64>;
 /// The membership a state machine has applied.
 pub type GraphMembership = StoredMembership<u64, openraft::BasicNode>;
 
-/// Where committed entries land: the graph and its durable state.
+/// Where committed entries land: the graph and its durable state. Async,
+/// because the graph sits behind the server's async store lock.
 ///
 /// The one rule an implementation must keep is that the rows of an entry and
 /// the log id that says it was applied reach disk together. Written apart, a
@@ -68,7 +70,9 @@ pub type GraphMembership = StoredMembership<u64, openraft::BasicNode>;
 /// incremented twice.
 pub trait Applier: Send + Sync + 'static {
     /// The last applied log id and membership, as durable state has them.
-    fn applied(&self) -> Result<(Option<GraphLogId>, GraphMembership), StorageError<u64>>;
+    fn applied(
+        &self,
+    ) -> impl Future<Output = Result<(Option<GraphLogId>, GraphMembership), StorageError<u64>>> + Send;
 
     /// Apply `entry`'s rows (none for a blank or membership entry) and record
     /// `log_id` and `membership` as applied, durably and together.
@@ -77,13 +81,17 @@ pub trait Applier: Send + Sync + 'static {
         log_id: &GraphLogId,
         entry: Option<&WriteEntry>,
         membership: &GraphMembership,
-    ) -> Result<WriteReply, StorageError<u64>>;
+    ) -> impl Future<Output = Result<WriteReply, StorageError<u64>>> + Send;
 
     /// Everything applied so far, as bytes [`Applier::install`] can read, with
     /// the log id and membership those bytes include -- read together, since
     /// openraft builds a snapshot while entries are still being applied.
     #[allow(clippy::type_complexity)]
-    fn export(&self) -> Result<(Vec<u8>, Option<GraphLogId>, GraphMembership), StorageError<u64>>;
+    fn export(
+        &self,
+    ) -> impl Future<
+        Output = Result<(Vec<u8>, Option<GraphLogId>, GraphMembership), StorageError<u64>>,
+    > + Send;
 
     /// Replace everything with `data` from [`Applier::export`], recording
     /// `log_id` and `membership` as applied in the same durable write.
@@ -92,5 +100,5 @@ pub trait Applier: Send + Sync + 'static {
         data: &[u8],
         log_id: Option<&GraphLogId>,
         membership: &GraphMembership,
-    ) -> Result<(), StorageError<u64>>;
+    ) -> impl Future<Output = Result<(), StorageError<u64>>> + Send;
 }
