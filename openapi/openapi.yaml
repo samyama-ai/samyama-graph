@@ -1190,6 +1190,123 @@ paths:
             application/json:
               schema:
                 type: object
+  /api/memory/traces:
+    post:
+      operationId: ingestMemoryTrace
+      summary: Record an external agent's tool trajectory
+      description: |
+        The HTTP form of `CALL agent.memory.ingest_trace` (#2133, Smriti Phase 5).
+        An orchestrator that ran its tools outside the engine posts what it was
+        asked, each tool call in order and how well it went. It becomes
+        `USED_TOOL` telemetry and an episode in the caller's session, which the
+        teleprompter can select as a demonstration and `consolidate` can distil.
+
+        Needs the write role. A credential bound to another tenant is refused
+        with 403; a write that does not reach disk is refused with 503 and not
+        acknowledged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+                - scope
+                - question
+                - calls
+              properties:
+                graph:
+                  type: string
+                  description: The tenant to record into (defaults to "default").
+                scope:
+                  type: object
+                  additionalProperties: false
+                  description: Who ran it; `session_id` is required.
+                  required:
+                    - session_id
+                  properties:
+                    agent_id:
+                      type: string
+                    session_id:
+                      type: string
+                      pattern: '\S'
+                    user_id:
+                      type: string
+                    namespace:
+                      type: string
+                question:
+                  type: string
+                  pattern: '\S'
+                calls:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required:
+                      - tool
+                    properties:
+                      tool:
+                        type: string
+                        pattern: '\S'
+                      latency_ms:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      token_cost:
+                        type: integer
+                        minimum: 0
+                        maximum: 9007199254740991
+                      error:
+                        type: string
+                reward:
+                  type: number
+                  minimum: 0
+                  maximum: 1
+                  description: How well it went, from 0 to 1.
+                outcome:
+                  type: string
+                observed_at:
+                  type: integer
+                  minimum: -9007199254740991
+                  maximum: 9007199254740991
+                  description: Epoch milliseconds; the write's time when absent.
+                visibility:
+                  type: string
+                  enum: [private, session, user, shared]
+            examples:
+              trace:
+                summary: Two tool calls that answered the question
+                value:
+                  scope: {agent_id: "planner", session_id: "s1"}
+                  question: "Which chillers need service?"
+                  calls:
+                    - {tool: "search", latency_ms: 40}
+                    - {tool: "read_manual", latency_ms: 120, token_cost: 300}
+                  reward: 1.0
+      responses:
+        '200':
+          description: Recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  question_id:
+                    type: string
+                  episode_id:
+                    type: integer
+                  tool_calls:
+                    type: integer
+        '400':
+          description: No session, an empty question, a bad visibility or reward, a graph this build does not serve, or a malformed body
+        '403':
+          description: The credential is bound to another tenant or lacks the write role
+        '415':
+          description: The body is not JSON
+        '503':
+          description: The trace did not reach disk
   /api/memory/estimate:
     get:
       operationId: estimateMemory

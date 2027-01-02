@@ -19,6 +19,7 @@ pub mod sparql;
 pub mod subscribe;
 pub mod sql;
 pub mod mcp;
+pub mod memory_traces;
 pub mod icons;
 
 pub use server::HttpServer;
