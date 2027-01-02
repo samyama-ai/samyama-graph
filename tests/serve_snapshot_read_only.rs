@@ -52,6 +52,8 @@ const READ_POSTS: &[&str] = &[
     "POST /api/snapshot/export",
     "POST /optimize/solve",
     "POST /optimize/solve/{id}/cancel",
+    // Solves the program in the request; it is given no graph.
+    "POST /optimize/lp",
     // Runs a catalogue entry; an entry whose query writes is refused at import
     // (src/http/queries.rs).
     "POST /api/queries/{id}/run",
