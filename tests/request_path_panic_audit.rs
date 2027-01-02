@@ -3,8 +3,9 @@
 //! Enforces two contracts required by `REL-12` (`03-reliability-operability.md:46`):
 //! 1. **Zero request-path panics by construction:** Every non-test source file across
 //!    `src/http/`, `src/protocol/`, `src/query/parser.rs`, `src/query/sql/`,
-//!    `src/query/mod.rs`, `src/graphql/`, and `src/persistence/` must contain **zero**
-//!    `.unwrap(`, `.expect(`, `panic!(`, or `unreachable!(` tokens in production code.
+//!    `src/query/mod.rs`, `src/graphql/`, `src/persistence/`, and the explicitly
+//!    audited graph, executor, and vector files below must contain **zero** `.unwrap(`,
+//!    `.expect(`, `panic!(`, or `unreachable!(` tokens in production code.
 //! 2. **Graceful degradation under hostile input, OOM / row-budget exhaustion,
 //!    disk-full (`ENOSPC` / short-write), and corrupted snapshots:** Every adversarial
 //!    request returns a typed error response without unwinding or corrupting subsequent
@@ -19,7 +20,6 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use samyama::graph::GraphStore;
 use samyama::http::server::HttpServer;
-use samyama::query::QueryEngine;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 use tower::ServiceExt;
@@ -86,6 +86,15 @@ fn zero_panic_paths_across_request_and_persistence_modules() {
         "src/query/mod.rs",
         "src/graphql",
         "src/persistence",
+        // These are request-reachable failure paths audited by #1655. Keep the
+        // list explicit: the broader graph and executor modules contain private
+        // test helpers and invariants that are not part of a request path.
+        "src/graph/edge.rs",
+        "src/graph/node.rs",
+        "src/query/executor/memory_budget.rs",
+        "src/query/executor/operator/index_scan.rs",
+        "src/query/executor/rag_ops.rs",
+        "src/vector/manager.rs",
     ];
     let forbidden = [".unwrap(", ".expect(", "panic!(", "unreachable!("];
 
@@ -159,7 +168,7 @@ impl Write for EnospcWriter {
 }
 
 #[tokio::test]
-async fn hostile_inputs_oom_budget_enospc_and_corruption_return_errors_without_panicking() {
+async fn hostile_inputs_enospc_and_corruption_return_errors_without_panicking() {
     let mut store = GraphStore::new();
     for i in 1..=20i64 {
         let id = store.create_node("P");
@@ -186,12 +195,12 @@ async fn hostile_inputs_oom_budget_enospc_and_corruption_return_errors_without_p
         assert_eq!(store.node_count(), 20, "existing nodes must remain intact");
     }
 
-    // 3. Per-query OOM / memory ceiling returns typed `MemoryBudgetExceeded`, not a panic.
-    let small_budget_engine = QueryEngine::new();
+    // The server uses its configured query budget here. Explicit low-budget
+    // enforcement is exercised separately by `query_memory_ceiling` tests.
     let app = HttpServer::new(Arc::new(RwLock::new(store)), 0).router();
 
     // 4. Hostile HTTP query payloads (deep nesting, bad escapes, div/mod zero, huge ints,
-    //    cartesian product under tight row/memory cap) all return structured responses
+    //    cartesian product under the configured row/memory cap) return structured responses
     //    and leave the server answering `RETURN 1`.
     let hostile_queries = [
         format!("RETURN {}1{}", "(".repeat(400), ")".repeat(400)),
@@ -243,5 +252,4 @@ async fn hostile_inputs_oom_budget_enospc_and_corruption_return_errors_without_p
         .await
         .unwrap();
     assert_eq!(alive.status(), StatusCode::OK);
-    drop(small_budget_engine);
 }

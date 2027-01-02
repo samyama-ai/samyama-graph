@@ -1,0 +1,365 @@
+{
+  "fixture": "CREATE (a:P {name:'alice', age:30}), (b:P {name:'bob', age:41}), (a)-[:KNOWS {since:2020}]->(b)",
+  "classes": [
+    {
+      "class": "syntax_missing_label",
+      "source": "CH-ERR",
+      "tck_detail": "UnexpectedSyntax",
+      "broken": "MATCH (n:) RETURN n.name",
+      "intended": "MATCH (n:P) RETURN n.name"
+    },
+    {
+      "class": "syntax_unclosed_paren",
+      "source": "CH-ERR",
+      "tck_detail": "UnexpectedSyntax",
+      "broken": "MATCH (n:P RETURN n.name",
+      "intended": "MATCH (n:P) RETURN n.name"
+    },
+    {
+      "class": "unknown_function",
+      "source": "CH-ERR",
+      "tck_detail": "UnknownFunction",
+      "broken": "MATCH (n:P) RETURN nosuchfn(n.name)",
+      "intended": "MATCH (n:P) RETURN toUpper(n.name)"
+    },
+    {
+      "class": "unbound_variable",
+      "source": "CH-ERR",
+      "tck_detail": "UndefinedVariable",
+      "broken": "MATCH (n:P) RETURN m.name",
+      "intended": "MATCH (n:P) RETURN n.name"
+    },
+    {
+      "class": "unknown_procedure",
+      "source": "CH-ERR",
+      "tck_detail": "ProcedureNotFound",
+      "broken": "CALL db.nosuchProc() YIELD x RETURN x",
+      "intended": "CALL db.labels() YIELD label RETURN label"
+    },
+    {
+      "class": "wrong_arity",
+      "source": "CH-ERR",
+      "tck_detail": "InvalidNumberOfArguments",
+      "broken": "MATCH (n:P) RETURN toUpper()",
+      "intended": "MATCH (n:P) RETURN toUpper(n.name)"
+    },
+    {
+      "class": "type_error_operand",
+      "source": "CH-ERR",
+      "tck_detail": "InvalidArgumentType",
+      "broken": "MATCH (n:P) RETURN n.name + n",
+      "intended": "MATCH (n:P) RETURN n.name"
+    },
+    {
+      "class": "aggregate_in_where",
+      "source": "CH-ERR",
+      "tck_detail": "InvalidAggregation",
+      "broken": "MATCH (n:P) WHERE count(n) > 1 RETURN n.name",
+      "intended": "MATCH (n:P) WITH n, count(n) AS c WHERE c > 0 RETURN n.name"
+    },
+    {
+      "class": "undefined_parameter",
+      "source": "CH-ERR",
+      "tck_detail": "MissingParameter",
+      "broken": "MATCH (n:P) WHERE n.name = $who RETURN n.name",
+      "intended": "MATCH (n:P) WHERE n.name = 'alice' RETURN n.name"
+    },
+    {
+      "class": "order_by_unprojected_column",
+      "source": "CH-ERR",
+      "tck_detail": "UndefinedVariable",
+      "broken": "MATCH (n:P) RETURN n.name ORDER BY nosuch",
+      "intended": "MATCH (n:P) RETURN n.name ORDER BY n.name"
+    },
+    {
+      "class": "dangling_relationship_pattern",
+      "source": "CH-ERR",
+      "tck_detail": "UnexpectedSyntax",
+      "broken": "MATCH (a:P)-[:KNOWS]->  RETURN a.name",
+      "intended": "MATCH (a:P)-[:KNOWS]->(b) RETURN a.name"
+    },
+    {
+      "class": "property_on_a_scalar",
+      "source": "CH-ERR",
+      "tck_detail": "InvalidArgumentType",
+      "broken": "MATCH (n:P) RETURN n.name.first",
+      "intended": "MATCH (n:P) RETURN n.name"
+    },
+    {
+      "class": "divide_by_zero",
+      "source": "CH-ERR",
+      "tck_detail": null,
+      "broken": "RETURN 1/0 AS x",
+      "intended": "RETURN 1/1 AS x"
+    },
+    {
+      "class": "list_index_not_an_integer",
+      "source": "CH-ERR",
+      "tck_detail": "InvalidArgumentType",
+      "broken": "RETURN [1,2,3]['a'] AS x",
+      "intended": "RETURN [1,2,3][0] AS x"
+    },
+    {
+      "class": "duplicate_result_column",
+      "source": "CH-ERR",
+      "tck_detail": "ColumnNameConflict",
+      "broken": "MATCH (n:P) RETURN n.name AS a, n.age AS a",
+      "intended": "MATCH (n:P) RETURN n.name AS a, n.age AS b"
+    },
+    {
+      "class": "missing_label_after_set",
+      "source": "CH-ERR",
+      "tck_detail": "UnexpectedSyntax",
+      "broken": "MATCH (n:P) SET n:",
+      "intended": "MATCH (n:P) SET n:Q RETURN count(*) AS c"
+    },
+    {
+      "class": "index_does_not_exist",
+      "source": "CH-ERR",
+      "tck_detail": null,
+      "broken": "DROP INDEX ON :P(nope)",
+      "intended": "CREATE INDEX ON :P(name)"
+    },
+    {
+      "class": "variable_already_bound",
+      "source": "openCypher TCK",
+      "tck_detail": "VariableAlreadyBound",
+      "broken": "MATCH (a:P {name:'alice'}) CREATE (a:P {name:'carol'})",
+      "intended": "MATCH (a:P {name:'alice'}) CREATE (c:P {name:'carol'})"
+    },
+    {
+      "class": "variable_type_conflict",
+      "source": "openCypher TCK",
+      "tck_detail": "VariableTypeConflict",
+      "broken": "MATCH (n:P) WITH [n] AS users MATCH (users)-->(m) RETURN m.name",
+      "intended": "MATCH (n:P) WITH n AS users MATCH (users)-->(m) RETURN m.name"
+    },
+    {
+      "class": "negative_skip_or_limit",
+      "source": "openCypher TCK",
+      "tck_detail": "NegativeIntegerArgument",
+      "broken": "MATCH (n:P) RETURN n.name SKIP -1",
+      "intended": "MATCH (n:P) RETURN n.name SKIP 0"
+    },
+    {
+      "class": "ambiguous_aggregation",
+      "source": "openCypher TCK",
+      "tck_detail": "AmbiguousAggregationExpression",
+      "broken": "MATCH (n:P) RETURN n.age + count(*) AS x",
+      "intended": "MATCH (n:P) WITH n.age AS age, count(*) AS c RETURN age + c AS x"
+    },
+    {
+      "class": "function_argument_value",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidArgumentValue",
+      "broken": "MATCH (n:P) RETURN labels(n.age) AS l",
+      "intended": "MATCH (n:P) RETURN labels(n) AS l"
+    },
+    {
+      "class": "integer_overflow",
+      "source": "openCypher TCK",
+      "tck_detail": "IntegerOverflow",
+      "broken": "RETURN 9223372036854775808 AS x",
+      "intended": "RETURN 9223372036854775807 AS x"
+    },
+    {
+      "class": "relationship_type_missing",
+      "source": "openCypher TCK",
+      "tck_detail": "NoSingleRelationshipType",
+      "broken": "MATCH (a:P {name:'alice'}), (b:P {name:'bob'}) MERGE (a)-->(b)",
+      "intended": "MATCH (a:P {name:'alice'}), (b:P {name:'bob'}) MERGE (a)-[:KNOWS]->(b)"
+    },
+    {
+      "class": "parameter_as_property_map",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidParameterUse",
+      "broken": "MATCH (n:P $props) RETURN n.name",
+      "intended": "MATCH (n:P {name:'alice'}) RETURN n.name"
+    },
+    {
+      "class": "non_constant_skip",
+      "source": "openCypher TCK",
+      "tck_detail": "NonConstantExpression",
+      "broken": "MATCH (n:P) RETURN n.name SKIP n.age",
+      "intended": "MATCH (n:P) RETURN n.name SKIP 1"
+    },
+    {
+      "class": "range_step_zero",
+      "source": "openCypher TCK",
+      "tck_detail": "NumberOutOfRange",
+      "broken": "RETURN range(1, 5, 0) AS r",
+      "intended": "RETURN range(1, 5, 1) AS r"
+    },
+    {
+      "class": "invalid_number_literal",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidNumberLiteral",
+      "broken": "RETURN 9223372h54775808 AS x",
+      "intended": "RETURN 9223372 AS x"
+    },
+    {
+      "class": "union_mixed_with_union_all",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidClauseComposition",
+      "broken": "RETURN 1 AS a UNION RETURN 2 AS a UNION ALL RETURN 3 AS a",
+      "intended": "RETURN 1 AS a UNION ALL RETURN 2 AS a UNION ALL RETURN 3 AS a"
+    },
+    {
+      "class": "deleted_entity_access",
+      "source": "openCypher TCK",
+      "tck_detail": "DeletedEntityAccess",
+      "broken": "MATCH (n:P {name:'bob'}) DETACH DELETE n RETURN n.name",
+      "intended": "MATCH (n:P {name:'bob'}) WITH n, n.name AS name DETACH DELETE n RETURN name"
+    },
+    {
+      "class": "merge_on_null_property",
+      "source": "openCypher TCK",
+      "tck_detail": "MergeReadOwnWrites",
+      "broken": "MERGE (n:P {name: null})",
+      "intended": "MERGE (n:P {name: 'carol'})"
+    },
+    {
+      "class": "create_variable_length",
+      "source": "openCypher TCK",
+      "tck_detail": "CreatingVarLength",
+      "broken": "MATCH (a:P {name:'alice'}), (b:P {name:'bob'}) CREATE (a)-[:KNOWS*2]->(b)",
+      "intended": "MATCH (a:P {name:'alice'}), (b:P {name:'bob'}) CREATE (a)-[:KNOWS]->(b)"
+    },
+    {
+      "class": "union_different_columns",
+      "source": "openCypher TCK",
+      "tck_detail": "DifferentColumnsInUnion",
+      "broken": "RETURN 1 AS a UNION RETURN 2 AS b",
+      "intended": "RETURN 1 AS a UNION RETURN 2 AS a"
+    },
+    {
+      "class": "create_undirected_relationship",
+      "source": "openCypher TCK",
+      "tck_detail": "RequiresDirectedRelationship",
+      "broken": "MATCH (a:P {name:'alice'}), (b:P {name:'bob'}) CREATE (a)-[:KNOWS]-(b)",
+      "intended": "MATCH (a:P {name:'alice'}), (b:P {name:'bob'}) CREATE (a)-[:KNOWS]->(b)"
+    },
+    {
+      "class": "range_without_star",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidRelationshipPattern",
+      "broken": "MATCH (a:P)-[:KNOWS..]->(c) RETURN c.name",
+      "intended": "MATCH (a:P)-[:KNOWS*..2]->(c) RETURN c.name"
+    },
+    {
+      "class": "delete_a_label",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidDelete",
+      "broken": "MATCH (n:P) DELETE n:P",
+      "intended": "MATCH (n:P) REMOVE n:P"
+    },
+    {
+      "class": "map_key_not_a_string",
+      "source": "openCypher TCK",
+      "tck_detail": "MapElementAccessByNonString",
+      "broken": "WITH {a: 1} AS m RETURN m[0] AS x",
+      "intended": "WITH {a: 1} AS m RETURN m['a'] AS x"
+    },
+    {
+      "class": "with_expression_without_alias",
+      "source": "openCypher TCK",
+      "tck_detail": "NoExpressionAlias",
+      "broken": "MATCH (n:P) WITH n, count(*) RETURN n.name",
+      "intended": "MATCH (n:P) WITH n, count(*) AS c RETURN n.name"
+    },
+    {
+      "class": "property_value_a_list_of_maps",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidPropertyType",
+      "broken": "MATCH (n:P {name:'alice'}) SET n.tags = [{a: 1}]",
+      "intended": "MATCH (n:P {name:'alice'}) SET n.tags = ['a']"
+    },
+    {
+      "class": "nested_aggregation",
+      "source": "openCypher TCK",
+      "tck_detail": "NestedAggregation",
+      "broken": "MATCH (n:P) RETURN count(count(n)) AS c",
+      "intended": "MATCH (n:P) RETURN count(n) AS c"
+    },
+    {
+      "class": "return_star_with_nothing_in_scope",
+      "source": "openCypher TCK",
+      "tck_detail": "NoVariablesInScope",
+      "broken": "MATCH () RETURN *",
+      "intended": "MATCH (n:P) RETURN *"
+    },
+    {
+      "class": "relationship_variable_reused",
+      "source": "openCypher TCK",
+      "tck_detail": "RelationshipUniquenessViolation",
+      "broken": "MATCH (a)-[r:KNOWS]->(b)-[r]->(c) RETURN r.since",
+      "intended": "MATCH (a)-[r:KNOWS]->(b) RETURN r.since"
+    },
+    {
+      "class": "delete_a_connected_node",
+      "source": "openCypher TCK",
+      "tck_detail": "DeleteConnectedNode",
+      "broken": "MATCH (n:P {name:'alice'}) DELETE n",
+      "intended": "MATCH (n:P {name:'alice'}) DETACH DELETE n"
+    },
+    {
+      "class": "unicode_dash_operator",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidUnicodeCharacter",
+      "broken": "RETURN 42 — 41 AS x",
+      "intended": "RETURN 42 - 41 AS x"
+    },
+    {
+      "class": "float_overflow",
+      "source": "openCypher TCK",
+      "tck_detail": "FloatingPointOverflow",
+      "broken": "RETURN 1.34E999 AS x",
+      "intended": "RETURN 1.34E99 AS x"
+    },
+    {
+      "class": "invalid_unicode_escape",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidUnicodeLiteral",
+      "broken": "RETURN '\\uH' AS s",
+      "intended": "RETURN '\\u0048' AS s"
+    },
+    {
+      "class": "function_argument_type",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidArgumentType",
+      "broken": "RETURN sqrt('nine') AS x",
+      "intended": "RETURN sqrt(9.0) AS x"
+    },
+    {
+      "class": "procedure_wrong_arity",
+      "source": "openCypher TCK",
+      "tck_detail": "InvalidNumberOfArguments",
+      "broken": "CALL db.labels('P') YIELD label RETURN label",
+      "intended": "CALL db.labels() YIELD label RETURN label"
+    },
+    {
+      "class": "group_by_clause",
+      "source": "common mistake",
+      "tck_detail": null,
+      "broken": "MATCH (n:P) RETURN n.name, count(*) AS c GROUP BY n.name",
+      "intended": "MATCH (n:P) RETURN n.name, count(*) AS c",
+      "note": "SQL's GROUP BY; Cypher groups by the non-aggregated columns on its own."
+    },
+    {
+      "class": "in_with_a_non_list",
+      "source": "common mistake",
+      "tck_detail": null,
+      "broken": "MATCH (n:P) WHERE n.name IN 'alice' RETURN n.name",
+      "intended": "MATCH (n:P) WHERE n.name IN ['alice'] RETURN n.name",
+      "note": "IN against a single value instead of a list."
+    },
+    {
+      "class": "property_on_a_path",
+      "source": "common mistake",
+      "tck_detail": null,
+      "broken": "MATCH p = (a:P)-[:KNOWS]->(b) RETURN p.since",
+      "intended": "MATCH p = (a:P)-[:KNOWS]->(b) RETURN relationships(p)[0].since",
+      "note": "Reading a property straight off a path."
+    }
+  ]
+}

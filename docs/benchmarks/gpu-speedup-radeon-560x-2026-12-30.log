@@ -1,0 +1,34 @@
+2026-12-30T04:40:21Z
+ed0f9e32b9bc10970990a21ef9df486c408f669a
+15.7.9
+Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz
+10:10  up 35 days, 16:52, 9 users, load averages: 14.05 15.42 18.70
+device: AMD Radeon Pro 560X (Metal)
+| Algorithm | Nodes | CPU baseline | CPU (ms) | wgpu (ms) | Speedup |
+|---|---:|---|---:|---:|---:|
+| PageRank (20 it.) | 250k | rayon, 16 threads | 101.1 | 146.7 | 0.69× |
+| CDLP (10 it.) | 250k | rayon, 16 threads | 541.5 | 1078.3 | 0.50× |
+| LCC | 250k | rayon, 16 threads | 441.5 | 582.8 | 0.76× |
+| Triangle count | 250k | rayon, 16 threads | 466.9 | 491.1 | 0.95× |
+| ArticleRank (20 it.) | 250k | 1 thread | 245.0 | 172.7 | 1.42× |
+| Katz (to 1e-6) | 250k | 1 thread | 203.8 | 185.5 | 1.10× |
+| Personalised PageRank | 250k | 1 thread | 189.6 | 212.7 | 0.89× |
+| HITS (to 1e-5) | 250k | 1 thread | 229.4 | 296.1 | 0.77× |
+| PageRank (20 it.) | 1M | rayon, 16 threads | 293.4 | 812.3 | 0.36× |
+| CDLP (10 it.) | 1M | rayon, 16 threads | 2730.0 | 14108.7 | 0.19× |
+| LCC | 1M | rayon, 16 threads | 2918.4 | 2290.4 | 1.27× |
+| Triangle count | 1M | rayon, 16 threads | 2591.7 | 2018.2 | 1.28× |
+| ArticleRank (20 it.) | 1M | 1 thread | 2124.6 | 853.8 | 2.49× |
+| Katz (to 1e-6) | 1M | 1 thread | 1535.7 | 902.9 | 1.70× |
+| Personalised PageRank | 1M | 1 thread | 1356.3 | 932.5 | 1.45× |
+| HITS (to 1e-5) | 1M | 1 thread | 1635.0 | 1503.0 | 1.09× |
+| PageRank (20 it.) | 2M | rayon, 16 threads | 1639.6 | 1721.6 | 0.95× |
+| CDLP (10 it.) | 2M | rayon, 16 threads | 6574.8 | 19590.9 | 0.34× |
+| LCC | 2M | rayon, 16 threads | 2380.6 | 3255.5 | 0.73× |
+| Triangle count | 2M | rayon, 16 threads | — | — | GPU refused: Data too large for GPU: 66964 bytes requested, 65535 available |
+| ArticleRank (20 it.) | 2M | 1 thread | 3131.9 | 1650.8 | 1.90× |
+| Katz (to 1e-6) | 2M | 1 thread | 2222.5 | 1718.1 | 1.29× |
+| Personalised PageRank | 2M | 1 thread | 2291.1 | 1446.7 | 1.58× |
+| HITS (to 1e-5) | 2M | 1 thread | 2446.7 | 2046.2 | 1.20× |
+exit 0
+10:21  up 35 days, 17:03, 9 users, load averages: 13.08 23.80 24.43

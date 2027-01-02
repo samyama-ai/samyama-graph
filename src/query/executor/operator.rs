@@ -65,6 +65,9 @@
 //! - `BTreeSet` — sorted unique results where ordering matters
 
 use std::sync::Arc;
+use crate::query::executor::column_kernels::{
+    self, column_aggregates, worth_it, ColumnAggregate, ColumnFilter, Decided, RowMask, ROWS_BEFORE_KERNELS,
+};
 use crate::query::executor::record::PropertyCursor;
 use crate::graph::{GraphStore, Label, NodeId, EdgeType};
 use crate::query::ast::{Expression, BinaryOp, UnaryOp, Direction, Pattern};
@@ -863,6 +866,21 @@ pub trait PhysicalOperator: Send {
         unreachable!("absorb_filter on an operator that declined it")
     }
 
+    /// Allow this operator to answer from whole columns (#1688). Asked of every
+    /// operator of a plan that writes nothing, and of no other.
+    fn use_column_kernels(&mut self) {}
+
+    /// Every row this operator has left, at once, as the set of nodes it binds
+    /// to `variable` (`None`: any name), for a consumer that needs no other
+    /// column (#1688). `Ok(None)`, with nothing consumed, when it cannot say.
+    fn select_rows(
+        &mut self,
+        _variable: Option<&str>,
+        _store: &GraphStore,
+    ) -> ExecutionResult<Option<RowMask>> {
+        Ok(None)
+    }
+
     /// If this is a `Filter` its input can absorb, hand the input back with
     /// the filter inside it; the caller puts it where the filter was.
     fn fuse_into_input(&mut self) -> Option<OperatorBox> {
@@ -1438,6 +1456,16 @@ pub fn fuse_scan_filters(slot: &mut OperatorBox) {
         return;
     }
     fuse_subtree(slot);
+}
+
+/// Let the scans and aggregates of a plan that writes nothing answer from whole
+/// columns (HW-12, #1688). A write could change a column between two rows of the
+/// scan reading it, and the row path sees that where a mask would not.
+pub fn use_column_kernels(slot: &mut OperatorBox) {
+    slot.use_column_kernels();
+    for child in slot.children_mut() {
+        use_column_kernels(child);
+    }
 }
 
 fn fuse_subtree(slot: &mut OperatorBox) {

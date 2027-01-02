@@ -2,6 +2,7 @@
 
 pub mod server;
 pub mod cdc;
+pub mod cluster;
 pub mod evidence;
 pub mod grants;
 pub mod handler;
@@ -19,6 +20,7 @@ pub mod sparql;
 pub mod subscribe;
 pub mod sql;
 pub mod mcp;
+pub mod memory_gateway;
 pub mod icons;
 pub mod mem0;
 

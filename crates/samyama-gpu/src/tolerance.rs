@@ -7,7 +7,8 @@
 //! `samyama-graph-algorithms/src/gpu_parity_tests.rs` holds every kernel to its
 //! tolerance against a CPU reference, on a real device. Each tolerance is
 //! documented with the error it allows for and what the parity test measured
-//! (on Apple M-series Metal, the device available when they were set). A
+//! (on Apple M-series Metal, the device available when they were set; the four
+//! `_REL` score tolerances on an AMD Radeon Pro 560X, Metal). A
 //! tolerance only ever loosens with a reason written next to it.
 //!
 //! | Kernel | Compared | Tolerance |
@@ -16,6 +17,10 @@
 //! | `gpu_lcc` | each node's coefficient, and the average | [`GRAPH_SCORE_ABS`], absolute |
 //! | `gpu_count_triangles` | the count | exact |
 //! | `gpu_cdlp` | every node is labelled | no label equality: ties may break differently |
+//! | `gpu_article_rank` | each node's score | [`ARTICLE_RANK_REL`] × the largest score |
+//! | `gpu_katz` | each node's score | [`KATZ_REL`] × the largest score |
+//! | `gpu_personalised_page_rank` | each node's score | [`PERSONALISED_PAGE_RANK_REL`] × the largest score |
+//! | `gpu_hits` | each node's hub and authority score | [`HITS_REL`] × the largest score |
 //! | `gpu_sum_f64` | the sum | [`SUM_REL`] × the sum of absolute values |
 //! | `gpu_argsort_f64` | the values in sorted order | exact, on the `f32` keys the kernel sorts |
 //! | `gpu_batch_cosine` | each distance | [`DISTANCE_ABS`], absolute |
@@ -57,3 +62,23 @@ pub const PCA_EIGENVALUE_REL: f64 = 1e-4;
 /// the angle between them, not element by element. Measured: 2.9e-13; the
 /// bound leaves room for eigenvalue gaps narrower than the test's.
 pub const PCA_COMPONENT_ALIGNMENT: f64 = 1e-6;
+
+// ArticleRank, Katz, personalised PageRank and HITS (#1691). Relative to the
+// largest score, not absolute: the scores shrink as the graph grows (each is of
+// the order of 1/n or 1/sqrt(n)), so an absolute bound loosens with size. At
+// `GRAPH_SCORE_ABS`, ArticleRank and Katz wrong by 1 part in 100,000 passed.
+// Each step rounds the weight, every addition and the scale to `f32`, a few
+// 2^-24 = 6e-8, and damping keeps the steps from adding up.
+
+/// ArticleRank, as a fraction of the largest score. Measured: 1.4e-7.
+pub const ARTICLE_RANK_REL: f64 = 1e-6;
+
+/// Katz, as a fraction of the largest score. Measured: 2.6e-7.
+pub const KATZ_REL: f64 = 1e-6;
+
+/// Personalised PageRank, as a fraction of the largest score. Measured: 1.5e-7.
+pub const PERSONALISED_PAGE_RANK_REL: f64 = 1e-6;
+
+/// HITS hubs and authorities, each as a fraction of its largest score.
+/// Measured: 1.8e-7.
+pub const HITS_REL: f64 = 1e-6;

@@ -46,6 +46,11 @@ pub mod network;
 pub mod state_machine;
 pub mod storage;
 pub mod cluster;
+// openraft 0.9 storage (#1625): the log, the state machine over an
+// `Applier`, and the replicated types. Not yet wired to a running node.
+pub mod log_store;
+pub mod state_machine_v2;
+pub mod types;
 
 pub use node::{NodeId, RaftNode};
 pub use network::RaftNetwork;
