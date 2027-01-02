@@ -34,6 +34,8 @@ const READ_POSTS: &[&str] = &[
     "POST /api/query",
     "POST /api/query/export",
     "POST /api/nlq",
+    // Compiles a context from agent memory; writes nothing (#2133).
+    "POST /api/memory/context",
     // Plans a query at several estimates; runs nothing.
     "POST /api/planner/diagram",
     "POST /api/sparql",

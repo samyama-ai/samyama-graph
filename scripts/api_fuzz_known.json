@@ -49,6 +49,9 @@
   "POST /api/import/parquet": [
     "ST202"
   ],
+  "POST /api/memory/context": [
+    "ST202"
+  ],
   "POST /api/nlq": [
     "ST202"
   ],

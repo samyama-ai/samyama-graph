@@ -10,9 +10,9 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Builder};
 use arrow::array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, ListBuilder, StringArray,
-    StringBuilder, TimestampMillisecondArray,
+    StringBuilder,
 };
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -275,26 +275,24 @@ fn load_parquet_end_to_end() {
     assert_eq!(store.node_count(), rows as usize);
 
     // ---- a column with no property type is refused by name, not dropped ----
+    // (A Timestamp converts since #2101; UInt64 does not -- a value above
+    // i64::MAX has no Integer.)
     let schema = Arc::new(Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
-        Field::new(
-            "at",
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            false,
-        ),
+        Field::new("at", DataType::UInt64, false),
     ]));
     let ts = RecordBatch::try_new(
         schema,
         vec![
             Arc::new(StringArray::from(vec!["a"])),
-            Arc::new(TimestampMillisecondArray::from(vec![0])),
+            Arc::new(arrow::array::UInt64Array::from(vec![0])),
         ],
     )
     .unwrap();
     write_parquet(&dir.path().join("ts.parquet"), &ts, 1024);
     let err = engine
         .execute("LOAD PARQUET FROM 'ts.parquet' AS row RETURN row", &empty)
-        .expect_err("a Timestamp column was read");
+        .expect_err("a UInt64 column was read");
     assert!(
         err.to_string().contains("no property type for column at"),
         "{err}"

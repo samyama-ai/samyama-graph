@@ -57,7 +57,9 @@ use std::io::{BufRead, Write};
 use std::time::Duration;
 
 mod dts;
+pub mod graphs;
 pub mod guard;
+pub mod launch;
 pub mod plan;
 pub mod prompts;
 pub mod resources;
@@ -91,6 +93,11 @@ pub struct McpConfig {
     /// Process-wide (or server-scoped) memory pool that bounds total memory
     /// across all sessions' result cursors (#2548).
     pub cursor_pool: std::sync::Arc<resources::CursorPool>,
+    /// The graph this server answers for, as its URIs name it.
+    pub graph: String,
+    /// Every graph the process serves ([`graphs::Graphs`]). With more than
+    /// one, each tool and prompt has a required `graph` argument.
+    pub graphs: Vec<String>,
     /// What is done with text in an answer that reads like instructions.
     pub injection_guard: guard::GuardMode,
 }
@@ -160,6 +167,8 @@ impl Default for McpConfig {
             catalog: None,
             tool_mode: None,
             cursor_pool: resources::CursorPool::global(),
+            graph: resources::GRAPH.to_string(),
+            graphs: vec![resources::GRAPH.to_string()],
             injection_guard: guard::GuardMode::default(),
         }
     }
@@ -487,8 +496,8 @@ impl McpServer {
             "resources/read" => answer(id, self.read_resource(&params, session, store, engine)),
             "resources/subscribe" => answer(id, self.subscribe(&params, session, store, true)),
             "resources/unsubscribe" => answer(id, self.subscribe(&params, session, store, false)),
-            "prompts/list" => rpc_result(id, prompts::list()),
-            "prompts/get" => answer(id, prompts::get(&params)),
+            "prompts/list" => rpc_result(id, prompts::list(&self.config.graphs)),
+            "prompts/get" => answer(id, prompts::get(&params, &self.config.graph, self.config.graphs.len() > 1)),
             other => rpc_error(id, METHOD_NOT_FOUND, format!("method not found: {other}")),
         })
     }
@@ -521,7 +530,11 @@ impl McpServer {
                 "prompts": {"listChanged": false},
             },
             "serverInfo": {"name": "samyama", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": instructions,
+            "instructions": if self.config.graphs.len() > 1 {
+                format!("{instructions} This server has several graphs: {}. Pass one as `graph` to every tool.", self.config.graphs.join(", "))
+            } else {
+                instructions.to_string()
+            },
         })
     }
 
@@ -600,7 +613,7 @@ impl McpServer {
                     "entry_id": {"type": "string", "description": "an entry_id graph_search_tools returned"},
                     "params": {"type": "object", "description": "the entry's parameters by name"}}})));
         }
-        tools
+        self.asking_for_graph(tools)
     }
 
     /// The lazy mode's one entry point.
@@ -611,6 +624,24 @@ impl McpServer {
                 "intent_query": {"type": "string", "maxLength": MAX_INTENT_CHARS, "description": "what you want to do, in words"},
                 "k": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_K, "description": format!("how many results; default {DEFAULT_SEARCH_K}")}}},
             "annotations": {"readOnlyHint": true, "openWorldHint": false}})
+    }
+
+    /// With several graphs, `tools` each asking for the one to use. Not
+    /// [`READ_RESOURCE`]: its URI says which.
+    fn asking_for_graph(&self, mut tools: Vec<J>) -> Vec<J> {
+        if self.config.graphs.len() > 1 {
+            for t in tools.iter_mut().filter(|t| t["name"] != READ_RESOURCE) {
+                let schema = &mut t["inputSchema"];
+                schema["properties"]["graph"] =
+                    json!({"type": "string", "enum": self.config.graphs, "description": "the graph to use"});
+                match schema["required"].as_array_mut() {
+                    Some(required) if required.iter().any(|r| r == "graph") => {}
+                    Some(required) => required.push(json!("graph")),
+                    None => schema["required"] = json!(["graph"]),
+                }
+            }
+        }
+        tools
     }
 
     /// The `eager` tools' definitions for this graph.
@@ -665,7 +696,7 @@ impl McpServer {
     /// The meta-tools and the agent tools this graph has.
     fn all_definitions(&self, store: &GraphStore) -> Vec<J> {
         let mut tools = self.tool_definitions();
-        tools.extend(Self::agent_definitions(store));
+        tools.extend(self.asking_for_graph(Self::agent_definitions(store)));
         tools
     }
 
@@ -682,7 +713,7 @@ impl McpServer {
                 // The entry points, always: search, running a plan, and
                 // reading a resource, which is how a cut answer's further
                 // pages are reached.
-                let mut tools = vec![Self::lazy_search_definition(), plan::lazy_definition()];
+                let mut tools = self.asking_for_graph(vec![Self::lazy_search_definition(), plan::lazy_definition()]);
                 tools.extend(self.all_definitions(store).into_iter().filter(|t| {
                     t["name"].as_str().is_some_and(|n| n == READ_RESOURCE || session.active.contains(n))
                 }));
@@ -1603,12 +1634,20 @@ pub fn serve_stdio(
 ) -> std::io::Result<()> {
     // One client per process, for as long as stdin is open.
     let mut session = Session::persistent();
+    serve_lines(input, &mut output, |line| server.handle_text_in(line, &mut session, store, engine))
+}
+
+fn serve_lines(
+    input: impl BufRead,
+    output: &mut impl Write,
+    mut answer: impl FnMut(&str) -> Outcome,
+) -> std::io::Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let outcome = server.handle_text_in(&line, &mut session, store, engine);
+        let outcome = answer(&line);
         for message in outcome.reply.iter().chain(&outcome.notifications) {
             writeln!(output, "{message}")?;
         }

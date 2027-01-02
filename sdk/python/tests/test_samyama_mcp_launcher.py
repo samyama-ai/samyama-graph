@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import types
@@ -154,8 +155,8 @@ def test_snapshot_mode_dispatches_to_inproc_pyo3_hook(monkeypatch, tmp_path):
 
     fake_mod = types.ModuleType("samyama")
 
-    def _fake_serve_stdio(**kwargs):
-        captured.update(kwargs)
+    def _fake_serve_stdio(args):
+        captured["args"] = args
         return 0
 
     fake_mod._mcp_serve_stdio = _fake_serve_stdio  # type: ignore[attr-defined]
@@ -176,21 +177,41 @@ def test_snapshot_mode_dispatches_to_inproc_pyo3_hook(monkeypatch, tmp_path):
             "2048",
             "--graph",
             "clinical",
+            "--injection-guard",
+            "flag",
         ],
         stdin=io.StringIO(""),
         stdout=out,
         stderr=err,
     )
     assert rc == 0
-    assert captured == {
-        "snapshot": str(snap),
-        "catalog": None,
-        "tool_mode": "progressive",
-        "max_rows": 15,
-        "inline_budget_bytes": 2048,
-        "timeout_ms": None,
-        "graph": "clinical",
-    }
+    assert captured["args"] == [
+        "--snapshot", str(snap), "--graph", "clinical", "--max-rows", "15",
+        "--inline-budget-bytes", "2048", "--injection-guard", "flag", "--tool-mode", "progressive",
+    ]
+
+
+def test_several_snapshots_and_catalogs_are_passed_on_and_defaults_are_left_to_the_engine(monkeypatch):
+    calls = []
+    fake_mod = types.ModuleType("samyama")
+    fake_mod._mcp_serve_stdio = lambda args: calls.append(args) or 65  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "samyama", fake_mod)
+    before = signal.getsignal(signal.SIGINT)
+    argv = ["--snapshot", "a=a.sgsnap", "--snapshot", "b=b.sgsnap", "--catalog", "b=b.json"]
+    rc = samyama_cli.run_cli(["mcp", *argv], stdin=io.StringIO(""), stdout=io.StringIO(), stderr=io.StringIO())
+    assert (rc, calls) == (65, [argv]), "the engine's status is the exit status"
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+def test_without_the_extension_the_native_binary_gets_the_same_arguments(monkeypatch):
+    calls = []
+    monkeypatch.setattr(samyama_cli, "_resolve_inproc_pyo3_fn", lambda: None)
+    monkeypatch.setattr(samyama_cli, "_find_native_samyama_binary", lambda: "/bin/samyama")
+    monkeypatch.setattr(
+        samyama_cli.subprocess, "run", lambda cmd: calls.append(cmd) or types.SimpleNamespace(returncode=0)
+    )
+    samyama_cli.run_cli(["mcp", "--snapshot", "a.sgsnap", "--timeout-ms", "5"])
+    assert calls == [["/bin/samyama", "mcp", "--snapshot", "a.sgsnap", "--timeout-ms", "5"]]
 
 
 def test_convert_config_rewrites_yaml_custom_tools_to_bound_sgqueries(tmp_path):
