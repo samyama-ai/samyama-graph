@@ -81,6 +81,7 @@ pub mod algorithm_catalog;
 pub mod algo_cost;
 pub mod analyze_ops;
 pub mod cascade_call;
+pub mod column_kernels;
 pub mod cost_model;
 pub mod hierarchy_detector;
 pub mod hierarchy_ops;
