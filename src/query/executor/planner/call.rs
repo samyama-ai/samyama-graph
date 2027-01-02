@@ -372,6 +372,19 @@ impl QueryPlanner {
             )?));
         }
 
+        // Parquet tables projected as nodes and relationships (#2101).
+        if crate::query::executor::lakehouse_ops::is_procedure(&call_clause.procedure_name) {
+            let yields: Vec<(String, Option<String>)> = call_clause
+                .yield_items
+                .iter()
+                .map(|item| (item.name.clone(), item.alias.clone()))
+                .collect();
+            return Ok(Box::new(crate::query::executor::lakehouse_ops::LakehouseOperator::new(
+                call_clause.arguments.clone(),
+                &yields,
+            )?));
+        }
+
         // In-Engine Graph Signal Processing (NDS-03b, #2655).
         if let Some(gsp_proc) =
             crate::query::executor::gsp_call::GspProcedure::from_name(&call_clause.procedure_name)

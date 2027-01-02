@@ -89,6 +89,7 @@ pub mod cross_paradigm;
 pub mod retention_ops;
 pub mod routing_call;
 pub mod memory_ops;
+pub mod lakehouse_ops;
 pub mod gsp_call;
 pub mod optimizer_ops;
 pub mod projection_ops;

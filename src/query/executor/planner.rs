@@ -257,6 +257,7 @@ pub const KNOWN_DB_PROCEDURES: &[&str] = &[
     "db.index.point.nearest",
     "db.index.vector.queryNodes",
     "db.labels",
+    "db.lakehouse.project",
     "db.propertyKeys",
     "db.relationshipTypes",
     "db.retention.drop",
