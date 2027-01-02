@@ -13,8 +13,12 @@
 //! - **Zero-overhead hot path**: Current facts with no temporal bounds remain untouched
 //!   on the CSR + columnar hot path with zero write-time overhead (`has_exclusive_rules()`
 //!   is a single relaxed `AtomicBool` load).
-//! - **Interval-tree index**: built per `:Label` / `:EdgeType` on first use and kept until the
-//!   next write of any kind, which costs a rebuild of `O(N log N)` on the query after it.
+//! - **Interval-tree index**: built per `:Label` / `:EdgeType` on first use and kept until a
+//!   write that can change it: a node of that label or an edge of that type created or
+//!   deleted, a label added or removed, or one of its four temporal properties written
+//!   (#2777). A write elsewhere leaves it, so a mixed workload does not pay a rebuild of
+//!   `O(N log N)` on every query after a write. Writes the store cannot scope this way
+//!   (bulk loads, recovery, rollback, `get_node_mut`) still drop every index.
 //!   The tree is over *valid time*; system time is checked entry by entry, with a
 //!   minimum/maximum per subtree to skip what cannot match. A probe is therefore
 //!   `O(log N + v)`, `v` being the entries whose valid time matches whatever their system
@@ -29,7 +33,7 @@
 //!   are in memory only, which is why a store that persists its writes refuses a rule.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::property::PropertyValue;
@@ -348,10 +352,11 @@ impl<Id: Copy> IntervalTreeNode<Id> {
     }
 }
 
-/// Epoch-cached 2D Bi-Temporal Index for one `:Label` or `:EdgeType`.
+/// Cached 2D Bi-Temporal Index for one `:Label` or `:EdgeType`. Kept until a
+/// write drops it ([`BiTemporalStore::invalidate_label`] and the like) or the
+/// superseded-belief history moves.
 #[derive(Debug, Clone)]
 pub struct BiTemporalIndexPartition<Id: Copy> {
-    pub built_epoch: u64,
     pub built_history_len: usize,
     root: Option<Box<IntervalTreeNode<Id>>>,
     /// Entities with open-open `(-inf, +inf) x (-inf, +inf)` intervals (zero bounds set).
@@ -360,7 +365,6 @@ pub struct BiTemporalIndexPartition<Id: Copy> {
 
 impl<Id: Copy + Eq + std::hash::Hash + Ord> BiTemporalIndexPartition<Id> {
     pub fn build(
-        epoch: u64,
         history_len: usize,
         bounded: Vec<BiTemporalEntry<Id>>,
         unbounded: Vec<Id>,
@@ -377,7 +381,6 @@ impl<Id: Copy + Eq + std::hash::Hash + Ord> BiTemporalIndexPartition<Id> {
             }
         }
         Self {
-            built_epoch: epoch,
             built_history_len: history_len,
             root: IntervalTreeNode::build(valid_bounded, 0),
             unbounded,
@@ -467,6 +470,45 @@ pub struct BiTemporalStore {
     history: RwLock<History>,
     label_cache: RwLock<HashMap<Label, Arc<BiTemporalIndexPartition<NodeId>>>>,
     edge_cache: RwLock<HashMap<EdgeType, Arc<BiTemporalIndexPartition<EdgeId>>>>,
+    /// Whether either cache holds anything: every write asks, and the answer
+    /// is almost always no, so the common case is one relaxed load.
+    cached_any: AtomicBool,
+    /// Moves on every invalidation. A build that saw it move kept a view the
+    /// write it raced has since changed, and is not cached.
+    generation: AtomicU64,
+    /// While above zero, a write that knows what it changes is running and
+    /// drops what it changed itself, so `invalidate_all` from inside it is
+    /// held back ([`BiTemporalStore::scoped_write`]).
+    scoped_depth: AtomicU32,
+    /// Index builds, for tests and the benchmark to see a rebuild happen.
+    builds: AtomicU64,
+}
+
+/// What a scoped write changes, dropped from the caches when it ends.
+#[derive(Debug, Default)]
+pub(crate) struct WriteScope {
+    pub labels: Vec<Label>,
+    pub edge_types: Vec<EdgeType>,
+}
+
+/// Held for the length of a write that knows what it changes. On drop -- also
+/// on an early return or a panic -- it drops exactly that and lets
+/// `invalidate_all` through again.
+pub(crate) struct ScopedWrite {
+    store: Arc<BiTemporalStore>,
+    scope: WriteScope,
+}
+
+impl Drop for ScopedWrite {
+    fn drop(&mut self) {
+        self.store.scoped_depth.fetch_sub(1, Ordering::Relaxed);
+        for l in &self.scope.labels {
+            self.store.invalidate_label(l);
+        }
+        for t in &self.scope.edge_types {
+            self.store.invalidate_edge_type(t);
+        }
+    }
 }
 
 impl std::fmt::Debug for BiTemporalStore {
@@ -494,6 +536,93 @@ impl BiTemporalStore {
             history: RwLock::new(History::default()),
             label_cache: RwLock::new(HashMap::new()),
             edge_cache: RwLock::new(HashMap::new()),
+            cached_any: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            scoped_depth: AtomicU32::new(0),
+            builds: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether any index is cached: a write with nothing to drop skips the rest.
+    #[inline]
+    pub fn has_cached_index(&self) -> bool {
+        self.cached_any.load(Ordering::Relaxed)
+    }
+
+    /// Index builds since the store was made.
+    pub fn index_builds(&self) -> u64 {
+        self.builds.load(Ordering::Relaxed)
+    }
+
+    /// Drop every cached index: a write the store cannot say the scope of.
+    /// Held back while a [`ScopedWrite`] is open, which drops its own scope.
+    pub fn invalidate_all(&self) {
+        if !self.cached_any.load(Ordering::Relaxed) || self.scoped_depth.load(Ordering::Relaxed) > 0
+        {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.label_cache.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.edge_cache.write() {
+            g.clear();
+        }
+        self.cached_any.store(false, Ordering::Relaxed);
+    }
+
+    /// Drop the index of `label`.
+    pub fn invalidate_label(&self, label: &Label) {
+        if !self.cached_any.load(Ordering::Relaxed) {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.label_cache.write() {
+            g.remove(label);
+        }
+    }
+
+    /// Drop the index of `edge_type`.
+    pub fn invalidate_edge_type(&self, edge_type: &EdgeType) {
+        if !self.cached_any.load(Ordering::Relaxed) {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut g) = self.edge_cache.write() {
+            g.remove(edge_type);
+        }
+    }
+
+    /// Open a write that drops only `scope` when it ends. `None` when nothing
+    /// is cached: the write then runs unscoped, and any index built while it
+    /// runs is still dropped by the epoch bumps inside it.
+    pub(crate) fn scoped_write(
+        self: &Arc<Self>,
+        scope: impl FnOnce() -> WriteScope,
+    ) -> Option<ScopedWrite> {
+        if !self.has_cached_index() {
+            return None;
+        }
+        self.scoped_depth.fetch_add(1, Ordering::Relaxed);
+        Some(ScopedWrite {
+            store: Arc::clone(self),
+            scope: scope(),
+        })
+    }
+
+    /// Cache `built` under `key` unless an invalidation ran since `seen`.
+    fn keep<K: std::hash::Hash + Eq, V>(
+        &self,
+        cache: &RwLock<HashMap<K, Arc<V>>>,
+        key: K,
+        built: &Arc<V>,
+        seen: u64,
+    ) {
+        if let Ok(mut guard) = cache.write() {
+            if self.generation.load(Ordering::Relaxed) == seen {
+                guard.insert(key, Arc::clone(built));
+                self.cached_any.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -626,15 +755,16 @@ impl BiTemporalStore {
         store: &GraphStore,
         label: &Label,
     ) -> Arc<BiTemporalIndexPartition<NodeId>> {
-        let epoch = store.epoch();
         let hlen = self.history_ref().version;
         if let Ok(guard) = self.label_cache.read() {
             if let Some(cached) = guard.get(label) {
-                if cached.built_epoch == epoch && cached.built_history_len == hlen {
+                if cached.built_history_len == hlen {
                     return Arc::clone(cached);
                 }
             }
         }
+        let seen = self.generation.load(Ordering::Relaxed);
+        self.builds.fetch_add(1, Ordering::Relaxed);
 
         let nodes = store.get_nodes_by_label(label);
         let mut bounded = Vec::new();
@@ -656,12 +786,8 @@ impl BiTemporalStore {
             }
         }
 
-        let built = Arc::new(BiTemporalIndexPartition::build(
-            epoch, hlen, bounded, unbounded,
-        ));
-        if let Ok(mut guard) = self.label_cache.write() {
-            guard.insert(label.clone(), Arc::clone(&built));
-        }
+        let built = Arc::new(BiTemporalIndexPartition::build(hlen, bounded, unbounded));
+        self.keep(&self.label_cache, label.clone(), &built, seen);
         built
     }
 
@@ -672,15 +798,16 @@ impl BiTemporalStore {
         store: &GraphStore,
         edge_type: &EdgeType,
     ) -> Arc<BiTemporalIndexPartition<EdgeId>> {
-        let epoch = store.epoch();
         let hlen = self.history_ref().version;
         if let Ok(guard) = self.edge_cache.read() {
             if let Some(cached) = guard.get(edge_type) {
-                if cached.built_epoch == epoch && cached.built_history_len == hlen {
+                if cached.built_history_len == hlen {
                     return Arc::clone(cached);
                 }
             }
         }
+        let seen = self.generation.load(Ordering::Relaxed);
+        self.builds.fetch_add(1, Ordering::Relaxed);
 
         let eids = store.edge_ids_of_type(edge_type);
         let mut bounded = Vec::with_capacity(eids.len());
@@ -713,12 +840,8 @@ impl BiTemporalStore {
             }
         }
 
-        let built = Arc::new(BiTemporalIndexPartition::build(
-            epoch, hlen, bounded, unbounded,
-        ));
-        if let Ok(mut guard) = self.edge_cache.write() {
-            guard.insert(edge_type.clone(), Arc::clone(&built));
-        }
+        let built = Arc::new(BiTemporalIndexPartition::build(hlen, bounded, unbounded));
+        self.keep(&self.edge_cache, edge_type.clone(), &built, seen);
         built
     }
 }

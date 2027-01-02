@@ -389,6 +389,10 @@ name = "varlength_expand"
 harness = false
 
 [[bench]]
+name = "bitemporal_index_cache"
+harness = false
+
+[[bench]]
 name = "ingest_profile"
 harness = false
 
