@@ -59,6 +59,7 @@
 
 use crate::graph::GraphStore;
 use crate::query::error_code;
+use crate::query::executor::column_kernels::RowMask;
 use crate::query::executor::operator::{
     OperatorBox, OperatorDescription, PhysicalOperator,
 };
@@ -433,6 +434,15 @@ impl PhysicalOperator for MeteredOperator {
 
     fn take_retained_reads(&mut self) -> Option<Vec<Option<crate::graph::PropertyValue>>> {
         self.inner.take_retained_reads()
+    }
+
+    /// Forwarded, and the same rows are charged as when they come in batches.
+    fn select_rows(&mut self, variable: Option<&str>, store: &GraphStore) -> ExecutionResult<Option<RowMask>> {
+        let out = self.inner.select_rows(variable, store)?;
+        let internal = self.inner.take_internal_rows();
+        self.meter
+            .charge(out.as_ref().map_or(0, RowMask::count) + internal, &self.name)?;
+        Ok(out)
     }
 
     fn reset(&mut self) {

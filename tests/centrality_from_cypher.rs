@@ -203,3 +203,46 @@ fn eigenvector_ranks_the_well_connected_core() {
     let norm: f64 = e.iter().map(|(_, v)| v * v).sum::<f64>().sqrt();
     assert!((norm - 1.0).abs() < 1e-6, "not unit-normalised: {norm}");
 }
+
+// --- sampled betweenness (ALGO-07, #1685) -----------------------------------
+
+fn betweenness_with(store: &GraphStore, config: &str) -> Vec<(String, f64)> {
+    scores(store, &format!("CALL algo.betweenness({{{config}}}) YIELD node, score RETURN node.name AS name, score"))
+}
+
+fn refusal(store: &GraphStore, config: &str) -> String {
+    let q = parse_query(&format!("CALL algo.betweenness({{{config}}}) YIELD node, score RETURN score")).unwrap();
+    QueryExecutor::new(store).execute(&q).err().unwrap_or_else(|| panic!("{config} ran")).to_string()
+}
+
+#[test]
+fn a_sample_of_every_node_is_the_exact_betweenness() {
+    let s = barbell();
+    let exact = run(&s, "betweenness");
+    assert_eq!(betweenness_with(&s, "samplingSize: 7"), exact);
+    assert_eq!(betweenness_with(&s, "samplingSize: 1000, samplingSeed: 3"), exact);
+}
+
+#[test]
+fn a_smaller_sample_is_an_estimate_that_repeats() {
+    let s = barbell();
+    let sampled = betweenness_with(&s, "samplingSize: 3");
+    assert_eq!(sampled.len(), 7, "every node is still scored");
+    assert_ne!(sampled, run(&s, "betweenness"), "three walks of seven cannot give the exact scores here");
+    assert_eq!(sampled, betweenness_with(&s, "samplingSize: 3"), "same call, same answer");
+    assert_eq!(sampled, betweenness_with(&s, "samplingSize: 3, samplingSeed: 42"), "42 is the documented default");
+    let seeds: Vec<_> = (0..8).map(|k| betweenness_with(&s, &format!("samplingSize: 3, samplingSeed: {k}"))).collect();
+    assert!(seeds.iter().any(|other| *other != sampled), "the seed chooses the sources");
+}
+
+#[test]
+fn a_sampling_option_that_cannot_be_honoured_is_refused() {
+    let s = barbell();
+    assert!(refusal(&s, "samplingSize: 0").contains("at least 1"));
+    assert!(refusal(&s, "samplingSize: 'ten'").contains("samplingSize"));
+    assert!(refusal(&s, "samplingSize: 3, samplingSeed: 1.5").contains("samplingSeed"));
+    assert!(refusal(&s, "samplingSeed: 1").contains("needs `samplingSize`"));
+    // Only betweenness samples: elsewhere the key would be ignored.
+    let q = parse_query("CALL algo.closeness({samplingSize: 3}) YIELD node, score RETURN score").unwrap();
+    assert!(QueryExecutor::new(&s).execute(&q).is_err());
+}

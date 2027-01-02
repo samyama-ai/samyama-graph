@@ -13,6 +13,18 @@
 //!   cargo bench --bench ldbc_benchmark -- --query IS1
 //!   cargo bench --bench ldbc_benchmark -- --data-dir /path/to/data
 //!   cargo bench --bench ldbc_benchmark -- --warmup 3 --runs 5 --print-runs
+//!   cargo bench --bench ldbc_benchmark -- --data-dir /path/to/sf10 --time-to-ready
+//!
+//! Time-to-ready (`--time-to-ready`, PERF-15 / #1662): load, index and
+//! statistics, each timed and then totalled, and no queries. Prints a stage
+//! table and one JSON line on stdout. The run is labelled the PERF-15 result
+//! (`sf10_time_to_ready_seconds`, target 300 s) only when the person count says
+//! the extract is SF10; any other extract is reported under the scale it is.
+//! `scripts/download_ldbc_snb_sf10.sh` fetches the extract.
+//!
+//! Load path: the dataset is parsed in parallel and written serially (ADR-036
+//! step 1), which builds the same graph as the serial loader. `--serial-load`
+//! takes the serial path instead, for comparison.
 //!
 //! Warm-up: `--warmup N` discarded runs before timing (default **1**; updates
 //! warm up once at most). The default is 1 because every published figure was
@@ -738,6 +750,91 @@ async fn run_benchmark(
 // MAIN
 // ============================================================================
 
+/// The property indexes built after the load. Why these and not others is
+/// written beside the loop that builds them in `main`.
+const ANCHOR_INDEXES: &[(&str, &str)] = &[
+    ("Person", "id"),
+    ("Person", "firstName"),
+    ("Post", "id"),
+    ("Comment", "id"),
+    ("Forum", "id"),
+    ("Place", "id"),
+    ("Place", "name"),
+    ("Organisation", "id"),
+    ("Organisation", "name"),
+    ("Tag", "id"),
+    ("Tag", "name"),
+    ("TagClass", "id"),
+    ("TagClass", "name"),
+];
+
+/// `--time-to-ready`: time the statistics stage, then print the stage table
+/// and the JSON record (#1662). Load and index were timed by the caller.
+async fn report_time_to_ready(
+    client: &EmbeddedClient,
+    data_dir: &std::path::Path,
+    load: &ldbc_common::LoadResult,
+    index_time: Duration,
+    indexes_built: usize,
+) -> Result<(), Error> {
+    use ldbc_common::time_to_ready::{self as ttr, ScaleCheck, Stages};
+
+    // Statistics: what the cost-based planner reads. Every load mutation
+    // invalidated the cache, so this is a full computation, not a cache hit.
+    let stats_start = Instant::now();
+    let stats = client.store_read().await.statistics();
+    let statistics = stats_start.elapsed();
+
+    // Read from the data after the clock stops; it is not part of readiness.
+    let check = ScaleCheck::new(ttr::count_persons(data_dir)?, data_dir);
+    let stages = Stages { load, index: index_time, statistics, indexes_built };
+    let threads = rayon::current_num_threads();
+
+    let secs = |d: Duration| d.as_secs_f64();
+    eprintln!();
+    eprintln!("=== Time to ready ({} load path, {} parser threads) ===", load.path.name(), threads);
+    eprintln!("  load nodes             {:>10.3} s  {:>14.0} nodes/s", secs(load.nodes_time),
+        load.total_nodes as f64 / secs(load.nodes_time).max(1e-9));
+    eprintln!("  load multi-value attrs {:>10.3} s", secs(load.attrs_time));
+    eprintln!("  load edges             {:>10.3} s  {:>14.0} edges/s", secs(load.edges_time),
+        load.total_edges as f64 / secs(load.edges_time).max(1e-9));
+    if let Some(c) = load.compact_time {
+        eprintln!("  compact adjacency      {:>10.3} s", secs(c));
+    }
+    eprintln!("  index ({:>2} indexes)     {:>10.3} s", indexes_built, secs(index_time));
+    eprintln!("  statistics             {:>10.3} s  ({} labels, {} edge types)", secs(statistics),
+        stats.label_counts.len(), stats.edge_type_counts.len());
+    eprintln!("  total                  {:>10.3} s  (target {} s at SF{})", secs(stages.total()),
+        ttr::TARGET_SECONDS, ttr::TARGET_SCALE);
+    eprintln!("  nodes {}  edges {}", format_num(load.total_nodes), format_num(load.total_edges));
+    match (check.detected(), check.perf15_refusal()) {
+        (_, None) => eprintln!(
+            "  PERF-15: SF10 time-to-ready {:.1} s -- {}",
+            secs(stages.total()),
+            if secs(stages.total()) <= ttr::TARGET_SECONDS { "PASS" } else { "FAIL" }
+        ),
+        (sf, Some(why)) => eprintln!(
+            "  PERF-15: not reported (scale factor detected: {}); {}",
+            sf.map(|s| format!("SF{s}")).unwrap_or_else(|| "unrecognised".into()),
+            why
+        ),
+    }
+    // Per file: where the load time went. On the parallel path the reader and
+    // writer busy times overlap; a writer close to the wall time is the
+    // bottleneck ADR-036 asks profiling to find.
+    eprintln!();
+    eprintln!("  {:<46}{:>12}{:>10}{:>12}{:>12}", "file", "rows", "wall s", "parse s", "apply s");
+    for f in &load.files {
+        let (p, a) = match f.split {
+            Some(s) => (format!("{:.3}", secs(s.read_parse)), format!("{:.3}", secs(s.apply))),
+            None => ("-".into(), "-".into()),
+        };
+        eprintln!("  {:<46}{:>12}{:>10.3}{:>12}{:>12}", f.file, format_num(f.rows), secs(f.wall), p, a);
+    }
+    println!("{}", ttr::report_json(&stages, &check, threads));
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     // First, so it prints on every path: a run that measured anything says under which allocator.
@@ -762,6 +859,7 @@ async fn main() -> Result<(), Error> {
     const KNOWN: &[&str] = &[
         "--data-dir", "--deletes", "--derive-params", "--explain", "--params-file",
         "--print-runs", "--profile", "--query", "--runs", "--updates", "--warmup", "--write-params",
+        "--serial-load", "--time-to-ready",
         // cargo passes this to bench targets.
         "--bench", "--nocapture", "--test-threads", "--color", "--format",
     ];
@@ -863,6 +961,14 @@ async fn main() -> Result<(), Error> {
     // PROFILE cannot show you.
     let explain_mode = args.iter().any(|a| a == "--explain");
 
+    // Load + index + statistics, timed, then stop: PERF-15 (#1662).
+    let time_to_ready = args.iter().any(|a| a == "--time-to-ready");
+    let load_opts = if args.iter().any(|a| a == "--serial-load") {
+        ldbc_common::LoadOptions::serial()
+    } else {
+        ldbc_common::LoadOptions::parallel()
+    };
+
     let include_updates = args.iter().any(|a| a == "--updates");
     let include_deletes = args.iter().any(|a| a == "--deletes");
 
@@ -947,7 +1053,7 @@ async fn main() -> Result<(), Error> {
     let load_start = Instant::now();
     let load_result = {
         let mut graph = client.store_write().await;
-        ldbc_common::load_dataset(&mut graph, &data_dir)?
+        ldbc_common::load_dataset_with(&mut graph, &data_dir, &load_opts)?
     };
     let load_time = load_start.elapsed();
 
@@ -988,31 +1094,24 @@ async fn main() -> Result<(), Error> {
     // VarLengthExpand, which emits 505,660 path rows to reach 5,218 endpoints.
     // See #1054 and examples/ic1_anchor_probe.rs.
     let idx_start = Instant::now();
-    for (label, prop) in &[
-        ("Person", "id"),
-        ("Person", "firstName"),
-        ("Post", "id"),
-        ("Comment", "id"),
-        ("Forum", "id"),
-        ("Place", "id"),
-        ("Place", "name"),
-        ("Organisation", "id"),
-        ("Organisation", "name"),
-        ("Tag", "id"),
-        ("Tag", "name"),
-        ("TagClass", "id"),
-        ("TagClass", "name"),
-    ] {
+    let mut indexes_built = 0usize;
+    for (label, prop) in ANCHOR_INDEXES {
         let stmt = format!("CREATE INDEX ON :{}({})", label, prop);
-        if let Err(e) = client.query("default", &stmt).await {
-            eprintln!("  WARN: index {}({}) failed: {}", label, prop, e);
+        match client.query("default", &stmt).await {
+            Ok(_) => indexes_built += 1,
+            Err(e) => eprintln!("  WARN: index {}({}) failed: {}", label, prop, e),
         }
     }
+    let index_time = idx_start.elapsed();
     eprintln!(
         "Indexes built in {} (id for the 8 anchor labels, plus Person.firstName, \
 Place/Organisation/Tag/TagClass .name -- the properties the 21 queries filter on)",
-        format_duration(idx_start.elapsed())
+        format_duration(index_time)
     );
+
+    if time_to_ready {
+        return report_time_to_ready(&client, &data_dir, &load_result, index_time, indexes_built).await;
+    }
 
     // `run_benchmark` always warms up at least once, so report what it does
     // rather than what was asked for: `--warmup 0` still runs one.

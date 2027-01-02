@@ -41,6 +41,7 @@ cargo bench --bench ldbc_benchmark             # LDBC SNB Interactive queries (n
 cargo bench --bench ldbc_benchmark -- --explain          # print plans, do NOT run the queries
 cargo bench --bench ldbc_benchmark -- --derive-params 50 # parameters valid for THIS extract
 cargo bench --bench ldbc_bi_benchmark          # LDBC SNB BI queries (needs data)
+cargo bench -p samyama-examples --bench ldbc_benchmark -- --data-dir <sf10> --time-to-ready  # PERF-15: load + index + statistics vs 300 s (scripts/download_ldbc_snb_sf10.sh)
 cargo bench --bench finbench_benchmark         # LDBC FinBench queries (synthetic data)
 cargo bench --bench hierarchy_benchmark        # OEH index: build, order test, roll-up vs subtree size
 cargo bench --bench label_index_benchmark      # Label bitmaps: probe, scan, count, intersection, heap

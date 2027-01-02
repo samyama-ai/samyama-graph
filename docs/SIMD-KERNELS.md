@@ -92,13 +92,56 @@ min or max. A compare-and-blend version measured 0.84x to 1.1x against the
 scalar loop, so it was removed rather than shipped as a "SIMD path" that is not
 faster.
 
+## In a query
+
+`MATCH (n:L) WHERE n.x > 5 RETURN sum(n.y)` uses the kernels
+(`src/query/executor/column_kernels.rs`):
+
+- **The filter.** A scan with a filter fused into it (#1615) tests its first
+  4,096 rows one at a time, then builds a mask over the columns for the rest. It
+  takes `n.x <op> number`, either way round, and any `AND` of those.
+- **The aggregate.** `count`, `sum`, `avg`, `min` and `max` with no grouping, over
+  such a scan or an unfiltered one, read the column through the scan's mask. No
+  row is built.
+
+A column decides only the rows it holds a value for. The rest go through the row
+filter as before, so a sparse, mixed-type or string column costs speed and never
+changes an answer. The row path keeps the whole query when:
+
+- the plan writes, since a write can change a column its own scan is reading;
+- some part of the predicate could raise an error, which skipping rows would hide;
+- the scan has under 4,096 rows, or its label is under 1 in 16 of the ids it spans.
+
+Float sums and averages are added in row order, so they equal the row path's to
+the last bit; that is why they use the mask but not the SIMD sum.
+
+PROFILE shows `rows_by_column` on the scan. `SAMYAMA_COLUMN_KERNELS=off` turns
+all of it off. `tests/scan_column_kernels.rs` runs over 1,400 queries both ways
+and compares rows, order, errors and the work charged.
+
+`cargo bench --bench scan_column_kernels -- --check`, 1M rows, fastest of 7, on the
+i9-9880H above (bench profile without LTO, 2026-12-24):
+
+| `MATCH (p:P) ...` | Row by row | From columns | Ratio |
+|---|---:|---:|---:|
+| `WHERE p.v < 10 RETURN count(*)` (int, 1% pass) | 140 ms | 11.0 ms | 12.8x |
+| `WHERE p.v < 500 RETURN count(*)` (int, 50% pass) | 204 ms | 10.9 ms | 18.8x |
+| `WHERE p.f < 1.0 RETURN count(*)` (float) | 140 ms | 9.6 ms | 14.5x |
+| `WHERE p.v < 500 AND p.f > 50.0 RETURN count(*)` | 340 ms | 11.4 ms | 29.7x |
+| `WHERE p.v < 10 RETURN id(p)` | 165 ms | 34.6 ms | 4.8x |
+| `WHERE p.v < 500 RETURN sum(p.v)` | 216 ms | 12.4 ms | 17.4x |
+| `WHERE p.v < 500 RETURN sum(p.f)` | 231 ms | 12.0 ms | 19.2x |
+| `RETURN min(p.v), max(p.f)` | 271 ms | 13.1 ms | 20.7x |
+| `WHERE p.v < 500 AND p.city = 'a' RETURN count(*)` | 235 ms | 112 ms | 2.1x |
+| `WHERE p.v < 500 RETURN p.city, count(*)` | 792 ms | 642 ms | 1.2x |
+| `WHERE p.v < 500 RETURN id(p) LIMIT 10` (stays on rows) | 7.5 ms | 7.3 ms | 1.0x |
+
+Most of this is not having to build and evaluate a row, not the SIMD lanes
+themselves; the table under "Measured" gives those.
+
 ## Not done
 
-- **The query engine does not call these kernels yet.** A `MATCH (n:L) WHERE
-  n.x > 5 RETURN sum(n.y)` still runs `NodeScan` → `Filter` → `Aggregate` row by
-  row. Using the kernels needs the planner to recognise a filter or aggregate
-  over a dense column and run it column-wise, which is PERF-09's fused
-  scan-and-filter. That is a planner change with its own correctness surface
-  (label membership, `NULL`s, type coercion), and belongs in its own PR.
+- **Grouped aggregates, expands and joins** do not use the kernels. A grouped
+  aggregate over a filtered scan gains only from the filter.
 - **String and boolean columns** have no kernels.
 - **AVX-512** (above).

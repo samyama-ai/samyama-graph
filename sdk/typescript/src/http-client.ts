@@ -193,7 +193,25 @@ export class HttpTransport {
   private options: Required<ConnectionOptions>;
 
   constructor(baseUrl: string, options: ConnectionOptions = {}) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    // Trailing slashes are stripped by walking an index, not by `/\/+$/`.
+    // `baseUrl` is caller-supplied and reaches this line unvalidated, which is
+    // what CodeQL's js/polynomial-redos flagged here. The blowup needs a run of
+    // slashes that does NOT end the string -- `"http://h/" + "/".repeat(n) +
+    // "x"` -- because then `\/+` matches and the `$` fails at every one of the
+    // n start positions. A base URL that merely ends in slashes matches at once
+    // and costs nothing, which is why this reads as harmless. Measured on
+    // node 22: n=10,000 takes 119ms, n=40,000 1.8s, n=160,000 39.5s, against
+    // 0.008ms for the walk. See tests/base-url-trim.test.ts.
+    //
+    // `while (endsWith("/")) slice(0, -1)`, as subscribe.ts does it, is not the
+    // fix: each slice copies the string, so it is quadratic in the number of
+    // trailing slashes for a different reason. One pass over the tail is linear
+    // and allocates once.
+    let end = baseUrl.length;
+    while (end > 0 && baseUrl.charCodeAt(end - 1) === 47 /* "/" */) {
+      end -= 1;
+    }
+    this.baseUrl = baseUrl.slice(0, end);
     // An option passed as `undefined` means "not set", but a spread copies it
     // over the default all the same. `SamyamaClient` forwards every option it
     // was not given as `undefined`, so every client built without a
